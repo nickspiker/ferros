@@ -137,6 +137,13 @@ impl Client {
                         self.facets.waiting.push(tok);
                     }
                 }
+                Some(fx::VOUCH) => match self.vouch_check(&st, body) {
+                    Ok(_) => self.facets.held.push((tok, msg, now_us())),
+                    Err(code) => {
+                        self.facets_said(&st, "a word for its alias's device list", code);
+                        self.reply_to(&tok, &[code]);
+                    }
+                },
                 _ => self.reply_to(&tok, &[fx::MALFORMED]),
             }
         }
@@ -238,6 +245,18 @@ impl Client {
         let (tok, msg, came) = self.facets.held.remove(0);
         let Some((st, body)) = fx::Stamp::read(&msg) else { return };
         let start = now_us();
+        if body.first() == Some(&fx::VOUCH) {
+            let r = self.vouch_make(&st, body);
+            self.facets_said(&st, "a word for its alias's device list", r[0]);
+            self.log.put(b"fgtw: facets: the device list's word held ");
+            self.log.dec((start - came) / 1000);
+            self.log.put(b" ms in the loop, checked and signed in ");
+            self.log.dec((now_us() - start) / 1000);
+            self.log.put(b" ms");
+            self.log.line();
+            self.reply_to(&tok, &r);
+            return;
+        }
         let r = match self.binding_check(&st, body) {
             Ok(Some(r)) => r,
             Ok(None) => match self.binding_kept(&st, body) {
@@ -256,6 +275,49 @@ impl Client {
         self.log.put(b" ms");
         self.log.line();
         self.reply_to(&tok, &r);
+    }
+
+    /// Op 3 checked: the list to vouch for, or a refusal.
+    /// What this device's word says is a fact it knows itself, not bytes a kist handed it: the caller is the kist the person let be them (the kernel's stamp: a kist, be you granted, the person present, its alias), this device bound that alias to the person (a binding of its own for this kist and alias that verifies against the chain now), and the list is of this person.
+    /// Which device keys the list holds is the kist's to say: they are its own keys on the person's devices, which this service never sees, and the alias is that kist's alone, so no other kist's list can be touched.
+    fn vouch_check(&mut self, st: &fx::Stamp, body: &[u8]) -> Result<fgtw::alias_devices::DeviceList, u8> {
+        if !st.kist || !st.be_you {
+            return Err(fx::NOT_GRANTED);
+        }
+        let (hp, chain) = self.member_chain().filter(|_| st.present).ok_or(fx::NOT_PRESENT)?;
+        let alias = st.alias.ok_or(fx::NOT_ALIAS)?;
+        if self.facets.kept.is_none() {
+            let list = self.store_get_whole(KEPT_KEY).map(|d| kept_read(&d, &hp)).unwrap_or_default();
+            self.facets.kept = Some(list);
+        }
+        let me = self.me;
+        let bound = self.facets.kept.as_ref().is_some_and(|k| k.iter().any(|b| b.developer == st.developer && b.option == st.option && b.alias_key() == alias && b.device == me && b.verify(&chain).is_ok()));
+        if !bound {
+            return Err(fx::NOT_ALIAS);
+        }
+        let list = vouch_read(&body[1..]).ok_or(fx::MALFORMED)?;
+        if list.handle_proof != hp {
+            return Err(fx::NOT_ALIAS);
+        }
+        Ok(list)
+    }
+
+    /// Op 3 signed: this device's word for the list as the stamped alias's, with every scheme the chain knows this device holds, on the X3 as a binding is.
+    fn vouch_make(&mut self, st: &fx::Stamp, body: &[u8]) -> Vec<u8> {
+        let list = match self.vouch_check(st, body) {
+            Ok(l) => l,
+            Err(code) => return alloc::vec![code],
+        };
+        let (Some((_, chain)), Some(alias)) = (self.member_chain(), st.alias) else { return alloc::vec![fx::NOT_PRESENT] };
+        let mask = chain.declared_mask(&self.me);
+        ferros_sys::pin(ferros_sys::CORES_BIG);
+        let word = list.vouched(&self.keys, mask, &alias).vouch;
+        ferros_sys::pin(0);
+        let Some(doc) = word.and_then(|v| vouch_doc(&v)) else { return alloc::vec![fx::NOT_PRESENT] };
+        let mut r = Vec::with_capacity(1 + doc.len());
+        r.push(fx::OK);
+        r.extend_from_slice(&doc);
+        r
     }
 
     /// The binding signed with this device's member key, the answer kept for the run and the binding kept in the vault (`binding_keep`).
@@ -591,6 +653,46 @@ fn kept_read(doc: &[u8], hp: &[u8; 32]) -> Vec<fgtw::binding::Binding> {
             Some(fgtw::binding::Binding { handle_proof: *hp, developer: key("developer")?, option: key("option")?, alias, when: s.eagle("when")?, device: key("device")?, sig })
         })
         .collect()
+}
+
+/// Op 3's list read from its document (ferros_sys::facets::VOUCH): each field by its type, the devices ascending with none twice (as the alias signs them; a list out of order is refused, never sorted here). None when the document does not verify or a field is missing or of another type.
+fn vouch_read(doc: &[u8]) -> Option<fgtw::alias_devices::DeviceList> {
+    use vsf::VsfType;
+    let (header, end) = vsf::verification::read_verified(doc, None).ok()?;
+    let sections = header.sections(doc, end).ok()?;
+    let s = sections.iter().find(|s| s.name == "alias_devices")?;
+    let first = |name: &str| s.get_field(name).and_then(|f| f.values.first());
+    let handle_proof = match first("handle_proof") {
+        Some(VsfType::hP(b)) => <[u8; 32]>::try_from(b.as_slice()).ok()?,
+        _ => return None,
+    };
+    let mut devices = Vec::new();
+    if let Some(f) = s.get_field("devices") {
+        for v in &f.values {
+            match v {
+                VsfType::ke(b) => devices.push(<[u8; 32]>::try_from(b.as_slice()).ok()?),
+                _ => return None,
+            }
+        }
+    }
+    if devices.windows(2).any(|w| w[0] >= w[1]) {
+        return None;
+    }
+    let complete = match first("complete").and_then(|v| v.as_u64()) {
+        Some(0) => false,
+        Some(1) => true,
+        _ => return None,
+    };
+    Some(fgtw::alias_devices::DeviceList { handle_proof, revision: s.eagle("revision")?, devices, complete, sig: Vec::new(), vouch: None })
+}
+
+/// Op 3's answer as a document: the member's key and its eggs, the two fields fgtw's list carries them in.
+fn vouch_doc(v: &fgtw::alias_devices::Vouch) -> Option<Vec<u8>> {
+    use vsf::VsfType;
+    let mut sec = vsf::VsfSection::new("alias_vouch");
+    sec.add_field("vouch_device", VsfType::ke(v.device.to_vec()));
+    sec.add_field("vouch", VsfType::ge(v.sig.clone()));
+    vsf::VsfBuilder::new().creation_time_oscillations(eagle()).add_section_direct(sec).build().ok()
 }
 
 /// Op 0's body read: [0][the bundle's length u16 LE][the bundle][the eggs]. None when it is short or the bundle does not parse.

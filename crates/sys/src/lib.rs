@@ -718,6 +718,9 @@ pub mod facets {
     pub const PEOPLE: u8 = 1;
     /// Op 2, wait for be you (2026-11-14): [2][the count last answered u32 LE] → [`OK`][count u32 LE][ready u8], at once when the count moved on since the caller's, else held and answered the moment it does: when the identity service comes to hold what be you needs (a fleet it is a member of, the person key handed to the kernel, so the caller's alias exists) or loses it (a lock). Ready 1 means op 0 would be answered now. Refused [`NOT_GRANTED`] at once when the person did not grant be you (the grant is the launch's and never changes under a running kist). A kist that started before attest asks this instead of asking again on a clock (owner, 2026-11-10: "No polling!").
     pub const WAIT: u8 = 2;
+    /// Op 3, vouch (2026-12-14; photon docs/identity-anchor.md "The person key is derived", consequence 0): [3][a complete VSF file, one section "alias_devices": `handle_proof` hP, `revision` e, `devices` ke (each a 32-byte key, ascending, none twice; left out when there are none), `complete` u] → [`OK`][a complete VSF file, one section "alias_vouch": `vouch_device` ke, `vouch` ge], the identity service's word as a fleet member for that device list of the caller's own alias (fgtw `alias_devices::Vouch` over `DeviceList::vouch_bytes`), or [a refusal below].
+    /// The list goes without the alias's own signature: with every egg that is past a call's 4096 bytes, and the kernel's stamp already says the caller is the kist whose alias this is, which a signature anyone who knows the handle can make does not.
+    pub const VOUCH: u8 = 3;
     /// The answer's first byte: done.
     pub const OK: u8 = 0;
     /// Refused: the person did not grant this facet to the caller (or the caller is no kist).

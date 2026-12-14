@@ -286,6 +286,51 @@ fn photon_keys() -> Option<PhotonKeys> {
 }
 
 /// The person's people Photon may know (people, op 1 on `facets`): all of them or the ones the person chose, without their fleets. Empty without the grant: no lying, nobody is nobody.
+/// The identity service's word, as a fleet member, for one of this Photon's alias device lists (facets op 3, ferros_sys::facets::VOUCH; photon docs/identity-anchor.md, 2026-12-14): Photon on ferros is its alias and no fleet member, and since the person key is derived the alias's own signature proves nothing, so every list it publishes carries the service's word or is refused.
+/// The list goes as a document without the alias's signature (with every egg that is past a call's 4096 bytes; the kernel's stamp says whose alias the caller holds). None on a refusal, said once here; Photon then says its list went out with no member's word.
+fn vouch(list: &fgtw::alias_devices::DeviceList) -> Option<fgtw::alias_devices::Vouch> {
+    use vsf::types::EtType;
+    use vsf::VsfType;
+    let mut sec = vsf::VsfSection::new("alias_devices");
+    sec.add_field("handle_proof", VsfType::hP(list.handle_proof.to_vec()));
+    sec.add_field("revision", VsfType::e(EtType::e6(list.revision)));
+    if !list.devices.is_empty() {
+        sec.add_field_multi("devices", list.devices.iter().map(|d| VsfType::ke(d.to_vec())).collect());
+    }
+    sec.add_field("complete", VsfType::u(list.complete as usize, false));
+    let doc = vsf::VsfBuilder::new().creation_time_oscillations(vsf::eagle_time_oscillations()).add_section_direct(sec).build().ok()?;
+    let mut req = Vec::with_capacity(1 + doc.len());
+    req.push(3u8);
+    req.extend_from_slice(&doc);
+    let asked = std::time::Instant::now();
+    let mut reply = vec![0u8; 1 << 18];
+    let n = match sys::call(BE_YOU, &req, &mut reply) {
+        Some(n) if n >= 1 && reply[0] == 0 => n,
+        Some(n) if n >= 1 => {
+            println!("photon: the identity service refused its word for the alias's device list ({}; {} bytes asked)", reply[0], req.len());
+            return None;
+        }
+        _ => {
+            println!("photon: the identity service gave no answer for the alias's device list (be you not granted, or the call refused; {} bytes asked)", req.len());
+            return None;
+        }
+    };
+    let (header, end) = vsf::verification::read_verified(&reply[1..n], None).ok()?;
+    let sections = header.sections(&reply[1..n], end).ok()?;
+    let s = sections.iter().find(|s| s.name == "alias_vouch")?;
+    let first = |name: &str| s.get_field(name).and_then(|f| f.values.first());
+    let device = match first("vouch_device") {
+        Some(VsfType::ke(b)) => <[u8; 32]>::try_from(b.as_slice()).ok()?,
+        _ => return None,
+    };
+    let sig = match first("vouch") {
+        Some(VsfType::ge(b)) => b.clone(),
+        _ => return None,
+    };
+    println!("photon: the identity service vouched for the alias's device list ({} devices) in {} ms", list.devices.len(), asked.elapsed().as_millis());
+    Some(fgtw::alias_devices::Vouch { device, sig })
+}
+
 fn people() -> Vec<fgtw::people::Person> {
     let mut reply = vec![0u8; 1 << 18];
     match sys::call(PEOPLE, &[1], &mut reply) {
@@ -581,6 +626,8 @@ fn main() {
         (made - started).as_millis(),
         made.elapsed().as_millis()
     );
+    // Who vouches for this Photon's alias device lists: the identity service on this device, a fleet member (`vouch`).
+    photon_messenger::network::fgtw::alias::set_voucher(Box::new(|list, _alias| vouch(list)));
     let waiting = true;
     // The device's base and language before the first frame, then followed every frame (`tick`).
     let numerals = numerals_now();
