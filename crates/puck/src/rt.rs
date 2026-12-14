@@ -3,7 +3,7 @@
 //! The shape of every puck: while its circle is on the glass, build its face's list from its engine at now, draw it into its square at the size and turn the display asked for (`show`), hand the square over; then sleep in one wait until the earliest of its content's own next deadline, the next moment its time-anchored ops move half a pixel, and a change of its circle's view (`View`), never on an interval.
 //! The view comes from a held WATCH on the display (a thread of its own, `watch`): the display answers it when the circle is shown or hidden, changes size or turns, when a tap passes thru to it or a finger drags on it while it is centred, and, for a puck that asked for them, at every frame the deck shows.
 //! A puck whose circle is not on the glass draws nothing.
-//! The place: a GPS fix taken only when the person granted GPS (a claim, released at the first fix or after `FIX_GIVE_UP_S`), rounded to the ~10 km cell (ferros_weather's grid) before it is kept, and kept in the puck's own vault domain as a VSF document; the finer fix never leaves the process's memory.
+//! The place: a GPS fix taken only when the person granted GPS (a claim, released at the first fix or after `FIX_GIVE_UP_S`), rounded to its coarse cell (ferros_weather's grid) before it is kept, and kept in the puck's own vault domain as a VSF document; the finer fix never leaves the process's memory.
 
 use crate::{call, OSC};
 use alloc::vec::Vec;
@@ -516,7 +516,7 @@ pub fn gps_fix(grants: u64, gps_slot: u64) -> Option<(f64, f64, u32)> {
     got
 }
 
-/// The place a puck keeps: the ~10 km cell of its last fix (ferros_weather's grid and its `place` document), never finer.
+/// The place a puck keeps: the coarse cell of its last fix (ferros_weather's grid, vsf's Morton-coded Dymaxion cell at `depth`, and its `place` document), never finer.
 pub mod place {
     use ferros_weather::Cell;
 
@@ -532,19 +532,23 @@ pub mod place {
     /// How old a kept place may grow, while the circle is shown, before a fresh fix is taken: 2^12 s, 68 minutes (LOCATION.md's "at most once an hour", the owner's "maybe we at least lock once an hour"). A deadline the place's own age sets, armed only when a fix is wanted and granted.
     pub const STALE_S: i64 = 1 << 12;
 
-    /// The place now: its cell, its centre (latitude, longitude in degrees), when its fix was; packed for the threads (row + 2^11 in bits 0-15, column in 16-31, a valid bit at 63) beside its time.
+    /// How coarse a puck's place is: the depth of its cell (ferros_weather::grid, about 7087 km / 2^depth across; the default 10, some 6.9 km).
+    pub fn depth() -> u8 {
+        ferros_weather::grid::DEPTH_DEFAULT
+    }
+
+    /// The place now: its cell and when its fix was; the cell as its one word for the threads (ferros_weather::grid `Cell::word`, 0 none) beside its time.
     static CELL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     static WHEN: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
 
     fn set(cell: Cell, when: i64) {
         WHEN.store(when, core::sync::atomic::Ordering::Release);
-        CELL.store(1 << 63 | ((cell.column as u64) << 16) | (cell.row + (1 << 11)) as u64, core::sync::atomic::Ordering::Release);
+        CELL.store(cell.word(), core::sync::atomic::Ordering::Release);
     }
 
     /// The place the puck has: its cell and when its fix was; None before any.
     pub fn current() -> Option<(Cell, i64)> {
-        let v = CELL.load(core::sync::atomic::Ordering::Acquire);
-        (v >> 63 == 1).then(|| (Cell { row: (v & 0xFFFF) as i32 - (1 << 11), column: ((v >> 16) & 0xFFFF) as u32 }, WHEN.load(core::sync::atomic::Ordering::Acquire)))
+        Cell::from_word(CELL.load(core::sync::atomic::Ordering::Acquire)).map(|c| (c, WHEN.load(core::sync::atomic::Ordering::Acquire)))
     }
 
     static mut PLACER_STACK: [u8; 1 << 14] = [0; 1 << 14];
@@ -563,7 +567,7 @@ pub mod place {
             let age_ok = current().is_some_and(|(_, when)| super::eagle_now().is_some_and(|now| now - when < STALE_S * crate::OSC));
             if v.shown && !age_ok {
                 if let Some((lat, lon, _err)) = super::gps_fix(grants, gps) {
-                    if let (Some(cell), Some(now)) = (Cell::of(lat.to_degrees(), lon.to_degrees()), super::eagle_now()) {
+                    if let (Some(cell), Some(now)) = (Cell::of(lat.to_degrees(), lon.to_degrees(), depth()), super::eagle_now()) {
                         set(cell, now);
                         keep(domain, cell, now);
                         super::ring();
@@ -580,8 +584,9 @@ pub mod place {
 
     /// The place at start (the cell kept by the last run), and a thread that takes a fresh fix when the person granted GPS (`gps` the slot of that want), the circle is shown, and the kept one is older than `STALE_S`.
     pub fn start(grants: u64, domain: u64, gps: Option<u64>) {
+        // The kept cell, no finer than the place is now to be (a coarser cell is a prefix, so no fix is needed to coarsen it; a finer one comes with the next fix).
         if let Some((cell, when)) = load(domain) {
-            set(cell, when);
+            set(cell.coarser(depth()), when);
         }
         unsafe { PLACER = (grants, domain, gps) };
         if ferros_sys::thread_spawn(placer, unsafe { &mut *(&raw mut PLACER_STACK) }, 0) != 0 {

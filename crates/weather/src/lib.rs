@@ -1,11 +1,11 @@
 //! The weather puck's documents (docs/PUCKS.md): the ask the device sends fgtw.org and the small forecast it answers, read by field name and type marker. no_std + alloc.
 //!
 //! **The ask** is one POST to fgtw.org's `/` (plain HTTP, port 80): a complete VSF document (Eagle-stamped, its provenance hash) with one section `weather_ask`:
-//! - `row` (i) and `column` (u): the place's weather cell ([`grid`]), rounded on the device before anything leaves it;
+//! - `cell` (wm, vsf's Morton-coded Dymaxion cell, the bits past its depth zero) and `depth` (u): the place's coarse cell ([`grid`]), rounded on the device before anything leaves it;
 //! - `day_start` (e): the device's local midnight, so "today's" high and low are the person's day, not UTC's.
 //!
 //! **The answer** is a complete VSF document with:
-//! - one section `forecast`: `row` (i) and `column` (u), the cell it answers; `issued` (e), when the upstream made the forecast; `next_update` (e), when the upstream has a newer one (its Expires: the puck's deadline to ask again); `high_mk` and `low_mk` (u, millikelvin), the highest and lowest temperature over what is left of the day from `day_start`; `source` and `licence` (a, human words: who made the forecast and on what terms);
+//! - one section `forecast`: `cell` (wm) and `depth` (u), the cell it answers; `issued` (e), when the upstream made the forecast; `next_update` (e), when the upstream has a newer one (its Expires: the puck's deadline to ask again); `high_mk` and `low_mk` (u, millikelvin), the highest and lowest temperature over what is left of the day from `day_start`; `source` and `licence` (a, human words: who made the forecast and on what terms);
 //! - one section `now`: `time` (e, the hour the values are for), `temperature_mk` (u, millikelvin), `symbol` (u, a [`Symbol`]), `wind_mm_s` (u, millimetres a second), `wind_from_q16` (u, where the wind blows from, 2^-16 of a turn clockwise from true north, below 2^16), `precipitation_um_h` (u, micrometres an hour), `cloud_q16` (u, the cloud-covered fraction of the sky in 2^-16, at most 2^16);
 //! - up to 2^4 sections `hour`, in time order, each after `now`: `time` (e, the hour's start), `temperature_mk` (u), `symbol` (u), `precipitation_um` (u, over the hour) and, where the upstream gives it, `probability_q16` (u, the chance of precipitation in 2^-16, at most 2^16).
 //!
@@ -130,8 +130,7 @@ impl Ask {
     /// The ask as a complete VSF document stamped `made` (Eagle oscillations).
     pub fn build(&self, made: i64) -> Result<Vec<u8>, String> {
         let mut s = VsfSection::new(ASK);
-        s.add_field("row", VsfType::i(self.cell.row as isize));
-        s.add_field("column", VsfType::u(self.cell.column as usize, false));
+        put_cell(&mut s, self.cell);
         s.add_field("day_start", time(self.day_start));
         vsf::VsfBuilder::new().creation_time_oscillations(made).provenance_only().add_section_direct(s).build()
     }
@@ -149,8 +148,7 @@ impl Forecast {
     /// The answer as a complete VSF document stamped `made` (Eagle oscillations): what fgtw.org writes, here for the tests and as the schema's other half.
     pub fn build(&self, made: i64) -> Result<Vec<u8>, String> {
         let mut f = VsfSection::new("forecast");
-        f.add_field("row", VsfType::i(self.cell.row as isize));
-        f.add_field("column", VsfType::u(self.cell.column as usize, false));
+        put_cell(&mut f, self.cell);
         f.add_field("issued", time(self.issued));
         f.add_field("next_update", time(self.next_update));
         f.add_field("high_mk", unsigned_value(self.high_mk));
@@ -188,7 +186,13 @@ impl Forecast {
             return Err("fgtw.org answered with an error");
         }
         let f = only(&sections, "forecast")?;
-        let n = only(&sections, "now")?;
+        Self::read(&sections, cell(f)?)
+    }
+
+    /// The forecast in a verified document's sections, for the cell `cell` its `forecast` section named.
+    fn read(sections: &[VsfSection], cell: Cell) -> Result<Forecast, &'static str> {
+        let f = only(sections, "forecast")?;
+        let n = only(sections, "now")?;
         let now = Now {
             time: eagle(n, "time").ok_or("now without its time")?,
             temperature_mk: unsigned(n, "temperature_mk").ok_or("now without its temperature")?,
@@ -229,7 +233,7 @@ impl Forecast {
             hours.push(h);
         }
         Ok(Forecast {
-            cell: cell(f)?,
+            cell,
             now,
             hours,
             high_mk: unsigned(f, "high_mk").ok_or("a forecast without its high")?,
@@ -270,14 +274,20 @@ fn only<'a>(sections: &'a [VsfSection], name: &str) -> Result<&'a VsfSection, &'
 }
 
 fn cell(s: &VsfSection) -> Result<Cell, &'static str> {
-    let row = signed(s, "row").ok_or("no row")?;
-    let column = unsigned(s, "column").ok_or("no column")?;
-    // Network input: a row or column too big for its type names no cell, and is_real then checks the grid.
-    let c = Cell { row: i32::try_from(row).map_err(|_| "a row off the grid")?, column: u32::try_from(column).map_err(|_| "a column off the grid")? };
-    if !c.is_real() {
-        return Err("a cell off the grid");
-    }
-    Ok(c)
+    // The type marker says which value is the cell (AGENT.md): a `wm`, nothing else.
+    let at = value(s, "cell", |v| match v {
+        VsfType::wm(c) => Some(c.raw()),
+        _ => None,
+    })
+    .ok_or("no cell")?;
+    let depth = unsigned(s, "depth").ok_or("no depth")?;
+    // Network input: a depth past the finest, a diamond past the ten or bits past the depth name no cell.
+    Cell::from_parts(at, depth).ok_or("a cell that is none")
+}
+
+fn put_cell(s: &mut VsfSection, c: Cell) {
+    s.add_field("cell", VsfType::wm(c.at()));
+    s.add_field("depth", VsfType::u(c.depth() as usize, false));
 }
 
 fn symbol(s: &VsfSection) -> Result<Symbol, &'static str> {
@@ -315,28 +325,18 @@ fn unsigned(s: &VsfSection, name: &str) -> Option<u64> {
     })
 }
 
-fn signed(s: &VsfSection, name: &str) -> Option<i64> {
-    value(s, name, |v| match v {
-        VsfType::i(_) | VsfType::i3(_) | VsfType::i4(_) | VsfType::i5(_) | VsfType::i6(_) => v.as_i64(),
-        // A writer may size a non-negative row as unsigned; the reader does not care which form it chose (vsf's as_i64 doctrine).
-        VsfType::u(..) | VsfType::u0(_) | VsfType::u3(_) | VsfType::u4(_) | VsfType::u5(_) | VsfType::u6(_) => v.as_i64(),
-        _ => None,
-    })
-}
-
 fn eagle(s: &VsfSection, name: &str) -> Option<i64> {
     value(s, name, |v| v.as_eagle())
 }
 
-/// The place a puck keeps in its own vault domain (docs/PUCKS.md, the location step): the ~10 km cell of its last fix and when that fix was, never anything finer, so the next start has a place without the radio.
-/// A complete VSF document, section `place`: `row` (i), `column` (u), `when` (e).
+/// The place a puck keeps in its own vault domain (docs/PUCKS.md, the location step): the coarse cell of its last fix ([`grid`]) and when that fix was, never anything finer, so the next start has a place without the radio.
+/// A complete VSF document, section `place`: `cell` (wm), `depth` (u), `when` (e).
 pub const KEPT: &str = "place";
 
 /// The kept place as a document stamped `made`.
 pub fn kept_build(cell: Cell, when: i64, made: i64) -> Result<Vec<u8>, String> {
     let mut s = VsfSection::new(KEPT);
-    s.add_field("row", VsfType::i(cell.row as isize));
-    s.add_field("column", VsfType::u(cell.column as usize, false));
+    put_cell(&mut s, cell);
     s.add_field("when", time(when));
     vsf::VsfBuilder::new().creation_time_oscillations(made).provenance_only().add_section_direct(s).build()
 }

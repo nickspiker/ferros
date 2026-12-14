@@ -1,6 +1,6 @@
 use super::*;
 use alloc::vec;
-use grid::{columns, POLE_ROW};
+use grid::{DEPTH_DEFAULT, DEPTH_FINEST};
 
 /// An hour in Eagle oscillations.
 const HOUR: i64 = 3600 * vsf::OSCILLATIONS_PER_SECOND as i64;
@@ -15,74 +15,81 @@ fn km(a: (f64, f64), b: (f64, f64)) -> f64 {
     2. * 6371.0088 * libm::asin(libm::sqrt(h))
 }
 
-/// The vectors fgtw-bootstrap's src/weather.rs tests its copy of `columns` against: both sides must cut every row alike.
-pub(crate) const COLUMN_VECTORS: [(i32, u32); 8] = [(0, 4097), (1, 4096), (-1, 4096), (512, 2897), (-683, 2047), (1000, 151), (1023, 7), (1024, 1)];
-
-#[test]
-fn the_rows_are_cut_alike_on_both_sides() {
-    for (row, n) in COLUMN_VECTORS {
-        assert_eq!(columns(row), n, "row {row}");
-    }
-    assert_eq!(columns(-POLE_ROW), 1);
-    // Every row's cells are at most a latitude step wide (9.77 km) and, off the caps, at least half of one.
-    let step = 2. * core::f64::consts::PI * 6371.0088 / 4096.;
-    for row in -POLE_ROW + 1..POLE_ROW {
-        let lat = row as f64 * (core::f64::consts::TAU / 4096.);
-        let width = 2. * core::f64::consts::PI * 6371.0088 * libm::cos(lat) / columns(row) as f64;
-        assert!(width <= step && width >= step / 2., "row {row}: {width} km");
-    }
+/// The cell of a place at the default depth.
+fn at(lat: f64, lon: f64) -> Cell {
+    Cell::of(lat, lon, DEPTH_DEFAULT).unwrap()
 }
 
 #[test]
 fn a_place_is_near_its_cell_and_the_centre_is_its_own_cell() {
-    let mut worst: f64 = 0.;
-    let mut lat = -90.;
-    while lat <= 90. {
-        let mut lon = -180.;
-        while lon <= 180. {
-            let c = Cell::of(lat, lon).unwrap();
-            assert!(c.is_real(), "{lat} {lon}");
-            let centre = c.centre();
-            assert_eq!(Cell::of(centre.0, centre.1), Some(c), "{lat} {lon}");
-            worst = worst.max(km((lat, lon), centre));
-            lon += 0.0371;
+    extern crate std;
+    for depth in [6u8, DEPTH_DEFAULT, 14] {
+        let mut worst: f64 = 0.;
+        let mut lat = -90.;
+        while lat <= 90. {
+            let mut lon = -180.;
+            while lon <= 180. {
+                let c = Cell::of(lat, lon, depth).unwrap();
+                assert!(c.is_real(), "{lat} {lon}");
+                let centre = c.centre();
+                assert_eq!(Cell::of(centre.0, centre.1, depth), Some(c), "{lat} {lon}");
+                worst = worst.max(km((lat, lon), centre));
+                lon += 0.371;
+            }
+            lat += 0.293;
         }
-        lat += 0.0293;
+        // A diamond's edge is some 7087 km and a cell 2^-depth of it across by name; on the sphere the cells by a diamond's obtuse corners are stretched, so the farthest place from its cell's centre is measured here and held to a width and an eighth.
+        let across = 7087. / (1u64 << depth) as f64;
+        std::println!("depth {depth}: a cell {across:.3} km across, a place at most {worst:.3} km from its centre");
+        assert!(worst < across * 1.125, "depth {depth}: {worst} km");
     }
-    // Half a cell's diagonal: about 6.9 km.
-    assert!(worst < 7., "{worst} km");
+}
+
+#[test]
+fn a_coarser_cell_is_a_prefix() {
+    for (lat, lon) in [(47.6062, -122.3321), (-41.29, 174.78), (0., 0.), (89.9, 10.), (-89.9, -170.)] {
+        let fine = Cell::of(lat, lon, 20).unwrap();
+        for depth in 0..=20 {
+            assert_eq!(fine.coarser(depth), Cell::of(lat, lon, depth).unwrap(), "{lat} {lon} {depth}");
+        }
+        // Never finer than it was.
+        assert_eq!(fine.coarser(25), fine);
+        assert_eq!(Cell::from_word(fine.word()), Some(fine));
+    }
 }
 
 #[test]
 fn the_antimeridian_has_no_seam() {
     for lat in [-89.95, -60., -12.3, 0., 33.3, 64.2, 89.95] {
-        assert_eq!(Cell::of(lat, 180.), Cell::of(lat, -180.));
-        let (e, w) = (Cell::of(lat, 179.9999).unwrap(), Cell::of(lat, -179.9999).unwrap());
-        assert_eq!(e.row, w.row);
-        let n = columns(e.row);
-        // The same cell or neighbours across the line, never a sliver between.
-        assert!(e.column == w.column || (e.column + 1) % n == w.column, "{lat}: {e:?} {w:?}");
-        assert!(km((lat, 179.9999), (lat, -179.9999)) < 0.1);
+        // 180 east and 180 west are one place on a diamond's edge: the same cell or the two either side of the edge.
+        assert!(km(at(lat, 180.).centre(), at(lat, -180.).centre()) < 14., "{lat}");
+        let (e, w) = (at(lat, 179.9999), at(lat, -179.9999));
         assert!(km((lat, 179.9999), e.centre()) < 7. && km((lat, -179.9999), w.centre()) < 7.);
+        // The same cell or neighbours across the line: their centres no more than two cells apart.
+        assert!(km(e.centre(), w.centre()) < 14., "{lat}: {e:?} {w:?}");
     }
-    // A hair west of the prime meridian is column 0's, not column n.
-    assert_eq!(Cell::of(10., -1e-12).unwrap().column, 0);
-    assert_eq!(Cell::of(10., 360.).unwrap(), Cell::of(10., 0.).unwrap());
+    assert_eq!(at(10., 360.), at(10., 0.));
 }
 
 #[test]
 fn a_bad_fix_names_no_cell() {
-    assert_eq!(Cell::of(f64::NAN, 0.), None);
-    assert_eq!(Cell::of(90.0001, 0.), None);
-    assert_eq!(Cell::of(0., f64::INFINITY), None);
-    assert_eq!(Cell::of(90., 123.).unwrap(), Cell { row: POLE_ROW, column: 0 });
-    assert!(!Cell { row: POLE_ROW + 1, column: 0 }.is_real());
-    assert!(!Cell { row: 1023, column: 7 }.is_real());
+    assert_eq!(Cell::of(f64::NAN, 0., DEPTH_DEFAULT), None);
+    assert_eq!(Cell::of(90.0001, 0., DEPTH_DEFAULT), None);
+    assert_eq!(Cell::of(0., f64::INFINITY, DEPTH_DEFAULT), None);
+    assert_eq!(Cell::of(0., 0., DEPTH_FINEST + 1), None);
+    assert!(Cell::of(90., 123., DEPTH_FINEST).is_some());
+    let c = at(47.6062, -122.3321);
+    // A depth past the finest, a diamond past the ten, bits past the depth: no cell.
+    assert_eq!(Cell::from_parts(c.at().raw(), DEPTH_FINEST as u64 + 1), None);
+    assert_eq!(Cell::from_parts(10 << 60, 0), None);
+    assert_eq!(Cell::from_parts(c.at().raw() | 1, DEPTH_DEFAULT as u64), None);
+    assert_eq!(Cell::from_parts(c.at().raw(), DEPTH_DEFAULT as u64), Some(c));
+    assert_eq!(Cell::from_word(0), None);
 }
 
 #[test]
 fn an_ask_round_trips_and_a_damaged_one_is_refused() {
-    let ask = Ask { cell: Cell::of(47.6062, -122.3321).unwrap(), day_start: 77 * HOUR };
+    let ask = Ask { cell: at(47.6062, -122.3321), day_start: 77 * HOUR };
     let doc = ask.build(78 * HOUR).unwrap();
     assert_eq!(Ask::parse(&doc), Ok(ask));
     let (header, _) = VsfHeader::decode(&doc).unwrap();
@@ -91,14 +98,23 @@ fn an_ask_round_trips_and_a_damaged_one_is_refused() {
     let at = bad.len() - 3;
     bad[at] ^= 1;
     assert!(Ask::parse(&bad).is_err());
-    let off = Ask { cell: Cell { row: 1023, column: 9 }, day_start: 0 };
-    assert_eq!(Ask::parse(&off.build(0).unwrap()), Err("a cell off the grid"));
+    // A cell with bits past its depth, or of another type, is none.
+    let with = |cell: VsfType, depth: u64| {
+        let mut s = VsfSection::new(ASK);
+        s.add_field("cell", cell);
+        s.add_field("depth", unsigned_value(depth));
+        s.add_field("day_start", time(0));
+        vsf::VsfBuilder::new().creation_time_oscillations(1).provenance_only().add_section_direct(s).build().unwrap()
+    };
+    assert!(Ask::parse(&with(VsfType::wm(ask.cell.at()), DEPTH_DEFAULT as u64)).is_ok());
+    assert_eq!(Ask::parse(&with(VsfType::wm(vsf::WorldCell::from_raw(ask.cell.at().raw() | 1)), DEPTH_DEFAULT as u64)), Err("a cell that is none"));
+    assert_eq!(Ask::parse(&with(unsigned_value(ask.cell.at().raw()), DEPTH_DEFAULT as u64)), Err("no cell"));
 }
 
 pub(crate) fn sample() -> Forecast {
     let t0 = 1_000 * HOUR;
     Forecast {
-        cell: Cell::of(-41.29, 174.78).unwrap(),
+        cell: at(-41.29, 174.78),
         now: Now { time: t0, temperature_mk: 285_150, symbol: Symbol::PartlyCloudy, wind_mm_s: 7_400, wind_from_q16: 49_152, precipitation_um_h: 200, cloud_q16: 40_000 },
         hours: (1..5).map(|k| Hour { time: t0 + k * HOUR, temperature_mk: 285_150 + k as u64 * 300, symbol: Symbol::Showers, precipitation_um: 100 * k as u64, probability_q16: if k == 2 { None } else { Some(1 << 14) } }).collect(),
         high_mk: 288_000,
@@ -161,8 +177,8 @@ fn a_document_missing_a_field_or_typed_wrong_is_refused() {
     let forecast = |skip: &str, low: VsfType| {
         let mut s = VsfSection::new("forecast");
         let fields = [
-            ("row", VsfType::i(f.cell.row as isize)),
-            ("column", unsigned_value(f.cell.column as u64)),
+            ("cell", VsfType::wm(f.cell.at())),
+            ("depth", unsigned_value(f.cell.depth() as u64)),
             ("issued", time(1)),
             ("next_update", time(2)),
             ("high_mk", unsigned_value(3)),
@@ -202,18 +218,18 @@ fn the_deadline_is_the_next_hour_or_the_update() {
 
 /// The two documents shared with fgtw-bootstrap's src/weather.rs, both ways.
 /// The ask is this crate's, and that worker's tests read it (its tests/fixtures/weather-ask.vsf): the bytes here are what `Ask::build` makes, so a change on either side shows.
-/// The answer is the worker's build_reply output for a real MET Norway forecast (Seattle, 2026-11-18 06:04 UTC), read here by the device's parser.
+/// The answer is the worker's build_reply output for a real MET Norway forecast (Seattle, 2026-11-18 06:04 UTC), read here by the device's parser; its cell written again on 2026-12-13 as the Morton cell the device now asks by (the worker, fgtw-bootstrap's branch, is not deployed and has yet to follow).
 #[test]
 fn the_workers_documents_are_read() {
     extern crate std;
-    let ask = Ask { cell: Cell::of(47.6062, -122.3321).unwrap(), day_start: 77 * HOUR }.build(78 * HOUR).unwrap();
+    let ask = Ask { cell: at(47.6062, -122.3321), day_start: 77 * HOUR }.build(78 * HOUR).unwrap();
     if let Ok(path) = std::env::var("WEATHER_ASK_OUT") {
         std::fs::write(path, &ask).unwrap();
     }
     assert_eq!(&ask[..], &include_bytes!("../tests/fixtures/weather-ask.vsf")[..]);
 
     let f = Forecast::parse(include_bytes!("../tests/fixtures/fgtw-reply.vsf")).unwrap();
-    assert_eq!(f.cell, Cell::of(47.6062, -122.3321).unwrap());
+    assert_eq!(f.cell, at(47.6062, -122.3321));
     assert!(f.source.contains("MET Norway") && f.licence.contains("CC BY 4.0"));
     // 6.3 C at 06:00 UTC, from 62 degrees at 1.8 m/s, fair.
     assert_eq!((f.now.temperature_mk, f.now.wind_mm_s, f.now.symbol), (279_450, 1_800, Symbol::Fair));
@@ -227,7 +243,7 @@ fn the_workers_documents_are_read() {
 
 #[test]
 fn a_kept_place_round_trips_and_refuses_damage() {
-    let c = Cell::of(-36.8485, 174.7633).unwrap();
+    let c = at(-36.8485, 174.7633);
     let doc = kept_build(c, 5 << 40, 6 << 40).unwrap();
     assert_eq!(kept_parse(&doc), Ok((c, 5 << 40)));
     let mut bad = doc.clone();
