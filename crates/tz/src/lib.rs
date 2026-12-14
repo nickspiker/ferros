@@ -52,6 +52,23 @@ pub const fn civil_from_eagle(eagle: i64, offset: i64) -> Civil {
     Civil { year, month, day, hour: second_of_day / 3600, minute: second_of_day / 60 % 60, second: second_of_day % 60, weekday, second_of_day, day_number }
 }
 
+/// Eagle seconds of an HTTP `Date` header's value (RFC 9110's fixed form alone, `Sun, 06 Nov 1994 08:49:37 GMT`, 29 bytes): the edge of a protocol that names its time as a date, for a server's stamp on an answer that came anyway (anchor `Family::Network`). None for anything else: the two obsolete forms are not read.
+/// The weekday's name is not checked against the date; the stamp is the date's.
+pub fn eagle_from_http_date(v: &[u8]) -> Option<i64> {
+    // WHY the checks: the bytes are a server's, off the network. The length and the fixed bytes are the form's own, and every index below is inside the 29.
+    if v.len() != 29 || v[3] != b',' || v[4] != b' ' || v[7] != b' ' || v[11] != b' ' || v[16] != b' ' || v[19] != b':' || v[22] != b':' || &v[25..] != b" GMT" {
+        return None;
+    }
+    let digits = |r: core::ops::Range<usize>| v[r].iter().try_fold(0u32, |n, &c| c.is_ascii_digit().then(|| n * 10 + (c - b'0') as u32));
+    let month = [b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec"].iter().position(|m| m[..] == v[8..11])? as u32 + 1;
+    let (day, year, hour, minute, second) = (digits(5..7)?, digits(12..16)?, digits(17..20 - 1)?, digits(20..22)?, digits(23..25)?);
+    // A leap second's 60 is read as the second it follows, as the rest of this crate counts a day: 86400 seconds.
+    if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some(eagle_from_civil(year as i64, month, day, hour, minute, if second == 60 { 59 } else { second }))
+}
+
 /// A zone's rule: its standard offset east of UTC in seconds, and, if it keeps daylight time, the daylight offset and the year's two changes (each in local time: the start in standard time, the end in daylight time, as POSIX says).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rule {
@@ -393,6 +410,17 @@ pub fn sin_q30(lat: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_http_date_is_its_eagle_second_and_other_forms_are_refused() {
+        assert_eq!(eagle_from_http_date(b"Sun, 20 Jul 1969 20:17:40 GMT"), Some(0));
+        assert_eq!(eagle_from_http_date(b"Mon, 14 Dec 2026 04:35:18 GMT"), Some(eagle_from_civil(2026, 12, 14, 4, 35, 18)));
+        // A leap second is the second before it.
+        assert_eq!(eagle_from_http_date(b"Sat, 31 Dec 2016 23:59:60 GMT"), Some(eagle_from_civil(2016, 12, 31, 23, 59, 59)));
+        for bad in [&b"Sunday, 06-Nov-94 08:49:37 GMT"[..], b"Sun Nov  6 08:49:37 1994", b"Mon, 14 Dec 2026 04:35:18 UTC", b"Mon, 14 Dex 2026 04:35:18 GMT", b"Mon, 14 Dec 2026 24:35:18 GMT", b"Mon, 00 Dec 2026 04:35:18 GMT", b"Mon, 14 Dec 2026 04:3x:18 GMT", b""] {
+            assert_eq!(eagle_from_http_date(bad), None);
+        }
+    }
+
     use super::*;
     const H: i32 = 3600;
     /// Eagle seconds of a UTC date and hour.

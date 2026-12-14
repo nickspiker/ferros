@@ -1124,6 +1124,7 @@ dependencies = [
  "ferros_shell",
  "ferros_space",
  "ferros_sys",
+ "ferros_tz",
  "fgtw",
  "photon_core",
  "sha2",

@@ -476,6 +476,8 @@ impl Udp {
         let most: usize = 1 << 12;
         let mut out = alloc::vec![0u8; 1 + most];
         let mut state = 0u8;
+        // The counter before any of the request left and when the answer's first bytes came: the server stamped its answer between the two (`stamp_to_clock`).
+        let (asked, mut answered) = (now(), 0u64);
         while now() < deadline {
             if sent < req.len() {
                 // A call carries 4096 bytes: the op and handle, and 4093 of the request.
@@ -497,6 +499,9 @@ impl Udp {
             }
             let n = (n as usize).min(out.len());
             state = out[0];
+            if n > 1 && answered == 0 {
+                answered = now();
+            }
             got.extend_from_slice(&out[1..n]);
             if state >= 3 && n == 1 {
                 break;
@@ -513,6 +518,7 @@ impl Udp {
         // The status line's code, then everything after the blank line (the worker answers with a Content-Length and closes, as asked).
         let end = got.windows(4).position(|w| w == b"\r\n\r\n")?;
         let code = got.get(9..12).and_then(|c| core::str::from_utf8(c).ok()).and_then(|c| c.parse::<u16>().ok())?;
+        stamp_to_clock(&got[..end], asked, answered);
         Some((code, got[end + 4..].to_vec()))
     }
 
@@ -529,6 +535,28 @@ impl Udp {
         }
         Some(b)
     }
+}
+
+/// The server's stamp on an answer that came anyway, handed to the clock as the network family's reading (kernel rtc.rs `witness_held`; docs/TIME.md "Witnesses"; owner, 2026-12-08: "an ET stamp from a random cloudflare packet we get", and 2026-12-14: "We get time from cloudflare too, no?"): the answer's `Date` header, which the edge that served it writes in whole seconds.
+/// `head` is the answer's header block; `asked` and `answered` the counter before the request left and at the answer's first bytes. The server wrote second S somewhere between the two, so at `answered` the time lies from S to S + 1 s + the exchange's length: the reading is the middle of that, its bound half of it. A slow exchange only widens its own bound.
+/// Over plain HTTP the stamp is unsigned, anyone on the path can write it: one family's word, which moves nothing alone.
+fn stamp_to_clock(head: &[u8], asked: u64, answered: u64) {
+    // WHY: an answer with no bytes before the connection closed has no instant to hang a stamp on.
+    if answered == 0 {
+        return;
+    }
+    // The header's name in any case (RFC 9110), its value after the colon and the spaces.
+    let Some(value) = head.split(|&c| c == b'\n').find_map(|l| {
+        let l = l.strip_suffix(b"\r").unwrap_or(l);
+        (l.len() > 5 && l[..5].eq_ignore_ascii_case(b"date:")).then(|| l[5..].trim_ascii())
+    }) else {
+        return;
+    };
+    let Some(second) = ferros_tz::eagle_from_http_date(value) else { return };
+    let ops = ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as u128;
+    let exchange = (answered - asked) as u128 * ops / ferros_sys::freq() as u128;
+    let half = ((ops + exchange) / 2) as u64;
+    let _ = ferros_sys::zone::reading(second * ops as i64 + half as i64, half, answered);
 }
 
 /// Where this device stands with the identity whose roots it holds (the `fgtw` endpoint's op 1 state byte; pairing-v2's lamp). 0 no roots, 1 joining (the identity has a fleet, this device is not in it yet: RED, words shown), 2 bound waiting for the fleet key, 3 a member with the key, 4 looking the identity up, 5 fresh (fgtw.org holds no chain and no fleet device is heard: it may be minted), 6 wrong fleet (the seed's chain for this handle has another identity's genesis), 7 unreachable (no peer heard and no seed answer: GREY, never a verdict), 8 leaving (a departure request out), 9 owned elsewhere (fgtw.org says this device is in another identity's fleet: no words), 10 selected, 11 joining but not confirmed (`V_CONFIRM`).

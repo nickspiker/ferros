@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 ferros_sys = { path = "../../crates/sys" }
+ferros_tz = { path = "../../crates/tz" }
 # The count of this service's own slots, which the facets slot follows (facets.rs `S_FACETS`).
 ferros_shell = { path = "../../crates/shell" }
 # Attest to approve: the add flow opens only with the person's approve on the attest screen held in the kernel (ahau_core::approve::FLEET_ADD), taken as it opens.
