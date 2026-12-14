@@ -497,6 +497,14 @@ struct Travel {
     trace: [f64; 5],
 }
 
+/// The whole number at or under `v`, in one instruction (`fcvtms`: convert, rounding toward minus infinity). `libm::floor` is a call into a software routine, found in the map's machine code on 2026-12-14 (owner: "you don't know how the ASM got affected"), on the path every circle takes every frame of a travel.
+/// A value past an i64 comes back as the nearest end, as the instruction gives it; the places, offsets and zooms floored here are far inside.
+#[inline(always)]
+fn floor_i64(v: f64) -> i64 {
+    // SAFETY: the intrinsic is one scalar instruction of the base floating point set, which this target has (aarch64-unknown-none, hard float, as every payload); it reads `v` and nothing else, no memory.
+    unsafe { core::arch::aarch64::vcvtmd_s64_f64(v) }
+}
+
 /// A circle's radius in world units: area = share x the map's total, so r = 110 x sqrt(4 x share). Integer square root, no floats.
 fn radius_of(share: u32) -> i64 {
     isqrt(BASE_RADIUS * BASE_RADIUS * 4 * share as i64 / 1000)
@@ -4159,9 +4167,9 @@ impl Map {
         let (tc, ts) = (t.c as f64, t.s as f64);
         self.cam = Cam {
             // Floored: the centre to a 256th of a world unit, the zoom to a 65536th of a pixel a unit. The turn's two words are left rounded: floored each alone they would shorten the turn's length, which the zoom is reckoned by.
-            x: t.x + libm::floor(p[0].0) as i64,
-            y: t.y + libm::floor(p[1].0) as i64,
-            z: libm::floor(z) as i64,
+            x: t.x + floor_i64(p[0].0),
+            y: t.y + floor_i64(p[1].0),
+            z: floor_i64(z),
             c: libm::round(tc * cs - ts * sn) as i64,
             s: libm::round(ts * cs + tc * sn) as i64,
         };
@@ -7711,8 +7719,8 @@ impl Map {
             let (y, vy) = spring(tr.off[i].1, tr.vel[i].1, tr.t);
             let (wx, wy) = if tr.glass { self.cam.unglass(tr.to[i].0 + x, tr.to[i].1 + y) } else { (tr.land[i].0 as f64 + x, tr.land[i].1 as f64 + y) };
             // Floored once, to the 256th of a world unit the place is held and sent at (owner, 2026-12-14: "I hate rounding").
-            self.deck.circles[i].at.x = libm::floor(wx) as i64;
-            self.deck.circles[i].at.y = libm::floor(wy) as i64;
+            self.deck.circles[i].at.x = floor_i64(wx);
+            self.deck.circles[i].at.y = floor_i64(wy);
             if DEV && tr.glass {
                 // Measuring: how far off the spring's place on the glass the circle is shown, as it is sent and as the whole unit alone would have shown it, in pixels: the most over every circle and frame, and the sum for the mean.
                 let off = |ax: i64, ay: i64| {
