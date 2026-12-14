@@ -53,6 +53,8 @@ pub static mut CLIP: Rect = Rect { x0: 0, y0: 0, x1: i32::MAX, y1: i32::MAX };
 pub static mut BANDED: bool = false;
 pub static mut WORKER_STACKS: (usize, usize, usize) = (0, 1, 0);
 pub static mut BAND_CLIP: [Rect; 8] = [Rect::EMPTY; 8];
+/// The circles' thread's stack (sized.rs `worker`), its base and its bytes: a thread on it draws inside no clip but its buffer's own (`bounds`). No bytes until that thread is started.
+pub static mut OWN_STACK: (usize, usize) = (0, 0);
 
 /// This thread's place among the publish threads: a worker by its stack, else the render thread (the one past the workers).
 #[inline(always)]
@@ -68,7 +70,11 @@ pub fn thread_slot() -> usize {
 /// `CLIP` on this surface: (x0, y0, x1, y1), half-open; while the scene is drawn by rows, this thread's own band of it.
 #[inline(always)]
 pub fn bounds(width: usize, height: usize) -> (i64, i64, i64, i64) {
-    let c = unsafe { if BANDED { BAND_CLIP[thread_slot()] } else { CLIP } }.clip(width, height);
+    let sp: usize;
+    unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+    let (base, size) = unsafe { OWN_STACK };
+    // WHY the test: the circles' thread draws a circle's own buffer, whole, while the render thread's clip and the workers' bands are whatever the scene under way set them to; they are not its.
+    let c = if sp.wrapping_sub(base) < size { Rect { x0: 0, y0: 0, x1: i32::MAX, y1: i32::MAX } } else { unsafe { if BANDED { BAND_CLIP[thread_slot()] } else { CLIP } } }.clip(width, height);
     (c.x0 as i64, c.y0 as i64, c.x1 as i64, c.y1 as i64)
 }
 

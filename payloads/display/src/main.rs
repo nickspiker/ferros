@@ -9916,6 +9916,10 @@ fn server(grants: u64) -> ! {
         log.s(b"display: no wallpaper loader\n");
         log.flush();
     }
+    if !sized::start() {
+        log.s(b"display: no circles' thread\n");
+        log.flush();
+    }
     for i in 0..PUB_WORKERS {
         if ferros_sys::thread_spawn(pub_worker, unsafe { &mut (*(&raw mut PUB_STACKS))[i] }, i as u64) != 0 {
             log.s(b"display: no publish worker\n");
@@ -10284,6 +10288,8 @@ fn server(grants: u64) -> ! {
                                 None => out[0] = 2,
                                 Some(k) => {
                                     let slot = slots[k].as_mut().expect("made just above when it was empty");
+                                    // The circles' thread may be drawing from this slot's mips: at rest first (sized.rs `settle`).
+                                    sized::settle();
                                     slot.texels.copy_from_slice(&texels);
                                     slot.mips.fill(slot.texels, &icon_decode());
                                     // What was drawn from that slot before is another icon's: every sprite made again, the last frame and the plane's images not reused.
@@ -10709,25 +10715,14 @@ fn server(grants: u64) -> ! {
                                 let mp = icon_mips(art);
                                 let loading = cir.pie != ferros_glow::pie::Shares::DONE;
                                 let key = [ferros_sys::theme::index() as i64, lit as i64 | (cir.pie.key() as i64) << 1, cir.icon as i64 | (art as i64) << 8];
-                                sized::place(i, arrows_on && !page_rest, moving, width, height, sx, sy, sr, tc, ts, key, |px, w, d, cx, cy, cr| {
-                                    // The circle where it lies in its square, its art two pixels past its edge.
-                                    let r = cr + 512;
-                                    match mp {
-                                        _ if loading => {
-                                            draw::pie(px, w, d, cx, cy, r, tc, ts, mp, cir.pie);
-                                        }
-                                        _ if cir.icon == ICON_FERROS => {
-                                            draw::logo(px, w, d, cx, cy, r, tc, ts, true);
-                                            draw::disc(px, w, d, cx, cy, r, 0);
-                                        }
-                                        Some(mp) => {
-                                            draw::icon(px, w, d, cx, cy, r, tc, ts, mp);
-                                        }
-                                        None => {
-                                            draw::disc(px, w, d, cx, cy, r, fill);
-                                        }
-                                    }
-                                });
+                                // What its buffer shows, for whoever draws it (sized.rs `paint`): here when the circle has none, the circles' thread when it rests at another size.
+                                let what = match mp {
+                                    _ if loading => sized::What::Pie(mp, cir.pie),
+                                    _ if cir.icon == ICON_FERROS => sized::What::Logo,
+                                    Some(mp) => sized::What::Icon(mp),
+                                    None => sized::What::Disc(fill),
+                                };
+                                sized::place(i, arrows_on && !page_rest, moving, width, height, sx, sy, sr, tc, ts, key, what);
                             }
                             // Its glow about the square the GPU composes it from (sized.rs `circle`, puck.rs `arrow_circle`), so it meets the ring the GPU makes.
                             if glows_gpu {
@@ -12196,6 +12191,8 @@ fn server(grants: u64) -> ! {
         // A flight's images up (op 45 took one, COMPOSITOR.md "The flight, prerendered"): its frames hold every phase until a frame that is not one ends it, and that frame draws every puck's newest square whole; a replay now would end the flight under the map (a whole frame) or publish into its phases what it does not show (a box), so neither runs.
         let flying = unsafe { (*(&raw const FLIGHT)).is_some() };
         // The last frame, or when the glows or the scene have come since and emptied it, the last plain deck frame (`LAST_DECK`), drawn with the scene and glows as they are now.
+        // Measuring (2026-12-14, a pack's two passes of 32 ms with 14 ms of them here): the deck's last frame drawn again, and the pucks' boxes, each by itself in the long pass's line.
+        let t_again = now();
         if puck_due && !screen_off && !app_up && !flying {
             if unsafe { LAST_FRAME.1 == 0 && LAST_DECK.1 > 0 } {
                 unsafe { keep_frame(&mut *(&raw mut LAST_FRAME), { LAST_DECK.0 }.get(LAST_DECK.1)) };
@@ -12207,6 +12204,8 @@ fn server(grants: u64) -> ! {
                 puck::phase_drew(0, true);
             }
         }
+        let again_us = crate::us_since(t_again);
+        let t_boxes = now();
         // A flip due this pass: the phase it will show is published and its time has come.
         // Its time has come, or a puck under a finger (or in the motion one started) has a new square: then at once, so a dragged puck runs at the panel's rate, its box drawn into the phase below before the flip shows it (`puck::quick`).
         let flip_due = unsafe { CLIENT_DREW && TEMPORAL } && !screen_off && ferros_sys::pref(ferros_sys::PREF_DITHER) == 0 && unsafe { PHASE_DIRTY[(CUR_PHASE + 1) % PHASES].is_empty() } && (now() >= next_flip || puck::quick());
@@ -12259,6 +12258,7 @@ fn server(grants: u64) -> ! {
                 }
             }
         }
+        let boxes_us = crate::us_since(t_boxes);
         // The heaps' high water, said when one passed a new MiB (`heap_water`).
         heap_water(&mut tlog);
         // The hit map's development view switched (op 58): its phase owes the whole screen.
@@ -13202,7 +13202,12 @@ fn server(grants: u64) -> ! {
             tlog.dec(flip_us / 1000);
             tlog.s(b" ms; before the bars ");
             tlog.dec(stage_us[0] / 1000);
-            tlog.s(b" ms, wallpaper ");
+            tlog.s(b" ms (the deck's last frame drawn again ");
+            tlog.dec(again_us / 1000);
+            tlog.s(b" ms, the pucks' boxes ");
+            tlog.dec(boxes_us / 1000);
+            tlog.s(b" ms)");
+            tlog.s(b", wallpaper ");
             tlog.dec(stage_us[1] / 1000);
             tlog.s(b" ms, bars ");
             tlog.dec(stage_us[2] / 1000);
