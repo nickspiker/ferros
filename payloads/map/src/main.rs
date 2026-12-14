@@ -1941,6 +1941,7 @@ fn follow_group(page: &str) -> &'static [u8] {
     use ahau_core::follow::*;
     match page {
         "appearance" => &[WHITE, THEME, SCALE, DITHER, SCOPE],
+        "GPS" => &[PLACE],
         "helm" => &[HELM],
         "keyboard" => &[LAYOUT],
         "power" => &[PROX_WAKE],
@@ -5509,6 +5510,13 @@ impl Map {
                     {
                         use ferros_sys::place::{COARSEST, EDGE_KM, FINEST};
                         header(b, &mut y, tr(Msg::PlaceCoarse));
+                        // Whose choice this is (docs/SETTINGS.md "What follows the person"): the identity's, the same on all the person's devices that follow it, or this device's own; the row is this group's alone, since nothing else on the page follows the person.
+                        if let Some(on) = follow_group_on("GPS") {
+                            mark(self, b, &mut y, 50, tr(Msg::FollowMyIdentity), on, Some(Choice::FollowIdentity));
+                            if on {
+                                notes(b, &mut y, tr(Msg::SetHereAllFollow));
+                            }
+                        }
                         let mut bufs = [[0u8; ferros_puck::fmt::OUT]; (FINEST - COARSEST + 1) as usize];
                         let mut names = [""; (FINEST - COARSEST + 1) as usize];
                         for (k, (buf, name)) in bufs.iter_mut().zip(names.iter_mut()).enumerate() {

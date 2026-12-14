@@ -1,6 +1,6 @@
 //! The device settings that follow the person, as facts of their space (docs/SETTINGS.md "What follows the person"; owner, 2026-12-11: a person's choice belongs to the identity and follows them to every device).
 //!
-//! - **A kind a setting** (the fgtw crate's space/kinds.rs): the keyboard layout, the display's white, the theme, the app scale, the dither, the light scope, the sound mode, the helm's buttons, the proximity wake, the torch's four; "sound class level" by its class and "require attest guard" by its guard; "kist sound" by the kist's thing.
+//! - **A kind a setting** (the fgtw crate's space/kinds.rs): the keyboard layout, the display's white, the theme, the app scale, the dither, the light scope, the sound mode, the helm's buttons, the proximity wake, the torch's four, the place depth; "sound class level" by its class and "require attest guard" by its guard; "kist sound" by the kist's thing.
 //! - **Found by name** ([`by_name`]): the name the kernel's document and the settings pages know a setting by (ahau_core::follow `ALL`), so no order is shared between the two tables.
 //! - **A value is a u64 here**, as the kernel takes it: a byte, a signed setting's as its two's complement byte; in the space a signed one is a VSF `i` and the rest a `u`.
 //! - **Written** only by a settings page's choice on a device that follows the person, stamped past the fact's last write; read by the identity service of every device, which hands it to its kernel. Nothing reads a device's own document into one.
@@ -32,7 +32,7 @@ const fn of(name: &'static str, kind: &'static Kind, which: u8) -> Setting {
 }
 
 /// Every setting that follows the person, by the name ahau_core::follow gives it.
-pub const ALL: [Setting; 22] = [
+pub const ALL: [Setting; 23] = [
     one("layout", &kinds::KEYBOARD_LAYOUT),
     one("white", &kinds::DISPLAY_WHITE),
     one("theme", &kinds::THEME),
@@ -56,6 +56,7 @@ pub const ALL: [Setting; 22] = [
     // Guard 1 was the start-into guard until 2026-12-12, when its setting went: a fact by that number left in a person's space is no setting here, and nothing reads it.
     of("guard_developer", &kinds::REQUIRE_ATTEST, 2),
     one("sound_alert_music", &kinds::SOUND_ALERTS_FOLLOW_MEDIA),
+    one("place_depth", &kinds::PLACE_DEPTH),
 ];
 
 /// The setting of that name, if one follows the person.

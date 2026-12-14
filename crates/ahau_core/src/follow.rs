@@ -60,8 +60,10 @@ pub const GUARD: u8 = 19;
 /// Whether an alert's level follows the music's loudness (docs/AUDIO.md "The alert follows the music"; owner, 2026-12-11: "Alerts follow music, sure"), after the guards.
 /// It was 22 until 2026-12-12, when the start-into guard's row went: the kernel, the identity service and the settings pages pass these numbers between them, so the three go on a device together.
 pub const SOUND_ALERT_MUSIC: u8 = 21;
+/// How coarse the place a puck keeps is (ferros_sys `place`, docs/PUCKS.md; owner, 2026-12-13: "let's use morton, pick a default and let the user adjust"), after the rest so no other number moved.
+pub const PLACE: u8 = 22;
 /// How many there are.
-pub const COUNT: usize = 22;
+pub const COUNT: usize = 23;
 /// Not one of [`ALL`]: every kist's sound level and mute, as many as there are kists, which have one follow switch between them (the kernel's `kist_sound_follow`) and this number in the calls that read and set a switch.
 pub const KIST_SOUND: u8 = COUNT as u8;
 
@@ -91,6 +93,8 @@ pub const ALL: [Setting; COUNT] = [
     s("guard_developer", "guard_developer_identity", "guard_developer_follow", Store::Guard(crate::approve::guard::DEVELOPER), false),
     // The device document's own field for it is `sound_follow`, which reads as a follow switch here, so its two fields take another stem (as the mode's).
     s("sound_alert_music", "sound_alert_music_identity", "sound_alert_music_follow", Store::Knob(SOUND_LINK, 9), false),
+    // The device document's own field is `place_depth`.
+    s("place_depth", "place_depth_identity", "place_depth_follow", Store::Pref(10), false),
 ];
 
 /// The kists' sound's two fields in the device's document: the identity's nodes as last written (one field a kist: its thing, its level, muted) and the one follow switch.
@@ -141,6 +145,8 @@ pub fn ok(setting: u8, value: u64) -> bool {
         19..=20 => value < 2,
         // On or off.
         SOUND_ALERT_MUSIC => value < 2,
+        // The default, or a depth from the coarsest to the finest (ferros_sys `place`).
+        PLACE => value == 0 || (value >= 6 && value <= 14),
         _ => false,
     }
 }
@@ -184,7 +190,10 @@ mod tests {
         assert_eq!(of_guard(1), None);
         assert!(ALL.iter().all(|a| !a.name.contains("start_into")));
         assert_eq!(ALL[SOUND_ALERT_MUSIC as usize].store, Store::Knob(SOUND_LINK, 9));
-        assert_eq!(SOUND_ALERT_MUSIC as usize + 1, COUNT);
+        assert_eq!(ALL[PLACE as usize].store, Store::Pref(10));
+        assert_eq!(of_pref(10), Some(PLACE));
+        assert!(ok(PLACE, 0) && ok(PLACE, 6) && ok(PLACE, 14) && !ok(PLACE, 5) && !ok(PLACE, 15));
+        assert_eq!(PLACE as usize + 1, COUNT);
     }
 
     #[test]
