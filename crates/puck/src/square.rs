@@ -34,12 +34,36 @@ pub fn under(dst: u64, src: u64) -> u64 {
     lane(48) | lane(32) | lane(16) | lane(0)
 }
 
-/// An opaque pixel at coverage `a` (Q16, 0 to 65535), every lane scaled.
+/// A 16-bit field's code as a count of 65536ths: the field's 65535 is the marker for one whole, 65536, and every other code is itself.
+#[inline]
+pub fn whole(code: u32) -> u32 {
+    code + ((code + 1) >> 16)
+}
+
+/// Two fields' product as a field (a coverage at an opacity): each as its count of 65536ths, the product floored by the shift, one whole handed on as the marker.
+#[inline]
+pub fn both(a: u32, b: u32) -> u32 {
+    let count = (whole(a) as u64 * whole(b) as u64 >> 16) as u32;
+    count - (count >> 16)
+}
+
+/// A pixel at coverage `a` (a 16-bit field, 65535 the marker for whole): every colour lane by the coverage's count of 65536ths, floored by the shift, and α the two fields' product (`both`: an opaque pixel's is the coverage itself).
+/// A lane never passes α, which `under` rests on: a lane is at most the pixel's α, so its floored product is at most α's, and where both are whole the lane is itself beside α = 65535.
+/// Until 2026-12-14 a divide by 65535 to the nearest, as the display's `cover` was.
 #[inline]
 pub fn cover(p: u64, a: u32) -> u64 {
-    let a = a as u64;
-    let lane = |sh: u32| -> u64 { ((p >> sh & 0xFFFF) * a + 0x7FFF) / 0xFFFF << sh };
-    lane(48) | lane(32) | lane(16) | lane(0)
+    let w = whole(a) as u64;
+    let lane = |sh: u32| -> u64 { ((p >> sh & 0xFFFF) * w >> 16) << sh };
+    (both((p >> 48) as u32, a) as u64) << 48 | lane(32) | lane(16) | lane(0)
+}
+
+/// Two opaque pixels sharing one pixel as one layer (a hair of one colour in a band of another, a partition): `p` over `a` 65536ths of it and `q` over `b`, counts and not fields, so one whole is 65536 itself.
+/// The caller's two counts come to at most one whole (the parts of one coverage), so α, their sum handed on as a field, does not carry and each lane, at most its own count, stays under it.
+#[inline]
+pub fn share(p: u64, a: u32, q: u64, b: u32) -> u64 {
+    let lane = |sh: u32| -> u64 { (((p >> sh & 0xFFFF) * a as u64 >> 16) + ((q >> sh & 0xFFFF) * b as u64 >> 16)) << sh };
+    let sum = a + b;
+    ((sum - (sum >> 16)) as u64) << 48 | lane(32) | lane(16) | lane(0)
 }
 
 /// The square as a [`Target`].
@@ -65,7 +89,9 @@ impl Square<'_> {
     fn pixel(&mut self, c: Colour) -> (u64, u32) {
         if self.last.0 != Some(c) {
             let (rgb, a) = self.rgb(c);
-            self.last = (Some(c), solid(rgb), a as u32 * 257);
+            let a = a as u32;
+            // The opacity's 8 bits as a 16-bit field: 255, the marker for whole, is 65535, every other code its 256ths.
+            self.last = (Some(c), solid(rgb), (a << 8) + ((a + 1) >> 8) * 0xFF);
         }
         (self.last.1, self.last.2)
     }
@@ -79,7 +105,7 @@ impl Target for Square<'_> {
         let (p, _) = self.pixel(c);
         let i = y as usize * self.d + x as usize;
         // `cov` already carries the colour's own opacity (draw.rs `shade`); coverage in [0, 1] to Q16.
-        self.px[i] = under(self.px[i], cover(p, (cov * 65535.) as u32));
+        self.px[i] = under(self.px[i], cover(p, (cov * 65536.) as u16 as u32));
     }
     fn text(&mut self, cx: f32, cy: f32, px: f32, turn: (f32, f32), c: Colour, s: &str) {
         let (p, op) = self.pixel(c);
@@ -93,7 +119,7 @@ impl Target for Square<'_> {
             // WHY the bounds: a glyph's pixels come from its outline wherever the face placed its words, and a word near the rim reaches past the square; the index would then be past it.
             if x >= 0 && y >= 0 && x < d && y < d {
                 let i = y as usize * d as usize + x as usize;
-                buf[i] = under(buf[i], cover(p, ((a as u64 * op as u64) >> 16) as u32));
+                buf[i] = under(buf[i], cover(p, both(a, op)));
             }
         });
     }
@@ -125,7 +151,7 @@ pub fn words(px: &mut [u64], d: usize, glyphs: &mut Glyphs, cx: f32, cy: f32, si
         // WHY the bounds: as `Square::text`'s, a glyph near the rim reaches past the square.
         if x >= 0 && y >= 0 && x < d && y < d {
             let i = y as usize * d as usize + x as usize;
-            px[i] = under(px[i], cover(p, ((a as u64 * op as u64) >> 16) as u32));
+            px[i] = under(px[i], cover(p, both(a, op)));
         }
     });
 }

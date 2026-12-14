@@ -119,18 +119,45 @@ pub fn under(dst: Px, src: Px) -> Px {
     mix(48) | mix(32) | mix(16) | mix(0)
 }
 
-/// An opaque pixel (`opaque`) at 16-bit coverage `cov` (0-65535: the glyph engine's), premultiplied: each channel and α by the coverage, rounded. Blending after the bake, in the panel's codes (owner, 2026-11-12, on edges and glows mixed after the roll-off: "meh. doubt anyone will notice").
+/// A 16-bit field's code as a count of 65536ths: the field's 65535 is the marker for one whole, 65536, and every other code is itself.
 #[inline(always)]
-pub fn cover(solid: Px, cov: u32) -> Px {
-    let a = cov as u64;
-    let m = |sh: u32| ((solid >> sh & 0xFFFF) * a + 0x7FFF) / 0xFFFF << sh;
-    a << 48 | m(0) | m(16) | m(32)
+pub fn whole(code: u32) -> u32 {
+    code + ((code + 1) >> 16)
 }
 
-/// `cover` at an 8-bit coverage (0-255), as 16 bits (× 257).
+/// A count of 65536ths (at most one whole) as a 16-bit field's code: one whole is the marker 65535, every other count itself.
+#[inline(always)]
+pub fn field(count: u32) -> u32 {
+    count - (count >> 16)
+}
+
+/// Two fields' product as a field (a coverage at an opacity): each as its count of 65536ths, the product floored by the shift.
+#[inline(always)]
+pub fn both(a: u32, b: u32) -> u32 {
+    field((whole(a) as u64 * whole(b) as u64 >> 16) as u32)
+}
+
+/// An 8-bit field's code (255 the marker for one whole) as a 16-bit field's: 255 is 65535, every other code its 256ths.
+#[inline(always)]
+pub fn field8(code: u32) -> u32 {
+    (code << 8) + ((code + 1) >> 8) * 0xFF
+}
+
+/// An opaque pixel (`opaque`) at 16-bit coverage `cov` (a field, 65535 the marker for whole: the glyph engine's), premultiplied: each channel by the coverage's count of 65536ths, floored by the shift, and α the coverage.
+/// A lane never passes α, which `under` rests on: below the marker floor(lane · cov / 65536) is under cov, and at the marker the lane is itself beside α = 65535.
+/// Until 2026-12-14 a divide by 65535 to the nearest (owner: "256 is fully opaque ... there's a reason 255 isn't quite opaque"; "convert cover and opaque").
+/// Blending after the bake, in the panel's codes (owner, 2026-11-12, on edges and glows mixed after the roll-off: "meh. doubt anyone will notice").
+#[inline(always)]
+pub fn cover(solid: Px, cov: u32) -> Px {
+    let w = whole(cov) as u64;
+    let m = |sh: u32| ((solid >> sh & 0xFFFF) * w >> 16) << sh;
+    (cov as u64) << 48 | m(0) | m(16) | m(32)
+}
+
+/// `cover` at an 8-bit coverage (a field, 255 the marker for whole).
 #[inline(always)]
 pub fn cover8(solid: Px, cov: u32) -> Px {
-    cover(solid, cov * 257)
+    cover(solid, field8(cov))
 }
 
 /// The rows a disc covers, with each row's horizontal reach found without a square root: the reach only shrinks moving away from the centre row, so it is walked down a pixel at a time as the rows go (O(r) for the whole disc). Calls `row(y, x_outer_lo, x_outer_hi, x_inner_lo, x_inner_hi)` with the outer span (every pixel the edge may touch) and the inner span (pixels wholly inside), both inclusive, unclipped.
@@ -251,7 +278,7 @@ pub fn capsule(px: &mut [Px], width: usize, height: usize, ax: i64, ay: i64, bx:
                 continue;
             }
             // A pixel is never more than covered: the cast to a byte's range is the coverage's own limit.
-            *p = under(*p, cover(solid, (cov * 65535.0) as u16 as u32));
+            *p = under(*p, cover(solid, (cov * 65536.) as u16 as u32));
         }
     }
 }
@@ -284,7 +311,7 @@ pub fn ring(px: &mut [Px], width: usize, height: usize, cx: i64, cy: i64, r: i64
                 continue;
             }
             // A pixel is never more than covered: the cast to a byte's range is the coverage's own limit.
-            *p = under(*p, cover(solid, (cov * 65535.0) as u16 as u32));
+            *p = under(*p, cover(solid, (cov * 65536.) as u16 as u32));
         }
     }
 }
@@ -314,7 +341,8 @@ pub fn glow_log(px: &mut [Px], width: usize, height: usize, cx: i64, cy: i64, r:
     let l0 = log2_q16(q0 as u64);
     let span = 1i64 << (16 + oct_log2);
     let reach = r + r / frac + 256;
-    let peak = peak as i64;
+    // The peak as a count of 256ths: its field's 255 is the marker for one whole.
+    let peak = (peak + ((peak + 1) >> 8)) as i64;
     let solid = opaque(colour);
     spans(cx, cy, reach, |y, xo0, xo1, _, _| {
         if y < by0 || y >= by1 {
@@ -333,9 +361,9 @@ pub fn glow_log(px: &mut [Px], width: usize, height: usize, cx: i64, cy: i64, r:
             let t = (log2_q16(q as u64) - l0).clamp(0, span);
             // The intensity in 2⁻⁸ steps of `peak`'s (16 bits, as the canvas): whole steps of 1/255 banded the glows' long gradients.
             let i = (peak << 8) * (span - t) >> (16 + oct_log2);
-            // The glow is a layer of its own colour at α = its intensity (i in 2⁻⁸ steps of 255, at most peak · 2⁸ ≤ G#FF00), under what is there (owner, 2026-11-07, option 3): over black the light is what the additive glow gave, overlapping glows stack as 1 − (1 − a)(1 − b) and never pass white, and the pixel carries the glow's opacity, so whatever goes under it later (a wallpaper) shows in exactly the room it leaves.
+            // The glow is a layer of its own colour at α = its intensity (i in 65536ths, at most one whole, which `field` hands on as the marker), under what is there (owner, 2026-11-07, option 3): over black the light is what the additive glow gave, overlapping glows stack as 1 − (1 − a)(1 − b) and never pass white, and the pixel carries the glow's opacity, so whatever goes under it later (a wallpaper) shows in exactly the room it leaves.
             let p = &mut px[rowb + x as usize];
-            *p = under(*p, cover(solid, (i * 0xFFFF / (255 << 8)) as u32));
+            *p = under(*p, cover(solid, field(i as u32)));
             // The multiply behind the light, on the same profile: black at α = dark · (span − t) / span, Q16 (the product at most 2³² · 2^oct_log2 before the shift).
             *p = under(*p, (((dark * (span - t)) >> (16 + oct_log2)) as u64) << 48);
             true
@@ -366,7 +394,9 @@ pub fn glow(px: &mut [Px], width: usize, height: usize, cx: i64, cy: i64, r: i64
     }
     let (bx0, by0, bx1, by1) = bounds(width, height);
     let r2 = r * r;
-    let num = peak as i64 * 2 * r * scale_q8;
+    // The peak as a count of 256ths: its field's 255 is the marker for one whole.
+    let peak = (peak + ((peak + 1) >> 8)) as i64;
+    let num = peak * 2 * r * scale_q8;
     // The farthest q that is still at or above the floor, and a radius that surely contains it: q ≥ 2r·e, so e ≤ q / 2r.
     let q_max = num / floor.max(1) as i64;
     let reach = r + q_max / (2 * r) + 256;
@@ -391,9 +421,9 @@ pub fn glow(px: &mut [Px], width: usize, height: usize, cx: i64, cy: i64, r: i64
             }
             let p = &mut px[rowb + x as usize];
             // The intensity in 2⁻⁸ steps of `peak`'s (16 bits, as the canvas): whole steps of 1/255 banded the glows' long gradients. The `min` is the falloff's own peak: 1/distance grows without bound toward the edge and the glow holds its peak there.
-            let i = ((num << 8) / q).min((peak as i64) << 8);
+            let i = ((num << 8) / q).min(peak << 8);
             // A layer of its own colour at α = its intensity, under what is there, as in `glow_log` (owner, 2026-11-07, option 3).
-            *p = under(*p, cover(solid, (i * 0xFFFF / (255 << 8)) as u32));
+            *p = under(*p, cover(solid, field(i as u32)));
             true
         };
         // From each end of the row inward to the circle's edge: the interior is never visited (zoomed in, it is most of the screen, and visiting it pixel by pixel was the lag, 2026-10-23).
@@ -788,7 +818,7 @@ pub fn logo(px: &mut [Px], width: usize, height: usize, cx: i64, cy: i64, r: i64
             la += cov;
         }
         // The casts saturate (a float to an integer stops at the type's ends): the steps sum to one only to the float's last bit, and α must not carry past its field.
-        (lr as u16 as u64) | (lg as u16 as u64) << 16 | (lb as u16 as u64) << 32 | ((la * 65535.0) as u16 as u64) << 48
+        (lr as u16 as u64) | (lg as u16 as u64) << 16 | (lb as u16 as u64) << 32 | ((la * 65536.) as u16 as u64) << 48
     };
     // The arcs' radii, each once, and the sides' normals, each once (pieces that meet share them).
     let (mut radii, mut nr) = ([0f32; 2 * N], 0);

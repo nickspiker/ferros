@@ -139,7 +139,9 @@ impl WeekSpiral {
     /// The lines' pixel as the canvas holds one (light, premultiplied): R, G, B each by the opacity, and the opacity.
     pub fn line_light(&self) -> [u16; 4] {
         let a = self.line[3] as u32;
-        let l = |k: usize| ((self.line[k] as u32 * a + 0x7FFF) / 0xFFFF) as u16;
+        // Each by the opacity's count of 65536ths (its 65535 the marker for one whole), floored by the shift.
+        let w = crate::square::whole(a);
+        let l = |k: usize| (self.line[k] as u32 * w >> 16) as u16;
         [l(0), l(1), l(2), a as u16]
     }
 

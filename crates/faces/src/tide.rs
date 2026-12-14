@@ -31,7 +31,7 @@ use alloc::vec::Vec;
 use ferros_glyphs::Glyphs;
 use ferros_puck::draw::edge;
 use ferros_puck::fmt;
-use ferros_puck::square::{cover, under};
+use ferros_puck::square::{cover, share, under};
 use ferros_sky::{Body, Crossing, Place, DAY, EAGLE_EPOCH_UNIX_SECS, SUNRISE};
 use ferros_tide::{Extreme, Frame, Tide};
 use libm::{floor, floorf, sqrt, sqrtf, tanhf};
@@ -746,16 +746,16 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &
             let vis = gaps.iter().fold(1., |v, &(g0, g1)| v * open(g0, g1));
             let (cw, cb) = (band(gx, r - 0.5 * hair, r + 0.5 * hair) * vis, band(gx, r - 1.5 * hair, r + 1.5 * hair) * vis);
             if cb > 0. {
-                let a = |v: f32| (v * 65535.) as u32;
-                let p = cover(white, a(cw)) + cover(black, a(cb - cw));
-                acc = under(acc, p);
+                // The two parts as counts of 65536ths, floored by the casts: the black's the float difference (a cast stops at 0 where the last bit left it under), and with `cb` at most 1 the two floors come to at most 65536, which `share` needs.
+                let a = |v: f32| (v * 65536.) as u32;
+                acc = under(acc, share(white, a(cw), black, a(cb - cw)));
             }
             // The highs' and lows' bars: green and blue flipped from what lies behind.
             for &(bx, g0, g1) in &bars {
                 let cov = band(gx, bx - 0.5 * hair, bx + 0.5 * hair) * open(g0, g1);
                 if cov > 0. {
                     let p = opaque(flip(sample(&cache.full, d, gx, gy), TIDE_INK));
-                    acc = under(acc, cover(p, (cov * 65535.) as u32));
+                    acc = under(acc, cover(p, (cov * 65536.) as u16 as u32));
                 }
             }
             // The hours: grey of their own at their own opacity.
@@ -769,7 +769,7 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &
             };
             let alpha = col(&hours) * ha + col(&nights) * ma;
             if alpha > 0. {
-                acc = under(acc, cover(grey, (alpha * 65535.) as u32));
+                acc = under(acc, cover(grey, (alpha * 65536.) as u16 as u32));
             }
             // The sky, the water and the curves, opaque.
             acc = under(acc, opaque(sample(&cache.full, d, gx, gy)));

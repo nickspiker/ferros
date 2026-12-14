@@ -217,7 +217,7 @@ fn face(px: &mut [u64], d: usize, turn: (f32, f32), depth: Option<&Depth>, large
                 let inset = (fu - cu as f32).min(1. - (fu - cu as f32)).min((fv - cv as f32).min(1. - (fv - cv as f32))) * cell;
                 let g = greys[zone_at(side, cu, cv)];
                 // The gutter's edge, C¹ over a pixel (ferros_puck `edge`, the signed distance outside it).
-                let a = (ferros_puck::draw::edge(gutter - inset) * 65535.) as u32;
+                let a = (ferros_puck::draw::edge(gutter - inset) * 65536.) as u16 as u32;
                 if g == 0 || a == 0 {
                     continue;
                 }

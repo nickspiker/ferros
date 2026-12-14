@@ -534,16 +534,18 @@ pub unsafe fn under_walk8<const N: usize>(layers: &[*const u64; N], dst: *mut u6
     }
 }
 
-/// Two pixels as an opaque layer at opacity `a` (16-bit coverage, 65535 whole): each colour lane c · a / 65535 (rounded as `under2` divides), the alpha lane a. A flight's page image (COMPOSITOR.md "The flight, prerendered"), made opaque first by composing it over the wallpaper or black, at the flight's progress.
+/// Two pixels as an opaque layer at opacity `a` (16-bit coverage, 65535 whole): each colour lane c by a's count of 65536ths (65535 the marker for one whole, 65536), floored by the shift as `draw::cover` does, the alpha lane a. A flight's page image (COMPOSITOR.md "The flight, prerendered"), made opaque first by composing it over the wallpaper or black, at the flight's progress.
 #[inline(always)]
 pub unsafe fn opaque_at2(p: *mut u64, a: u16) {
     unsafe {
         const COLOUR: [u16; 8] = [0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0];
         let v = vld1q_u16(p as *const u16);
         let av = vdupq_n_u16(a);
-        let lo = vmull_u16(vget_low_u16(v), vget_low_u16(av));
-        let hi = vmull_high_u16(v, av);
-        let q = vrshrn_high_n_u32::<16>(vrshrn_n_u32::<16>(vsraq_n_u32::<16>(lo, lo)), vsraq_n_u32::<16>(hi, hi));
+        // The marker's own share: at a = 65535 each lane once more, so the product is the lane times 65536 and the shift hands the lane back.
+        let mk = vandq_u16(v, vceqq_u16(av, vdupq_n_u16(0xFFFF)));
+        let lo = vaddw_u16(vmull_u16(vget_low_u16(v), vget_low_u16(av)), vget_low_u16(mk));
+        let hi = vaddw_high_u16(vmull_high_u16(v, av), mk);
+        let q = vshrn_high_n_u32::<16>(vshrn_n_u32::<16>(lo), hi);
         vst1q_u16(p as *mut u16, vbslq_u16(vld1q_u16(COLOUR.as_ptr()), q, av));
     }
 }

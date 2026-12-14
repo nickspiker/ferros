@@ -2745,7 +2745,7 @@ impl ferros_puck::draw::Target for PageFace<'_> {
     fn under(&mut self, x: i32, y: i32, cov: f32, c: ferros_puck::Colour) {
         // Inside the clip by `shade`'s own box (it never hands a pixel past `clip`), so the index is the page's.
         let i = y as usize * self.width + x as usize;
-        self.px[i] = draw::under(self.px[i], draw::cover(draw::opaque(self.rgb(c)), (cov * 65535.) as u32));
+        self.px[i] = draw::under(self.px[i], draw::cover(draw::opaque(self.rgb(c)), (cov * 65536.) as u16 as u32));
     }
     fn text(&mut self, cx: f32, cy: f32, px: f32, turn: (f32, f32), c: ferros_puck::Colour, s: &str) {
         let rgb = self.rgb(c);
@@ -2905,14 +2905,14 @@ fn page_op(m: &[u8], px: Option<&mut [Px]>, width: usize, height: usize) -> Opti
                 // The baseline's start in the text's own frame, (−width/2, +0.36 em) from the centre, turned onto the screen (as `text_turned_centre`).
                 let (fx, fy) = (-tw * 0.5, size * 0.36);
                 let (bx0, by0, bx1, by1) = draw::bounds(width, height);
-                // The opacity as a Q16 factor on each glyph sample's coverage: 255 is 65536, the coverage itself.
-                let k = alpha * 257 + 1;
+                // The opacity's 8 bits as a 16-bit field (255 the marker for whole), which `both` multiplies each glyph sample's coverage by.
+                let k = draw::field8(alpha);
                 let solid = draw::opaque(colour(7));
                 g.cover(t, cx + tc * fx - ts * fy, cy + ts * fx + tc * fy, size, (tc, ts), |sx, sy, a| {
                     // WHY the test: a turned title's pixels come from its layout and can fall past the screen's or the clip's edge; outside them the index is another row or past the buffer.
                     if sx >= bx0 && sy >= by0 && sx < bx1 && sy < by1 {
                         let p = &mut px[sy as usize * width + sx as usize];
-                        *p = draw::under(*p, draw::cover(solid, a * k >> 16));
+                        *p = draw::under(*p, draw::cover(solid, draw::both(a, k)));
                     }
                 });
                 ALLOC.reset();
@@ -3791,11 +3791,10 @@ fn fly_entry(f: &Fly, now: &[u8; 18], alpha: u16, width: usize, height: usize) -
     Some((w, (sx, sy, sr)))
 }
 
-/// A fade's 16 bits (65536ths, the field's 65535 the marker for one whole) as an entry's Q15 (2^15 whole): halved, floored, the marker to 2^15 by the one it gains from its own top bit.
+/// A fade's 16 bits (65536ths, the field's 65535 the marker for one whole) as an entry's Q15 (2^15 whole): halved, floored, the marker to 2^15 by the one `draw::whole` gives it.
 /// Until 2026-12-14 a divide by 65535 to the nearest.
 fn fly_whole(alpha: u16) -> u32 {
-    let a = alpha as u32;
-    (a + (a >> 15)) >> 1
+    draw::whole(alpha as u32) >> 1
 }
 /// The plane image's buffer (and the capture's, op 30, which leaves the flight none): a full screen of 64-bit pixels of the display's own heap, allocated at start (2026-11-12; until then a free app surface, which made a flight wait for one, and with surfaces given out on demand a free one has no memory behind it).
 static mut PLANE: usize = 1;

@@ -204,7 +204,7 @@ fn face(px: &mut [u64], d: usize, (tc, ts): (f32, f32), tm: &Time, th: &ferros_s
                     // The centre: the face, and the zero mark from 70 % of its radius to a pixel inside its edge at 12:00.
                     let along = -fy;
                     let mark = if along > rad[cb] * 0.7 && along < rad[cb] - 1. { 1. - libm::fabsf(fx) } else { 0. };
-                    if mark > 0. { under(cover(tick, (mark * 65535.) as u32), face_px) } else { face_px }
+                    if mark > 0. { under(cover(tick, (mark * 65536.) as u16 as u32), face_px) } else { face_px }
                 } else if bi % 2 == 1 {
                     stroke
                 } else {
@@ -216,7 +216,7 @@ fn face(px: &mut [u64], d: usize, (tc, ts): (f32, f32), tm: &Time, th: &ferros_s
                     let cov_line = (-(bx * fy - by * fx) + 0.5).clamp(0., 1.);
                     let swept = if rg.frac == 0. { 0. } else if past { cov_x.max(cov_line) } else { cov_x.min(cov_line) };
                     let f = if rg.lighter { fill_pm } else { fill };
-                    let ring_px = if swept <= 0. { face_px } else if swept >= 1. { f } else { under(cover(f, (swept * 65535.) as u32), face_px) };
+                    let ring_px = if swept <= 0. { face_px } else if swept >= 1. { f } else { under(cover(f, (swept * 65536.) as u16 as u32), face_px) };
                     // The ring's nearest tick, across the ring inset a pixel at both ends, black once the sweep has reached it: in front of the ring.
                     let t = rg.ticks as f32;
                     let k = floorf(theta * t + 0.5);
@@ -227,7 +227,7 @@ fn face(px: &mut [u64], d: usize, (tc, ts): (f32, f32), tm: &Time, th: &ferros_s
                     let tc_ = if along > rad[bi + 1] + 1. && along < rad[bi] - 1. { 1. - perp } else { 0. };
                     if tc_ > 0. {
                         let reached = rg.frac > 0. && rg.frac * t >= k - 1e-3;
-                        under(cover(if reached { passed } else { tick }, (tc_ * 65535.) as u32), ring_px)
+                        under(cover(if reached { passed } else { tick }, (tc_ * 65536.) as u16 as u32), ring_px)
                     } else {
                         ring_px
                     }

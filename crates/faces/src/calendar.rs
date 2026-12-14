@@ -25,7 +25,7 @@ use ferros_glyphs::Glyphs;
 use ferros_puck::draw::edge;
 use ferros_puck::fill::WeekSpiral;
 use ferros_puck::fmt;
-use ferros_puck::square::{cover, under, Theme};
+use ferros_puck::square::{cover, share, under, Theme};
 use ferros_puck::theme;
 use ferros_puck::Stripes;
 use ferros_sky::{DAY, EAGLE_EPOCH_UNIX_SECS};
@@ -401,7 +401,8 @@ pub fn ink(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: &m
     }
 
     let ma = 1. / (1 << MONTH_ALPHA_LOG2) as f32;
-    let a16 = |v: f32| (v * 65535.) as u32;
+    // A coverage as a 16-bit field, floored by the cast, which stops at the marker for one whole.
+    let a16 = |v: f32| (v * 65536.) as u16 as u32;
     let hole2 = sp.hole * sp.hole;
     // Whether a square pixel lies on one of the two grounds, which are opaque: the hole's disc and the names' ring out to the circle's edge and a pixel past. The lettering that comes after them in the layering (the dates) lands nothing there.
     let on_ground = |x: i64, y: i64| {
@@ -483,7 +484,9 @@ pub fn ink(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: &m
         along(d, out(theta), lo, hi, 1.5 * hair, |i, s| {
             let (cw, cb) = (band(s, -0.5 * hair, 0.5 * hair), band(s, -1.5 * hair, 1.5 * hair));
             if cb > 0. {
-                px[i] = under(px[i], cover(colour, a16(cw)) + cover(black, a16(cb - cw)));
+                // The two parts as counts of 65536ths (tide.rs's now bar has the reckoning that they come to at most 65536).
+                let a = |v: f32| (v * 65536.) as u32;
+                px[i] = under(px[i], share(colour, a(cw), black, a(cb - cw)));
             }
         });
     };
