@@ -756,6 +756,8 @@ messages! {
     /// The filter the deck's circles are read thru, linear (checked, the default: four texels a pixel) or nearest (one) (ferros_sys PREF_FILTER; owner, 2026-12-13: "in dev options allow for single/nearest vs quad/bilinear").
     BilinearCircleFilter,
     LightScope,
+    /// The GPS page's choice of how coarse the place a puck keeps is (ferros_sys PREF_PLACE): the row's label, the sizes under it.
+    PlaceCoarse,
     /// The light scope's channels (IR stays; "off" is `Off`); red, green and blue name the panel's channels too.
     ScopeRed,
     ScopeVisible,

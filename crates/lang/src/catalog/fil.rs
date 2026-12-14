@@ -436,6 +436,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::SmoothCircleEdges => "makinis na gilid ng bilog",
         Msg::BilinearCircleFilter => "bilinear na filter ng bilog",
         Msg::LightScope => "light scope",
+        Msg::PlaceCoarse => "lugar ng mga puck, ni-round sa",
         Msg::ScopeRed => "pula",
         Msg::ScopeVisible => "nakikita",
         Msg::ScopeBlue => "asul",

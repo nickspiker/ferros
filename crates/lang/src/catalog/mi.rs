@@ -436,6 +436,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::SmoothCircleEdges => "ngā tapa porowhita māeneene",
         Msg::BilinearCircleFilter => "tātari bilinear o ngā porowhita",
         Msg::LightScope => "tirohanga rama",
+        Msg::PlaceCoarse => "te wāhi o ngā puck, kua whakaawhiwhia ki",
         Msg::ScopeRed => "whero",
         Msg::ScopeVisible => "kitea",
         Msg::ScopeBlue => "kahurangi",

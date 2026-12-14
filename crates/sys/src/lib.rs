@@ -441,6 +441,26 @@ pub const PREF_THEME: u64 = 5;
 pub const PREF_SCOPE: u64 = 7;
 /// Preference 6: the proximity wake, 0 off or 1 on (the kernel refuses a wake press while proximity reads near).
 pub const PREF_PROX_WAKE: u64 = 6;
+/// Preference 10: how coarse the place a puck keeps is (kernel process.rs `PREF_PLACE`; owner, 2026-12-13: "let's use morton, pick a default and let the user adjust"): 0 the default, else the depth of the cell (`place`).
+pub const PREF_PLACE: u64 = 10;
+/// The pucks' coarse place: a cell of vsf's Morton-coded Dymaxion coordinate cut to a depth, some `EDGE_KM` / 2^depth across (ferros_weather::grid).
+pub mod place {
+    /// The depth unless the person chose another: some 6.9 km (a town, not a street).
+    pub const DEFAULT: u8 = 10;
+    /// The coarsest the person may choose: some 110 km, enough for the sun and the moon.
+    pub const COARSEST: u8 = 6;
+    /// The finest: some 430 m, the 32-bit code's cell.
+    pub const FINEST: u8 = 14;
+    /// A diamond's edge on the ground, in kilometres (2^30 steps of some 6.6 mm).
+    pub const EDGE_KM: u64 = 7087;
+
+    /// The depth in effect: the person's choice, or the default.
+    pub fn depth() -> u8 {
+        let v = super::pref(super::PREF_PLACE);
+        // WHY the range test: the byte is the kernel's, which admits only 0 and the depths between the two ends; a byte from a kernel that disagrees is the default, never a finer place than any choice offers.
+        if v >= COARSEST && v <= FINEST { v } else { DEFAULT }
+    }
+}
 /// Preference 11: the display's white (owner, 2026-12-04: "add two options under appearance in addition to the current absolute ODT"; SETTINGS.md "The display's white"): `WHITE_ABSOLUTE` (0, the default: E at the set stop, as always), `WHITE_AMBIENT` ("ambient": the white point follows the room's light, the slider sets the level) or `WHITE_PAPER` ("paper": the white point and the white's level both follow the room, as a sheet of paper in the room's light would). The owner's names since 2026-12-05 ("Paper is the better word for the full mode, and ambient belongs to the middle one"): mode 1 was "colour" and mode 2 "relative" until then, mode 2 "paper" until 2026-12-04. Byte 11 was slot 3's surface generation for a display from before 2026-11-12 until the same day (the kernel stopped writing it; that display's other paths retired 2026-12-09).
 pub const PREF_WHITE: u64 = 11;
 pub const WHITE_ABSOLUTE: u8 = 0;

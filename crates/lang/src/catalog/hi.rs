@@ -436,6 +436,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::SmoothCircleEdges => "चिकने वृत्त किनारे",
         Msg::BilinearCircleFilter => "वृत्तों का द्विरेखीय फ़िल्टर",
         Msg::LightScope => "रोशनी स्कोप",
+        Msg::PlaceCoarse => "puck की जगह, यहाँ तक गोल",
         Msg::ScopeRed => "लाल",
         Msg::ScopeVisible => "दृश्य",
         Msg::ScopeBlue => "नीला",

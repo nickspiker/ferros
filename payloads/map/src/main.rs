@@ -1418,6 +1418,8 @@ enum Choice {
     KnobSet(u8, u8, u8),
     /// The light scope's channel (preference 7) set to one of its radio group, 0 off to 6.
     ScopeSet(u8),
+    /// How coarse the place a puck keeps is (preference 10, ferros_sys `place`): the depth chosen, the GPS page's radio group.
+    PlaceDepth(u8),
     /// The keyboard's layout (honeycomb::LAYOUTS: 0 Dvorak, 1 QWERTY).
     Layout(u8),
     /// The display's white (preference 11, ferros_sys `PREF_WHITE`): 0 absolute, 1 the room's white point, 2 its white point and brightness.
@@ -5503,6 +5505,20 @@ impl Map {
                         None if self.gps_claimed => row(self, b, &mut y, small, white(), tr(Msg::StartingUp), None),
                         None => row(self, b, &mut y, small, white(), tr(Msg::SwitchedOff), None),
                     }
+                    // How coarse the place a puck keeps is (owner, 2026-12-13: "let's use morton, pick a default and let the user adjust"; ferros_sys `place`, docs/PUCKS.md): a cell's width at each depth from the coarsest to the finest, in the person's base, the one in effect marked (depth 10, some 6.9 km, until chosen).
+                    {
+                        use ferros_sys::place::{COARSEST, EDGE_KM, FINEST};
+                        header(b, &mut y, tr(Msg::PlaceCoarse));
+                        let mut bufs = [[0u8; ferros_puck::fmt::OUT]; (FINEST - COARSEST + 1) as usize];
+                        let mut names = [""; (FINEST - COARSEST + 1) as usize];
+                        for (k, (buf, name)) in bufs.iter_mut().zip(names.iter_mut()).enumerate() {
+                            // The width in Q16 kilometres: whole kilometres from ten up, a place after the point under ten, metres under one.
+                            let km = (EDGE_KM << 16) >> (COARSEST as usize + k);
+                            let (v, places, unit) = if km >= 10 << 16 { (km, 0, ferros_puck::fmt::unit::KM) } else if km >= 1 << 16 { (km, 1, ferros_puck::fmt::unit::KM) } else { (km * 1000, 0, ferros_puck::fmt::unit::METRE) };
+                            *name = ferros_puck::fmt::number(v as i64, places, unit, ferros_sys::device_base() & 0x7F, buf);
+                        }
+                        radios(self, b, &mut y, &names, (ferros_sys::place::depth() - COARSEST) as usize, &|v| Choice::PlaceDepth(COARSEST + v as u8));
+                    }
                     header(b, &mut y, tr(Msg::UsingNow));
                     let users = self.users(ferros_sys::claim::GPS);
                     if users.is_empty() {
@@ -8045,6 +8061,7 @@ impl Map {
                         }
                     }
                     Some(Choice::ScopeSet(v)) => set(self, ferros_sys::PREF_SCOPE, v),
+                    Some(Choice::PlaceDepth(d)) => set(self, ferros_sys::PREF_PLACE, d),
                     // The sound's rule per class (2026-11-29): a class in or out of silent's or do not disturb's rule, kept.
                     Some(Choice::SoundRule(slot, class)) => {
                         let k = sound::knobs();

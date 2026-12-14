@@ -436,6 +436,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::SmoothCircleEdges => "yumuşak daire kenarları",
         Msg::BilinearCircleFilter => "çift doğrusal daire filtresi",
         Msg::LightScope => "ışık skopu",
+        Msg::PlaceCoarse => "puck'ların konumu, yuvarlama",
         Msg::ScopeRed => "kırmızı",
         Msg::ScopeVisible => "görünür",
         Msg::ScopeBlue => "mavi",

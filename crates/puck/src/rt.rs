@@ -532,10 +532,11 @@ pub mod place {
     /// How old a kept place may grow, while the circle is shown, before a fresh fix is taken: 2^12 s, 68 minutes (LOCATION.md's "at most once an hour", the owner's "maybe we at least lock once an hour"). A deadline the place's own age sets, armed only when a fix is wanted and granted.
     pub const STALE_S: i64 = 1 << 12;
 
-    /// How coarse a puck's place is: the depth of its cell (ferros_weather::grid, about 7087 km / 2^depth across; the default 10, some 6.9 km).
+    /// How coarse a puck's place is: the depth of its cell (ferros_weather::grid, about 7087 km / 2^depth across): the person's choice (ferros_sys `PREF_PLACE`, Settings' GPS page), the default 10, some 6.9 km.
     pub fn depth() -> u8 {
-        ferros_weather::grid::DEPTH_DEFAULT
+        ferros_sys::place::depth()
     }
+    const _: () = assert!(ferros_sys::place::DEFAULT == ferros_weather::grid::DEPTH_DEFAULT && ferros_sys::place::FINEST <= ferros_weather::grid::DEPTH_FINEST);
 
     /// The place now: its cell and when its fix was; the cell as its one word for the threads (ferros_weather::grid `Cell::word`, 0 none) beside its time.
     static CELL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -548,7 +549,8 @@ pub mod place {
 
     /// The place the puck has: its cell and when its fix was; None before any.
     pub fn current() -> Option<(Cell, i64)> {
-        Cell::from_word(CELL.load(core::sync::atomic::Ordering::Acquire)).map(|c| (c, WHEN.load(core::sync::atomic::Ordering::Acquire)))
+        // No finer than the person's choice is now: a choice made coarser shows at the next read, with no fix.
+        Cell::from_word(CELL.load(core::sync::atomic::Ordering::Acquire)).map(|c| (c.coarser(depth()), WHEN.load(core::sync::atomic::Ordering::Acquire)))
     }
 
     static mut PLACER_STACK: [u8; 1 << 14] = [0; 1 << 14];
@@ -564,7 +566,18 @@ pub mod place {
         let mut seen = super::bell();
         loop {
             let v = super::view();
-            let age_ok = current().is_some_and(|(_, when)| super::eagle_now().is_some_and(|now| now - when < STALE_S * crate::OSC));
+            // A cell coarser than the person's choice now is (the choice made finer since its fix) is as a stale one: a fresh fix at the choice. One finer than the choice is kept again at the choice, so the vault holds nothing finer.
+            let fine_ok = match Cell::from_word(CELL.load(core::sync::atomic::Ordering::Acquire)) {
+                Some(c) if c.depth() > depth() => {
+                    let when = WHEN.load(core::sync::atomic::Ordering::Acquire);
+                    set(c.coarser(depth()), when);
+                    keep(domain, c.coarser(depth()), when);
+                    true
+                }
+                Some(c) => c.depth() == depth(),
+                None => false,
+            };
+            let age_ok = fine_ok && current().is_some_and(|(_, when)| super::eagle_now().is_some_and(|now| now - when < STALE_S * crate::OSC));
             if v.shown && !age_ok {
                 if let Some((lat, lon, _err)) = super::gps_fix(grants, gps) {
                     if let (Some(cell), Some(now)) = (Cell::of(lat.to_degrees(), lon.to_degrees(), depth()), super::eagle_now()) {
@@ -577,7 +590,7 @@ pub mod place {
             // Until the circle's view changes or the place grows stale; with no place yet and the circle hidden, until it is shown.
             // A place already stale (the circle hidden, or a fix that failed) arms no deadline: one in the past returns the wait at once, and the thread spun a core (2026-11-26: Tide and Compass each held an A715 busy with the screen off, 2 W on the Pro); the next view change asks again.
             let now = super::eagle_now();
-            let deadline = current().map(|(_, when)| when + STALE_S * crate::OSC).filter(|&d| now.is_some_and(|t| d > t));
+            let deadline = current().filter(|_| fine_ok).map(|(_, when)| when + STALE_S * crate::OSC).filter(|&d| now.is_some_and(|t| d > t));
             seen = super::wait(seen, deadline);
         }
     }

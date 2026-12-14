@@ -436,6 +436,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::SmoothCircleEdges => "weiche Kreisränder",
         Msg::BilinearCircleFilter => "bilinearer Kreisfilter",
         Msg::LightScope => "Lichtsonde",
+        Msg::PlaceCoarse => "Ort der Pucks, gerundet auf",
         Msg::ScopeRed => "Rot",
         Msg::ScopeVisible => "sichtbar",
         Msg::ScopeBlue => "Blau",

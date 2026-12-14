@@ -436,6 +436,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::SmoothCircleEdges => "viền tròn mịn",
         Msg::BilinearCircleFilter => "bộ lọc song tuyến cho hình tròn",
         Msg::LightScope => "máy soi ánh sáng",
+        Msg::PlaceCoarse => "vị trí của các puck, làm tròn đến",
         Msg::ScopeRed => "đỏ",
         Msg::ScopeVisible => "khả kiến",
         Msg::ScopeBlue => "xanh lam",

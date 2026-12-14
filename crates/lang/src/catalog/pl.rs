@@ -436,6 +436,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::SmoothCircleEdges => "gładkie krawędzie okręgów",
         Msg::BilinearCircleFilter => "dwuliniowy filtr okręgów",
         Msg::LightScope => "sonda światła",
+        Msg::PlaceCoarse => "miejsce pucków, zaokrąglone do",
         Msg::ScopeRed => "czerwony",
         Msg::ScopeVisible => "widzialny",
         Msg::ScopeBlue => "niebieski",
