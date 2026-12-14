@@ -1,10 +1,10 @@
-//! Lumis's camera mount over Bluetooth (lumis ACCESSORIES.md; BT.md "The client ops"): a session on the `bt` endpoint (the Bluetooth right, slot 9), the accessory protocol on an L2CAP credit-based channel (PSM G#81), and lumis_core's `spin` state between it and the UI: the menu's MOUNT row asks to connect, the rate slider's rate goes to the mount when it changes, the mount's battery comes back.
+//! Lumis's camera mount over Bluetooth (lumis ACCESSORIES.md; BT.md "The client ops"): a session on the `bt` endpoint (the Bluetooth right, slot 9), the accessory protocol on an L2CAP credit-based channel (PSM G#81), and lumis_core's `spin` state between it and the UI: the menu's MOUNT row asks to connect, the rate slider's rate (multiplied) and the MOUNT SETTINGS page's run current go to the mount when they change, the mount's battery comes back.
 //! Nothing is paired and nothing is kept on disk (the owner, 2026-12-13: "we won't actually be pairing. it'll do a one time crypto key exchange for that session and trust whatever connects to it"). The first phone to connect after the mount is turned on is its master, the only one it takes until it is turned off and on, and Lumis connects to it again without a tap when the link is lost ("Automatic reconnect to same is fine. Needs a power cycle for mount to recognize a new master"): the master key held in memory for as long as Lumis runs. Bluetooth is touched only once the person taps CONNECT MOUNT ("Connect only when tapped, otherwise don't even ask the permisison for bluetooth"): until then the mount thread waits on the menu and holds no `bt` session. A tap opens one, listens for the family's mounts, connects to the strongest heard, and makes a fresh key exchange (the hello and the welcome); the row says MOUNT CONNECTED once the mount's first frame verifies. A link or a channel lost, a frame that does not verify, or the person giving up ends it: the `bt` session closed, the mount stopping on its own (its supervision timeout), and the row back to CONNECT MOUNT.
 
 use crate::sys;
 use lumis_accessory::doc::MESSAGE_MOST;
 use lumis_accessory::frame::MAC_LEN;
-use lumis_accessory::msg::Message;
+use lumis_accessory::msg::{Message, Tune};
 use lumis_accessory::{session, Chains};
 use lumis_core::spin::{self, Ask, Mount};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -229,7 +229,7 @@ enum State {
     /// The hello sent; the welcome awaited.
     Hello { to: ([u8; 6], u8), link: u16, channel: u16, hello: session::Hello },
     /// A session: `verified` once the mount's first frame has; `master` the key it gave, Lumis's once verified.
-    Session { to: ([u8; 6], u8), link: u16, channel: u16, chains: Chains, rate: Option<i32>, verified: bool, master: [u8; 32] },
+    Session { to: ([u8; 6], u8), link: u16, channel: u16, chains: Chains, rate: Option<i32>, current: Option<u64>, verified: bool, master: [u8; 32] },
 }
 
 /// What an event leaves.
@@ -285,7 +285,16 @@ fn run(session: u64, rx: Receiver<Ev>, out: &Sender<(u16, u16, Vec<u8>)>, bound:
                 state = State::Connecting { to: (address, address_type), again: false };
             }
         }
-        // The session's rate, when the slider moved it.
+        // The session's run current, when MOUNT SETTINGS changed it (and at its start: the mount keeps nothing); before the rate, so the mount has its torque before it moves.
+        if let State::Session { link, channel, chains, current, verified: true, .. } = &mut state {
+            let now = spin::run_current();
+            if *current != Some(now) {
+                let frame = chains.send.mask(&Message::Tune(Tune { run_current: Some(now), ..Tune::default() }).encode(eagle_now()));
+                queue(out, *link, *channel, frame);
+                *current = Some(now);
+            }
+        }
+        // The session's rate, when the slider (or the multiplier) moved it.
         if let State::Session { link, channel, chains, rate, verified: true, .. } = &mut state {
             let now = spin::rate();
             if *rate != Some(now) {
@@ -400,11 +409,11 @@ fn step(session: u64, state: State, ev: Ev, out: &Sender<(u16, u16, Vec<u8>)>, b
                     println!("lumis: mount: a welcome (class {class}): the session's keys made");
                     let sync = chains.send.mask(&Message::Sync { sent: eagle_now().unwrap_or(0), counter: None }.encode(eagle_now()));
                     queue(out, link, channel, sync);
-                    Next::Go(State::Session { to, link, channel, chains, rate: None, verified: false, master })
+                    Next::Go(State::Session { to, link, channel, chains, rate: None, current: None, verified: false, master })
                 }
             }
         }
-        (State::Session { to, link, channel, mut chains, rate, verified, master }, Ev::Sdu { data, .. }) => {
+        (State::Session { to, link, channel, mut chains, rate, current, verified, master }, Ev::Sdu { data, .. }) => {
             let Some(m) = chains.receive.unmask(&data).and_then(|m| Message::decode(&m)) else {
                 return over("a frame that did not verify: the session ends");
             };
@@ -424,7 +433,7 @@ fn step(session: u64, state: State, ev: Ev, out: &Sender<(u16, u16, Vec<u8>)>, b
                 Message::Refused { words, .. } => println!("lumis: mount: refused: {words}"),
                 _ => {}
             }
-            Next::Go(State::Session { to, link, channel, chains, rate, verified: true, master })
+            Next::Go(State::Session { to, link, channel, chains, rate, current, verified: true, master })
         }
         // The link or the channel gone: the mount Lumis is master of is connected to again; any other connection is over.
         (_, Ev::Disconnected { .. } | Ev::Closed { .. }) if ours => again(session, bound, "the link went"),
