@@ -8288,14 +8288,22 @@ fn el0_trap(f: &mut Frame) -> u64 {
                     p.write(f.x[1], &v[..n]);
                     v.len() as u64
                 }
-                // A witness's reading of the time (rtc.rs `witness_held`; docs/TIME.md "Witnesses"): Eagle oscillations in x1, the source's own bound in x2, the counter when it was true in x3. Its family is the caller's, by name and never a kist: the modem the carrier's, the GPS driver space's, the identity service the network's.
+                // A witness's reading of the time (rtc.rs `witness_held`; docs/TIME.md "Witnesses"): Eagle oscillations in x1, the source's own bound in x2, the counter when it was true in x3, and in x4 how long its exchange took in counter ticks (0: the source only speaks). Its family is the caller's, by name and never a kist: the modem the carrier's, the GPS driver space's, the identity service the network's.
                 8 if named(b"modem") || named(b"gps") || named(b"fgtw") => {
                     let (family, name) = match p.name.as_slice() {
                         b"modem" => (ferros_tz::anchor::Family::Carrier, "the carrier"),
                         b"gps" => (ferros_tz::anchor::Family::Space, "space"),
                         _ => (ferros_tz::anchor::Family::Network, "a server"),
                     };
-                    if crate::rtc::witness_held(family, name, f.x[1] as i64, f.x[2], f.x[3]) { 0 } else { ERR }
+                    if crate::rtc::witness_held(family, name, f.x[1] as i64, f.x[2], f.x[3], f.x[4]) { 0 } else { ERR }
+                }
+                // The clock's record (rtc.rs `Sync`: the last check, every source in it, and the last agreement), for any process: into x1, at most x2 bytes; the return is the record's whole length.
+                9 => {
+                    let b = crate::rtc::record_bytes();
+                    // WHY the min: the buffer is the caller's and may be shorter than the record.
+                    let n = b.len().min(f.x[2] as usize);
+                    p.write(f.x[1], &b[..n]);
+                    b.len() as u64
                 }
                 // The GPS driver: the zone in effect's principal place, its first aid when the person has no last fix (owner, 2026-11-11, "can't we figure that out from the orbital data anyway?": the chip needs to know roughly where it is to know which sky to look at). Into x1, 8 bytes: latitude, longitude, i32 arc-seconds.
                 7 if named(b"gps") => match crate::zone::place() {

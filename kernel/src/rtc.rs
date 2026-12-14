@@ -33,6 +33,128 @@ pub static SYNC: AtomicBool = AtomicBool::new(true);
 /// The witnesses' readings as last handed in, a slot a family (`SLOT_*`), under the kernel lock: written by SYS_ZONE op 8 and the cable's command, read by a check.
 static mut HELD: [Option<anchor::Held<'static>>; SLOTS] = [None; SLOTS];
 const SLOTS: usize = 4;
+/// How long each held reading's own exchange took, in counter ticks, 0 for a source that only speaks (the carrier's broadcast): the round trip its bound was made from, kept beside `HELD` for the record.
+static mut EXCHANGE: [u64; SLOTS] = [0; SLOTS];
+
+/// One source at a check, for the record (`Sync`): whether it had a reading, the published time less its reading, its bound there, the reading's age and its exchange's length, all oscillations.
+#[derive(Clone, Copy)]
+pub struct Source {
+    pub present: bool,
+    pub offset: i64,
+    pub bound: u64,
+    pub age: u64,
+    pub exchange: u64,
+}
+
+/// What a check came to.
+pub const SYNC_NONE: u8 = 0;
+pub const SYNC_HOLD: u8 = 1;
+pub const SYNC_SLEW: u8 = 2;
+pub const SYNC_SET: u8 = 3;
+pub const SYNC_LONE: u8 = 4;
+pub const SYNC_DISAGREE: u8 = 5;
+pub const SYNC_NOTHING: u8 = 6;
+pub const SYNC_OFF: u8 = 7;
+/// The sources in a record, in this order: space, the carrier, a server, the fleet, then the RTC (measured, never a witness).
+pub const SOURCES: usize = SLOTS + 1;
+
+/// The clock's record (owner, 2026-12-14: "would be good to track and show the last time we had a trusted sync event and what sources those were, descrepencies, RTT, metadata and all that"): the last check, whatever it came to, and the last agreement of two or more families.
+/// Of the check: when (Eagle oscillations, by the clock as it then stood), what it came to (`SYNC_*`), every source as it stood, the agreement's grain and how far a set moved the time.
+/// Of the last agreement: when (by the clock after it), which families stood in it (a bit a source, `SOURCES` order) and when the RTC was last written from one. The agreement's two are kept across boots (the settings document's `clock_agreed`, `clock_agreed_by`); the rest is this boot's.
+#[derive(Clone, Copy)]
+pub struct Sync {
+    pub checked: i64,
+    pub verdict: u8,
+    pub grain: u64,
+    pub moved: i64,
+    pub sources: [Source; SOURCES],
+    pub agreed: i64,
+    pub agreed_by: u8,
+    pub rtc_written: i64,
+}
+
+const NO_SOURCE: Source = Source { present: false, offset: 0, bound: 0, age: 0, exchange: 0 };
+static mut RECORD: Sync = Sync { checked: 0, verdict: SYNC_NONE, grain: 0, moved: 0, sources: [NO_SOURCE; SOURCES], agreed: 0, agreed_by: 0, rtc_written: 0 };
+
+/// The record as it stands (any thread of the kernel; SYS_ZONE op 9 and `diag rtc`), under the kernel lock.
+pub fn record_held() -> Sync {
+    unsafe { *(&raw const RECORD) }
+}
+pub fn record() -> Sync {
+    crate::process::with_lock(record_held)
+}
+
+/// The last agreement as the settings document kept it, at boot (settings.rs `apply`, the lock held or not as it says): when, and by which families.
+pub fn load_agreed(agreed: i64, by: u8) {
+    unsafe {
+        let r = &mut *(&raw mut RECORD);
+        // An agreement of this boot, made before the document was read, is the later one.
+        if r.agreed == 0 {
+            r.agreed = agreed;
+            r.agreed_by = by;
+        }
+    }
+}
+
+/// The record's bytes for a process (ferros_sys `zone::Sync` reads them): little-endian, the check's `checked` i64, `verdict` u8 and `agreed_by` u8 and six bytes of zero, `grain` u64, `moved` i64, `agreed` i64, `rtc_written` i64, then a source at a time its `present` u8 and seven of zero, `offset` i64, `bound`, `age` and `exchange` u64.
+pub const RECORD_LEN: usize = 48 + SOURCES * 40;
+pub fn record_bytes() -> [u8; RECORD_LEN] {
+    let r = record_held();
+    let mut b = [0u8; RECORD_LEN];
+    b[..8].copy_from_slice(&r.checked.to_le_bytes());
+    b[8] = r.verdict;
+    b[9] = r.agreed_by;
+    b[16..24].copy_from_slice(&r.grain.to_le_bytes());
+    b[24..32].copy_from_slice(&r.moved.to_le_bytes());
+    b[32..40].copy_from_slice(&r.agreed.to_le_bytes());
+    b[40..48].copy_from_slice(&r.rtc_written.to_le_bytes());
+    for (s, c) in r.sources.iter().zip(b[48..].chunks_exact_mut(40)) {
+        c[0] = s.present as u8;
+        c[8..16].copy_from_slice(&s.offset.to_le_bytes());
+        c[16..24].copy_from_slice(&s.bound.to_le_bytes());
+        c[24..32].copy_from_slice(&s.age.to_le_bytes());
+        c[32..40].copy_from_slice(&s.exchange.to_le_bytes());
+    }
+    b
+}
+
+/// The record in words (`diag rtc`): A# numbers, microseconds, and Eagle seconds for the instants.
+pub fn record_words() -> alloc::string::String {
+    let r = record();
+    let micros = |osc: i128| osc * 1_000_000 / OPS as i128;
+    let names = ["space", "the carrier", "a server", "the fleet", "the rtc"];
+    let mut w = alloc::format!("clock sync {}; last check at Eagle second A#{}: {}", if SYNC.load(Ordering::Relaxed) { "on" } else { "off" }, r.checked / OPS, match r.verdict {
+        SYNC_HOLD => "two families agreed, the clock inside what they share",
+        SYNC_SLEW => "two families agreed, slewed",
+        SYNC_SET => "two families agreed, the time set",
+        SYNC_LONE => "one family alone, nothing moved",
+        SYNC_DISAGREE => "the families disagreed, nothing moved",
+        SYNC_NOTHING => "no witness had a reading",
+        SYNC_OFF => "two families agreed, sync off, nothing moved",
+        _ => "none yet this boot",
+    });
+    if r.verdict == SYNC_SET {
+        w += &alloc::format!(" (moved {} A#{} µs)", if r.moved < 0 { "back" } else { "forward" }, micros(r.moved as i128).unsigned_abs());
+    }
+    if matches!(r.verdict, SYNC_HOLD | SYNC_SLEW | SYNC_SET | SYNC_OFF) {
+        w += &alloc::format!(", what they share A#{} µs either side", micros(r.grain as i128));
+    }
+    w += "\n";
+    for (name, s) in names.iter().zip(r.sources.iter()) {
+        if s.present {
+            w += &alloc::format!("  {name}: the clock was A#{} µs {} it, bound A#{} µs, the reading A#{} s old, its exchange A#{} µs\n", micros(s.offset as i128).unsigned_abs(), if s.offset < 0 { "behind" } else { "ahead of" }, micros(s.bound as i128), s.age / OPS as u64, micros(s.exchange as i128));
+        } else {
+            w += &alloc::format!("  {name}: no reading\n");
+        }
+    }
+    let by: alloc::vec::Vec<&str> = names.iter().enumerate().filter(|(i, _)| r.agreed_by >> i & 1 != 0).map(|(_, n)| *n).collect();
+    w += &match r.agreed {
+        0 => alloc::string::String::from("last agreement: none kept\n"),
+        t => alloc::format!("last agreement at Eagle second A#{}, by {}; the RTC last written at Eagle second A#{} (0: not this boot)\n", t / OPS, by.join(" and "), r.rtc_written / OPS),
+    };
+    w
+}
+
 /// Whether an agreement has stood this boot: until one has, a reading handed in brings the check to the next pass.
 static AGREED: AtomicBool = AtomicBool::new(false);
 /// The RTC's write, staged: the counter value its second begins at (0 for none), and the Eagle second written to its registers.
@@ -203,9 +325,9 @@ fn rtc_seconds() -> Result<i64, u32> {
     Ok(eagle_of((y, mo, d, h, mi, s)))
 }
 
-/// A witness's reading handed in (process.rs SYS_ZONE op 8, by the process's name; service.rs `diag "rtc witness"`), with the kernel lock held: Eagle oscillations `time`, true at counter `tick`, within `bound` either side by the source's own account.
+/// A witness's reading handed in (process.rs SYS_ZONE op 8, by the process's name; service.rs `diag "rtc witness"`), with the kernel lock held: Eagle oscillations `time`, true at counter `tick`, within `bound` either side by the source's own account; `exchange` is how long its own question and answer took in counter ticks, 0 for a source that only speaks, kept for the record.
 /// Kept in its family's slot, the latest replacing the one before. Until an agreement has stood this boot the check is brought to the service loop's next pass: the reading's arrival is the event, not a wait.
-pub fn witness_held(family: anchor::Family, name: &'static str, time: i64, bound: u64, tick: u64) -> bool {
+pub fn witness_held(family: anchor::Family, name: &'static str, time: i64, bound: u64, tick: u64, exchange: u64) -> bool {
     let slot = match family {
         anchor::Family::Space => 0,
         anchor::Family::Carrier => 1,
@@ -219,7 +341,10 @@ pub fn witness_held(family: anchor::Family, name: &'static str, time: i64, bound
     if tick > now || bound == 0 {
         return false;
     }
-    unsafe { (*(&raw mut HELD))[slot] = Some(anchor::Held { family, name, time, bound, tick }) };
+    unsafe {
+        (*(&raw mut HELD))[slot] = Some(anchor::Held { family, name, time, bound, tick });
+        (*(&raw mut EXCHANGE))[slot] = exchange;
+    }
     if !AGREED.load(Ordering::Relaxed) && anchor_now().is_some() {
         DUE.store(now, Ordering::Relaxed);
     }
@@ -227,8 +352,8 @@ pub fn witness_held(family: anchor::Family, name: &'static str, time: i64, bound
 }
 
 /// The same from the service loop, which does not hold the lock.
-pub fn witness(family: anchor::Family, name: &'static str, time: i64, bound: u64, tick: u64) -> bool {
-    crate::process::with_lock(|| witness_held(family, name, time, bound, tick))
+pub fn witness(family: anchor::Family, name: &'static str, time: i64, bound: u64, tick: u64, exchange: u64) -> bool {
+    crate::process::with_lock(|| witness_held(family, name, time, bound, tick, exchange))
 }
 
 /// The RTC's seven registers for Eagle second `eagle` written, not yet taken by the chip (rtc-s2mpg14.c `s2m_tm_to_data`): the second, minute, hour (bit 6 set from noon, as the vendor writes it in 24-hour mode), a one-hot weekday (bit 0 Sunday), the day, the month and the year since 2000.
@@ -326,7 +451,7 @@ fn check(now: u64) {
     DUE.store(now.wrapping_add(next), Ordering::Relaxed);
     let Some((a, _)) = anchor_now() else { return };
     let rtc = rtc_seconds();
-    let held = crate::process::with_lock(|| unsafe { *(&raw const HELD) });
+    let (held, exchange) = crate::process::with_lock(|| unsafe { (*(&raw const HELD), *(&raw const EXCHANGE)) });
     // The counter after the RTC was read: its reading is of the instant that had come by then, and the witnesses' are carried to it.
     let at = crate::platform::cntpct();
     let published = a.at(at);
@@ -347,24 +472,56 @@ fn check(now: u64) {
     for r in &read {
         tell(&mut said, r.name, r.time, r.bound);
     }
+    // The record's sources: each witness in its slot, the RTC last.
+    let f = crate::platform::cntfrq();
+    let osc = |ticks: u64| (ticks as u128 * OPS as u128 / f as u128) as u64;
+    let mut sources = [NO_SOURCE; SOURCES];
+    for (i, h) in held.iter().enumerate() {
+        if let Some(h) = h {
+            let r = h.at(at, steer.nominal);
+            sources[i] = Source { present: true, offset: published - r.time, bound: r.bound, age: osc(at.wrapping_sub(h.tick)), exchange: osc(exchange[i]) };
+        }
+    }
+    if let Ok(t) = rtc {
+        sources[SLOTS] = Source { present: true, offset: published - t * OPS, bound: OPS as u64, age: 0, exchange: 0 };
+    }
+    let by = sources.iter().take(SLOTS).enumerate().fold(0u8, |m, (i, s)| m | (s.present as u8) << i);
     let sync = SYNC.load(Ordering::Relaxed);
     let (mut set, mut stood) = (None, false);
+    let (mut code, mut shared) = (SYNC_NOTHING, 0u64);
     let (rate, verdict) = match anchor::agree(&read) {
-        anchor::Agreement::Agreed { .. } if !sync => (steer.missed(), "two families agree, and sync is off: nothing moved"),
+        anchor::Agreement::Agreed { grain, .. } if !sync => {
+            (code, shared) = (SYNC_OFF, grain);
+            (steer.missed(), "two families agree, and sync is off: nothing moved")
+        }
         anchor::Agreement::Agreed { reference, grain } => {
             AGREED.store(true, Ordering::Relaxed);
             stood = true;
+            shared = grain;
             match steer.check(at, published, published - reference, grain, next) {
-                (rate, anchor::Verdict::Hold) => (rate, "two families agree and the clock is inside what they share: nothing to catch up"),
-                (rate, anchor::Verdict::Slew) => (rate, "two families agree: slewed to what they share by the next check"),
+                (rate, anchor::Verdict::Hold) => {
+                    code = SYNC_HOLD;
+                    (rate, "two families agree and the clock is inside what they share: nothing to catch up")
+                }
+                (rate, anchor::Verdict::Slew) => {
+                    code = SYNC_SLEW;
+                    (rate, "two families agree: slewed to what they share by the next check")
+                }
                 (rate, anchor::Verdict::TooLarge) => {
+                    code = SYNC_SET;
                     set = Some(reference);
                     (rate, "two families agree, too far off to slew: the time is set to what they share")
                 }
             }
         }
-        anchor::Agreement::Lone => (steer.missed(), "one family alone: nothing steered"),
-        anchor::Agreement::Disagree => (steer.missed(), "the families disagree: nothing steered"),
+        anchor::Agreement::Lone => {
+            code = SYNC_LONE;
+            (steer.missed(), "one family alone: nothing steered")
+        }
+        anchor::Agreement::Disagree => {
+            code = SYNC_DISAGREE;
+            (steer.missed(), "the families disagree: nothing steered")
+        }
         anchor::Agreement::None => (steer.missed(), "no witness has a reading: nothing steered"),
     };
     // The rate against nominal, in parts in 2^40, so a log shows what the steering did.
@@ -387,6 +544,19 @@ fn check(now: u64) {
             stood
         }
     };
+    // The record: this check whole, and, where an agreement stood, when (by the clock after it) and by whom. The agreement's two go to the settings document, so the time of the last trusted sync is there after a restart: one small write an agreement, an hour or two apart.
+    let moved = set.map_or(0, |reference| reference - published);
+    let after = eagle_now().unwrap_or(published);
+    crate::process::with_lock(|| unsafe {
+        let r = &mut *(&raw mut RECORD);
+        (r.checked, r.verdict, r.grain, r.moved, r.sources) = (published, code, shared, moved, sources);
+        if agreed {
+            (r.agreed, r.agreed_by) = (after, by);
+        }
+    });
+    if agreed {
+        crate::service::keep_settings_now();
+    }
     // The RTC written from the clock the agreement now stands behind: only when its reading is more than its own second from the published time as it now is (a write every check would be a write for nothing), or it could not be read as a date.
     if agreed {
         let now_s = eagle_seconds().unwrap_or(0);
@@ -449,7 +619,11 @@ pub fn poll() {
                 core::hint::spin_loop();
             }
             match strike() {
-                Ok(()) => crate::flashlog::line(&alloc::format!("clock: the RTC written, Eagle second A#{} taken at its start", STRIKE_SECOND.load(Ordering::Relaxed))),
+                Ok(()) => {
+                    let second = STRIKE_SECOND.load(Ordering::Relaxed);
+                    crate::process::with_lock(|| unsafe { (*(&raw mut RECORD)).rtc_written = second * OPS });
+                    crate::flashlog::line(&alloc::format!("clock: the RTC written, Eagle second A#{second} taken at its start"));
+                }
                 Err(e) => crate::flashlog::line(&alloc::format!("clock: the RTC's write was not taken (G#{e:X})")),
             }
         }

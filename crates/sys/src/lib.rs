@@ -400,9 +400,71 @@ pub mod zone {
         svc(nr::ZONE, 0, mcc as u64, o as i64 as u64, flags, 0) == 0
     }
 
-    /// A reading of the time from the caller's own source (the modem's is the carrier's, the GPS driver's space's, the identity service's a server's; docs/TIME.md "Witnesses"): Eagle oscillations `eagle`, true when the counter (`now()`) read `tick`, within `bound` oscillations either side by the source's own account. The kernel holds it for its checks; false when it was not taken (a tick ahead of the counter, a bound of 0, an older kernel).
-    pub fn reading(eagle: i64, bound: u64, tick: u64) -> bool {
-        svc(nr::ZONE, 8, eagle as u64, bound, tick, 0) == 0
+    /// A reading of the time from the caller's own source (the modem's is the carrier's, the GPS driver's space's, the identity service's a server's; docs/TIME.md "Witnesses"): Eagle oscillations `eagle`, true when the counter (`now()`) read `tick`, within `bound` oscillations either side by the source's own account; `exchange` is how long the source's own question and answer took in counter ticks, 0 for one that only speaks. The kernel holds it for its checks; false when it was not taken (a tick ahead of the counter, a bound of 0, an older kernel).
+    pub fn reading(eagle: i64, bound: u64, tick: u64, exchange: u64) -> bool {
+        svc(nr::ZONE, 8, eagle as u64, bound, tick, exchange) == 0
+    }
+
+    /// The sources in the clock's record, in its order (kernel rtc.rs `SOURCES`): space, the carrier, a server, the fleet, and the RTC, which is measured and never a witness.
+    pub const SOURCES: usize = 5;
+    pub const SOURCE_SPACE: usize = 0;
+    pub const SOURCE_CARRIER: usize = 1;
+    pub const SOURCE_SERVER: usize = 2;
+    pub const SOURCE_FLEET: usize = 3;
+    pub const SOURCE_RTC: usize = 4;
+    /// What a check came to (`Sync::verdict`; kernel rtc.rs `SYNC_*`): none yet this boot; two families agreed and the clock was inside what they share, was slewed, was set; one family alone; the families disagreed; no witness had a reading; two agreed with sync off.
+    pub const SYNC_NONE: u8 = 0;
+    pub const SYNC_HOLD: u8 = 1;
+    pub const SYNC_SLEW: u8 = 2;
+    pub const SYNC_SET: u8 = 3;
+    pub const SYNC_LONE: u8 = 4;
+    pub const SYNC_DISAGREE: u8 = 5;
+    pub const SYNC_NOTHING: u8 = 6;
+    pub const SYNC_OFF: u8 = 7;
+
+    /// One source at the last check: whether it had a reading, the clock less its reading (positive: the clock was ahead), its bound, the reading's age and its exchange's length, all Eagle oscillations.
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+    pub struct Source {
+        pub present: bool,
+        pub offset: i64,
+        pub bound: u64,
+        pub age: u64,
+        pub exchange: u64,
+    }
+
+    /// The clock's record (kernel rtc.rs `Sync`; owner, 2026-12-14: "track and show the last time we had a trusted sync event and what sources those were, descrepencies, RTT, metadata"): the last check (when, in Eagle oscillations; what it came to; what the agreeing families shared, either side; how far a set moved the time; every source), and the last agreement of two or more families (when, 0 for none kept; which sources, a bit each in `SOURCES` order; when the RTC was last written from one, 0 not this boot).
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+    pub struct Sync {
+        pub checked: i64,
+        pub verdict: u8,
+        pub agreed_by: u8,
+        pub grain: u64,
+        pub moved: i64,
+        pub agreed: i64,
+        pub rtc_written: i64,
+        pub sources: [Source; SOURCES],
+    }
+
+    const SYNC_LEN: usize = 48 + SOURCES * 40;
+
+    /// The clock's record now (SYS_ZONE op 9); None on a kernel without it.
+    pub fn sync() -> Option<Sync> {
+        let mut b = [0u8; SYNC_LEN];
+        if svc(nr::ZONE, 9, off(b.as_mut_ptr() as *const u8), b.len() as u64, 0, 0) != SYNC_LEN as u64 {
+            return None;
+        }
+        Some(sync_of(&b))
+    }
+
+    /// The record from its bytes (the kernel's `record_bytes`).
+    fn sync_of(b: &[u8; SYNC_LEN]) -> Sync {
+        let u = |at: usize| u64::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3], b[at + 4], b[at + 5], b[at + 6], b[at + 7]]);
+        let mut sources = [Source::default(); SOURCES];
+        for (i, s) in sources.iter_mut().enumerate() {
+            let at = 48 + i * 40;
+            *s = Source { present: b[at] != 0, offset: u(at + 8) as i64, bound: u(at + 16), age: u(at + 24), exchange: u(at + 32) };
+        }
+        Sync { checked: u(0) as i64, verdict: b[8], agreed_by: b[9], grain: u(16), moved: u(24) as i64, agreed: u(32) as i64, rtc_written: u(40) as i64, sources }
     }
 
     /// A new position (the GPS driver only), in 2^-23 degrees: the kernel finds the zone again once it has moved some 30 km.

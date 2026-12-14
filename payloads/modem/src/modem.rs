@@ -2803,7 +2803,7 @@ impl Online {
                     // The network stamps whole seconds and the message takes its time to come: the reading is the second after the stamped one, within two seconds either side (1 << 1; NITZ states no accuracy, and a check's line says how far it lay from the other witnesses).
                     let ops = ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as i64;
                     let eagle = (ferros_tz::eagle_from_civil(2000 + y, mo, d, h, mi, sec) + 1) * ops;
-                    if ferros_sys::zone::reading(eagle, (1 << 1) * ops as u64, ferros_sys::now()) { ", its time to the clock's check" } else { ", its time REFUSED" }
+                    if ferros_sys::zone::reading(eagle, (1 << 1) * ops as u64, ferros_sys::now(), 0) { ", its time to the clock's check" } else { ", its time REFUSED" }
                 } else {
                     ", its time no date"
                 };

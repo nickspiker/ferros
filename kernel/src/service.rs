@@ -5254,6 +5254,8 @@ pub fn run(mut b: Boot) -> ! {
                         Some((a, t)) => resp.extend_from_slice(alloc::format!("Eagle second now A#{} (the anchor: base G#{:X}, multiplier G#{:X}, shift A#{}, remainder A#{}); zone A#{} s east of UTC\n", a.at(t) / vsf::OSCILLATIONS_PER_SECOND as i64, a.base, a.rate.multiplier, a.rate.shift, a.remainder, crate::rtc::TZ.load(core::sync::atomic::Ordering::Relaxed)).as_bytes()),
                         None => resp.extend_from_slice(b"no time anchor: the RTC has not been read\n"),
                     }
+                    // The clock's record: the last check, every source in it, the last agreement.
+                    resp.extend_from_slice(crate::rtc::record_words().as_bytes());
                     queue_pt_response(&mut pt_out_data, &resp);
                     continue;
                 }
@@ -5264,7 +5266,7 @@ pub fn run(mut b: Boot) -> ! {
                     match words.as_slice() {
                         ["witness", time, bound] => match (time.parse::<i64>(), bound.parse::<u64>()) {
                             (Ok(t), Ok(b)) => {
-                                let ok = crate::rtc::witness(ferros_tz::anchor::Family::Fleet, "the cable", t, b, cntpct());
+                                let ok = crate::rtc::witness(ferros_tz::anchor::Family::Fleet, "the cable", t, b, cntpct(), 0);
                                 resp.extend_from_slice(if ok { b"rtc: the cable's reading held for the next check\n" } else { b"rtc: the reading was not taken\n" });
                             }
                             _ => resp.extend_from_slice(b"rtc witness <Eagle oscillations> <bound, oscillations>\n"),

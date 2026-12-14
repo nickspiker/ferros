@@ -556,7 +556,7 @@ fn stamp_to_clock(head: &[u8], asked: u64, answered: u64) {
     let ops = ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as u128;
     let exchange = (answered - asked) as u128 * ops / ferros_sys::freq() as u128;
     let half = ((ops + exchange) / 2) as u64;
-    let _ = ferros_sys::zone::reading(second * ops as i64 + half as i64, half, answered);
+    let _ = ferros_sys::zone::reading(second * ops as i64 + half as i64, half, answered, answered - asked);
 }
 
 /// Where this device stands with the identity whose roots it holds (the `fgtw` endpoint's op 1 state byte; pairing-v2's lamp). 0 no roots, 1 joining (the identity has a fleet, this device is not in it yet: RED, words shown), 2 bound waiting for the fleet key, 3 a member with the key, 4 looking the identity up, 5 fresh (fgtw.org holds no chain and no fleet device is heard: it may be minted), 6 wrong fleet (the seed's chain for this handle has another identity's genesis), 7 unreachable (no peer heard and no seed answer: GREY, never a verdict), 8 leaving (a departure request out), 9 owned elsewhere (fgtw.org says this device is in another identity's fleet: no words), 10 selected, 11 joining but not confirmed (`V_CONFIRM`).

@@ -60,6 +60,9 @@ const ZONE: &str = "zone";
 const ZONE_AUTO: &str = "zone_auto";
 /// Whether the clock follows its witnesses (rtc.rs `SYNC`; owner, 2026-12-13: "time can be set as much as you want as long as the user has it set to sync"): 1 or absent, on; 0, the time is the person's and no check moves it.
 const CLOCK_SYNC: &str = "clock_sync";
+/// The clock's last agreement of two or more families (rtc.rs `Sync`): when, Eagle time, and by which, a bit a source. Absent until one has stood.
+const CLOCK_AGREED: &str = "clock_agreed";
+const CLOCK_AGREED_BY: &str = "clock_agreed_by";
 const ZONE_FOLLOW: &str = "zone_follow";
 const ZONE_IDENTITY: &str = "zone_identity";
 const ZONE_IDENTITY_AUTO: &str = "zone_identity_auto";
@@ -148,7 +151,8 @@ fn schema() -> SectionSchema {
     for name in [ZONE, ZONE_IDENTITY, ZONE_FOUND] {
         s = s.field(name, TypeConstraint::AsciiText);
     }
-    for name in [ZONE_AUTO, ZONE_FOLLOW, ZONE_IDENTITY_AUTO, ZONE_FOUND_BY, CLOCK_SYNC] {
+    s = s.field(CLOCK_AGREED, TypeConstraint::AnyEagleTime);
+    for name in [ZONE_AUTO, ZONE_FOLLOW, ZONE_IDENTITY_AUTO, ZONE_FOUND_BY, CLOCK_SYNC, CLOCK_AGREED_BY] {
         s = s.field(name, TypeConstraint::AnyUnsigned);
     }
     // The settings that follow the person (follow.rs): the identity's value as last written and the follow switch, a field each a setting, and the kists' sound's two.
@@ -193,6 +197,10 @@ pub fn document(change: Option<(usize, u8)>) -> Option<Vec<u8>> {
     }
     b = b.set(ZONE_AUTO, unsigned(z.device.auto as u8)).ok()?.set(ZONE_FOLLOW, unsigned(z.follow as u8)).ok()?;
     b = b.set(CLOCK_SYNC, unsigned(crate::rtc::SYNC.load(core::sync::atomic::Ordering::Relaxed) as u8)).ok()?;
+    let clock = crate::rtc::record_held();
+    if clock.agreed != 0 {
+        b = b.set(CLOCK_AGREED, VsfType::e(vsf::EtType::e6(clock.agreed))).ok()?.set(CLOCK_AGREED_BY, unsigned(clock.agreed_by)).ok()?;
+    }
     if let Some(c) = z.identity {
         b = b.set(ZONE_IDENTITY_AUTO, unsigned(c.auto as u8)).ok()?;
     }
@@ -330,6 +338,15 @@ pub fn apply(doc: &[u8], held: bool) -> Option<usize> {
     let found_by = first(ZONE_FOUND_BY).and_then(|v| v.as_u64()).filter(|&b| b <= 2).unwrap_or(0) as u8;
     crate::zone::load(device, identity, flag(ZONE_FOLLOW).unwrap_or(true), id(ZONE_FOUND), found_by);
     crate::rtc::SYNC.store(flag(CLOCK_SYNC).unwrap_or(true), core::sync::atomic::Ordering::Relaxed);
+    // The form the document writes it in (`e6`, oscillations), as the admitted computers' times are read (ferros_kist host.rs).
+    if let (Some(VsfType::e(vsf::EtType::e6(t))), Some(by)) = (first(CLOCK_AGREED), first(CLOCK_AGREED_BY).and_then(|v| v.as_u64())) {
+        let load = || crate::rtc::load_agreed(t, by as u8);
+        if held {
+            load()
+        } else {
+            crate::process::with_lock(load)
+        }
+    }
     n += 1;
     // The language's choices, each absent one at its default (none, following the identity, nothing from it yet); a field that is not a language is none.
     // WHY `valid`: the document can be stored from the bridge, and a packed code past three letters would be handed to every process as one; read as none.
