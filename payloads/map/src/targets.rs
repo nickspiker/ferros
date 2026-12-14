@@ -1,8 +1,10 @@
 //! The deck's drop targets (owner, 2026-11-18, his design with ferros-52's, accepted): while a kist's circle or a puck is dragged on the deck, three targets grow for the length of the drag (Back and Deck cannot be pressed mid-drag anyway).
+//! Their places are the owner's of 2026-12-13: "bottom left target should be stop, top right should be restart and top left should be about or info or something that encompasses all the things, remove, permissions, fleet sharing, etc".
 //!
-//! - **About**, out of the bottom-left corner: the item's card on the Deck page (its permissions, version, storage, its own settings); the settings circle's is the About page.
-//! - **Unstow**, out of the bottom-right corner, never at once: the card with its unstow asked, a kist's sheet or a puck's two taps (as WiFi's forget). Not for the settings circle.
-//! - **Stop**, down from the top centre, for an item that runs: ended at once by init, no confirm (`Map::stop`; owner, 2026-11-18: ferros apps keep every change as it happens, so there is nothing to shut down, and the camera's driver closes its stream as its holder's process ends).
+//! - **About**, out of the top-left corner: the item's card on the Deck page, the one place for everything else (its permissions, version, storage, its unstow); the settings circle's is the About page.
+//! - **Restart**, out of the top-right corner, for an item that runs: ended and started again at once, no confirm (`Map::restart`).
+//! - **Stop**, out of the bottom-left corner, for an item that runs: ended at once by init, no confirm (`Map::stop`; owner, 2026-11-18: ferros apps keep every change as it happens, so there is nothing to shut down, and the camera's driver closes its stream as its holder's process ends).
+//! - The Unstow target is gone (it opened the same card About opens, one step further in): unstow is on the card.
 //!
 //! Dropped on a target, the item and everything it pushed go back exactly where they stood before the drag (owner: "previous deck arrangement should restore after the target is dropped"), then the target acts.
 //! The targets grow and shrink on shown frames (`spring`, C¹, no timer), drawn and hit by one rule: a disc about its corner (or the top's centre) of radius `level` × a quarter of the span, the one under the finger lit.
@@ -12,7 +14,7 @@ use super::*;
 
 /// The targets, by what they do.
 pub const ABOUT: u8 = 1;
-pub const UNSTOW: u8 = 2;
+pub const RESTART: u8 = 2;
 pub const STOP: u8 = 3;
 
 /// A target's radius whole: the span over 2^SHARE (a quarter).
@@ -34,9 +36,8 @@ pub struct Drop {
     seg: (f64, f64, i32),
     /// The target under the finger, 0 none.
     lit: u8,
-    /// Which targets show for this drag.
-    unstow: bool,
-    stop: bool,
+    /// Whether this drag's item runs: Stop and Restart show for it.
+    runs: bool,
     /// The panel's frame count last stepped from.
     frame_seen: Option<u32>,
     /// The helm's marks' level last sent (op 54 corner 10).
@@ -57,8 +58,7 @@ impl Map {
             return;
         }
         let item = self.kist(i).map(|k| (k.capsule, k.is_puck()));
-        self.drop.unstow = item.is_some();
-        self.drop.stop = item.is_some_and(|(c, puck)| if puck { self.pucks_up.contains(&c) && self.live.as_ref().is_none_or(|l| l.contains(&c)) } else { self.kist_state(&c).is_some_and(|s| s.0 == Msg::Running) });
+        self.drop.runs = item.is_some_and(|(c, puck)| if puck { self.pucks_up.contains(&c) && self.live.as_ref().is_none_or(|l| l.contains(&c)) } else { self.kist_state(&c).is_some_and(|s| s.0 == Msg::Running) });
         self.drop.held = Some(Before { i, places: self.deck.circles.iter().map(|c| (c.at, c.arranged)).collect() });
         self.drop.lit = 0;
         self.drop_goal(1.);
@@ -120,15 +120,14 @@ impl Map {
     fn drop_places(&self) -> ([(u8, f64, f64); 3], f64) {
         let (w, h) = (self.w as f64, self.h as f64);
         let span = 2. * w * h / (w + h);
-        ([(ABOUT, 0., h), (UNSTOW, w, h), (STOP, w * 0.5, 0.)], span / (1 << SHARE) as f64)
+        ([(ABOUT, 0., 0.), (RESTART, w, 0.), (STOP, 0., h)], span / (1 << SHARE) as f64)
     }
 
     /// Which targets this drag shows.
     fn drop_shows(&self, what: u8) -> bool {
         match what {
             ABOUT => true,
-            UNSTOW => self.drop.unstow,
-            _ => self.drop.stop,
+            _ => self.drop.runs,
         }
     }
 
@@ -167,7 +166,10 @@ impl Map {
         let i = before.i;
         Some(match lit {
             ABOUT => self.about(i),
-            UNSTOW => self.unstow_ask(i),
+            RESTART => match i.checked_sub(1) {
+                Some(k) => self.restart(k),
+                None => "map: restart: the settings circle never stops",
+            },
             _ => match i.checked_sub(1) {
                 Some(k) => self.stop(k),
                 None => "map: stop: the settings circle never stops",
@@ -238,6 +240,22 @@ impl Map {
         }
     }
 
+    /// The person's Restart on kist `k` (the deck's Restart target; owner, 2026-12-13): ended and started again at once, no confirm.
+    /// A kist by init's OP_RELAUNCH (one shot dead, then launched with its answers as they stand; nothing for one not running).
+    /// A puck by init's OP_STOP and no hold: the pucks' own start pass launches it at the kists' next bell, as it does any puck that is down and not held.
+    pub fn restart(&mut self, k: usize) -> &'static str {
+        let Some((capsule, puck)) = self.kists.kists.get(k).map(|kist| (kist.capsule, kist.is_puck())) else { return "map: restart: no such kist" };
+        if !puck {
+            self.relaunch(k);
+            return "map: restart: asked of init";
+        }
+        self.pucks_held.retain(|c| *c != capsule);
+        match self.stop_now(&capsule) {
+            true => "map: restart: the puck ended, started again at the next bell",
+            false => "map: restart: init did not stop the puck",
+        }
+    }
+
     /// Init's OP_STOP on `capsule`: true when it was running and is ended, or was not running.
     fn stop_now(&self, capsule: &[u8; 32]) -> bool {
         let mut m = [0u8; 33];
@@ -270,15 +288,15 @@ impl Map {
             }
             let r = rt * level;
             let lit = self.drop.lit == what;
-            // The word at the middle of what shows of the disc: a corner's on its diagonal, the top's straight down, sized by the disc.
+            // The word at the middle of what shows of the disc, on its corner's diagonal, sized by the disc.
             let (wx, wy) = match what {
-                ABOUT => (cx + r * 0.42, cy - r * 0.42),
-                UNSTOW => (cx - r * 0.42, cy - r * 0.42),
-                _ => (cx, cy + r * 0.62),
+                ABOUT => (cx + r * 0.42, cy + r * 0.42),
+                RESTART => (cx - r * 0.42, cy + r * 0.42),
+                _ => (cx + r * 0.42, cy - r * 0.42),
             };
             let word = tr(match what {
                 ABOUT => Msg::PageAbout,
-                UNSTOW => Msg::Unstow,
+                RESTART => Msg::Restart,
                 _ => Msg::Stop,
             });
             let px = (rt * (1. / (1 << 3) as f64)) as u16;

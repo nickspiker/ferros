@@ -403,15 +403,17 @@ The owner's design with ferros-52's, accepted: while an item is dragged on the d
 Back and Deck cannot be pressed mid-drag anyway, so their marks fade while the targets show (display op 54, corner 10).
 The targets are in front of every circle on the deck, the dragged one included, a kist's and a puck's alike: the display keeps what the map draws in front of the deck in a layer in front of the pucks' circles the GPU composes (docs/PUCK-LAYERS.md "The deck's overlay"; owner, 2026-12-10: "The about, kill and unstow options are not in front of all the deck items...").
 
-- **About**, out of the bottom-left corner: the item's card on the Deck page (permissions, version, storage, its own settings). The settings circle's About is the About page.
-- **Unstow**, out of the bottom-right corner, never at once: the card with its unstow asked, a kist's sheet or a puck's two taps. The settings circle shows no Unstow.
-- **Stop**, down from the top centre, for an item that runs: ended at once by init's OP_STOP, no confirm, apps and pucks alike. No close first (owner, 2026-11-18: "shutdown? That's called a fuckup"): a ferros app keeps every change as it happens, so there is nothing to shut down, and the camera's driver closes its stream as its holder's process ends, killed or not (forge d70b1c81).
+- **The places are the owner's of 2026-12-13** ("bottom left target should be stop, top right should be restart and top left should be about or info or something that encompasses all the things, remove, permissions, fleet sharing, etc"); until then About grew from the bottom left, Unstow from the bottom right and Stop from the top's centre.
+- **About**, out of the top-left corner: the item's card on the Deck page, the one place for everything else (permissions, version, storage, its unstow). The settings circle's About is the About page.
+- **Restart**, out of the top-right corner, for an item that runs: ended and started again at once, no confirm (`Map::restart`): a kist by init's OP_RELAUNCH, a puck by OP_STOP with no hold, so the pucks' start pass launches it at the kists' next bell.
+- **The Unstow target is gone**: it opened the card About opens, one step further in. Unstow is on the card, a kist's sheet or a puck's two taps.
+- **Stop**, out of the bottom-left corner, for an item that runs: ended at once by init's OP_STOP, no confirm, apps and pucks alike. No close first (owner, 2026-11-18: "shutdown? That's called a fuckup"): a ferros app keeps every change as it happens, so there is nothing to shut down, and the camera's driver closes its stream as its holder's process ends, killed or not (forge d70b1c81).
   - A puck is ended at once and held down: the map launches it again only when its circle is tapped, and it shows its name alone meanwhile (owner: "Stopped puck shows name only"). Held in the map's memory: a reboot starts it again.
   - One path, `Map::stop`, for the target, the card's Stop and the Deck row's.
 - **After any drop** the dragged item and everything it pushed go back exactly where they stood before the drag (owner: "previous deck arrangement should restore after the target is dropped").
-- **Motion:** each target is a disc about its corner (the top's centre for Stop), its radius the level times a quarter of the span; the level follows the drag on a spring stepped by shown frames (C¹, no timer). The target under the finger is lit, decided by the same disc it is drawn with.
+- **Motion:** each target is a disc about its corner, its radius the level times a quarter of the span; the level follows the drag on a spring stepped by shown frames (C¹, no timer). The target under the finger is lit, decided by the same disc it is drawn with.
 - **Without a gesture:** each card of Settings, Deck has the same three: the card itself opens About, and its pills are Stop (dim while it does not run) and Unstow.
-- **Words:** the existing "about", "stop" and "unstow", in all sixteen languages.
+- **Words:** the existing "about" and "stop", and "restart" (ferros_lang `Restart`, 2026-12-13, in the sixteen languages, written by the session, no native reader has seen them).
 
 ## The unstow sheet (2026-11-12)
 

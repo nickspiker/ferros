@@ -402,6 +402,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Keeps => "ka pupuri",
         Msg::OwnDomain => "i tōna ake rohe",
         Msg::Stop => "whakamutua",
+        Msg::Restart => "tīmata anō",
         Msg::Update => "whakahou",
         Msg::Unstow => "tangohia",
         Msg::UnstowWhatToKeep => "he aha hei pupuri",

@@ -402,6 +402,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Keeps => "huhifadhi",
         Msg::OwnDomain => "katika kikoa chake",
         Msg::Stop => "simamisha",
+        Msg::Restart => "anzisha upya",
         Msg::Update => "sasisha",
         Msg::Unstow => "ondoa",
         Msg::UnstowWhatToKeep => "cha kubakiza",

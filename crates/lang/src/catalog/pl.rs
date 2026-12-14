@@ -402,6 +402,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Keeps => "przechowuje",
         Msg::OwnDomain => "we własnej domenie",
         Msg::Stop => "zatrzymaj",
+        Msg::Restart => "uruchom ponownie",
         Msg::Update => "aktualizuj",
         Msg::Unstow => "wyjmij",
         Msg::UnstowWhatToKeep => "co zachować",

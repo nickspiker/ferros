@@ -690,6 +690,8 @@ messages! {
     OwnDomain,
     /// A card's button: a running kist ended, one shot dead.
     Stop,
+    /// The deck's Restart target: a running item ended and started again at once (owner, 2026-12-13).
+    Restart,
     /// A card's and the pandok's button: a newer version from the pandok.
     Update,
     /// A kist's card: out of the person's list (two taps), the opposite of stow.

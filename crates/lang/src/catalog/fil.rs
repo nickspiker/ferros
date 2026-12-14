@@ -402,6 +402,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Keeps => "nag-iingat",
         Msg::OwnDomain => "sa sarili nitong domain",
         Msg::Stop => "ihinto",
+        Msg::Restart => "i-restart",
         Msg::Update => "i-update",
         Msg::Unstow => "alisin",
         Msg::UnstowWhatToKeep => "ano ang panatilihin",

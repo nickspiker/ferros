@@ -402,6 +402,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Keeps => "lưu giữ",
         Msg::OwnDomain => "trong miền riêng của nó",
         Msg::Stop => "dừng",
+        Msg::Restart => "khởi động lại",
         Msg::Update => "cập nhật",
         Msg::Unstow => "gỡ",
         Msg::UnstowWhatToKeep => "giữ lại gì",

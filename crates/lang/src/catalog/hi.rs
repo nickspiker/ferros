@@ -402,6 +402,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Keeps => "रखता है",
         Msg::OwnDomain => "अपने डोमेन में",
         Msg::Stop => "रोको",
+        Msg::Restart => "फिर शुरू करो",
         Msg::Update => "अपडेट करो",
         Msg::Unstow => "निकालो",
         Msg::UnstowWhatToKeep => "क्या रखना है",

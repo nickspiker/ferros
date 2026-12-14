@@ -402,6 +402,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Keeps => "saklar",
         Msg::OwnDomain => "kendi alanında",
         Msg::Stop => "durdur",
+        Msg::Restart => "yeniden başlat",
         Msg::Update => "güncelle",
         Msg::Unstow => "kaldır",
         Msg::UnstowWhatToKeep => "ne kalsın",
