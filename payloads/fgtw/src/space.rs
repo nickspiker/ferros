@@ -1455,8 +1455,15 @@ impl Client {
                 self.space.person_said = P_HELD;
                 self.person_to_kernel();
             }
-            _ => {
-                self.log.put(b"fgtw: no person key in this device's kept copy of the space under the current fleet key: waiting for the first pull");
+            // Sealed under a fleet key this device does not hold (a rotation it took before the person key was sealed again): said apart from a space with no person fact at all, the id with it, because the first is waited out and only the second may ever be minted over (2026-12-13: the Pro on a rotated key, the line the same for both).
+            fgtw::person::Found::Elsewhere { id, .. } => {
+                self.log.put(b"fgtw: the person key (id ");
+                self.log.fp(&id);
+                self.log.put(b") is in this device's kept copy of the space, sealed under a fleet key this device does not hold: waiting for the first pull");
+                self.log.line();
+            }
+            fgtw::person::Found::None => {
+                self.log.put(b"fgtw: no person fact in this device's kept copy of the space: waiting for the first pull");
                 self.log.line();
             }
         }
