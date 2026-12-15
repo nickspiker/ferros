@@ -695,6 +695,21 @@ pub fn diag(args: &str, out: &mut alloc::vec::Vec<u8>) -> Follow {
         // `diag pd fresh gpu`: the GPU's crowbar by hand (`gpu_fresh` with its own power-down first, then the fence to gpu-mem and the GPU service), refused while a GPU service runs.
         (Some("fresh"), Some("gpu")) => return gpu_by_hand(Power::Cycle, out),
         (Some("words"), Some("g3d")) => g3d_words(out),
+        // `diag pd nocl1a`: the domain the GPU's four bus links end in (BLK_NOCL1A, its CMU at G#2640_0000, its PMU words at G#2880; Linux powers it on and off, flexpmu_cal_local_zuma.h `nocl1a_on`), read only: its CONFIGURATION and STATUS, and with it on its controller option and the four links' Q-channel words (LH_ACEL_MI_D0 to D3_G3D).
+        // Read to tell a jumped session from a cold one (2026-12-15, b163: the GPU powered on after a jump and its first memory access was answered with a bus error, nothing latched in its S2MPU).
+        (Some("nocl1a"), None) => {
+            const CMU: usize = 0x2640_0000;
+            let (c, st) = (conf(0x2880), status(0x2880));
+            out.extend_from_slice(alloc::format!("nocl1a: configuration G#{c:X} status G#{st:X}").as_bytes());
+            if st & 1 == 1 {
+                let v = [rd(CMU + 0x800), rd(CMU + 0x3090), rd(CMU + 0x309C), rd(CMU + 0x30A4), rd(CMU + 0x30A8)];
+                let e = crate::platform::take_serror();
+                out.extend_from_slice(alloc::format!("; controller option G#{:X}; the GPU's links D0 G#{:X} D1 G#{:X} D2 G#{:X} D3 G#{:X}{}", v[0], v[1], v[2], v[3], v[4], if e { " (an error answered)" } else { "" }).as_bytes());
+            } else {
+                out.extend_from_slice(b"; down: its CMU not read");
+            }
+            out.push(b'\n');
+        }
         // `diag pd cycle gpu`: the crowbar as `fresh gpu`, but no GPU service after it: the GPU is left powered, at its reset and fenced, so its CMU can be read (`words g3d`) before anything uses it.
         (Some("cycle"), Some("gpu")) => {
             let _ = gpu_by_hand(Power::Cycle, out);
