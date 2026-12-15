@@ -545,6 +545,21 @@ pub fn arrow(j: usize, gpu_on: bool, loading: bool, width: usize, height: usize,
         if let Some(q) = sq {
             let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" (slot A#{}, generation A#{}, resizes A#{}, side A#{}, shown at A#{d})", q.slot, q.generation, q.resizes, q.d));
         }
+        // Measuring (owner, 2026-12-15, of the circles packed: "that last arrange was very laggy"; target/farm/arrange-lines-2026-12-15-b.txt: seven pucks' circles each said "its puck has no readable square" during the pack's travel, then went back to the GPU 20 to 100 ms later, the deck's last frame drawn again 18 to 26 ms in three passes): which of `readable`'s conditions failed, which that line did not say.
+        if why.0 == 4 {
+            let id = unsafe { &*(&raw const BOUND) }[j];
+            let es = lock();
+            let e = es.iter().find(|e| e.id == id && id != [0; 64]).map(|e| (e.cur, e.pending.map(|p| p.0), e.bytes));
+            unlock();
+            let _ = match e {
+                None => core::fmt::Write::write_str(&mut line, " (its puck has no entry)"),
+                Some((None, next, bytes)) => core::fmt::Write::write_fmt(&mut line, format_args!(" (no square taken; one handed over and waiting: {}; its slot holds A#{bytes} bytes)", next.is_some())),
+                Some((Some(q), next, bytes)) => core::fmt::Write::write_fmt(
+                    &mut line,
+                    format_args!(" (its square: slot A#{}, generation A#{}, resizes A#{}, side A#{}, at A#{}, ends at A#{}; its slot holds A#{bytes} bytes; lives: {}; one handed over and waiting: {}, shown at A#{d})", q.slot, q.generation, q.resizes, q.d, q.off, q.off as u64 + ferros_puck::square_bytes(q.d as u64), live(&q), next.is_some()),
+                ),
+            };
+        }
         line.push('\n');
         ferros_sys::console_flash(unsafe { super::PANIC_GRANTS }, line.as_bytes());
     }
