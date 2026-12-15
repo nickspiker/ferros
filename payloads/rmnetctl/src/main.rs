@@ -36,7 +36,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         let h = b"0123456789ABCDEF";
         let mut line = [0u8; 64];
         let mut k = 0;
-        for &b in r[..n.min(16)].iter() {
+        // An eUICC answer (ops G#12 and G#13) may hold what names the device or a line (the EID, an ICCID): of one that came, only its status and the card's two status bytes are printed, never the chip's bytes.
+        // The cut is by the reply's own length (the driver's, external to this program), as the sixteen before it was.
+        let cut = if matches!(req, 0x12 | 0x13) && n > 0 && r[0] == 0 { 3 } else { 16 };
+        for &b in r[..n.min(cut)].iter() {
             line[k] = h[(b >> 4) as usize];
             line[k + 1] = h[(b & 15) as usize];
             k += 2;

@@ -1787,7 +1787,10 @@ fn mcc_of(d: [u8; 3]) -> u16 {
 fn sit_name(id: u16) -> &'static str {
     match id {
         0x0200 => "GET_SIM_STATUS",
+        0x020E => "SIM_CLOSE_CHANNEL",
+        0x020F => "SIM_TRANSMIT_APDU_CHANNEL",
         0x0210 => "IND_SIM_STATUS_CHANGED",
+        0x0247 => "SIM_OPEN_CHANNEL",
         0x0249 => "SET_UICC_SUBSCRIPTION",
         0x024A => "IND_UICC_SUBSCRIPTION_STATE_CHANGED",
         0x024E => "IND_SIM_SLOT_STATUS_CHANGED",
@@ -2424,6 +2427,8 @@ struct Online {
     packets: u32,
     changes: u32,
     per_ch: [u32; 256],
+    /// Each stack's SIM status as the CP last answered it (G#200): the card state and how many applications it has. Nothing of the card's identity.
+    sim: [Option<(u8, u8)>; 2],
     last: (u32, u32, bool),
     dl: alloc::collections::VecDeque<Vec<u8>>,
     dl_dropped: u32,
@@ -3048,6 +3053,7 @@ impl Online {
             packets: 0,
             changes: 0,
             per_ch: [0; 256],
+            sim: [None; 2],
             last: (rd(CP2AP_MSG), rd(IPC + 0x80C), PHONE_ACTIVE.get()),
             dl: alloc::collections::VecDeque::new(),
             dl_dropped: 0,
@@ -3339,10 +3345,28 @@ impl Online {
                     *b = at(12 + i as u32);
                 }
                 self.ril_frame(rep, ch, flen - 12, &h);
+                // The CP says a stack's SIM status changed (G#210): asked again, so what is kept is the card as it is now and not as it was at the radio's power-on.
+                if h[0] == 2 && u16::from_le_bytes([h[2], h[3]]) == 0x0210 {
+                    let _ = sit_request(&mut self.link, ch, SIT_GET_SIM_STATUS, &[]);
+                }
+                // A stack's SIM status answered (G#200, no error): its card state and application count kept for STATE, and said when they change.
+                if h[0] == 1 && u16::from_le_bytes([h[2], h[3]]) == SIT_GET_SIM_STATUS && h[10] == 0 && h[11] == 0 && flen >= 27 {
+                    let now = Some((at(24), at(26)));
+                    let k = (ch - CH_FMT0) as usize;
+                    if self.sim[k] != now {
+                        self.sim[k] = now;
+                        line(rep, alloc::format!("t={} ms: SIM status ch A#{ch}: card G#{:X}, A#{} applications\n", since_us(t0) / 1000, at(24), at(26)));
+                    }
+                }
+                // An answer to the eUICC's exchange (`euicc_answer`): a response on the eUICC's stack to one of its three messages, its parameters whole (the chip's reply; never logged).
+                if h[0] == 1 && matches!(u16::from_le_bytes([h[2], h[3]]), SIT_SIM_OPEN_CHANNEL | SIT_SIM_TRANSMIT_APDU_CHANNEL | SIT_SIM_CLOSE_CHANNEL) {
+                    let body: Vec<u8> = (24..flen).map(|i| at(i)).collect();
+                    euicc_answer(rep, since_us(t0) / 1000, &mut self.link, ch, &h, &body);
+                }
             }
             let rcm_hdr = if at(12) == 2 { 8 } else { 12 };
             // The SIM's file-data and status chatter (G#210, G#246, G#248, G#24F) is counted, not logged: it is long, frequent and identity.
-            let quiet = served_rfs || ril && flen >= 16 && matches!(at(14) as u16 | (at(15) as u16) << 8, 0x0210 | 0x0246 | 0x0248 | 0x024F);
+            let quiet = served_rfs || ril && flen >= 16 && matches!(at(14) as u16 | (at(15) as u16) << 8, 0x020E | 0x020F | 0x0210 | 0x0246 | 0x0247 | 0x0248 | 0x024F);
             // A change in a stack's data registration (state, reject cause, RAT: the reply's first 4 bytes) is logged past the frame cap too.
             if ril && at(12) == 1 && (at(14) as u16 | (at(15) as u16) << 8) == 0x0701 && flen >= 12 + 12 + 4 {
                 let st = [at(24), at(25), at(26), at(27)];
@@ -3665,11 +3689,15 @@ pub fn next_deadline() -> u64 {
     crate::hw::locked(|| {
         let s = unsafe { (*(&raw const ONLINE)).as_ref().map_or(0, |o| o.next_deadline()) };
         // A GNSS command's 2 s as well, the earlier of the two (0 is none).
-        match (s, gnss_due()) {
-            (0, g) => g,
-            (s, 0) => s,
-            (s, g) => s.min(g),
+        // The eUICC's exchange as well (`euicc_due`).
+        let mut due = s;
+        for d in [gnss_due(), euicc_due()] {
+            // WHY the min: the wait ends at the earliest of the deadlines there are; 0 is none.
+            if d != 0 && (due == 0 || d < due) {
+                due = d;
+            }
         }
+        due
     })
 }
 
@@ -3738,6 +3766,7 @@ fn watch_answer_locked() {
 pub fn watch_poke() {
     crate::hw::locked(watch_answer_locked);
     crate::hw::locked(gnss_expire_locked);
+    crate::hw::locked(euicc_expire_locked);
 }
 
 /// One service pass, from the kernel's service loop (not under the kernel lock; it takes it). Its log lines go to the flash log; a CP that gave up ends the service.
@@ -3766,6 +3795,8 @@ pub fn state(rep: &mut Vec<u8>) {
             Some(o) => {
                 let reg = |k: usize| o.reg_last[k].map(|s| hexs(&|i| s[i as usize], 4)).unwrap_or_else(|| alloc::string::String::from("unknown"));
                 line(rep, alloc::format!("up A#{} s; PS registration ch A#245 {}, ch A#246 {}\n", since_us(o.t0) / 1_000_000, reg(0), reg(1)));
+                let sim = |k: usize| o.sim[k].map_or(alloc::string::String::from("not answered"), |(c, a)| alloc::format!("card G#{c:X}, A#{a} applications"));
+                line(rep, alloc::format!("SIM status ch A#245 {}, ch A#246 {}\n", sim(0), sim(1)));
                 line(rep, alloc::format!("lines: AP2CP_WAKEUP {} CP2AP_WAKEUP {} AP_ACTIVE {} PHONE_ACTIVE {}; link acknowledgements sent A#{}, link suspends A#{}, link down now {}, doorbells refused (the link not carrying them) A#{}, sends the CP's wakeup line left unanswered A#{}\n", AP2CP_WAKEUP.get() as u8, CP2AP_WAKEUP.get() as u8, AP_ACTIVE.get() as u8, PHONE_ACTIVE.get() as u8, o.link_acks, o.suspends, LINK_DOWN.load(core::sync::atomic::Ordering::Relaxed) as u8, DOORBELLS_REFUSED.load(core::sync::atomic::Ordering::Relaxed), WAKES_UNANSWERED.load(core::sync::atomic::Ordering::Relaxed)));
                 if !LINK_DOWN.load(core::sync::atomic::Ordering::Relaxed) {
                     line(rep, alloc::format!("link: ltssm G#{:X}, RC link control/status G#{:X}, msi status G#{:X}\n", rd(ELBI + 0x2C8), rd(DBI + 0x80), rd(DBI + 0x830)));
@@ -3826,6 +3857,7 @@ fn ul_shape(p: &[u8], down: bool) -> alloc::string::String {
 /// - 3 INFO: → flags (bit 0 the call is up, bit 1 it has IPv4, bit 2 IPv6), MTU (u16 BE), IPv4 address (4), IPv6 address (16), the first DNS server's IPv4 (4) and IPv6 (16) — 43 bytes.
 /// - 9 WATCH: held until DL packets wait or the call's state changes (`WATCH`) → [1]; [0] when a newer WATCH replaces it.
 /// - G#10 GNSS command (the 8a): the bytes after the op to the CP on gnss_boot (channel 240) → the CP's answer, held until it comes, empty after 2 s or when not up (`gnss_command`).
+/// - G#12 eUICC command (WATEO.md step 1): the bytes after the op are one ES10 command for the eSIM chip's ISD-R → [0][sw1][sw2][the chip's answer], held until it comes, or one status byte: [1] the service is not up or a message did not go, [2] the CP refused one (its error u16 LE and the message's id u16 LE follow), [3] no answer in time, [4] another command is under way, [5] an empty command, [6] an answer that does not read (`euicc_command`).
 /// - G#11 GNSS write: `offset u32` then bytes into GNSS_FW (the `modem-gnss` window at slot 26) → [0], [1] without the window, [3] past it (`gnss_write`).
 /// Returns the reply, or None for a held WATCH (its token kept; the caller does not reply).
 pub fn rmnet_call(req: &[u8], tok: &[u8; 32]) -> Option<Vec<u8>> {
@@ -3847,6 +3879,8 @@ pub fn rmnet_call(req: &[u8], tok: &[u8; 32]) -> Option<Vec<u8>> {
         // GNSS (the 8a, GPS.md "The core is the CP's"): G#10 a command on gnss_boot, held for the CP's answer; G#11 bytes into GNSS_FW.
         Some(0x10) => crate::hw::locked(|| gnss_command(req, tok)),
         Some(0x11) => Some(crate::hw::locked(|| gnss_write(req))),
+        // The eUICC (WATEO.md step 1): G#12 one ES10 command to the chip's ISD-R, held for its answer.
+        Some(0x12 | 0x13) => crate::hw::locked(|| euicc_command(req, tok)),
         // DOWN: one shot (owner, 2026-11-08): this process ends with no teardown of its own; the CP stays as it was (the modem has no kernel power switch yet; the `off` mode powers it down on purpose).
         Some(5) => ferros_sys::exit(0),
         Some(7) => {
@@ -3927,6 +3961,180 @@ fn rmnet_locked(req: &[u8]) -> Vec<u8> {
 
 /// `EXYNOS_CH_ID_GNSS_BOOT`.
 const CH_GNSS_BOOT: u8 = 240;
+// ---------------------------------------------------------------------------
+// The eUICC (docs/WATEO.md "Step 1, measured"): one ES10 command to the eSIM chip's ISD-R and its answer, over three SIT messages on the first stack's RIL channel (245, where Android's LPA sent every one of them, capture of 2026-12-02): a logical channel opened on the ISD-R, the command in STORE DATA APDUs of at most 255 bytes, the channel closed.
+// The layouts are the capture's, read again 2026-12-14: after the 12-byte RCM header (a response's error is the u16 at its bytes 10 and 11), OPEN's request is [aid length u8][the AID][0] and its response [channel u32][sw1][sw2][length u16][the select response, in a field of 256]; TRANSMIT's request is [channel u32][cla u32][ins u32][p1 u32][p2 u32][p3 u32][length u16][the data][as many zeros again] (38 + 2 × p3 bytes on every one of the 14 captured) and its response [sw1][sw2][length u16][the data]; CLOSE's request is [channel u32].
+// Nothing of a command or an answer is logged: an answer can carry the EID or an ICCID.
+
+const SIT_SIM_OPEN_CHANNEL: u16 = 0x0247;
+const SIT_SIM_TRANSMIT_APDU_CHANNEL: u16 = 0x020F;
+const SIT_SIM_CLOSE_CHANNEL: u16 = 0x020E;
+/// The ISD-R's application id (SGP.22 section 2.2.3), which ES10 commands are sent to.
+const ISD_R: [u8; 16] = [0xA0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0x89, 0x00, 0x00, 0x01, 0x00];
+/// The most data one APDU carries (its length is one byte).
+const APDU_DATA: usize = 255;
+/// How long the CP has to answer one of the exchange's messages (2^3 s): a real deadline, since a CP that never answers would hold the caller's call for good. Android's LPA saw each answered within a second.
+const EUICC_WAIT_SHIFT: u32 = 3;
+
+/// The eUICC's exchange under way: the caller's token, the RIL channel it runs on, the command and how much of it has gone, the next chunk's number, the channel once open, the message awaited (id, token), the chip's answer so far with its last status words, when the awaited message is given up, and what the caller is told once the channel is closed.
+struct Euicc {
+    tok: [u8; 32],
+    ch: u8,
+    cmd: Vec<u8>,
+    sent: usize,
+    chunk: u32,
+    channel: Option<u32>,
+    wait: (u16, u32),
+    answer: Vec<u8>,
+    sw: [u8; 2],
+    due: u64,
+    end: Vec<u8>,
+}
+
+static mut EUICC: Option<Euicc> = None;
+
+/// rmnet G#12 (under the lock): the exchange begun with the channel's open. None: held, answered by `euicc_answer` or `euicc_expire_locked`.
+fn euicc_command(req: &[u8], tok: &[u8; 32]) -> Option<Vec<u8>> {
+    let Some(o) = (unsafe { (*(&raw mut ONLINE)).as_mut() }) else { return Some(alloc::vec![1]) };
+    if unsafe { (*(&raw const EUICC)).is_some() } {
+        return Some(alloc::vec![4]);
+    }
+    // The stack: G#12 the first (channel 245, where Android's LPA spoke), G#13 the second (246), until which of them reaches the chip under ferros is measured.
+    let ch = if req[0] == 0x13 { CH_FMT0 + 1 } else { CH_FMT0 };
+    let cmd = req[1..].to_vec();
+    if cmd.is_empty() {
+        return Some(alloc::vec![5]);
+    }
+    let mut p = alloc::vec![ISD_R.len() as u8];
+    p.extend_from_slice(&ISD_R);
+    p.push(0);
+    let Ok(t) = sit_request(&mut o.link, ch, SIT_SIM_OPEN_CHANNEL, &p) else { return Some(alloc::vec![1]) };
+    unsafe { *(&raw mut EUICC) = Some(Euicc { tok: *tok, ch, cmd, sent: 0, chunk: 0, channel: None, wait: (SIT_SIM_OPEN_CHANNEL, t), answer: Vec::new(), sw: [0; 2], due: euicc_deadline(), end: Vec::new() }) };
+    // The service loop woken, so its wait takes the new deadline.
+    RUNG.fetch_add(1, core::sync::atomic::Ordering::Release);
+    ferros_sys::wake(&RUNG, 1);
+    None
+}
+
+fn euicc_deadline() -> u64 {
+    crate::hw::now() + (crate::hw::freq() << EUICC_WAIT_SHIFT)
+}
+
+/// The next chunk of the command as a STORE DATA APDU on the open channel (SGP.22 section 5.7.2: class G#80 with the channel in its low bits, instruction G#E2, p1 G#11 for a chunk with more after it and G#91 for the last, p2 the chunk's number).
+fn euicc_chunk(link: &mut SitLink, e: &mut Euicc, channel: u32) -> Result<u32, alloc::string::String> {
+    // WHY the min: a chunk is what is left of the command or a whole APDU's data, whichever is less.
+    let n = (e.cmd.len() - e.sent).min(APDU_DATA);
+    let last = e.sent + n == e.cmd.len();
+    let mut p = Vec::with_capacity(38 + 2 * n);
+    // The class byte names the channel (ISO 7816-4 section 5.4.1): channels 0 to 3 in its two low bits, 4 to 19 in the four low bits of the further class G#C0.
+    let cla = if channel < 4 { 0x80 | channel } else { 0xC0 | (channel - 4) };
+    for w in [channel, cla, 0xE2, if last { 0x91 } else { 0x11 }, e.chunk, n as u32] {
+        p.extend_from_slice(&w.to_le_bytes());
+    }
+    p.extend_from_slice(&(n as u16).to_le_bytes());
+    p.extend_from_slice(&e.cmd[e.sent..e.sent + n]);
+    p.resize(26 + 2 * n, 0);
+    let t = sit_request(link, e.ch, SIT_SIM_TRANSMIT_APDU_CHANNEL, &p)?;
+    e.sent += n;
+    e.chunk += 1;
+    Ok(t)
+}
+
+/// A response to one of the exchange's messages (`h` its RCM header, `body` its parameters), under the lock: the next message sent, or the caller answered once the channel is closed.
+/// Every length here is the CP's and is checked against what came before it is used.
+fn euicc_answer(rep: &mut Vec<u8>, t_ms: u64, link: &mut SitLink, ch: u8, h: &[u8; 12], body: &[u8]) {
+    let (id, tok, err) = (u16::from_le_bytes([h[2], h[3]]), u32::from_le_bytes([h[6], h[7], h[8], h[9]]), u16::from_le_bytes([h[10], h[11]]));
+    let slot = unsafe { &mut *(&raw mut EUICC) };
+    let Some(e) = slot.as_mut().filter(|e| e.ch == ch && e.wait == (id, tok)) else { return };
+    // What the caller is told when this message ends the exchange's useful part; the channel is closed first when one is open.
+    let mut end: Option<Vec<u8>> = None;
+    if err != 0 {
+        // What the card is now, for the log (`sim`): a refused open is most often a card that is not there or not up.
+        let _ = sit_request(link, ch, SIT_GET_SIM_STATUS, &[]);
+        let mut r = alloc::vec![2];
+        r.extend_from_slice(&err.to_le_bytes());
+        r.extend_from_slice(&id.to_le_bytes());
+        end = Some(r);
+    }
+    match id {
+        SIT_SIM_OPEN_CHANNEL if end.is_none() => {
+            if body.len() < 8 {
+                end = Some(alloc::vec![6]);
+            } else {
+                let channel = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                e.channel = Some(channel);
+                if body[4] != 0x90 {
+                    // The select refused by the chip: its status words to the caller, no command sent.
+                    e.sw = [body[4], body[5]];
+                    end = Some(alloc::vec![0, body[4], body[5]]);
+                } else {
+                    match euicc_chunk(link, e, channel) {
+                        Ok(t) => (e.wait, e.due) = ((SIT_SIM_TRANSMIT_APDU_CHANNEL, t), euicc_deadline()),
+                        Err(_) => end = Some(alloc::vec![1]),
+                    }
+                }
+            }
+        }
+        SIT_SIM_TRANSMIT_APDU_CHANNEL if end.is_none() => {
+            let n = if body.len() >= 4 { u16::from_le_bytes([body[2], body[3]]) as usize } else { usize::MAX };
+            if body.len() < 4 || n > body.len() - 4 {
+                end = Some(alloc::vec![6]);
+            } else {
+                e.sw = [body[0], body[1]];
+                e.answer.extend_from_slice(&body[4..4 + n]);
+                // A chunk the chip did not take ends the command there, its status words the caller's.
+                if e.sent < e.cmd.len() && body[0] == 0x90 {
+                    match e.channel.map(|c| euicc_chunk(link, e, c)) {
+                        Some(Ok(t)) => (e.wait, e.due) = ((SIT_SIM_TRANSMIT_APDU_CHANNEL, t), euicc_deadline()),
+                        _ => end = Some(alloc::vec![1]),
+                    }
+                } else {
+                    let mut r = alloc::vec![0, e.sw[0], e.sw[1]];
+                    r.extend_from_slice(&e.answer);
+                    end = Some(r);
+                }
+            }
+        }
+        // The close answered, with an error or without: the caller has what the exchange came to.
+        SIT_SIM_CLOSE_CHANNEL => {
+            let e = slot.take().expect("the exchange was matched above");
+            line(rep, alloc::format!("t={t_ms} ms: eUICC: ch A#{ch}: a command of A#{} bytes in A#{} APDUs, answered A#{} bytes, status G#{:02X}{:02X}, caller told G#{:02X}\n", e.cmd.len(), e.chunk, e.answer.len(), e.sw[0], e.sw[1], e.end.first().copied().unwrap_or(0xFF)));
+            ferros_sys::reply(&e.tok, &e.end);
+            return;
+        }
+        _ => {}
+    }
+    let Some(end) = end else { return };
+    // The channel closed before the caller is answered, so the next command finds none left open; with no channel (the open itself failed) the caller is answered now.
+    let closing = e.channel.and_then(|c| sit_request(link, ch, SIT_SIM_CLOSE_CHANNEL, &c.to_le_bytes()).ok());
+    match closing {
+        Some(t) => {
+            e.end = end;
+            (e.wait, e.due) = ((SIT_SIM_CLOSE_CHANNEL, t), euicc_deadline());
+        }
+        None => {
+            let e = slot.take().expect("the exchange was matched above");
+            line(rep, alloc::format!("t={t_ms} ms: eUICC: ch A#{ch}: ended with no channel to close (CP error A#{err} on G#{id:04X}), caller told G#{:02X}\n", end[0]));
+            ferros_sys::reply(&e.tok, &end);
+        }
+    }
+}
+
+/// The exchange given up when the CP did not answer the awaited message in time: the caller told [3], or what the exchange had come to when only the close went unanswered. Under the lock.
+fn euicc_expire_locked() {
+    let slot = unsafe { &mut *(&raw mut EUICC) };
+    if slot.as_ref().is_some_and(|e| crate::hw::now() > e.due) {
+        let e = slot.take().expect("checked above");
+        crate::hw::log(&alloc::format!("modem: eUICC: no answer to G#{:04X} in time (A#{} of A#{} bytes sent)", e.wait.0, e.sent, e.cmd.len()));
+        ferros_sys::reply(&e.tok, if e.end.is_empty() { &[3] } else { &e.end });
+    }
+}
+
+/// When the exchange's awaited message is given up, 0 for none.
+fn euicc_due() -> u64 {
+    unsafe { (*(&raw const EUICC)).as_ref().map_or(0, |e| e.due + 1) }
+}
+
 /// The `modem-gnss` window's grant slot (GNSS_FW, G#EAC0_0000, 4 MiB): after `cell` (25), granted by hand until init's list has room.
 const S_GNSS: u64 = 26;
 const GNSS_FW: u64 = 0xEAC0_0000;
