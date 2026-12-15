@@ -2,7 +2,7 @@
 //! Built with `--features puck` (tools/basecalc-kist.sh), its capsule declaring `puck`: its square is in its surface's slot (3), its link to the display the first asked slot (7).
 
 use crate::sys;
-use crate::dial::{digits, label, paint, Act, Dial, Screen, QUICK};
+use crate::dial::{digits, label_in, negative, paint, Act, Dial, Screen, QUICK};
 use crate::window::{open_vault, restore, writer, Pad};
 use basecalc::{Role, Span};
 use basecalc_kist::calc::Shown;
@@ -215,7 +215,7 @@ pub fn main() {
         let radix = calc.state.base;
         let expr: String = keys::units(&calc.expr)
             .iter()
-            .map(|u| if u.kind == keys::Kind::Digit { digits(u.label, radix) } else { keys::UNITS.iter().find(|w| w.label == u.label).map_or(u.label.to_string(), |w| label(*w).to_string()) })
+            .map(|u| if u.kind == keys::Kind::Digit { digits(u.label, radix) } else { keys::UNITS.iter().find(|w| w.label == u.label).map_or(u.label.to_string(), |w| label_in(*w, radix).to_string()) })
             .collect();
         let (value, error, dim) = match &calc.shown {
             Shown::Nothing => (String::new(), false, false),
@@ -258,7 +258,10 @@ fn value_of(spans: &[Span], base: u8) -> String {
     let mut s = String::new();
     for p in spans {
         match p.role {
-            Role::LoneInteger | Role::LoneFraction | Role::RealInteger | Role::RealFraction | Role::ImaginaryInteger | Role::ImaginaryFraction | Role::Exponent => s.push_str(&digits(&p.text, base)),
+            Role::LoneInteger | Role::LoneFraction | Role::RealInteger | Role::RealFraction | Role::ImaginaryInteger | Role::ImaginaryFraction => s.push_str(&digits(&p.text, base)),
+            // The only minus signs the engine writes: a value's own and its exponent's.
+            Role::Exponent => s.push_str(&negative(&digits(&p.text, base), base)),
+            Role::Sign => s.push_str(&negative(&p.text, base)),
             _ => s.push_str(&p.text),
         }
     }

@@ -330,6 +330,24 @@ pub fn label(u: Unit) -> &'static str {
     }
 }
 
+/// A unit's label in a base. In base twelve three of arithmetic's signs are digits (− is Zil's glyph, + is Stela's, × is Stel's), so they are written with the owner's dozenal calculator's signs (spirix fpga/dozenal; owner, 2026-12-15: "for dozenal we'll use different operator symbols since minus and zil are the same and add and stel and multiply are the same"): add an arrow to the right, subtract an arrow to the left, multiply the asterisk.
+pub fn label_in(u: Unit, base: u8) -> &'static str {
+    if base == 12 {
+        match u.text {
+            "+" => return "\u{2192}",
+            "-" => return "\u{2190}",
+            "*" => return "*",
+            _ => {}
+        }
+    }
+    label(u)
+}
+
+/// A value's minus sign in a base: in base twelve the arrow down, that calculator's sign for negative (the minus is Zil's glyph).
+pub fn negative(s: &str, base: u8) -> String {
+    if base == 12 { s.replace('-', "\u{2193}") } else { s.to_string() }
+}
+
 /// A key's face and its body's colour.
 fn face(act: Act, base: u8, layer: usize, radians: bool, following: bool) -> (String, u32) {
     match act {
@@ -340,7 +358,7 @@ fn face(act: Act, base: u8, layer: usize, radians: bool, following: bool) -> (St
         Act::Calc(Key::Angle) => ((if radians { "rad" } else { "deg" }).into(), CONTROL),
         Act::Calc(Key::Fewer) => ("\u{2212}dig".into(), CONTROL),
         Act::Calc(Key::More) => ("+dig".into(), CONTROL),
-        Act::Calc(Key::Write(u)) => (label(u).into(), kind_colour(u)),
+        Act::Calc(Key::Write(u)) => (label_in(u, base).into(), kind_colour(u)),
         Act::Calc(k) => (k.label(), FUNCTION),
         // WHY the floor on the base: the layer is written in the base in use, and a base under 2 has no digits (never: the engine holds 2 to 36).
         Act::Shift => (if layer == 0 { "\u{2191}".into() } else { format!("\u{2191}{}", digits(&keys::in_base(layer, base.max(2)), base)) }, if layer == 0 { CONTROL } else { SHIFTED }),
@@ -390,23 +408,55 @@ pub struct Screen<'a> {
     pub copied: bool,
 }
 
+/// The arrows to the right and to the left, which ferros's face does not hold: each is drawn as the face's arrow up turned a quarter, so it is the face's own stroke.
+const RIGHT: char = '\u{2192}';
+const LEFT: char = '\u{2190}';
+/// A turned arrow's room along the line, and its middle's height over the baseline (the face's + and − sit there), of the size.
+const ARROW_WIDE: f32 = 0.8;
+const ARROW_HIGH: f32 = 0.3;
+/// The arrow up's middle over its baseline, of the size (it stands a capital's height, 0.7).
+const UP_MIDDLE: f32 = 0.35;
+
+/// The width of words that may hold the turned arrows.
+fn run_width(g: &Glyphs, s: &str, size: f32) -> f32 {
+    s.split([RIGHT, LEFT]).map(|run| g.width(run, size)).sum::<f32>() + s.chars().filter(|c| *c == RIGHT || *c == LEFT).count() as f32 * ARROW_WIDE * size
+}
+
 /// Words centred on (cx, cy) in ferros's face under what is there, `size` pixels, shrunk to `room` wide if wider.
 fn words(px: &mut [G2t16], d: usize, g: &mut Glyphs, s: &str, cx: f32, cy: f32, size: f32, room: f32, ink: G2t16) {
     if s.is_empty() {
         return;
     }
     // WHY the floor: words with no advance in the face would give a width of 0 to divide by.
-    let w = g.width(s, size).max(1.);
+    let w = run_width(g, s, size).max(1.);
     let size = if w > room { size * room / w } else { size };
-    let w = g.width(s, size);
+    let w = run_width(g, s, size);
     let di = d as i64;
-    g.cover(s, cx - w * 0.5, cy + size * 0.36, size, (1., 0.), |x, y, a| {
+    let mut put = |x: i64, y: i64, a: u32| {
         // WHY the bounds: a glyph's pixels come from its outline, and words near the rim can reach past the square.
         if x >= 0 && y >= 0 && x < di && y < di {
             let i = y as usize * d + x as usize;
             px[i] = px[i].under(G2t16::from_cov(ink, a), BlendMode::Normal);
         }
-    });
+    };
+    let (mut pen, base) = (cx - w * 0.5, cy + size * 0.36);
+    let mut rest = s;
+    while !rest.is_empty() {
+        let end = rest.find([RIGHT, LEFT]).unwrap_or(rest.len());
+        pen += g.cover(&rest[..end], pen, base, size, (1., 0.), &mut put);
+        rest = &rest[end..];
+        let Some(c) = rest.chars().next() else { break };
+        // The arrow up turned a quarter about its pen: clockwise its middle lies (UP_MIDDLE, half its width) of the size from the pen, the other way the opposite, so the pen is set that far from where the middle is to be.
+        let (mx, my) = (pen + ARROW_WIDE * size * 0.5, base - ARROW_HIGH * size);
+        let (ox, oy) = (UP_MIDDLE * size, g.width("\u{2191}", size) * 0.5);
+        if c == RIGHT {
+            g.cover("\u{2191}", mx - ox, my - oy, size, (0., 1.), &mut put);
+        } else {
+            g.cover("\u{2191}", mx + ox, my + oy, size, (0., -1.), &mut put);
+        }
+        pen += ARROW_WIDE * size;
+        rest = &rest[c.len_utf8()..];
+    }
 }
 
 /// The dial into `px`, a square `d` pixels a side (cleared), upright: front to back, the words first (the readout's, then each key's face), then each cell under them, then the ground.
