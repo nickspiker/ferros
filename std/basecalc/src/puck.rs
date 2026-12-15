@@ -2,7 +2,7 @@
 //! Built with `--features puck` (tools/basecalc-kist.sh), its capsule declaring `puck`: its square is in its surface's slot (3), its link to the display the first asked slot (7).
 
 use crate::sys;
-use crate::dial::{digits, label_in, negative, paint, Act, Dial, Screen, QUICK};
+use crate::dial::{digits, label_in, negative, paint, Act, Dial, Kept, Screen, QUICK};
 use crate::window::{open_vault, restore, writer, Pad};
 use basecalc::{Role, Span};
 use basecalc_kist::calc::Shown;
@@ -17,6 +17,9 @@ const WATCH: u8 = 1;
 const SHOW: u8 = 3;
 const OK: u8 = 0;
 const TAPS: usize = 1 << 3;
+/// The most drag points a WATCH answer carries, and the phase of a finger lifting (ferros_puck `call::DRAGS`, `DRAG_UP`; the others are where it landed and where it is now).
+const DRAGS: usize = 1 << 3;
+const DRAG_UP: u8 = 2;
 /// The most pixels a side of a square has (ferros_puck `SIDE_MAX`).
 const SIDE_MAX: u16 = (1 << 11) - 1;
 
@@ -27,6 +30,8 @@ struct Heard {
     shown: bool,
     d: u16,
     taps: Vec<(i16, i16)>,
+    /// The points of a finger on the dial not yet taken, as a tap's, each with its phase.
+    drags: Vec<(i16, i16, u8)>,
     /// A display ended with the watch held: the one that comes next has no square of this puck's, so the face is drawn and handed over again whether or not the view changed (2026-12-13, the Pro: after a display restart the dial stayed its icon until a pinch changed its size, since a face is drawn again only on a change).
     renewed: bool,
 }
@@ -39,7 +44,7 @@ fn watcher(heard: Arc<(Mutex<Heard>, Condvar)>) {
         let mut m = [0u8; 6];
         m[0] = WATCH;
         m[1..5].copy_from_slice(&seen.to_le_bytes());
-        let mut r = [0u8; 14 + 4 * TAPS];
+        let mut r = [0u8; 14 + 4 * TAPS + 1 + 5 * DRAGS];
         let n = sys::call(PUCK, &m, &mut r);
         // A display that ended holding the watch fails it; the next call waits for the display that comes after (ferros_puck::rt `watcher`, whose rule this is): once one has answered, every failure is a display ending and is called again; never answered, a second failure in a row is no display behind the grant.
         if n == sys::ERR && (answered || !failed) {
@@ -69,6 +74,16 @@ fn watcher(heard: Arc<(Mutex<Heard>, Condvar)>) {
         for j in 0..k {
             let at = 14 + 4 * j;
             h.taps.push((i16::from_le_bytes([r[at], r[at + 1]]), i16::from_le_bytes([r[at + 2], r[at + 3]])));
+        }
+        // The drag points follow the taps the reply holds, only when there are any (ferros_puck::rt `watcher`).
+        // WHY the bound: the count is the display's word and the reply holds at most `DRAGS`, in the `n` bytes it says it wrote.
+        let dat = 14 + 4 * k;
+        if n as usize > dat {
+            let m = (r[dat] as usize).min(DRAGS).min((n as usize - dat - 1) / 5);
+            for j in 0..m {
+                let at = dat + 1 + 5 * j;
+                h.drags.push((i16::from_le_bytes([r[at], r[at + 1]]), i16::from_le_bytes([r[at + 2], r[at + 3]]), r[at + 4]));
+            }
         }
         bell.notify_all();
     }
@@ -113,18 +128,21 @@ pub fn main() {
     // The dial's state: the inner ring's layer (Shift), the outer ring's page of digits, (whether the base follows the device's is the calculator's own, kept: `Calc::base_overridden`), the side last drawn, and a key pressed since.
     let (mut layer, mut page) = (0usize, 0usize);
     let (mut drawn_d, mut dirty, mut copied) = (0usize, true, false);
+    // What the last paint left for the next (the dial's outline, the keys as drawn), and the key a finger is on, drawn lit (owner, 2026-12-15: "keys should brighten upon press").
+    let mut kept = Kept::default();
+    let mut pressed: Option<usize> = None;
     loop {
-        let (count, on, d, taps) = {
+        let (count, on, d, taps, drags) = {
             let (lock, bell) = &*heard;
             let mut h = lock.lock().unwrap();
-            while h.count == seen && h.taps.is_empty() && !h.renewed {
+            while h.count == seen && h.taps.is_empty() && h.drags.is_empty() && !h.renewed {
                 h = bell.wait(h).unwrap();
             }
             // A new display: the face again, at the size last heard (the hand-over waits for the display that comes; its own view follows by the watch).
             if std::mem::take(&mut h.renewed) {
                 dirty = true;
             }
-            (h.count, h.shown, h.d, std::mem::take(&mut h.taps))
+            (h.count, h.shown, h.d, std::mem::take(&mut h.taps), std::mem::take(&mut h.drags))
         };
         seen = count;
         // WHY the bound: the side is the display's word; past `SIDE_MAX` two squares would not fit the slot.
@@ -144,6 +162,13 @@ pub fn main() {
         }
         // Each tap on the dial as it was last drawn: its point in the face's frame (Q14 of the radius from the centre, the dial upright in it), the key whose cell holds it.
         let mut dial = Dial::new(pad.calc.state.base, layer, page);
+        // A finger on the dial: the key under it is lit from where it lands, as it moves, until it lifts.
+        for (x, y, phase) in drags {
+            let on = if phase == DRAG_UP { None } else { dial.key_at(x as f32 / 16384., y as f32 / 16384.) };
+            dirty |= on != pressed;
+            pressed = on;
+        }
+        let tapped = !taps.is_empty();
         for (tx, ty) in taps {
             let Some(act) = dial.hit(tx as f32 / 16384., ty as f32 / 16384.) else { continue };
             println!("basecalc: tap at Q14 {tx},{ty}: {act:?}");
@@ -213,7 +238,6 @@ pub fn main() {
         }
         // SAFETY: [base + off, base + off + bytes) lies inside the frames this puck's slot holds (`held`, the kernel's answer), which nothing else writes; the display reads only the square it was last handed, which `next_offset` keeps clear of.
         let px = unsafe { std::slice::from_raw_parts_mut((base + off) as *mut u64, row * d) };
-        px.fill(0);
         let calc = &pad.calc;
         // The expression and the value with their digits in ferros's glyphs (digit runs only: a function's name keeps its letters), each unit's label in the face's characters.
         let radix = calc.state.base;
@@ -228,7 +252,12 @@ pub fn main() {
             Shown::Error(why) => (why.clone(), true, false),
         };
         let screen = Screen { expr: &expr, value: &value, error, dim, base: radix, radians: calc.state.radians, following: !calc.base_overridden, copied };
-        paint(&mut px[..d * d], d, &dial, layer, &screen, &mut glyphs);
+        let began = std::time::Instant::now();
+        paint(&mut px[..d * d], d, &dial, layer, &screen, &mut glyphs, &mut kept, pressed);
+        // What a key press costs to draw, said at a person's rate only (a tap), never per frame of a resize.
+        if tapped {
+            println!("basecalc: the dial drawn at {d} pixels in {} us", began.elapsed().as_micros());
+        }
         // The rows out to their places, the last first (ferros_puck::rt `show_filled`'s steps): row y goes from y · d to y · row, never before where it was, and the pixels past d are set to nothing.
         if row != d {
             for y in (1..d).rev() {

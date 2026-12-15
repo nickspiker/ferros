@@ -304,25 +304,36 @@ impl Dial {
         Dial { n, core, mid, inner, outer, layers, face: None }
     }
 
-    /// The key at a point of the unit circle (y down, the dial upright): Copy in the readout, None past the rim.
-    pub fn hit(&self, x: f32, y: f32) -> Option<Act> {
+    /// The key at a point of the unit circle (y down, the dial upright), as `paint` numbers them: 0 the readout, then the inner keys, then the outer; None past the rim.
+    pub fn key_at(&self, x: f32, y: f32) -> Option<usize> {
         let r = f32::sqrt(x * x + y * y);
         if r > 1. {
             return None;
         }
         if let Some(f) = &self.face {
-            let place = f.at(x, y).0;
-            return Some(match place {
-                Place::Readout => Act::Copy,
-                Place::Digit(k) => self.inner[k],
-                Place::Outer(j) => self.outer[j],
+            return Some(match f.at(x, y).0 {
+                Place::Readout => 0,
+                Place::Digit(k) => 1 + k,
+                Place::Outer(j) => 1 + self.inner.len() + j,
             });
         }
         if r < self.core {
-            return Some(Act::Copy);
+            return Some(0);
         }
         let (outer, k) = self.cell(r, turn_of(x, y));
-        Some(if outer { self.outer[k] } else { self.inner[k] })
+        Some(1 + k + if outer { self.inner.len() } else { 0 })
+    }
+
+    /// What the key at a point does: Copy in the readout, None past the rim.
+    pub fn hit(&self, x: f32, y: f32) -> Option<Act> {
+        let k = self.key_at(x, y)?;
+        Some(if k == 0 {
+            Act::Copy
+        } else if k <= self.inner.len() {
+            self.inner[k - 1]
+        } else {
+            self.outer[k - 1 - self.inner.len()]
+        })
     }
 
     /// The cell at radius r and turn t: its row (true for the outer) and its key.
@@ -509,135 +520,234 @@ fn words(px: &mut [G2t16], d: usize, g: &mut Glyphs, s: &str, cx: f32, cy: f32, 
     }
 }
 
-/// The dial into `px`, a square `d` pixels a side (cleared), upright: front to back, the words first (the readout's, then each key's face), then each cell under them, then the ground.
-pub fn paint(px: &mut [G2t16], d: usize, dial: &Dial, layer: usize, screen: &Screen, g: &mut Glyphs) {
-    if dial.face.is_some() {
-        return paint_hex(px, d, dial, layer, screen, g);
+/// How much of a pressed key's body its light covers: 1 part in 2^`PRESS`.
+const PRESS: u32 = 2;
+/// The plate's samples across the dial's diameter, and the samples it carries past the rim on each side so that the four about any point of the disc all exist.
+const FINE: usize = 1 << 9;
+const PAST: usize = 2;
+const SIDE: usize = FINE + 2 * PAST;
+
+/// A dial's outline, worked out once for a base and kept (owner, 2026-12-15: "you better be precomputing that map and masking it out rather than running it each go"): at each sample of a grid over the disc, the key there (0 the readout, then the inner keys, then the outer) and how far in from that key's edges the sample lies, of the dial's radius, the corners already rounded.
+/// Which key a point is and how far inside is the costly part of a paint (measured on the host at 1024 pixels: 100 ms and more of a hexagon dial's paint, every key press), and it is the same at every size: a paint reads the distance between the four samples about each pixel and the key at the nearest.
+/// WHY a fixed grid is enough at any size: the distance is a smooth field with straight or gently curved level lines, read between samples 1/256 of the radius apart. Its error is the spacing squared over eight times the radius of the curve: under a hundredth of a pixel on the readout's arc and about a tenth on a key's rounded corner (radius 1/64) at a dial 2000 pixels across. Across a seam the field has a crease and the nearest sample may be the other key's, but both lie inside the gutter (1/64 of the radius, four samples wide), where no key is drawn.
+struct Plate {
+    base: u8,
+    slot: Vec<u8>,
+    inside: Vec<f32>,
+    /// Each key's samples lie in columns [0] up to [1] and rows [2] up to [3] of the grid.
+    boxes: Vec<[usize; 4]>,
+}
+
+impl Plate {
+    fn new(base: u8, dial: &Dial) -> Plate {
+        let n = dial.n;
+        let tau = core::f32::consts::TAU;
+        // The gutter between keys and the rounding of their corners, of the radius.
+        let gutter = 1. / (1 << 6) as f32;
+        let slots = 1 + dial.inner.len() + dial.outer.len();
+        let mut p = Plate { base, slot: vec![0; SIDE * SIDE], inside: vec![0.; SIDE * SIDE], boxes: vec![[SIDE, 0, SIDE, 0]; slots] };
+        for j in 0..SIDE {
+            let uy = (j as f32 + 0.5 - PAST as f32) * (2. / FINE as f32) - 1.;
+            for i in 0..SIDE {
+                let ux = (i as f32 + 0.5 - PAST as f32) * (2. / FINE as f32) - 1.;
+                let r = f32::sqrt(ux * ux + uy * uy);
+                let (slot, inside) = if let Some(f) = &dial.face {
+                    // A hexagon dial: `Face::at`.
+                    let (place, e) = f.at(ux, uy);
+                    let slot = match place {
+                        Place::Readout => 0,
+                        Place::Digit(k) => 1 + k,
+                        Place::Outer(j) => 1 + dial.inner.len() + j,
+                    };
+                    (slot, e[1..].iter().fold(e[0], |m, v| soft_min(m, *v, gutter)))
+                } else if r < dial.core {
+                    (0, dial.core - r)
+                } else {
+                    // The two rows: the row and the key by radius and turn, the distance across the row to the nearer circle and along it to the nearer seam as an arc at this radius.
+                    let t = turn_of(ux, uy);
+                    let (outer, k) = dial.cell(r, t);
+                    let (count, r0, r1) = if outer { (2 * n, dial.mid, 1.) } else { (n, dial.core, dial.mid) };
+                    // The nearer of the row's two circles: a distance, not a guard.
+                    let across = f32::min(r - r0, r1 - r);
+                    let off = t * count as f32 - k as f32;
+                    // The wrapped key 0 sits at t near 1: its offset is past half a key, so one key back.
+                    let off = if off > 0.5 { off - count as f32 } else { off };
+                    let along = (0.5 - off.abs()) * (tau / count as f32) * r;
+                    (1 + k + if outer { n } else { 0 }, soft_min(across, along, gutter * 2.))
+                };
+                p.slot[j * SIDE + i] = slot as u8;
+                p.inside[j * SIDE + i] = inside;
+                // A key's box grows to hold each of its samples.
+                let b = &mut p.boxes[slot];
+                *b = [b[0].min(i), b[1].max(i + 1), b[2].min(j), b[3].max(j + 1)];
+            }
+        }
+        p
     }
+
+    /// A pixel of a square `d` a side: its key, how much of it the key's body covers and how much the dial does (of 65535); None past the rim.
+    #[inline]
+    fn at(&self, x: usize, y: usize, d: usize) -> Option<(usize, u32, u32)> {
+        let rp = d as f32 * 0.5;
+        let (ux, uy) = ((x as f32 + 0.5 - rp) / rp, (y as f32 + 0.5 - rp) / rp);
+        let rim = edge((1. - f32::sqrt(ux * ux + uy * uy)) * rp);
+        if rim <= 0. {
+            return None;
+        }
+        // The pixel's place among the samples: inside the rim it lies between sample 1 1/2 and sample `SIDE` − 2 1/2, so the four about it and the nearest are all in the grid.
+        let (gx, gy) = ((ux + 1.) * (FINE / 2) as f32 + PAST as f32 - 0.5, (uy + 1.) * (FINE / 2) as f32 + PAST as f32 - 0.5);
+        let (i, j) = (gx as usize, gy as usize);
+        let (fx, fy) = (gx - i as f32, gy - j as f32);
+        let at = j * SIDE + i;
+        let v = &self.inside;
+        let inside = (v[at] * (1. - fx) + v[at + 1] * fx) * (1. - fy) + (v[at + SIDE] * (1. - fx) + v[at + SIDE + 1] * fx) * fy;
+        let slot = self.slot[(gy + 0.5) as usize * SIDE + (gx + 0.5) as usize] as usize;
+        // Half a gutter in from the key's edge.
+        let body = edge(inside * rp - rp * (1. / (1 << 7) as f32)) * rim;
+        Some((slot, (body * 65535.) as u32, (rim * 65535.) as u32))
+    }
+
+    /// One key again in `px`: its pixels cleared, `front` drawn (its words), then its body under them (`light` first: a pressed key) and the ground under that. Words that reach past the key land under pixels already whole, and so change nothing.
+    fn key(&self, px: &mut [G2t16], d: usize, slot: usize, body: G2t16, light: bool, front: impl FnOnce(&mut [G2t16])) {
+        // The key's samples as pixels, a sample wider on every side (the nearest sample to a pixel may be the next one out).
+        // WHY the bounds: a box at the grid's edge, widened, would reach past the square.
+        let b = self.boxes[slot];
+        let to = |g: usize, grow: f32| (((g as f32 - PAST as f32 + grow) * d as f32 * (1. / FINE as f32)).max(0.) as usize).min(d);
+        let (x0, x1, y0, y1) = (to(b[0], -1.), to(b[1], 2.), to(b[2], -1.), to(b[3], 2.));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if self.at(x, y, d).is_some_and(|p| p.0 == slot) {
+                    px[y * d + x] = 0;
+                }
+            }
+        }
+        front(px);
+        let (ink, ground) = (G2t16::from_g2t8(INK), G2t16::from_g2t8(GROUND));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let Some((s, cov, rim)) = self.at(x, y, d) else { continue };
+                if s != slot {
+                    continue;
+                }
+                let p = &mut px[y * d + x];
+                if light {
+                    *p = p.under(G2t16::from_cov(ink, cov >> PRESS), BlendMode::Normal);
+                }
+                *p = p.under(G2t16::from_cov(body, cov), BlendMode::Normal);
+                *p = p.under(G2t16::from_cov(ground, rim), BlendMode::Normal);
+            }
+        }
+    }
+}
+
+/// What a paint keeps for the next: the dial's outline for the base last drawn (`Plate`), and the keys as last drawn with their faces, the readout empty, with what they were drawn for (the size, the layer, the keys, the angle unit and whether the base follows the device's). A key pressed then costs a copy, the readout's words and at most one key drawn again.
+#[derive(Default)]
+pub struct Kept {
+    plate: Option<Plate>,
+    keys: Vec<G2t16>,
+    of: Option<(usize, usize, bool, bool, Vec<Act>, Vec<Act>)>,
+}
+
+/// A key's face: its words, their middle in pixels, their size and the room they have.
+struct Label {
+    s: String,
+    x: f32,
+    y: f32,
+    size: f32,
+    room: f32,
+    body: G2t16,
+}
+
+/// Every key's face and body colour, the inner keys then the outer (the plate's keys 1 on).
+fn labels(d: usize, dial: &Dial, layer: usize, screen: &Screen) -> Vec<Label> {
     let rp = d as f32 * 0.5;
-    let n = dial.n;
-    let tau = core::f32::consts::TAU;
     let base = screen.base;
-    let (ink, dim, error) = (G2t16::from_g2t8(INK), G2t16::from_g2t8(INK_DIM), G2t16::from_g2t8(INK_ERROR));
-    // The readout: the expression small above the value, the base (a dot when overridden) or "copied" under it, each fitted to the core's chord where it sits.
-    let core = dial.core * rp;
-    // Each line sits inside the disc (0.62, 0.2 and 0.65 of its radius from the middle), so the root's argument is positive.
-    let chord = |y: f32| 2. * f32::sqrt(core * core - y * y) * 0.86;
-    words(px, d, g, screen.expr, rp, rp - core * 0.45, core * 0.2, chord(core * 0.55), dim);
-    words(px, d, g, screen.value, rp, rp, core * 0.36, chord(core * 0.2), if screen.error { error } else if screen.dim { dim } else { ink });
-    let under = if screen.copied { "copied".to_string() } else { format!("{}{}", keys::base_label(base), if screen.following { "" } else { " \u{2022}" }) };
-    words(px, d, g, &under, rp, rp + core * 0.5, core * 0.15, chord(core * 0.6), dim);
-    // Each key's face at its cell's middle, as big as the cell allows.
+    let mut out = Vec::with_capacity(dial.inner.len() + dial.outer.len());
+    if let Some(f) = &dial.face {
+        // A hexagon dial: each face at its key's middle, as big as the cell is there.
+        let keys_at = f.digits.iter().enumerate().map(|(k, m)| (dial.inner[k], false, *m, *m)).chain(f.outer.iter().enumerate().map(|(j, (m, i))| (dial.outer[j], true, *m, *i)));
+        for (act, outer, (mut x, mut y), (ix, iy)) in keys_at {
+            let (s, colour) = face(act, base, layer, screen.radians, screen.following);
+            let mut room = f32::MAX;
+            if outer {
+                // A key of the outer ring runs from its inner side (half a cell in from its middle) to the rim: its face sits midway between the two, and is no wider than the circle leaves it there.
+                let (near, r) = (f32::sqrt(ix * ix + iy * iy), f32::sqrt(x * x + y * y));
+                let mid = (near + 1.) * 0.5 / r;
+                (x, y) = (x * mid, y * mid);
+                room = (f32::sqrt(1. - y * y) - x.abs()) * rp * 1.75;
+            }
+            let wide = rp / f.scale(x, y);
+            // WHY the lesser: the words must fit both the key's width and what the rim leaves beside its middle; neither is a guard, each is a length the face is fitted to (as `words` fits it to `room`).
+            out.push(Label { size: wide * if s.chars().count() > 2 { 0.36 } else { 0.55 }, s, x: rp + x * rp, y: rp + y * rp, room: f32::min(wide * 0.8, room), body: G2t16::from_g2t8(colour) });
+        }
+        return out;
+    }
+    // The two rows: each face at its cell's middle, as big as the cell allows.
+    let (n, tau) = (dial.n, core::f32::consts::TAU);
     for (outer, r0, r1, count) in [(false, dial.core, dial.mid, n), (true, dial.mid, 1., 2 * n)] {
         let rm = (r0 + r1) * 0.5;
         let depth = (r1 - r0) * rp;
         let width = tau * rm * rp / count as f32;
         for k in 0..count {
-            let act = if outer { dial.outer[k] } else { dial.inner[k] };
-            let (s, _) = face(act, base, layer, screen.radians, screen.following);
+            let (s, colour) = face(if outer { dial.outer[k] } else { dial.inner[k] }, base, layer, screen.radians, screen.following);
             let t = k as f32 / count as f32 * tau;
-            let size = f32::min(depth, width) * if s.chars().count() > 2 { 0.4 } else { 0.55 };
-            words(px, d, g, &s, rp + rm * rp * f32::sin(t), rp - rm * rp * f32::cos(t), size, width * 0.8, ink);
+            // WHY the lesser: the face is fitted to the cell's depth and its width, whichever is less.
+            out.push(Label { size: f32::min(depth, width) * if s.chars().count() > 2 { 0.4 } else { 0.55 }, s, x: rp + rm * rp * f32::sin(t), y: rp - rm * rp * f32::cos(t), room: width * 0.8, body: G2t16::from_g2t8(colour) });
         }
     }
-    // The cells under the words: each pixel's row and key by radius and turn, its distance in from the cell's edges (across the row to the nearer circle, along it to the nearer seam as an arc at this radius, the corners rounded by the soft minimum), a gutter's width in; the readout's disc; the ground under all.
-    let body = |outer: bool, k: usize| G2t16::from_g2t8(face(if outer { dial.outer[k] } else { dial.inner[k] }, base, layer, screen.radians, screen.following).1);
-    let inner_c: Vec<G2t16> = (0..n).map(|k| body(false, k)).collect();
-    let outer_c: Vec<G2t16> = (0..2 * n).map(|k| body(true, k)).collect();
-    let (core_px, ground) = (G2t16::from_g2t8(CORE), G2t16::from_g2t8(GROUND));
-    let gutter = rp * (1. / (1 << 6) as f32);
-    let round = gutter * 2.;
-    let inv = 1. / rp;
-    for y in 0..d {
-        let uy = (y as f32 + 0.5 - rp) * inv;
-        for x in 0..d {
-            let ux = (x as f32 + 0.5 - rp) * inv;
-            let r = f32::sqrt(ux * ux + uy * uy);
-            let rim = edge((1. - r) * rp);
-            if rim <= 0. {
-                continue;
-            }
-            let (cell, inside) = if r < dial.core {
-                (core_px, (dial.core - r) * rp - gutter * 0.5)
-            } else {
-                let t = turn_of(ux, uy);
-                let (outer, k) = dial.cell(r, t);
-                let (count, r0, r1) = if outer { (2 * n, dial.mid, 1.) } else { (n, dial.core, dial.mid) };
-                let across = f32::min(r - r0, r1 - r) * rp;
-                let off = t * count as f32 - k as f32;
-                // The wrapped key 0 sits at t near 1: its offset is past half a key, so one key back.
-                let off = if off > 0.5 { off - count as f32 } else { off };
-                let along = (0.5 - off.abs()) * (tau / count as f32) * r * rp;
-                (if outer { outer_c[k] } else { inner_c[k] }, soft_min(across, along, round) - gutter * 0.5)
-            };
-            let i = y * d + x;
-            let cov = edge(inside) * rim;
-            if cov > 0. {
-                px[i] = px[i].under(G2t16::from_cov(cell, (cov * 65535.) as u32), BlendMode::Normal);
-            }
-            px[i] = px[i].under(G2t16::from_cov(ground, (rim * 65535.) as u32), BlendMode::Normal);
-        }
-    }
+    out
 }
 
-/// The dozenal or the decimal dial (hex.rs) into `px`, as `paint` does: the words first (the readout's, then each key's face at its cell's middle), then each key under them, then the ground.
-fn paint_hex(px: &mut [G2t16], d: usize, dial: &Dial, layer: usize, screen: &Screen, g: &mut Glyphs) {
+/// The readout's words: the value across its middle, the expression small above it, the base (a dot when overridden) or "copied" below, each fitted to the disc's chord where it sits.
+fn readout(px: &mut [G2t16], d: usize, dial: &Dial, screen: &Screen, g: &mut Glyphs) {
     let rp = d as f32 * 0.5;
-    let base = screen.base;
     let (ink, dim, error) = (G2t16::from_g2t8(INK), G2t16::from_g2t8(INK_DIM), G2t16::from_g2t8(INK_ERROR));
-    // The readout, a disc (`Face`'s `core`): the value across its middle, the expression above and the base (a dot when overridden) or "copied" below, each fitted to the disc's chord where it sits.
-    let Some(core) = dial.face.as_ref().map(|f| f.core * rp) else { return };
-    // WHY the floor: a line's height is inside the core by these fractions, so the root's argument stays positive; the floor only spares a NaN if a fraction is ever changed past the core.
-    let chord = |y: f32| 2. * f32::sqrt((core * core - y * y).max(0.)) * 0.86;
-    words(px, d, g, screen.expr, rp, rp - core * 0.52, core * 0.2, chord(core * 0.62), dim);
-    words(px, d, g, screen.value, rp, rp, core * 0.38, chord(core * 0.2), if screen.error { error } else if screen.dim { dim } else { ink });
-    let under = if screen.copied { "copied".to_string() } else { format!("{}{}", keys::base_label(base), if screen.following { "" } else { " \u{2022}" }) };
-    words(px, d, g, &under, rp, rp + core * 0.55, core * 0.15, chord(core * 0.65), dim);
-    // Every key's body colour, and its face at its cell's middle, as big as the cell is there.
-    let Some(f) = &dial.face else { return };
-    let (core_px, ground) = (G2t16::from_g2t8(CORE), G2t16::from_g2t8(GROUND));
-    let mut digit_body = vec![ground; f.digits.len()];
-    let mut outer_body = vec![ground; f.outer.len()];
-    let keys_at = f.digits.iter().enumerate().map(|(k, m)| (dial.inner[k], false, k, *m, *m)).chain(f.outer.iter().enumerate().map(|(j, (m, i))| (dial.outer[j], true, j, *m, *i)));
-    for (act, outer, k, (mut x, mut y), (ix, iy)) in keys_at {
-        let (s, colour) = face(act, base, layer, screen.radians, screen.following);
-        *(if outer { &mut outer_body[k] } else { &mut digit_body[k] }) = G2t16::from_g2t8(colour);
-        let mut room = f32::MAX;
-        if outer {
-            // A key of the outer ring runs from its inner side (half a cell in from its middle) to the rim: its face sits midway between the two, and is no wider than the circle leaves it there.
-            let (near, r) = (f32::sqrt(ix * ix + iy * iy), f32::sqrt(x * x + y * y));
-            let mid = (near + 1.) * 0.5 / r;
-            (x, y) = (x * mid, y * mid);
-            room = (f32::sqrt(1. - y * y) - x.abs()) * rp * 1.75;
-        }
-        let wide = rp / f.scale(x, y);
-        // WHY the lesser: the words must fit both the key's width and what the rim leaves beside its middle; neither is a guard, each is a length the face is fitted to (as `words` fits it to `room`).
-        words(px, d, g, &s, rp + x * rp, rp + y * rp, wide * if s.chars().count() > 2 { 0.36 } else { 0.55 }, f32::min(wide * 0.8, room), ink);
+    // The disc's radius, and each line's place and size, of it: a hexagon dial's disc is the larger of the two.
+    let (core, [ey, vs, uy]) = match &dial.face {
+        Some(f) => (f.core * rp, [0.52, 0.38, 0.55]),
+        None => (dial.core * rp, [0.45, 0.36, 0.5]),
+    };
+    // Each line sits inside the disc (its chord is taken no more than 0.65 of the radius from the middle), so the root's argument is positive.
+    let chord = |y: f32| 2. * f32::sqrt(core * core - y * y) * 0.86;
+    words(px, d, g, screen.expr, rp, rp - core * ey, core * 0.2, chord(core * (ey + 0.1)), dim);
+    words(px, d, g, screen.value, rp, rp, core * vs, chord(core * 0.2), if screen.error { error } else if screen.dim { dim } else { ink });
+    let under = if screen.copied { "copied".to_string() } else { format!("{}{}", keys::base_label(screen.base), if screen.following { "" } else { " \u{2022}" }) };
+    words(px, d, g, &under, rp, rp + core * uy, core * 0.15, chord(core * (uy + 0.1)), dim);
+}
+
+/// The dial into `px`, a square `d` pixels a side, upright; `pressed` is the key a finger is on (`Dial::key_at`), drawn lit.
+/// Front to back in every part: words first, then the key's body under them, then the ground. What does not change between two paints is kept (`Kept`): the outline, and the keys with their faces.
+pub fn paint(px: &mut [G2t16], d: usize, dial: &Dial, layer: usize, screen: &Screen, g: &mut Glyphs, kept: &mut Kept, pressed: Option<usize>) {
+    if !kept.plate.as_ref().is_some_and(|p| p.base == screen.base) {
+        kept.plate = Some(Plate::new(screen.base, dial));
+        kept.of = None;
     }
-    // The keys under the words: each pixel's key and its distances in from that key's edges (`Face::at`), in pixels, the corners rounded by the soft minimum, half a gutter in; the ground under all.
-    let gutter = rp * (1. / (1 << 6) as f32);
-    let inv = 1. / rp;
-    for y in 0..d {
-        let uy = (y as f32 + 0.5 - rp) * inv;
-        for x in 0..d {
-            let ux = (x as f32 + 0.5 - rp) * inv;
-            let rim = edge((1. - f32::sqrt(ux * ux + uy * uy)) * rp);
-            if rim <= 0. {
-                continue;
-            }
-            let (place, e) = f.at(ux, uy);
-            let body = match place {
-                Place::Readout => core_px,
-                Place::Digit(k) => digit_body[k],
-                Place::Outer(j) => outer_body[j],
-            };
-            let inside = e[1..].iter().fold(e[0] * rp, |m, v| soft_min(m, v * rp, gutter));
-            let i = y * d + x;
-            let cov = edge(inside - gutter * 0.5) * rim;
-            if cov > 0. {
-                px[i] = px[i].under(G2t16::from_cov(body, (cov * 65535.) as u32), BlendMode::Normal);
-            }
-            px[i] = px[i].under(G2t16::from_cov(ground, (rim * 65535.) as u32), BlendMode::Normal);
+    let Some(plate) = &kept.plate else { return };
+    let faces = labels(d, dial, layer, screen);
+    let core = G2t16::from_g2t8(CORE);
+    // The keys with their faces, drawn when anything they show has changed.
+    if !kept.of.as_ref().is_some_and(|(side, l, r, f, i, o)| *side == d && *l == layer && *r == screen.radians && *f == screen.following && *i == dial.inner && *o == dial.outer) {
+        kept.keys.clear();
+        kept.keys.resize(d * d, 0);
+        for f in &faces {
+            words(&mut kept.keys, d, g, &f.s, f.x, f.y, f.size, f.room, G2t16::from_g2t8(INK));
         }
+        let ground = G2t16::from_g2t8(GROUND);
+        for y in 0..d {
+            for x in 0..d {
+                let Some((slot, cov, rim)) = plate.at(x, y, d) else { continue };
+                let body = if slot == 0 { core } else { faces[slot - 1].body };
+                let p = &mut kept.keys[y * d + x];
+                *p = p.under(G2t16::from_cov(body, cov), BlendMode::Normal);
+                *p = p.under(G2t16::from_cov(ground, rim), BlendMode::Normal);
+            }
+        }
+        kept.of = Some((d, layer, screen.radians, screen.following, dial.inner.clone(), dial.outer.clone()));
+    }
+    px.copy_from_slice(&kept.keys);
+    plate.key(px, d, 0, core, pressed == Some(0), |px| readout(px, d, dial, screen, g));
+    // WHY the look-up: the pressed key was numbered on the dial as it stood when the finger landed, and a key can change the base, and so the keys, before it lifts.
+    if let Some((k, f)) = pressed.filter(|k| *k > 0).and_then(|k| Some((k, faces.get(k - 1)?))) {
+        plate.key(px, d, k, f.body, true, |px| words(px, d, g, &f.s, f.x, f.y, f.size, f.room, G2t16::from_g2t8(INK)));
     }
 }

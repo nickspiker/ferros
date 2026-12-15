@@ -224,6 +224,9 @@ pub struct Face {
     /// Each digit's middle on the disc, and each outer key's with the point half a cell in from it.
     pub digits: Vec<(f32, f32)>,
     pub outer: Vec<((f32, f32), (f32, f32))>,
+    /// Every key's middle, the digits then the outer keys, and for each pair of keys one over twice the distance between their middles (row by row): what `at` divides by, worked out once.
+    middles: Vec<(f32, f32)>,
+    halves: Vec<f32>,
 }
 
 /// Where the readout's edge lies, in cells from the middle under plain scaling: (1 + √3) / 2, midway between the two distances at which the digits' cells would begin on the honeycomb (half a cell inside 2 and inside √3).
@@ -233,7 +236,7 @@ impl Face {
     pub fn new(five: bool) -> Face {
         let core = if five { f32::powf(CORE / five::C, 5. / 6.) } else { CORE / C };
         let (digits_n, outer_n) = if five { (10, 15) } else { (12, 18) };
-        let mut f = Face { five, core, digits: vec![(0., 0.); digits_n], outer: vec![((0., 0.), (0., 0.)); outer_n] };
+        let mut f = Face { five, core, digits: vec![(0., 0.); digits_n], outer: vec![((0., 0.), (0., 0.)); outer_n], middles: Vec::new(), halves: Vec::new() };
         let mut each = |place: Place, mid: (f32, f32), inner: (f32, f32)| match place {
             Place::Digit(k) => f.digits[k] = mid,
             Place::Outer(j) => f.outer[j] = (mid, inner),
@@ -261,6 +264,13 @@ impl Face {
                 }
             }
         }
+        f.middles = f.digits.iter().copied().chain(f.outer.iter().map(|o| o.0)).collect();
+        for (ax, ay) in &f.middles {
+            for (bx, by) in &f.middles {
+                // A key against itself has no seam: its entry is never read (`at` passes its own key by).
+                f.halves.push(0.5 / f32::sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by)));
+            }
+        }
         f
     }
 
@@ -275,23 +285,22 @@ impl Face {
         if r < self.core {
             return (Place::Readout, [self.core - r, FAR, FAR, FAR]);
         }
-        let middles = || self.digits.iter().copied().chain(self.outer.iter().map(|o| o.0));
         // The nearest middle.
-        let (mut key, mut least, mut own) = (0, f32::MAX, (0., 0.));
-        for (i, (mx, my)) in middles().enumerate() {
+        let (mut key, mut least) = (0, f32::MAX);
+        for (i, (mx, my)) in self.middles.iter().enumerate() {
             let d = (x - mx) * (x - mx) + (y - my) * (y - my);
             if d < least {
-                (key, least, own) = (i, d, (mx, my));
+                (key, least) = (i, d);
             }
         }
         // The seam with another key is the line every point of which is as far from its middle as from this one's: the distance in from it is the difference of the two squared distances over twice the distance between the middles.
         let mut seams = [FAR; 3];
-        for (i, (mx, my)) in middles().enumerate() {
+        let halves = &self.halves[key * self.middles.len()..(key + 1) * self.middles.len()];
+        for (i, ((mx, my), half)) in self.middles.iter().zip(halves).enumerate() {
             if i == key {
                 continue;
             }
-            let between = f32::sqrt((mx - own.0) * (mx - own.0) + (my - own.1) * (my - own.1));
-            let mut d = ((x - mx) * (x - mx) + (y - my) * (y - my) - least) / (2. * between);
+            let mut d = ((x - mx) * (x - mx) + (y - my) * (y - my) - least) * half;
             for s in &mut seams {
                 if d < *s {
                     core::mem::swap(&mut d, s);
