@@ -469,29 +469,15 @@ pub struct Screen<'a> {
     pub copied: bool,
 }
 
-/// The arrows to the right and to the left, which ferros's face does not hold: each is drawn as the face's arrow up turned a quarter, so it is the face's own stroke.
-const RIGHT: char = '\u{2192}';
-const LEFT: char = '\u{2190}';
-/// A turned arrow's room along the line, and its middle's height over the baseline (the face's + and − sit there), of the size.
-const ARROW_WIDE: f32 = 0.8;
-const ARROW_HIGH: f32 = 0.3;
-/// The arrow up's middle over its baseline, of the size (it stands a capital's height, 0.7).
-const UP_MIDDLE: f32 = 0.35;
-
-/// The width of words that may hold the turned arrows.
-fn run_width(g: &Glyphs, s: &str, size: f32) -> f32 {
-    s.split([RIGHT, LEFT]).map(|run| g.width(run, size)).sum::<f32>() + s.chars().filter(|c| *c == RIGHT || *c == LEFT).count() as f32 * ARROW_WIDE * size
-}
-
 /// Words centred on (cx, cy) in ferros's face under what is there, `size` pixels, shrunk to `room` wide if wider; `d` the pixels a row of `px`.
 fn words(px: &mut [G2t16], d: usize, g: &mut Glyphs, s: &str, cx: f32, cy: f32, size: f32, room: f32, ink: G2t16) {
     if s.is_empty() {
         return;
     }
     // WHY the floor: words with no advance in the face would give a width of 0 to divide by.
-    let w = run_width(g, s, size).max(1.);
+    let w = g.width(s, size).max(1.);
     let size = if w > room { size * room / w } else { size };
-    let w = run_width(g, s, size);
+    let w = g.width(s, size);
     // `d` is the pixels' row (a square's rows may be wider apart than its side, `paint`); the rows are as many as the pixels hold.
     let (di, rows) = (d as i64, (px.len() / d) as i64);
     let mut put = |x: i64, y: i64, a: u32| {
@@ -501,24 +487,7 @@ fn words(px: &mut [G2t16], d: usize, g: &mut Glyphs, s: &str, cx: f32, cy: f32, 
             px[i] = px[i].under(G2t16::from_cov(ink, a), BlendMode::Normal);
         }
     };
-    let (mut pen, base) = (cx - w * 0.5, cy + size * 0.36);
-    let mut rest = s;
-    while !rest.is_empty() {
-        let end = rest.find([RIGHT, LEFT]).unwrap_or(rest.len());
-        pen += g.cover(&rest[..end], pen, base, size, (1., 0.), &mut put);
-        rest = &rest[end..];
-        let Some(c) = rest.chars().next() else { break };
-        // The arrow up turned a quarter about its pen: clockwise its middle lies (UP_MIDDLE, half its width) of the size from the pen, the other way the opposite, so the pen is set that far from where the middle is to be.
-        let (mx, my) = (pen + ARROW_WIDE * size * 0.5, base - ARROW_HIGH * size);
-        let (ox, oy) = (UP_MIDDLE * size, g.width("\u{2191}", size) * 0.5);
-        if c == RIGHT {
-            g.cover("\u{2191}", mx - ox, my - oy, size, (0., 1.), &mut put);
-        } else {
-            g.cover("\u{2191}", mx + ox, my + oy, size, (0., -1.), &mut put);
-        }
-        pen += ARROW_WIDE * size;
-        rest = &rest[c.len_utf8()..];
-    }
+    g.cover(s, cx - w * 0.5, cy + size * 0.36, size, (1., 0.), &mut put);
 }
 
 /// How much of a pressed key's body its light covers: 1 part in 2^`PRESS`.
