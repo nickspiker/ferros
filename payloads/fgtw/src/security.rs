@@ -2,7 +2,7 @@
 //!
 //! - **Shred** (op 33 [2]; owner, 2026-11-24: "if you cannot attest, there's ZERO reason my shit should get wiped ... that's mostly key management formalities"): the attest screen hands the seed of the handle typed at the approve; the kernel checks it, takes its own approval (ahau_core::approve::SHRED) and renews the device-only secret (the keys wiped from memory, one write, nothing deleted), then restarts at the attest screen. The device stays in its fleet: the chain still lists it and the fan-out still wraps to its key, so the next attest with the same handle binds it again and brings the space, the fleet key and the kists back.
 //! - **Revoke** and **reinstate** (ahau_core::approve::REVOKE, REINSTATE): the kernel holds the approval with the device's number (the first seven bytes of its key); this service takes it once the attest screen has handed it the roots again after the approve and it holds the fleet key (ahau_core::approve `hands_roots`; until 2026-12-08 every approve locked, which wiped them, and the attest's unlock handed them back), on that edge alone, never on a timer (`sec_check`).
-//!   A revoke signs the chain's Lock op and the worker's refusal (`fgtw::security::revoke`), mints a fresh fleet key wrapped to the live members alone (`fgtw::security::rotate`), adopts it, and seals the person's space and person key again under it at once, to the fleet and to fgtw.org (`space_reseal`): no device keeps the key before (there is no chain of keys), so nothing may stay sealed only under it.
+//!   A revoke signs the chain's Lock op and the worker's refusal (`fgtw::security::revoke`), mints a fresh fleet key wrapped to the live members alone (`fgtw::security::rotate`), adopts it, and seals the person's space and person key again under it at once, to the fleet and to fgtw.org (`space_reseal`): this service keeps no key before and seals nothing under one, so nothing of its own may stay sealed only under it; the fan-out carries the keys before, one a rotation, for what another member sealed under them (`rotate_known`).
 //!   A reinstatement signs Unlock and lifts the refusal (`fgtw::security::reinstate`), then grows the fan-out to the live members with the key held (never a mint).
 //! - **The page's line** (op 41): the last act and where it stands, for the map's Security page (`fgtw::security::Status`).
 
@@ -129,7 +129,8 @@ impl Client {
             if revoke {
                 fgtw::security::revoke(&s, &self.keys, &hp, &device).and_then(|live| {
                     fgtw::set_clock(eagle());
-                    fgtw::security::rotate(&s, &self.keys, &hp, &live, &seed).map(|k| (live, Some(k)))
+                    // The key being replaced is named, so the mint carries the fleet keys before it, each sealed under the new one (fgtw 2406dfb, e8a1ec0; owner, 2026-12-15: "it can be a chain of keys, I just didn't want a massive chain from genesis for no reason"): one entry a rotation, nothing from genesis.
+                    fgtw::security::rotate_known(&s, &self.keys, &hp, &live, &seed, self.fleet_key.as_slice()).map(|k| (live, Some(k)))
                 })
             } else {
                 fgtw::security::reinstate(&s, &self.keys, &hp, &device).and_then(|live| {

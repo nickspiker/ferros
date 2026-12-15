@@ -415,7 +415,8 @@ impl Client {
         fgtw::set_clock(eagle());
         let r = {
             let s = self.seed();
-            fgtw::security::rotate_after_departure(&s, &self.keys, &hp, leaver, &seed)
+            // The key being replaced named, as at a revoke (security.rs): the fan-out carries the keys before it.
+            fgtw::security::rotate_after_departure_known(&s, &self.keys, &hp, leaver, &seed, self.fleet_key.as_slice())
         };
         match r {
             Ok((rev, k)) => {
