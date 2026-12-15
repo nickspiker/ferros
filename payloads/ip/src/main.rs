@@ -52,7 +52,7 @@
 //! - Sending within the peer's window and a congestion window: slow start, congestion avoidance, fast retransmit on three duplicate ACKs and NewReno recovery (RFC 5681, RFC 6582). SACK blocks the peer sends are read but not used yet: NewReno resends one hole a round trip. The retransmission timeout comes from measured round trips (RFC 6298, Karn's rule), 250 ms to 8 s, doubling at each expiry; the eighth expiry fails the connection. That timer is the one timer here, and it must be: a segment lost with nothing after it brings no ACK to say so. A closed peer window is probed on the same timer.
 //! - The MSS from the link the connection leaves on: WiFi's 1500-byte MTU, the cellular call's MTU, less the headers of its family; 1200 when the call reports nothing believable.
 //! - Each connection's measures go to the console when it is freed (`report`): bytes each way, round trip, retransmissions, out-of-order holding, the buffer's use, the peak rate.
-//!   The line: `tcp A#<handle> port A#<port> <how it ended>: in A#<bytes> bytes, out A#<bytes>, open A#<ms> ms, peak A#<x.y> MiB/s, average A#<x.y> MiB/s, round trip A#<x.y> ms (variation A#<x.y>, timeout A#<x.y>), resent A#<n> segments (fast retransmits A#<n>, expiries A#<n>), out of order A#<n> segments (most held A#<bytes> bytes), waiting for the app most A#<bytes> of A#<window>, MSS A#<out> out A#<in> in, scale A#<out> out A#<in> in, SACK, congestion window A#<bytes>, segments in A#<n>, ACKs out A#<n>, A#<x.yy> a segment (most between two A#<bytes> bytes)`. For a WiFi connection a second line follows, the WiFi path since the last report (`Path`): `WiFi path since the last report: A#<n> passes (longest A#<us> us), A#<n> asleep for A#<ms> ms; A#<n> calls to the driver (A#<us> us on average, A#<us> us longest); A#<n> frames in (most A#<n> a call), A#<n> out (A#<n> refused)`.
+//!   The line: `tcp A#<handle> port A#<port> <how it ended>: in A#<bytes> bytes, out A#<bytes> (A#<n> sends asking A#<bytes>, taken A#<bytes>, the first in state A#<1 connecting, 2 open>, A#<n> after its close), open A#<ms> ms, peak A#<x.y> MiB/s, average A#<x.y> MiB/s, round trip A#<x.y> ms (variation A#<x.y>, timeout A#<x.y>), resent A#<n> segments (fast retransmits A#<n>, expiries A#<n>), out of order A#<n> segments (most held A#<bytes> bytes), waiting for the app most A#<bytes> of A#<window>, MSS A#<out> out A#<in> in, scale A#<out> out A#<in> in, SACK, congestion window A#<bytes>, segments in A#<n>, ACKs out A#<n>, A#<x.yy> a segment (most between two A#<bytes> bytes)`. For a WiFi connection a second line follows, the WiFi path since the last report (`Path`): `WiFi path since the last report: A#<n> passes (longest A#<us> us), A#<n> asleep for A#<ms> ms; A#<n> calls to the driver (A#<us> us on average, A#<us> us longest); A#<n> frames in (most A#<n> a call), A#<n> out (A#<n> refused)`.
 //! - No listening, no TIME-WAIT (a client's ports are random), no timestamps, no keep-alives. Every incoming segment's checksum is checked; a reset counts only at the next expected byte, and one elsewhere in the window, or a SYN on an open connection, gets a challenge ACK (RFC 5961).
 //!
 //! Checksums are ones'-complement sums (RFC 1071: wide adds, one fold at the end). IPv4 UDP goes out with checksum 0 (allowed); IPv6 UDP and every ICMP carry one. The IPv6 interface identifier is random per session (from the entropy right) until a persistent device secret is granted (then RFC 7217 stable-privacy). No duplicate address detection yet.
@@ -842,6 +842,13 @@ struct Tcb {
     last_in_t: u64,
     bytes_in: u64,
     bytes_out: u64,
+    /// The app's SENDs on this connection (op 5), for its closing line: how many, the bytes they asked to send, the bytes the send buffer took, the connection's state at the first (1 connecting, 2 open), and those refused as coming after its CLOSE.
+    /// `bytes_out` counts what the peer acknowledged, so the three together say whether a request went out whole (2026-12-15: Photon's posts to port 80, each ending with 470 bytes out and none in).
+    sends: u32,
+    send_asked: u64,
+    send_took: u64,
+    send_first: u8,
+    send_late: u32,
     resent: u32,
     fast: u32,
     expiries: u32,
@@ -909,6 +916,11 @@ const TCB_FREE: Tcb = Tcb {
     last_in_t: 0,
     bytes_in: 0,
     bytes_out: 0,
+    sends: 0,
+    send_asked: 0,
+    send_took: 0,
+    send_first: 0,
+    send_late: 0,
     resent: 0,
     fast: 0,
     expiries: 0,
@@ -3404,6 +3416,17 @@ impl Ip {
         self.dec(c.bytes_in);
         self.put(b" bytes, out A#");
         self.dec(c.bytes_out);
+        self.put(b" (A#");
+        self.dec(c.sends as u64);
+        self.put(b" sends asking A#");
+        self.dec(c.send_asked);
+        self.put(b", taken A#");
+        self.dec(c.send_took);
+        self.put(b", the first in state A#");
+        self.dec(c.send_first as u64);
+        self.put(b", A#");
+        self.dec(c.send_late as u64);
+        self.put(b" after its close)");
         if c.up_t == 0 {
             self.put(b", never opened (asked A#");
             self.dec(now().wrapping_sub(c.asked_t) * 1000 / f);
@@ -3957,6 +3980,10 @@ impl Ip {
                 let i = handle(m);
                 // WHY: the handle is the caller's; one past the table is no connection.
                 if i >= self.tcb.len() || self.tcb[i].state == 0 || self.tcb[i].state == 4 || self.tcb[i].fin_queued {
+                    // A SEND after the app's own CLOSE on a connection still here: counted for its closing line.
+                    if i < self.tcb.len() && self.tcb[i].state != 0 && self.tcb[i].fin_queued {
+                        self.tcb[i].send_late += 1;
+                    }
                     out[0] = 5;
                     return 1;
                 }
@@ -3966,6 +3993,13 @@ impl Ip {
                 let n = (m.len() - 3).min(TXB - c.tx_len as usize);
                 ring_put(self.tx(i), (c.tx_head + c.tx_len) as usize, &m[3..3 + n]);
                 self.tcb[i].tx_len += n as u32;
+                let c = &mut self.tcb[i];
+                if c.sends == 0 {
+                    c.send_first = c.state;
+                }
+                c.sends += 1;
+                c.send_asked += (m.len() - 3) as u64;
+                c.send_took += n as u64;
                 out[0] = 0;
                 out[1..3].copy_from_slice(&(n as u16).to_be_bytes());
                 self.tcp_tick();
