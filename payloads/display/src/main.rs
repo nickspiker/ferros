@@ -2260,7 +2260,6 @@ fn arena_turn() {
             }
             ARENA_NEXT = 0;
             ARENA_FULL = false;
-            sized::turned();
         }
     }
 }
@@ -9624,6 +9623,7 @@ fn server(grants: u64) -> ! {
             // Each layer holds a screen and the wallpaper's record by `deck_layout`'s construction.
             ARENA = sprites as usize;
             ARENA_WORDS = d.layer / 8;
+            sized::room(b + d.circles, gpu_layout::CIRCLE_LAYERS * d.layer / 8);
             WALL_BUF = b + d.wall;
             WALL_BACK = b + d.wall_back;
             WALL_ROOM = d.layer;

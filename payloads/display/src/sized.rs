@@ -1,6 +1,6 @@
 //! A circle's buffer at its own size, which the GPU's item points at (owner, 2026-12-13: "We maintain at the VERY LEAST two buffers that has the icon in it, the first is the original 256x256 ... then a second buffer that tracks the size of the deck item we draw the outer circle colour and trim first, then sample the image underneath the circle. This second buffer is what the live deck circle interior points to. We then make another buffer when the size changes, draw into that with the ring and icon to size and repeat until we get a buffer from the puck that's sized, ringed and ready.").
 //!
-//! Every circle of the deck that is not a puck's square (a kist's icon, a puck's own icon until its square is ready, a loading pie, the slate, the ferros mark) is drawn once into a square of canvas pixels at the circle's side d, in the sprite arena (the display's GPU block), and the deck's kernel composes it as it composes a puck's square (gpu_layout.rs `item::OWN`): one to one while the circle is shown at the buffer's side and turn, sampled thru the entry's transform while it is not. Nothing of such a circle is in the canvas, and a frame that moves it (a pan, a pinch, a turn, a drag) draws no pixel of it on the CPU.
+//! Every circle of the deck that is not a puck's square (a kist's icon, a puck's own icon until its square is ready, a loading pie, the slate, the ferros mark) is drawn once into a square of canvas pixels at the circle's side d, in the circles' room (layers of the display's GPU block, `room`), and the deck's kernel composes it as it composes a puck's square (gpu_layout.rs `item::OWN`): one to one while the circle is shown at the buffer's side and turn, sampled thru the entry's transform while it is not. Nothing of such a circle is in the canvas, and a frame that moves it (a pan, a pinch, a turn, a drag) draws no pixel of it on the CPU.
 //! A buffer is drawn when its circle has none, when what it shows changes (`key`: the icon, the theme, lit, the pie), and, in a frame the map does not call moving, when the circle's side or turn is no longer the buffer's: a new buffer at the new side, and the arrow goes to it. While the circle moves the GPU samples the buffer it has.
 //! The render thread's: a scene places each circle (`place`), `gpu::deck` reads the entries before each job (`entries`), and every deck job is waited for, so no job reads a buffer the render thread draws.
 //! A circle at rest whose buffer is of another size is not drawn by the render thread (owner, 2026-12-14: "the CPU can only touch unpointed memory and when it's ready we change the pointer ... if it took 1s, would it freeze?"; until then it was, in place, 28 ms for seven circles in the frame a pack landed): each circle has a second buffer's room, the circles' thread (`worker`) draws into the one no arrow points at, and the scene after it is drawn takes it (`place`), the other becoming the spare. A circle with no buffer of its own art shows a base buffer meanwhile (owner, 2026-12-14: "or the image instead of slate?"; "for any case where it's too soon to show the icon, the grey is good"): its icon, or its icon in the not-loaded look while it loads or waits, drawn once at `BASE` pixels a side by the same thread when the icon comes, or the slate's grey where there is no icon or its base is not drawn yet; the GPU samples it to the circle's size as it samples a moving circle's. The render thread draws a circle itself only where there is no base to show either (the first moments after the start) or no circles' thread.
@@ -32,6 +32,77 @@ const NO_BASE: u16 = u16::MAX;
 const NONE: Buf = Buf { off: 0, d: 0, at: (0, 0, 0), want: (0, 0, 0), c: 0, s: 0, key: [0; 3], valid: false, on: NO_BASE, rooms: [(0, 0); 2], cur: 0 };
 static mut BUFS: [Buf; CIRCLES] = [NONE; CIRCLES];
 
+/// The circles' buffers' room: its own layers of the display's GPU block (gpu_layout.rs `deck_layout`'s `circles`), its address and its size in words; none (0) with no block, where no circle is the GPU's.
+/// Its own since 2026-12-15 (measured on the Pro that morning, boot 162: every rest of a deck packed to the glass said "A#7 with no room in the arena", started the arena over and drew every circle again from its base buffer, since a second room for each circle did not fit one screen of room shared with the sprites, and room once given out was never given back).
+static mut ROOM_AT: usize = 0;
+static mut ROOM_WORDS: usize = 0;
+/// The room not given out: stretches (place, words) in order of place, no two touching. The render thread's alone.
+static mut FREE: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
+/// A buffer found no stretch long enough though enough is free in all: the room is given out afresh at the next scene's start (`scene_start`).
+static mut PACK: bool = false;
+
+/// The circles' room is `words` words at `at` (main.rs, once, before any scene).
+pub fn room(at: usize, words: usize) {
+    unsafe {
+        ROOM_AT = at;
+        ROOM_WORDS = words;
+        (*(&raw mut FREE)).clear();
+        (*(&raw mut FREE)).push((0, words));
+    }
+}
+
+/// `words` of the room, from the first stretch that holds them; None when no stretch does.
+fn take(words: usize) -> Option<usize> {
+    let free = unsafe { &mut *(&raw mut FREE) };
+    let k = free.iter().position(|f| f.1 >= words)?;
+    let at = free[k].0;
+    if free[k].1 == words {
+        free.remove(k);
+    } else {
+        free[k] = (at + words, free[k].1 - words);
+    }
+    Some(at)
+}
+
+/// A room given back, joined to the free stretches it touches. A room of no words is none.
+fn give(room: (usize, usize)) {
+    if room.1 == 0 {
+        return;
+    }
+    let free = unsafe { &mut *(&raw mut FREE) };
+    let k = free.iter().position(|f| f.0 > room.0).unwrap_or(free.len());
+    free.insert(k, room);
+    if k + 1 < free.len() && free[k].0 + free[k].1 == free[k + 1].0 {
+        free[k].1 += free[k + 1].1;
+        free.remove(k + 1);
+    }
+    if k > 0 && free[k - 1].0 + free[k - 1].1 == free[k].0 {
+        free[k - 1].1 += free[k].1;
+        free.remove(k);
+    }
+}
+
+/// `slot` made a room of at least `words`: its own when that is long enough, else a new one, the old given back. `spare`: nothing shows the old room, so it may be given back first when that is what makes the new one fit. False when the room has no such stretch (the slot is then as it was, or empty where its room was given back).
+fn roomy(slot: &mut (usize, usize), words: usize, spare: bool) -> bool {
+    if slot.1 >= words {
+        return true;
+    }
+    if let Some(at) = take(words) {
+        give(*slot);
+        *slot = (at, words);
+        return true;
+    }
+    if spare && slot.1 != 0 {
+        give(*slot);
+        *slot = (0, 0);
+        if let Some(at) = take(words) {
+            *slot = (at, words);
+            return true;
+        }
+    }
+    false
+}
+
 /// A base buffer's side, pixels: what a circle with no buffer of its own art is sampled from for the frames until its own is drawn, so small (128 KiB a buffer) and made once an icon.
 const BASE: u32 = 1 << 7;
 /// The circle in a base buffer: centred, its radius three pixels inside the half side, so its art two pixels past its edge (`paint`) lies inside the buffer.
@@ -40,7 +111,7 @@ const BASE_AT: (i64, i64, i64) = ((BASE as i64) << 7, (BASE as i64) << 7, ((BASE
 const BASES: usize = 2 * super::ICON_SLOTS + 2;
 const SLATE_BASE: usize = 2 * super::ICON_SLOTS;
 const LOGO_BASE: usize = SLATE_BASE + 1;
-/// A base buffer: its room in the arena (given out from the arena's end, which every other room is given out toward and never past: `base_room`), whether it is drawn, and the theme and bake it was drawn under (`stamp`).
+/// A base buffer: its room in the circles' room (`base_room`), whether it is drawn, and the theme and bake it was drawn under (`stamp`).
 #[derive(Clone, Copy)]
 struct Base {
     off: usize,
@@ -57,21 +128,16 @@ fn stamp() -> u64 {
     (ferros_sys::theme::index() as u64) << 32 | crate::bake::generation() as u64
 }
 
-/// A base buffer's room: its own once it has one, else the arena's last `BASE` square, the arena ending that much sooner for everything else from then on.
-/// None when what the arena has given out already reaches into it: no base then, and the circle is drawn where it is placed, as before.
+/// A base buffer's room: its own once it has one, else a `BASE` square of the circles' room, kept for the display's life (`forget` gives back the circles' rooms only).
+/// None when the room has no such stretch: no base then, and the circle is drawn where it is placed.
 fn base_room(k: usize) -> Option<usize> {
     unsafe {
         if BASE_BUFS[k].held {
             return Some(BASE_BUFS[k].off);
         }
-        let words = ferros_puck::row(BASE as u64) as usize * BASE as usize;
-        // WHY the test: the room is cut from the arena's end, and the buffers given out from its start must all lie under the new end; the 8 is the end brought down to a multiple of 64 bytes, as every room starts on one.
-        if super::ARENA_NEXT + words + 8 > super::ARENA_WORDS {
-            return None;
-        }
-        super::ARENA_WORDS = (super::ARENA_WORDS - words) & !7;
-        BASE_BUFS[k] = Base { off: super::ARENA_WORDS, held: true, ready: false, stamp: 0, what: What::Logo };
-        Some(super::ARENA_WORDS)
+        let off = take(ferros_puck::row(BASE as u64) as usize * BASE as usize)?;
+        BASE_BUFS[k] = Base { off, held: true, ready: false, stamp: 0, what: What::Logo };
+        Some(off)
     }
 }
 
@@ -242,7 +308,7 @@ extern "C" fn worker(_: u64) -> ! {
             // SAFETY: the job is `ASKED`, so the render thread leaves it and its room alone until this thread says `DRAWN_NOW` or `settle` has seen `TAKEN` pass it; the room lies inside the arena (`place` gave it out) and no arrow points at it (a circle's other room; a base buffer no circle is on, `base`).
             let j = unsafe { JOBS[i] };
             let stride = ferros_puck::row(j.d as u64) as usize;
-            let px = unsafe { core::slice::from_raw_parts_mut((super::ARENA as *mut Px).add(j.off), stride * j.d as usize) };
+            let px = unsafe { core::slice::from_raw_parts_mut((ROOM_AT as *mut Px).add(j.off), stride * j.d as usize) };
             let (bake, t0) = (crate::bake::generation(), ferros_sys::now());
             paint(px, stride, j.d as usize, j.at, j.c as i64, j.s as i64, j.what);
             let ticks = ferros_sys::now() - t0;
@@ -332,7 +398,13 @@ pub fn turned() {
 /// The arena's room is given out from its start again, or what the buffers show is no longer right (main.rs: `arena_turn`, a scene handed over, an icon put): every buffer is drawn again when a scene next places its circle. The circles the last scene left to the GPU stay as they are until then: their buffers' pixels are still there (nothing writes the arena before the next scene's `place`), and a deck job before that scene (a bar's rect, a puck's flip) composes them as the glass shows them.
 pub fn forget() {
     settle();
-    unsafe { BUFS = [NONE; CIRCLES] };
+    unsafe {
+        for b in (*(&raw const BUFS)).iter() {
+            give(b.rooms[0]);
+            give(b.rooms[1]);
+        }
+        BUFS = [NONE; CIRCLES];
+    }
     rebase();
 }
 
@@ -344,6 +416,10 @@ pub fn scene_start(on: bool) {
         GLOWS_N = 0;
         GLOWS_ON = on && super::DECK_BLOCK != 0;
         DRAWN = (0, 0, 0, 0);
+        if PACK {
+            PACK = false;
+            turned();
+        }
         for k in 0..BASES {
             base_seen(k);
         }
@@ -405,9 +481,9 @@ pub fn glows() -> &'static [[u32; GLOW_WORDS as usize]] {
 /// False: the scene draws the circle into the canvas as before (the GPU's circles off, or an arena with no room for it at any side).
 pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: i64, sy: i64, sr: i64, tc: i64, ts: i64, key: [i64; 3], what: What, slot: Option<usize>) -> bool {
     let block = unsafe { super::DECK_BLOCK };
-    let arena = unsafe { super::ARENA };
+    let arena = unsafe { ROOM_AT };
     // The arena lies in the block past the arrow table (gpu_layout.rs `deck_layout`'s `text`, the circles' alone since the open page's text has a layer of its own) whenever the GPU composes the deck; with no block there is no deck job to read a buffer.
-    if !on || block == 0 || arena < block + ITEMS_AT {
+    if !on || block == 0 || arena < block + ITEMS_AT || unsafe { ROOM_WORDS } == 0 {
         return false;
     }
     // The whole pixels that hold the circle (gpu_layout.rs `item_box`), and the circle in them: where its centre lies from the corner, and its radius, to a 256th of a pixel (owner, 2026-12-13: "do implement the subpixel").
@@ -432,6 +508,9 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
         STATE[i].store(IDLE, Ordering::SeqCst);
         if b.valid && kin(j.key) {
             b.cur ^= 1;
+            // The room it showed until now goes back: nothing points at it (this scene's entry is written below, and every deck job is waited for).
+            give(b.rooms[b.cur ^ 1]);
+            b.rooms[b.cur ^ 1] = (0, 0);
             *b = Buf { off: j.off, d: j.d, at: j.at, want: j.want, c: j.c, s: j.s, key: j.key, valid: true, on: NO_BASE, rooms: b.rooms, cur: b.cur };
             drawn = true;
         }
@@ -447,14 +526,13 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
     }
     // At rest a buffer is drawn for the circle as it lies now, part of a pixel and all, so the sampler reads texels' centres and the circle is sharp; while it moves the buffer it has is sampled where the circle is.
     let resized = b.want != want || b.c as i64 != tc || b.s as i64 != ts;
-    let next = unsafe { super::ARENA_NEXT }.next_multiple_of(8);
     let words_of = |side: u32| ferros_puck::row(side as u64) as usize * side as usize;
-    // No room for a side: counted, and at rest the arena is marked full.
-    // WHY not while moving, nor twice running: starting over draws every buffer again, which a motion's frames must not pay for, and an arena that was just started over and is full again is too small for this view, not cluttered.
-    let refused = || unsafe {
+    // No room for a side: counted. At rest, when the room holds that many words free but in no one stretch, it is given out afresh at the next scene.
+    // WHY not while moving, nor twice running, nor when too little is free: giving it out afresh draws every buffer again, which a motion's frames must not pay for, and which changes nothing where the room is too small for this view and not cluttered.
+    let refused = |words: usize| unsafe {
         DRAWN.2 += 1;
-        if !moving && !TURNED {
-            super::ARENA_FULL = true;
+        if !moving && !TURNED && (*(&raw const FREE)).iter().map(|f| f.1).sum::<usize>() >= words {
+            PACK = true;
         }
     };
     // A buffer of its own is owed: it shows a base, or its own is of an earlier state (a pie's step, lit), or it rests at another size or turn.
@@ -463,27 +541,25 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
         // Drawn here, by the render thread: the circle has nothing to show and no base is drawn yet (the first moments after the start), or there is no circles' thread.
         // Into the room its arrow is on, never the other, which the circles' thread may be writing: its own when that holds the side, else new room past what is taken, at a multiple of 64 bytes as a puck's square lies.
         let fresh = !b.valid;
-        let room = b.rooms[b.cur];
-        let fits = |side: u32| room.1 >= words_of(side) || next + words_of(side) <= unsafe { super::ARENA_WORDS };
+        let mut slot = b.rooms[b.cur];
         let mut side = d;
-        if !fits(side) {
-            refused();
+        let mut fits = roomy(&mut slot, words_of(side), fresh);
+        if !fits {
+            refused(words_of(side));
             // WHY the halving: a circle with nothing to show must show something, and the canvas is not where circles are drawn any more; a buffer of half the side is a quarter of the room, sampled up by the GPU.
             // A buffer of what it shows at another side stays as it is.
-            while fresh && side > 2 && !fits(side) {
+            while fresh && side > 2 && !fits {
                 side >>= 1;
+                fits = roomy(&mut slot, words_of(side), fresh);
             }
         }
-        if fits(side) {
+        b.rooms[b.cur] = slot;
+        if fits {
             let t0 = ferros_sys::now();
             let stride = ferros_puck::row(side as u64) as usize;
             let words = words_of(side);
-            if room.1 < words {
-                unsafe { super::ARENA_NEXT = next + words };
-                b.rooms[b.cur] = (next, words);
-            }
-            let off = b.rooms[b.cur].0;
-            // SAFETY: `words` words at `off` lie inside the arena (`fits`: the room's own, or past what is taken and under the arena's end), no deck job is in flight (each is waited for), and the circles' thread writes a circle's other room alone, never this.
+            let off = slot.0;
+            // SAFETY: `words` words at `off` lie inside the circles' room (`roomy`: the slot's own stretch, which `take` gave out of it), no deck job is in flight (each is waited for), and the circles' thread writes a circle's other room alone, never this.
             let px = unsafe { core::slice::from_raw_parts_mut((arena as *mut Px).add(off), words) };
             // Drawn whole, in its own coordinates: the screen's clip does not apply (as a sprite's, main.rs `sprite`).
             let clip = unsafe { draw::CLIP };
@@ -504,23 +580,20 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
     } else if owed && STATE[i].load(Ordering::SeqCst) == IDLE {
         // The circles' thread draws the new one into the circle's other room, and the arrow stays where it is until that is done.
         let other = b.cur ^ 1;
-        let room = b.rooms[other];
-        let fits = |side: u32| room.1 >= words_of(side) || next + words_of(side) <= unsafe { super::ARENA_WORDS };
+        let mut slot = b.rooms[other];
         let mut side = d;
-        if !fits(side) {
-            refused();
+        let mut fits = roomy(&mut slot, words_of(side), true);
+        if !fits {
+            refused(words_of(side));
             // WHY the halving: a circle on a base buffer has nothing sharper to show, and a buffer of half the side is a quarter of the room, sampled up by the GPU; down to the base's own side, under which the base is as good.
             // A circle with a buffer of its own keeps that one.
-            while b.on != NO_BASE && side > BASE && !fits(side) {
+            while b.on != NO_BASE && side > BASE && !fits {
                 side >>= 1;
+                fits = roomy(&mut slot, words_of(side), true);
             }
         }
-        if fits(side) {
-            let words = words_of(side);
-            if room.1 < words {
-                unsafe { super::ARENA_NEXT = next + words };
-                b.rooms[other] = (next, words);
-            }
+        b.rooms[other] = slot;
+        if fits {
             let at = (want.0 * side as i64 / d as i64, want.1 * side as i64 / d as i64, want.2 * side as i64 / d as i64);
             ask(i, Job { off: b.rooms[other].0, d: side, at, want, c: tc as i16, s: ts as i16, key, what });
             unsafe { DRAWN.3 += 1 };
@@ -573,7 +646,7 @@ pub fn entries() -> &'static [(u32, [u32; ITEM_WORDS as usize])] {
 /// Measuring: the buffers it drew, on the console (a scene that drew none says nothing).
 pub fn scene_end(moving: bool) {
     let (n, us, refused, asked) = unsafe { DRAWN };
-    if unsafe { super::ARENA_FULL } && refused != 0 {
+    if unsafe { PACK } && refused != 0 {
         crate::puck::redraw();
     }
     unsafe { TURNED = false };
