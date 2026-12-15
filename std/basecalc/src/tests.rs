@@ -293,3 +293,66 @@ fn the_vault_document_round_trips() {
     assert_eq!((again.state.base, again.state.digits, again.state.radians), (12, 16, false));
     assert_eq!(again.shown, c.shown);
 }
+
+/// The dozenal dial's geometry (hex.rs): every key's middle is its own key's, the disc holds nothing but the 37 cells, and the keys sit where the drawing has them.
+#[test]
+fn hex_dial_geometry() {
+    use crate::hex::{self, Place};
+    let (mut digits, mut outer, mut readout) = ([0u32; 12], [0u32; 18], 0u32);
+    for a in -3i32..=3 {
+        for b in -3i32..=3 {
+            if hex::ring(a, b) > 3 {
+                continue;
+            }
+            match hex::place(a, b) {
+                Place::Readout => readout += 1,
+                Place::Digit(k) => digits[k] += 1,
+                Place::Outer(j) => outer[j] += 1,
+            }
+            // A middle taken to the disc and back is in its own cell, and inside the disc.
+            let (cx, cy) = hex::centre(a, b);
+            if hex::ring(a, b) > 0 {
+                let (x, y) = hex::unwarp(cx, cy);
+                assert!(x * x + y * y < 1., "cell {a},{b} lies outside the disc");
+                let (qx, qy, _) = hex::warp(x, y);
+                assert!((qx - cx).abs() < 1e-4 && (qy - cy).abs() < 1e-4, "cell {a},{b} comes back at {qx},{qy}");
+                assert_eq!(hex::cell(qx, qy), (a, b));
+            }
+        }
+    }
+    assert_eq!(readout, 7);
+    assert_eq!(digits, [1; 12]);
+    assert_eq!(outer, [1; 18]);
+    // 0 at twelve o'clock, 3 at three; the outer ring's key 0 just clockwise of twelve, its key 4 at three o'clock (y is down).
+    assert_eq!(hex::place(1, -2), Place::Digit(0));
+    assert_eq!(hex::place(2, 0), Place::Digit(3));
+    assert_eq!(hex::place(2, -3), Place::Outer(0));
+    assert_eq!(hex::place(3, 0), Place::Outer(4));
+    assert_eq!(hex::place(1, -3), Place::Outer(17));
+    // Every point of the disc is a cell of the three rings, and each key has a fair share of it: none under 3/4 of an even share, none over 5/4.
+    let n = 1 << 9;
+    let mut area = [0u32; 49];
+    let mut all = 0u32;
+    for j in 0..n {
+        for i in 0..n {
+            let (x, y) = ((i as f32 + 0.5) / (n / 2) as f32 - 1., (j as f32 + 0.5) / (n / 2) as f32 - 1.);
+            if x * x + y * y > 1. {
+                continue;
+            }
+            let (qx, qy, scale) = hex::warp(x, y);
+            assert!(scale > 1., "the squish folds at {x},{y}");
+            let (a, b) = hex::cell(qx, qy);
+            assert!(hex::ring(a, b) <= 3, "{x},{y} is in no key");
+            area[hex::slot(a, b)] += 1;
+            all += 1;
+        }
+    }
+    for a in -3i32..=3 {
+        for b in -3i32..=3 {
+            if hex::ring(a, b) <= 3 {
+                let share = area[hex::slot(a, b)] as f32 * 37. / all as f32;
+                assert!(share > 0.75 && share < 1.25, "cell {a},{b} has {share} of an even share");
+            }
+        }
+    }
+}

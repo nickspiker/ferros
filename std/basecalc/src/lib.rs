@@ -2,6 +2,7 @@
 //! This library is the pad without a screen (the keys, the layout, the model, what the vault keeps), so all of it is tested on the host; the window is src/main.rs, fluor's ferros host, built for ferros alone.
 
 pub mod calc;
+pub mod hex;
 pub mod keys;
 pub mod layout;
 pub mod store;
