@@ -433,7 +433,7 @@ fn alloc_shares(area: &[u32; 81], all: u32) -> Vec<f32> {
     area[..80].iter().filter(|n| **n != 0).map(|n| *n as f32 * 31. / all as f32).collect()
 }
 
-/// The dials' face (hex.rs `Face`): every key's middle is its own key, every point of the disc is a key, the digits are near one size, and a point is never farther inside a key than the key is deep.
+/// The dials' face (hex.rs `Face`): every key's middle is its own key, every point of the disc is a key it lies inside, and the digits are of one size.
 #[test]
 fn faces_hold_every_point() {
     use crate::hex::{Face, Place};
@@ -466,7 +466,7 @@ fn faces_hold_every_point() {
         let share = |v: &[u32]| (*v.iter().min().unwrap() as f32 / all as f32, *v.iter().max().unwrap() as f32 / all as f32);
         let ((dl, dh), (ol, oh)) = (share(&digit), share(&outer));
         println!("five {five}: readout to {}, digits {dl} to {dh} of the disc, outer {ol} to {oh}", f.core);
-        assert!(dh < dl * 1.25, "the digits run from {dl} to {dh} of the disc");
+        assert!(dh < dl * 1.03125, "the digits run from {dl} to {dh} of the disc");
         assert!(oh < ol * 1.5, "the outer keys run from {ol} to {oh} of the disc");
     }
 }
