@@ -25,6 +25,8 @@ const CORE: u32 = colour(0x00_0C_10_16);
 const DIGIT: u32 = colour(0x00_22_2A_36);
 const OPERATOR: u32 = colour(0x00_1A_36_44);
 const FUNCTION: u32 = colour(0x00_2C_24_3C);
+const VALUE: u32 = colour(0x00_2C_38_1C);
+const GROUP: u32 = colour(0x00_3C_2A_24);
 const CONTROL: u32 = colour(0x00_16_1A_22);
 const EQUALS: u32 = colour(0x00_8C_54_10);
 const SHIFTED: u32 = colour(0x00_2A_62_7C);
@@ -131,15 +133,15 @@ const HEX_FIXED: [(usize, Act); 9] = [
     (6, Act::Calc(Key::Write(keys::POINT))),
     (7, Act::Calc(Key::Equals)),
 ];
-/// The nine keys Shift changes, from the upper left corner down the left side and along the bottom (keys 16 down to 8), a layer a row: the brackets and the powers; the functions; their inverses and the cuts; the complex numbers; the settings.
+/// The nine keys Shift changes, from the upper left corner down the left side and along the bottom (keys 16 down to 8), a layer a row, and within a layer the keys of one kind together (`kind_colour`), functions first, then operators, values, brackets: the powers and the brackets; the functions; their inverses and the cuts; the complex numbers; the settings.
 const HEX_LAYERS: [[Act; 9]; 5] = [
     [
-        Act::Calc(Key::Write(keys::PI)),
-        Act::Calc(Key::Write(keys::RECIP)),
         Act::Calc(Key::Write(keys::SQRT)),
         Act::Calc(Key::Square),
+        Act::Calc(Key::Write(keys::RECIP)),
         Act::Calc(Key::Write(keys::POW)),
         Act::Calc(Key::Write(keys::MOD)),
+        Act::Calc(Key::Write(keys::PI)),
         Act::Calc(Key::Write(keys::PREV)),
         Act::Calc(Key::Write(keys::OPEN)),
         Act::Calc(Key::Write(keys::CLOSE)),
@@ -150,10 +152,10 @@ const HEX_LAYERS: [[Act; 9]; 5] = [
         Act::Calc(Key::Write(keys::TAN)),
         Act::Calc(Key::Write(keys::LN)),
         Act::Calc(Key::Write(keys::LOG)),
-        Act::Calc(Key::Write(keys::LOGB)),
-        Act::Calc(Key::Write(keys::E)),
         Act::Calc(Key::Write(keys::ABS)),
         Act::Calc(Key::Write(keys::ERF)),
+        Act::Calc(Key::Write(keys::LOGB)),
+        Act::Calc(Key::Write(keys::E)),
     ],
     [
         Act::Calc(Key::Write(keys::ASIN)),
@@ -167,10 +169,10 @@ const HEX_LAYERS: [[Act; 9]; 5] = [
         Act::Calc(Key::Write(keys::SIGN)),
     ],
     [
-        Act::Calc(Key::Write(keys::I)),
         Act::Calc(Key::Write(keys::RE)),
         Act::Calc(Key::Write(keys::IM)),
         Act::Calc(Key::Write(keys::ARG)),
+        Act::Calc(Key::Write(keys::I)),
         Act::Calc(Key::Write(keys::PHI)),
         Act::Calc(Key::Write(keys::GAMMA)),
         Act::Calc(Key::Write(keys::CPLX_OPEN)),
@@ -202,14 +204,14 @@ const FIVE_FIXED: [(usize, Act); 9] = [
     (6, Act::Calc(Key::Write(keys::POINT))),
     (7, Act::Calc(Key::Equals)),
 ];
-/// The six keys Shift changes, down the left side (keys 13 down to 8), a layer a row.
+/// The six keys Shift changes, down the left side (keys 13 down to 8), a layer a row, the keys of one kind together as in the dozenal dial.
 const FIVE_LAYERS: [[Act; 6]; 8] = [
     [Act::Calc(Key::Write(keys::SQRT)), Act::Calc(Key::Square), Act::Calc(Key::Write(keys::POW)), Act::Calc(Key::Write(keys::PREV)), Act::Calc(Key::Write(keys::OPEN)), Act::Calc(Key::Write(keys::CLOSE))],
-    [Act::Calc(Key::Write(keys::PI)), Act::Calc(Key::Write(keys::E)), Act::Calc(Key::Write(keys::RECIP)), Act::Calc(Key::Write(keys::MOD)), Act::Calc(Key::Write(keys::ABS)), Act::Calc(Key::Write(keys::LOGB))],
+    [Act::Calc(Key::Write(keys::RECIP)), Act::Calc(Key::Write(keys::ABS)), Act::Calc(Key::Write(keys::MOD)), Act::Calc(Key::Write(keys::LOGB)), Act::Calc(Key::Write(keys::PI)), Act::Calc(Key::Write(keys::E))],
     [Act::Calc(Key::Write(keys::SIN)), Act::Calc(Key::Write(keys::COS)), Act::Calc(Key::Write(keys::TAN)), Act::Calc(Key::Write(keys::LN)), Act::Calc(Key::Write(keys::LOG)), Act::Calc(Key::Write(keys::ERF))],
     [Act::Calc(Key::Write(keys::ASIN)), Act::Calc(Key::Write(keys::ACOS)), Act::Calc(Key::Write(keys::ATAN)), Act::Calc(Key::Write(keys::INT)), Act::Calc(Key::Write(keys::FRAC)), Act::Calc(Key::Write(keys::SIGN))],
     [Act::Calc(Key::Write(keys::CEIL)), Act::Calc(Key::Write(keys::FLOOR)), Act::Calc(Key::Write(keys::ROUND)), Act::Calc(Key::Write(keys::RAND)), Act::Calc(Key::Write(keys::GRAND)), Act::Calc(Key::Write(keys::CATALAN))],
-    [Act::Calc(Key::Write(keys::I)), Act::Calc(Key::Write(keys::RE)), Act::Calc(Key::Write(keys::IM)), Act::Calc(Key::Write(keys::ARG)), Act::Calc(Key::Write(keys::PHI)), Act::Calc(Key::Write(keys::GAMMA))],
+    [Act::Calc(Key::Write(keys::RE)), Act::Calc(Key::Write(keys::IM)), Act::Calc(Key::Write(keys::ARG)), Act::Calc(Key::Write(keys::I)), Act::Calc(Key::Write(keys::PHI)), Act::Calc(Key::Write(keys::GAMMA))],
     [Act::Calc(Key::Angle), Act::Calc(Key::Fewer), Act::Calc(Key::More), Act::Calc(Key::Write(keys::CPLX_OPEN)), Act::Calc(Key::Write(keys::CPLX_COMMA)), Act::Calc(Key::Write(keys::CPLX_CLOSE))],
     [Act::BaseNext, Act::BaseDevice, Act::None, Act::None, Act::None, Act::None],
 ];
@@ -405,11 +407,23 @@ fn face(act: Act, base: u8, layer: usize, radians: bool, following: bool) -> (St
     }
 }
 
+/// A key's colour is what the key is in an expression (owner, 2026-12-15: "the colours don't quite make mathematical sense, can we expand and complete that proper"), by how many values it takes:
+/// - a part of a number being written (a digit, the point): `DIGIT`;
+/// - a whole value, taking none (a constant, i, the previous result, a random number): `VALUE`;
+/// - a function of one value, written before it or after (√, sin, x², 1/x): `FUNCTION`;
+/// - an operator between two values (+, xⁿ, mod, logₙ): `OPERATOR`;
+/// - a mark that only groups (the brackets, the complex number's and its comma): `GROUP`;
+/// - a key that works the machine and writes nothing (del, AC, Shift, the settings): `CONTROL`, or `SHIFTED` while it is on; and `EQUALS`.
 fn kind_colour(u: Unit) -> u32 {
     match u.kind {
+        // 1/x is written after its value as a power, so the expression holds it as an operator; it takes one value.
+        keys::Kind::Infix if u == keys::RECIP => FUNCTION,
         keys::Kind::Infix => OPERATOR,
         keys::Kind::Digit => DIGIT,
-        _ => FUNCTION,
+        keys::Kind::Value => VALUE,
+        keys::Kind::Opens if u == keys::OPEN || u == keys::CPLX_OPEN => GROUP,
+        keys::Kind::Opens => FUNCTION,
+        keys::Kind::Closes | keys::Kind::Comma => GROUP,
     }
 }
 
