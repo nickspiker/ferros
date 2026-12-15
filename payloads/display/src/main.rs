@@ -10214,14 +10214,12 @@ fn server(grants: u64) -> ! {
                     client_owned = true;
                     unsafe { CLIENT_DREW = true };
                     unsafe { SCENE_GEN = SCENE_GEN.wrapping_add(1); GEN_OP = 2 };
-                    // A sprite holds its circle's name (a kist's, a squareless puck's) and is kept by the circle's place in the scene, which may be another thing's now: every sprite made again, as when an icon's slot changes hands (op 79).
+                    // A sprite holds its circle's name (a kist's, a squareless puck's) and is kept by the circle's place in the scene, which may be another thing's now: every sprite drawn again, into the room it has.
+                    // The circles' own buffers (sized.rs) are kept: each is known by what it shows (the theme, its state, its icon and art), so a circle that is the same thing goes on from its buffer, and one that is another thing's now is never shown from it (`place`'s `kin`). Until 2026-12-14 a scene handed over gave the whole arena out anew and every circle was drawn again, which the map's scene at the end of a two-finger turn made a frame of grey on every kist (owner: "occasional flickers of 1 frame grey on all the kists ... immediately upon release").
                     unsafe {
                         for s in 0..256 {
                             SPRITES[s].valid = false;
-                            SPRITES[s].cap = 0;
                         }
-                        ARENA_NEXT = 0;
-                        sized::forget();
                     }
                     let count = m[1] as usize;
                     let mut at = 2usize;

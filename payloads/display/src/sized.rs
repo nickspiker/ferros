@@ -36,9 +36,10 @@ static mut BUFS: [Buf; CIRCLES] = [NONE; CIRCLES];
 const BASE: u32 = 1 << 7;
 /// The circle in a base buffer: centred, its radius three pixels inside the half side, so its art two pixels past its edge (`paint`) lies inside the buffer.
 const BASE_AT: (i64, i64, i64) = ((BASE as i64) << 7, (BASE as i64) << 7, ((BASE as i64 >> 1) - 3) << 8);
-/// The base buffers: for icon slot k its icon at 2k and its not-loaded look at 2k + 1, and last the slate's grey.
-const BASES: usize = 2 * super::ICON_SLOTS + 1;
+/// The base buffers: for icon slot k its icon at 2k and its not-loaded look at 2k + 1, then the slate's grey, and last the ferros mark.
+const BASES: usize = 2 * super::ICON_SLOTS + 2;
 const SLATE_BASE: usize = 2 * super::ICON_SLOTS;
+const LOGO_BASE: usize = SLATE_BASE + 1;
 /// A base buffer: its room in the arena (given out from the arena's end, which every other room is given out toward and never past: `base_room`), whether it is drawn, and the theme and bake it was drawn under (`stamp`).
 #[derive(Clone, Copy)]
 struct Base {
@@ -46,8 +47,10 @@ struct Base {
     held: bool,
     ready: bool,
     stamp: u64,
+    /// What it shows, as it was last asked for: what `rebase` asks for again.
+    what: What,
 }
-static mut BASE_BUFS: [Base; BASES] = [Base { off: 0, held: false, ready: false, stamp: 0 }; BASES];
+static mut BASE_BUFS: [Base; BASES] = [Base { off: 0, held: false, ready: false, stamp: 0, what: What::Logo }; BASES];
 
 /// What a base buffer is drawn under: the theme and the bake, either of which changes its pixels.
 fn stamp() -> u64 {
@@ -67,7 +70,7 @@ fn base_room(k: usize) -> Option<usize> {
             return None;
         }
         super::ARENA_WORDS = (super::ARENA_WORDS - words) & !7;
-        BASE_BUFS[k] = Base { off: super::ARENA_WORDS, held: true, ready: false, stamp: 0 };
+        BASE_BUFS[k] = Base { off: super::ARENA_WORDS, held: true, ready: false, stamp: 0, what: What::Logo };
         Some(super::ARENA_WORDS)
     }
 }
@@ -78,11 +81,7 @@ fn base(k: usize, what: What) -> Option<usize> {
     let st = &STATE[CIRCLES + k];
     // SAFETY: the render thread's alone; the circles' thread writes a base's pixels and its `STATE`, never this.
     let b = unsafe { &mut *(&raw mut BASE_BUFS[k]) };
-    if st.load(Ordering::SeqCst) == DRAWN_NOW {
-        // The stamp it was asked under: one drawn across a change of theme is not of this one.
-        (b.ready, b.stamp) = (true, unsafe { JOBS[CIRCLES + k] }.key[0] as u64);
-        st.store(IDLE, Ordering::SeqCst);
-    }
+    base_seen(k);
     if b.ready && b.stamp == now {
         return Some(b.off);
     }
@@ -90,10 +89,33 @@ fn base(k: usize, what: What) -> Option<usize> {
         if let Some(off) = base_room(k) {
             // No arrow points at it from here on: a circle on a base of another stamp is placed as one with no buffer (`place`).
             b.ready = false;
+            b.what = what;
             ask(CIRCLES + k, Job { off, d: BASE, at: BASE_AT, want: (0, 0, 0), c: 1 << 14, s: 0, key: [now as i64, 0, 0], what });
         }
     }
     None
+}
+
+/// Base buffer k's job, if the circles' thread has drawn it: the base is ready, under the stamp it was asked under (one drawn across a change of theme is not of this one).
+/// Until 2026-12-14's second step a finished base was only noticed when a circle next wanted it, and `settle` between the two forgot it: every base was then asked for again at each scene handed over, and every kist showed the grey for a frame (owner: "occasional flickers of 1 frame grey on all the kists ... immediately upon release of a two finger orient").
+fn base_seen(k: usize) {
+    let st = &STATE[CIRCLES + k];
+    if st.load(Ordering::SeqCst) == DRAWN_NOW {
+        // SAFETY: the render thread's alone, and `DRAWN_NOW` is the circles' thread's last word on the job.
+        unsafe { (BASE_BUFS[k].ready, BASE_BUFS[k].stamp) = (true, JOBS[CIRCLES + k].key[0] as u64) };
+        st.store(IDLE, Ordering::SeqCst);
+    }
+}
+
+/// Every base buffer that has room and is not drawn (its job passed over by `settle`, or drawn under another theme or bake) asked for again, showing what it showed: after `settle`, so a scene finds them drawn.
+fn rebase() {
+    for k in 0..BASES {
+        // SAFETY: the render thread's alone.
+        let b = unsafe { BASE_BUFS[k] };
+        if b.held {
+            base(k, b.what);
+        }
+    }
 }
 
 /// Whether base buffer k may be pointed at: drawn, under this theme and bake.
@@ -112,11 +134,12 @@ pub fn icon_put(k: usize, mips: &'static draw::Mips) {
     base(2 * k + 1, What::Pie(Some(mips), ferros_glow::pie::Shares::default()));
 }
 
-/// The base buffer a circle showing `what` (its art in icon slot `slot`) is sampled from until its own is drawn: its icon, or its icon in the not-loaded look while a pie is over it, else the slate's grey; None when not even that is drawn.
+/// The base buffer a circle showing `what` (its art in icon slot `slot`) is sampled from until its own is drawn: its icon, or its icon in the not-loaded look while a pie is over it, the ferros mark, else the slate's grey; None when not even that is drawn.
 fn base_for(what: What, slot: Option<usize>) -> Option<(usize, usize)> {
     let own = match (what, slot) {
         (What::Icon(mp), Some(k)) => base(2 * k, What::Icon(mp)).map(|off| (2 * k, off)),
         (What::Pie(Some(mp), _), Some(k)) => base(2 * k + 1, What::Pie(Some(mp), ferros_glow::pie::Shares::default())).map(|off| (2 * k + 1, off)),
+        (What::Logo, _) => base(LOGO_BASE, What::Logo).map(|off| (LOGO_BASE, off)),
         _ => None,
     };
     own.or_else(|| base(SLATE_BASE, What::Disc(crate::SLATE)).map(|off| (SLATE_BASE, off)))
@@ -239,8 +262,9 @@ pub fn start() -> bool {
     unsafe { draw::OWN_STACK = (stack.as_ptr() as usize, stack.len()) };
     let up = ferros_sys::thread_spawn(worker, stack, 0) == 0;
     unsafe { THREAD = up };
-    // The slate's grey, the base every circle can fall back on, asked for at once: the arena and the bake are set before the threads start.
+    // The slate's grey, the base every circle can fall back on, and the ferros mark, asked for at once: the arena and the bake are set before the threads start.
     base(SLATE_BASE, What::Disc(crate::SLATE));
+    base(LOGO_BASE, What::Logo);
     up
 }
 static mut THREAD: bool = false;
@@ -255,6 +279,10 @@ pub fn settle() {
             break;
         }
         ferros_sys::wait(&TAKEN, t, 0);
+    }
+    // A base the thread finished is kept (`base_seen`); every other job is idle again, a circle's drawn buffer with it, which its circle no longer has a claim on.
+    for k in 0..BASES {
+        base_seen(k);
     }
     for s in &STATE {
         s.store(IDLE, Ordering::SeqCst);
@@ -305,6 +333,7 @@ pub fn turned() {
 pub fn forget() {
     settle();
     unsafe { BUFS = [NONE; CIRCLES] };
+    rebase();
 }
 
 /// A scene's start: no circle is left to the GPU until `place` says so, no glow until `glow` does, and no flight until `front` does. `on`: the GPU composes the deck's circles now and no page stands open at rest, so the glows are its too.
@@ -315,6 +344,9 @@ pub fn scene_start(on: bool) {
         GLOWS_N = 0;
         GLOWS_ON = on && super::DECK_BLOCK != 0;
         DRAWN = (0, 0, 0, 0);
+        for k in 0..BASES {
+            base_seen(k);
+        }
         FRONT = None;
         WHOLE = 1 << 15;
     }
