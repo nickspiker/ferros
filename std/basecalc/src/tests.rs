@@ -432,3 +432,41 @@ fn five_dial_geometry() {
 fn alloc_shares(area: &[u32; 81], all: u32) -> Vec<f32> {
     area[..80].iter().filter(|n| **n != 0).map(|n| *n as f32 * 31. / all as f32).collect()
 }
+
+/// The dials' face (hex.rs `Face`): every key's middle is its own key, every point of the disc is a key, the digits are near one size, and a point is never farther inside a key than the key is deep.
+#[test]
+fn faces_hold_every_point() {
+    use crate::hex::{Face, Place};
+    for five in [false, true] {
+        let f = Face::new(five);
+        for (k, (x, y)) in f.digits.iter().enumerate() {
+            assert_eq!(f.at(*x, *y).0, Place::Digit(k), "five {five}");
+        }
+        for (j, ((x, y), _)) in f.outer.iter().enumerate() {
+            assert_eq!(f.at(*x, *y).0, Place::Outer(j), "five {five}");
+        }
+        let n = 1 << 9;
+        let (mut digit, mut outer, mut all) = (vec![0u32; f.digits.len()], vec![0u32; f.outer.len()], 0u32);
+        for j in 0..n {
+            for i in 0..n {
+                let (x, y) = ((i as f32 + 0.5) / (n / 2) as f32 - 1., (j as f32 + 0.5) / (n / 2) as f32 - 1.);
+                if x * x + y * y > 1. {
+                    continue;
+                }
+                all += 1;
+                let (place, e) = f.at(x, y);
+                assert!(e.iter().all(|d| *d > -1e-3), "{x},{y} lies outside its key {place:?}: {e:?}");
+                match place {
+                    Place::Digit(k) => digit[k] += 1,
+                    Place::Outer(j) => outer[j] += 1,
+                    Place::Readout => {}
+                }
+            }
+        }
+        let share = |v: &[u32]| (*v.iter().min().unwrap() as f32 / all as f32, *v.iter().max().unwrap() as f32 / all as f32);
+        let ((dl, dh), (ol, oh)) = (share(&digit), share(&outer));
+        println!("five {five}: readout to {}, digits {dl} to {dh} of the disc, outer {ol} to {oh}", f.core);
+        assert!(dh < dl * 1.25, "the digits run from {dl} to {dh} of the disc");
+        assert!(oh < ol * 1.5, "the outer keys run from {ol} to {oh} of the disc");
+    }
+}

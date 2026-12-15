@@ -7,9 +7,10 @@
 //! - **The words** are ferros's face (ferros_glyphs, Oxanium with tatau's dozenal digits at G#10-G#1B), so a dozenal digit is its own glyph (owner: "use the lower control set of ascii, not 0-B").
 //! - **The base** follows the device's until the settings keys override it; following comes back by its key.
 //! - **Base ten is the same dial with a fifth for a sixth** (owner, 2026-12-15: "Can we use the penta soccer ball idea to get ten since it divides like shit?"; hex.rs `five`): the grid with one sextant left out and the rest opened to the whole turn, as the hexagons lie round a football's pentagon, so its rings hold 5, 10 and 15: a pentagon and five cells the readout, ten digits at a clock's tenths, fifteen operators, six of them the layer's (eight layers).
+//! - **The hexagon dials' face** (hex.rs `Face`; owner, 2026-12-15, of a picture: "I like that more than I thought. build it right!"): the readout a disc, so every digit has the same inner edge, and the outer keys parted along rays from the middle; drawn and hit thru the one function (`Face::at`).
 //! - **Base twelve is its own dial** (owner, 2026-12-14, from his drawing; hex.rs has the geometry): hexagons, the seven middle cells the readout, the ring of twelve the digits at a clock's places, the ring of eighteen the operators, squished smoothly so the outer ring runs to the rim. Its right side is the same on every layer (del, AC, the four of arithmetic, the point, =), Shift is left of twelve o'clock, and the nine keys down the left and along the bottom are the layer's: the brackets and powers, the functions, their inverses and the cuts, the complex numbers, the settings. Every other base keeps the two rows above.
 
-use basecalc_kist::hex::{self, Place};
+use basecalc_kist::hex::{Face, Place};
 use basecalc_kist::keys::{self, Key, Unit};
 use ferros_glyphs::Glyphs;
 use fluor::pixel::{Blend, BlendMode, G2t16, Pixel};
@@ -232,10 +233,8 @@ pub struct Dial {
     pub outer: Vec<Act>,
     /// How many layers Shift steps thru.
     pub layers: usize,
-    /// The dozenal dial (hex.rs): `inner` is the twelve digits by their place on the clock and `outer` the eighteen keys of the outer ring.
-    pub hex: bool,
-    /// The decimal dial (hex.rs `five`), with `hex`: `inner` the ten digits and `outer` the fifteen keys of the outer ring.
-    pub five: bool,
+    /// The hexagon dials' face (hex.rs `Face`), which `hit` and `paint` both go thru; None for the two rows.
+    pub face: Option<Face>,
 }
 
 impl Dial {
@@ -248,7 +247,7 @@ impl Dial {
             for (k, act) in HEX_LAYERS[layer % HEX_LAYERS.len()].iter().enumerate() {
                 outer[16 - k] = *act;
             }
-            return Dial { n: 12, core: 0., mid: 0., inner: (0..12).map(|d| Act::Calc(Key::Digit(d))).collect(), outer, layers: HEX_LAYERS.len(), hex: true, five: false };
+            return Dial { n: 12, core: 0., mid: 0., inner: (0..12).map(|d| Act::Calc(Key::Digit(d))).collect(), outer, layers: HEX_LAYERS.len(), face: Some(Face::new(false)) };
         }
         if base == 10 {
             let mut outer = vec![Act::None; 15];
@@ -258,7 +257,7 @@ impl Dial {
             for (k, act) in FIVE_LAYERS[layer % FIVE_LAYERS.len()].iter().enumerate() {
                 outer[13 - k] = *act;
             }
-            return Dial { n: 10, core: 0., mid: 0., inner: (0..10).map(|d| Act::Calc(Key::Digit(d))).collect(), outer, layers: FIVE_LAYERS.len(), hex: true, five: true };
+            return Dial { n: 10, core: 0., mid: 0., inner: (0..10).map(|d| Act::Calc(Key::Digit(d))).collect(), outer, layers: FIVE_LAYERS.len(), face: Some(Face::new(true)) };
         }
         let n = ring_of(base);
         let core = 0.25 + n as f32 / 64.;
@@ -300,7 +299,7 @@ impl Dial {
                 }
             })
             .collect();
-        Dial { n, core, mid, inner, outer, layers, hex: false, five: false }
+        Dial { n, core, mid, inner, outer, layers, face: None }
     }
 
     /// The key at a point of the unit circle (y down, the dial upright): Copy in the readout, None past the rim.
@@ -309,16 +308,8 @@ impl Dial {
         if r > 1. {
             return None;
         }
-        if self.hex {
-            let place = if self.five {
-                let (qx, qy, _, s) = hex::five::warp(x, y);
-                let (s, a, b) = hex::five::at(qx, qy, s);
-                hex::five::place(s, a, b)
-            } else {
-                let (qx, qy, _) = hex::warp(x, y);
-                let (a, b) = hex::cell(qx, qy);
-                hex::place(a, b)
-            };
+        if let Some(f) = &self.face {
+            let place = f.at(x, y).0;
             return Some(match place {
                 Place::Readout => Act::Copy,
                 Place::Digit(k) => self.inner[k],
@@ -506,7 +497,7 @@ fn words(px: &mut [G2t16], d: usize, g: &mut Glyphs, s: &str, cx: f32, cy: f32, 
 
 /// The dial into `px`, a square `d` pixels a side (cleared), upright: front to back, the words first (the readout's, then each key's face), then each cell under them, then the ground.
 pub fn paint(px: &mut [G2t16], d: usize, dial: &Dial, layer: usize, screen: &Screen, g: &mut Glyphs) {
-    if dial.hex {
+    if dial.face.is_some() {
         return paint_hex(px, d, dial, layer, screen, g);
     }
     let rp = d as f32 * 0.5;
@@ -516,8 +507,8 @@ pub fn paint(px: &mut [G2t16], d: usize, dial: &Dial, layer: usize, screen: &Scr
     let (ink, dim, error) = (G2t16::from_g2t8(INK), G2t16::from_g2t8(INK_DIM), G2t16::from_g2t8(INK_ERROR));
     // The readout: the expression small above the value, the base (a dot when overridden) or "copied" under it, each fitted to the core's chord where it sits.
     let core = dial.core * rp;
-    // WHY the floor: a line's height is inside the core by these fractions, so the root's argument stays positive; the floor only spares a NaN if a fraction is ever changed past the core.
-    let chord = |y: f32| 2. * f32::sqrt((core * core - y * y).max(0.)) * 0.86;
+    // Each line sits inside the disc (0.62, 0.2 and 0.65 of its radius from the middle), so the root's argument is positive.
+    let chord = |y: f32| 2. * f32::sqrt(core * core - y * y) * 0.86;
     words(px, d, g, screen.expr, rp, rp - core * 0.45, core * 0.2, chord(core * 0.55), dim);
     words(px, d, g, screen.value, rp, rp, core * 0.36, chord(core * 0.2), if screen.error { error } else if screen.dim { dim } else { ink });
     let under = if screen.copied { "copied".to_string() } else { format!("{}{}", keys::base_label(base), if screen.following { "" } else { " \u{2022}" }) };
@@ -579,48 +570,24 @@ pub fn paint(px: &mut [G2t16], d: usize, dial: &Dial, layer: usize, screen: &Scr
 fn paint_hex(px: &mut [G2t16], d: usize, dial: &Dial, layer: usize, screen: &Screen, g: &mut Glyphs) {
     let rp = d as f32 * 0.5;
     let base = screen.base;
-    let five = dial.five;
     let (ink, dim, error) = (G2t16::from_g2t8(INK), G2t16::from_g2t8(INK_DIM), G2t16::from_g2t8(INK_ERROR));
-    // The readout, the middle cells as one: the value across the middle, the expression in the cells above and the base (a dot when overridden) or "copied" in those below. The dozenal squish is plain scaling this near the middle, so a cell's width is the radius over `hex::C`; the decimal one opens the middle wider, its lines set by the radius.
-    let u = rp * (1. / hex::C);
-    let (line, value, value_room, small, small_room) = if five { (rp * 0.25, rp * 0.16, rp * 0.82, rp * 0.085, rp * 0.5) } else { (u * 0.72, u * 0.5, u * 2.7, u * 0.26, u * 1.7) };
-    words(px, d, g, screen.expr, rp, rp - line, small, small_room, dim);
-    words(px, d, g, screen.value, rp, rp, value, value_room, if screen.error { error } else if screen.dim { dim } else { ink });
+    // The readout, a disc (`Face`'s `core`): the value across its middle, the expression above and the base (a dot when overridden) or "copied" below, each fitted to the disc's chord where it sits.
+    let Some(core) = dial.face.as_ref().map(|f| f.core * rp) else { return };
+    // WHY the floor: a line's height is inside the core by these fractions, so the root's argument stays positive; the floor only spares a NaN if a fraction is ever changed past the core.
+    let chord = |y: f32| 2. * f32::sqrt((core * core - y * y).max(0.)) * 0.86;
+    words(px, d, g, screen.expr, rp, rp - core * 0.52, core * 0.2, chord(core * 0.62), dim);
+    words(px, d, g, screen.value, rp, rp, core * 0.38, chord(core * 0.2), if screen.error { error } else if screen.dim { dim } else { ink });
     let under = if screen.copied { "copied".to_string() } else { format!("{}{}", keys::base_label(base), if screen.following { "" } else { " \u{2022}" }) };
-    words(px, d, g, &under, rp, rp + line, small * 0.77, small_room, dim);
-    // Every key: what it is, its body's colour, and its face at its cell's middle, as big as the cell is there. A table entry a key: the dozenal dial's by its cell (`hex::slot`), the decimal one's by its fifth and cell (`hex::five::slot`).
+    words(px, d, g, &under, rp, rp + core * 0.55, core * 0.15, chord(core * 0.65), dim);
+    // Every key's body colour, and its face at its cell's middle, as big as the cell is there.
+    let Some(f) = &dial.face else { return };
     let (core_px, ground) = (G2t16::from_g2t8(CORE), G2t16::from_g2t8(GROUND));
-    let mut body = [core_px; 81];
-    // (what the key is, its table entry, its middle on the disc, the point half a cell in from its middle on the disc, whether it is of the outer ring)
-    let mut keys_at: Vec<(Place, usize, (f32, f32), (f32, f32), bool)> = Vec::new();
-    if five {
-        for s in 0..5 {
-            for (a, b) in hex::five::CELLS {
-                let (cx, cy) = hex::centre(a, b);
-                let far = f32::sqrt(cx * cx + cy * cy);
-                keys_at.push((hex::five::place(s, a, b), hex::five::slot(s, a, b), hex::five::unwarp(cx, cy, s), hex::five::unwarp(cx * (1. - 0.5 / far), cy * (1. - 0.5 / far), s), hex::ring(a, b) == 3));
-            }
-        }
-    } else {
-        for a in -3i32..=3 {
-            for b in -3i32..=3 {
-                if hex::ring(a, b) == 0 || hex::ring(a, b) > 3 {
-                    continue;
-                }
-                let (cx, cy) = hex::centre(a, b);
-                let far = f32::sqrt(cx * cx + cy * cy);
-                keys_at.push((hex::place(a, b), hex::slot(a, b), hex::unwarp(cx, cy), hex::unwarp(cx * (1. - 0.5 / far), cy * (1. - 0.5 / far)), hex::ring(a, b) == 3));
-            }
-        }
-    }
-    for (place, at, (mut x, mut y), (ix, iy), outer) in keys_at {
-        let act = match place {
-            Place::Readout => continue,
-            Place::Digit(k) => dial.inner[k],
-            Place::Outer(j) => dial.outer[j],
-        };
+    let mut digit_body = vec![ground; f.digits.len()];
+    let mut outer_body = vec![ground; f.outer.len()];
+    let keys_at = f.digits.iter().enumerate().map(|(k, m)| (dial.inner[k], false, k, *m, *m)).chain(f.outer.iter().enumerate().map(|(j, (m, i))| (dial.outer[j], true, j, *m, *i)));
+    for (act, outer, k, (mut x, mut y), (ix, iy)) in keys_at {
         let (s, colour) = face(act, base, layer, screen.radians, screen.following);
-        body[at] = G2t16::from_g2t8(colour);
+        *(if outer { &mut outer_body[k] } else { &mut digit_body[k] }) = G2t16::from_g2t8(colour);
         let mut room = f32::MAX;
         if outer {
             // A key of the outer ring runs from its inner side (half a cell in from its middle) to the rim: its face sits midway between the two, and is no wider than the circle leaves it there.
@@ -629,20 +596,11 @@ fn paint_hex(px: &mut [G2t16], d: usize, dial: &Dial, layer: usize, screen: &Scr
             (x, y) = (x * mid, y * mid);
             room = (f32::sqrt(1. - y * y) - x.abs()) * rp * 1.75;
         }
-        let wide = rp / if five { hex::five::warp(x, y).2 } else { hex::warp(x, y).2 };
+        let wide = rp / f.scale(x, y);
         // WHY the lesser: the words must fit both the key's width and what the rim leaves beside its middle; neither is a guard, each is a length the face is fitted to (as `words` fits it to `room`).
         words(px, d, g, &s, rp + x * rp, rp + y * rp, wide * if s.chars().count() > 2 { 0.36 } else { 0.55 }, f32::min(wide * 0.8, room), ink);
     }
-    // Which of each cell's sides are its key's edges, by the grid's cell (the decimal dial's fifths are all the one sextant of it).
-    let mut sides = [0u8; 49];
-    for a in -3i32..=3 {
-        for b in -3i32..=3 {
-            if hex::ring(a, b) <= 3 {
-                sides[hex::slot(a, b)] = hex::sides(a, b);
-            }
-        }
-    }
-    // The keys under the words: each pixel's point on the grid, its key, its distance in from the key's two nearest edges in pixels (the corners rounded by the soft minimum), half a gutter in; the ground under all.
+    // The keys under the words: each pixel's key and its distances in from that key's edges (`Face::at`), in pixels, the corners rounded by the soft minimum, half a gutter in; the ground under all.
     let gutter = rp * (1. / (1 << 6) as f32);
     let inv = 1. / rp;
     for y in 0..d {
@@ -653,22 +611,17 @@ fn paint_hex(px: &mut [G2t16], d: usize, dial: &Dial, layer: usize, screen: &Scr
             if rim <= 0. {
                 continue;
             }
-            let (qx, qy, scale, at, a, b) = if five {
-                let (qx, qy, scale, s) = hex::five::warp(ux, uy);
-                let (a, b) = hex::cell(qx, qy);
-                let (s, ka, kb) = hex::five::key(s, a, b);
-                (qx, qy, scale, hex::five::slot(s, ka, kb), a, b)
-            } else {
-                let (qx, qy, scale) = hex::warp(ux, uy);
-                let (a, b) = hex::cell(qx, qy);
-                (qx, qy, scale, if hex::ring(a, b) <= 1 { 80 } else { hex::slot(a, b) }, a, b)
+            let (place, e) = f.at(ux, uy);
+            let body = match place {
+                Place::Readout => core_px,
+                Place::Digit(k) => digit_body[k],
+                Place::Outer(j) => outer_body[j],
             };
-            let (lo, hi) = hex::inside(qx, qy, a, b, sides[hex::slot(a, b)]);
-            let wide = rp / scale;
+            let inside = e[1..].iter().fold(e[0] * rp, |m, v| soft_min(m, v * rp, gutter));
             let i = y * d + x;
-            let cov = edge(soft_min(lo * wide, hi * wide, gutter) - gutter * 0.5) * rim;
+            let cov = edge(inside - gutter * 0.5) * rim;
             if cov > 0. {
-                px[i] = px[i].under(G2t16::from_cov(body[at], (cov * 65535.) as u32), BlendMode::Normal);
+                px[i] = px[i].under(G2t16::from_cov(body, (cov * 65535.) as u32), BlendMode::Normal);
             }
             px[i] = px[i].under(G2t16::from_cov(ground, (rim * 65535.) as u32), BlendMode::Normal);
         }
