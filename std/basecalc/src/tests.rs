@@ -320,6 +320,17 @@ fn hex_dial_geometry() {
             }
         }
     }
+    // Each ring's middles lie at one radius of the disc (the squish's E and K).
+    for n in [2, 3] {
+        let radii: Vec<f32> = (-3i32..=3).flat_map(|a| (-3i32..=3).map(move |b| (a, b))).filter(|&(a, b)| hex::ring(a, b) == n).map(|(a, b)| {
+            let (cx, cy) = hex::centre(a, b);
+            let (x, y) = hex::unwarp(cx, cy);
+            f32::sqrt(x * x + y * y)
+        }).collect();
+        let (lo, hi) = radii.iter().fold((f32::MAX, 0f32), |(lo, hi), r| (lo.min(*r), hi.max(*r)));
+        println!("six: ring {n} at {lo} to {hi}");
+        assert!(hi - lo < 1e-4, "ring {n} lies from {lo} to {hi}");
+    }
     assert_eq!(readout, 7);
     assert_eq!(digits, [1; 12]);
     assert_eq!(outer, [1; 18]);
@@ -385,6 +396,15 @@ fn five_dial_geometry() {
     }
     assert_eq!(digits, [1; 10]);
     assert_eq!(outer, [1; 15]);
+    for n in [2, 3] {
+        let radii: Vec<f32> = (0..5).flat_map(|s| five::CELLS.iter().map(move |&(a, b)| (s, a, b))).filter(|&(_, a, b)| hex::ring(a, b) == n).map(|(s, a, b)| {
+            let (x, y) = five::middle(s, a, b);
+            f32::sqrt(x * x + y * y)
+        }).collect();
+        let (lo, hi) = radii.iter().fold((f32::MAX, 0f32), |(lo, hi), r| (lo.min(*r), hi.max(*r)));
+        println!("five: ring {n} at {lo} to {hi}");
+        assert!(hi - lo < 1e-4, "ring {n} lies from {lo} to {hi}");
+    }
     let n = 1 << 9;
     let mut area = [0u32; 81];
     let mut all = 0u32;
