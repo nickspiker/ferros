@@ -2,7 +2,7 @@
 //! Built with `--features puck` (tools/basecalc-kist.sh), its capsule declaring `puck`: its square is in its surface's slot (3), its link to the display the first asked slot (7).
 
 use crate::sys;
-use crate::dial::{digits, label_in, negative, paint, Act, Dial, Kept, Screen, QUICK};
+use crate::dial::{digits, label_in, negative, paint, Act, Dial, Drawn, Kept, Screen, QUICK};
 use crate::window::{open_vault, restore, writer, Pad};
 use basecalc::{Role, Span};
 use basecalc_kist::calc::Shown;
@@ -145,6 +145,8 @@ pub fn main() {
     let mut pressed: Option<usize> = None;
     // The last square was drawn smaller than its circle for want of a place in the slot (`next_offset`).
     let mut owed = false;
+    // What each of the slot's squares holds from the last paint into it, by its offset (`Drawn`): two at most, the one the display reads and the one drawn next. Forgotten whenever the slot is resized (frames given back hold nothing when they return).
+    let mut squares: Vec<(u64, Drawn)> = Vec::new();
     loop {
         let (count, on, d, taps, drags) = {
             let (lock, bell) = &*heard;
@@ -260,6 +262,7 @@ pub fn main() {
         let row = (d + 7) & !7;
         let bytes = size(d);
         if off + bytes > held {
+            squares.clear();
             match sys::puck_size(SQUARE, off + bytes) {
                 Some(n) => held = n,
                 None => {
@@ -287,18 +290,17 @@ pub fn main() {
         };
         let screen = Screen { expr: &expr, value: &value, error, dim, base: radix, radians: calc.state.radians, following: !calc.base_overridden, copied };
         let began = std::time::Instant::now();
-        paint(&mut px[..d * d], d, &dial, layer, &screen, &mut glyphs, &mut kept, pressed);
+        // Into the square as the last paint there left it: only what changed since is drawn (dial.rs `paint`). Its rows lie `row` apart in the slot as they are painted (ferros_puck `row`), the pixels past `d` in a row nothing.
+        let mut at = squares.iter().position(|s| s.0 == off).map(|i| squares.swap_remove(i).1);
+        paint(px, d, row, &dial, layer, &screen, &mut glyphs, &mut kept, pressed, &mut at);
+        // WHY two: the display reads one square and the next is drawn in another; a third offset is a size that changed, whose squares are drawn whole.
+        if squares.len() >= 2 {
+            squares.remove(0);
+        }
+        squares.extend(at.map(|a| (off, a)));
         // What a key press costs to draw, said at a person's rate only (a tap), never per frame of a resize.
         if tapped {
             println!("basecalc: the dial drawn at {d} pixels in {} us", began.elapsed().as_micros());
-        }
-        // The rows out to their places, the last first (ferros_puck::rt `show_filled`'s steps): row y goes from y · d to y · row, never before where it was, and the pixels past d are set to nothing.
-        if row != d {
-            for y in (1..d).rev() {
-                px.copy_within(y * d..(y + 1) * d, y * row);
-                px[y * row + d..(y + 1) * row].fill(0);
-            }
-            px[d..row].fill(0);
         }
         // Upright: the display turns it with the circle, and the taps come back in the same frame.
         let mut m = [0u8; 11];
@@ -314,6 +316,7 @@ pub fn main() {
             if off == 0 && held > 8 * bytes {
                 if let Some(n) = sys::puck_size(SQUARE, 2 * bytes) {
                     held = n;
+                    squares.retain(|s| s.0 == off);
                 }
             }
         }

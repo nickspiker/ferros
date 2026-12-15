@@ -483,7 +483,7 @@ fn run_width(g: &Glyphs, s: &str, size: f32) -> f32 {
     s.split([RIGHT, LEFT]).map(|run| g.width(run, size)).sum::<f32>() + s.chars().filter(|c| *c == RIGHT || *c == LEFT).count() as f32 * ARROW_WIDE * size
 }
 
-/// Words centred on (cx, cy) in ferros's face under what is there, `size` pixels, shrunk to `room` wide if wider.
+/// Words centred on (cx, cy) in ferros's face under what is there, `size` pixels, shrunk to `room` wide if wider; `d` the pixels a row of `px`.
 fn words(px: &mut [G2t16], d: usize, g: &mut Glyphs, s: &str, cx: f32, cy: f32, size: f32, room: f32, ink: G2t16) {
     if s.is_empty() {
         return;
@@ -492,10 +492,11 @@ fn words(px: &mut [G2t16], d: usize, g: &mut Glyphs, s: &str, cx: f32, cy: f32, 
     let w = run_width(g, s, size).max(1.);
     let size = if w > room { size * room / w } else { size };
     let w = run_width(g, s, size);
-    let di = d as i64;
+    // `d` is the pixels' row (a square's rows may be wider apart than its side, `paint`); the rows are as many as the pixels hold.
+    let (di, rows) = (d as i64, (px.len() / d) as i64);
     let mut put = |x: i64, y: i64, a: u32| {
         // WHY the bounds: a glyph's pixels come from its outline, and words near the rim can reach past the square.
-        if x >= 0 && y >= 0 && x < di && y < di {
+        if x >= 0 && y >= 0 && x < di && y < rows {
             let i = y as usize * d + x as usize;
             px[i] = px[i].under(G2t16::from_cov(ink, a), BlendMode::Normal);
         }
@@ -534,8 +535,6 @@ struct Plate {
     base: u8,
     slot: Vec<u8>,
     inside: Vec<f32>,
-    /// Each key's samples lie in columns [0] up to [1] and rows [2] up to [3] of the grid.
-    boxes: Vec<[usize; 4]>,
 }
 
 impl Plate {
@@ -544,8 +543,7 @@ impl Plate {
         let tau = core::f32::consts::TAU;
         // The gutter between keys and the rounding of their corners, of the radius.
         let gutter = 1. / (1 << 6) as f32;
-        let slots = 1 + dial.inner.len() + dial.outer.len();
-        let mut p = Plate { base, slot: vec![0; SIDE * SIDE], inside: vec![0.; SIDE * SIDE], boxes: vec![[SIDE, 0, SIDE, 0]; slots] };
+        let mut p = Plate { base, slot: vec![0; SIDE * SIDE], inside: vec![0.; SIDE * SIDE] };
         for j in 0..SIDE {
             let uy = (j as f32 + 0.5 - PAST as f32) * (2. / FINE as f32) - 1.;
             for i in 0..SIDE {
@@ -577,9 +575,6 @@ impl Plate {
                 };
                 p.slot[j * SIDE + i] = slot as u8;
                 p.inside[j * SIDE + i] = inside;
-                // A key's box grows to hold each of its samples.
-                let b = &mut p.boxes[slot];
-                *b = [b[0].min(i), b[1].max(i + 1), b[2].min(j), b[3].max(j + 1)];
             }
         }
         p
@@ -606,46 +601,44 @@ impl Plate {
         let body = edge(inside * rp - rp * (1. / (1 << 7) as f32)) * rim;
         Some((slot, (body * 65535.) as u32, (rim * 65535.) as u32))
     }
-
-    /// One key again in `px`: its pixels cleared, `front` drawn (its words), then its body under them (`light` first: a pressed key) and the ground under that. Words that reach past the key land under pixels already whole, and so change nothing.
-    fn key(&self, px: &mut [G2t16], d: usize, slot: usize, body: G2t16, light: bool, front: impl FnOnce(&mut [G2t16])) {
-        // The key's samples as pixels, a sample wider on every side (the nearest sample to a pixel may be the next one out).
-        // WHY the bounds: a box at the grid's edge, widened, would reach past the square.
-        let b = self.boxes[slot];
-        let to = |g: usize, grow: f32| (((g as f32 - PAST as f32 + grow) * d as f32 * (1. / FINE as f32)).max(0.) as usize).min(d);
-        let (x0, x1, y0, y1) = (to(b[0], -1.), to(b[1], 2.), to(b[2], -1.), to(b[3], 2.));
-        for y in y0..y1 {
-            for x in x0..x1 {
-                if self.at(x, y, d).is_some_and(|p| p.0 == slot) {
-                    px[y * d + x] = 0;
-                }
-            }
-        }
-        front(px);
-        let (ink, ground) = (G2t16::from_g2t8(INK), G2t16::from_g2t8(GROUND));
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let Some((s, cov, rim)) = self.at(x, y, d) else { continue };
-                if s != slot {
-                    continue;
-                }
-                let p = &mut px[y * d + x];
-                if light {
-                    *p = p.under(G2t16::from_cov(ink, cov >> PRESS), BlendMode::Normal);
-                }
-                *p = p.under(G2t16::from_cov(body, cov), BlendMode::Normal);
-                *p = p.under(G2t16::from_cov(ground, rim), BlendMode::Normal);
-            }
-        }
-    }
 }
 
-/// What a paint keeps for the next: the dial's outline for the base last drawn (`Plate`), and the keys as last drawn with their faces, the readout empty, with what they were drawn for (the size, the layer, the keys, the angle unit and whether the base follows the device's). A key pressed then costs a copy, the readout's words and at most one key drawn again.
+/// A pixel past the dial's rim (`Kept`'s `slot`).
+const OFF: u8 = u8::MAX;
+
+/// What a paint keeps for the next, at the size last drawn (owner, 2026-12-15: "Store masks and TL/BR corners of each button alpha"): the dial's outline for the base (`Plate`); the keys as drawn with their faces, the readout's disc empty (`keys`); each pixel's key (`slot`) and how much of it that key's body covers (`cover`, of 65535): the masks; each key's corners, columns [0] up to [1] and rows [2] up to [3] (`boxes`); what all that was drawn for; and a count that goes up each time it is drawn again (`made`).
+/// With these a paint touches only what changed since the square it draws into was last drawn (`Drawn`): the readout's words when they changed, the key that was lit and the key that is.
 #[derive(Default)]
 pub struct Kept {
     plate: Option<Plate>,
     keys: Vec<G2t16>,
-    of: Option<(usize, usize, bool, bool, Vec<Act>, Vec<Act>)>,
+    slot: Vec<u8>,
+    cover: Vec<u16>,
+    boxes: Vec<[usize; 4]>,
+    of: Option<(usize, usize, usize, bool, bool, Vec<Act>, Vec<Act>)>,
+    made: u64,
+}
+
+/// What a square holds after a paint: which drawing of the keys (`Kept`'s `made`), the readout's words and state, the lit key. A puck's two squares (the one the display reads, the one drawn next) each have one, and each paint goes into the square two paints old.
+#[derive(PartialEq)]
+pub struct Drawn {
+    made: u64,
+    readout: (String, String, bool, bool, u8, bool, bool),
+    pressed: Option<usize>,
+}
+
+impl Kept {
+    /// Each pixel of key `k`, by its index in a square whose rows are `row` apart.
+    fn each(&self, k: usize, row: usize, mut f: impl FnMut(usize)) {
+        let [x0, x1, y0, y1] = self.boxes[k];
+        for y in y0..y1 {
+            for i in y * row + x0..y * row + x1 {
+                if self.slot[i] == k as u8 {
+                    f(i);
+                }
+            }
+        }
+    }
 }
 
 /// A key's face: its words, their middle in pixels, their size and the room they have.
@@ -699,7 +692,7 @@ fn labels(d: usize, dial: &Dial, layer: usize, screen: &Screen) -> Vec<Label> {
 }
 
 /// The readout's words: the value across its middle, the expression small above it, the base (a dot when overridden) or "copied" below, each fitted to the disc's chord where it sits.
-fn readout(px: &mut [G2t16], d: usize, dial: &Dial, screen: &Screen, g: &mut Glyphs) {
+fn readout(px: &mut [G2t16], d: usize, row: usize, dial: &Dial, screen: &Screen, g: &mut Glyphs) {
     let rp = d as f32 * 0.5;
     let (ink, dim, error) = (G2t16::from_g2t8(INK), G2t16::from_g2t8(INK_DIM), G2t16::from_g2t8(INK_ERROR));
     // The disc's radius, and each line's place and size, of it: a hexagon dial's disc is the larger of the two.
@@ -709,45 +702,84 @@ fn readout(px: &mut [G2t16], d: usize, dial: &Dial, screen: &Screen, g: &mut Gly
     };
     // Each line sits inside the disc (its chord is taken no more than 0.65 of the radius from the middle), so the root's argument is positive.
     let chord = |y: f32| 2. * f32::sqrt(core * core - y * y) * 0.86;
-    words(px, d, g, screen.expr, rp, rp - core * ey, core * 0.2, chord(core * (ey + 0.1)), dim);
-    words(px, d, g, screen.value, rp, rp, core * vs, chord(core * 0.2), if screen.error { error } else if screen.dim { dim } else { ink });
+    words(px, row, g, screen.expr, rp, rp - core * ey, core * 0.2, chord(core * (ey + 0.1)), dim);
+    words(px, row, g, screen.value, rp, rp, core * vs, chord(core * 0.2), if screen.error { error } else if screen.dim { dim } else { ink });
     let under = if screen.copied { "copied".to_string() } else { format!("{}{}", keys::base_label(screen.base), if screen.following { "" } else { " \u{2022}" }) };
-    words(px, d, g, &under, rp, rp + core * uy, core * 0.15, chord(core * (uy + 0.1)), dim);
+    words(px, row, g, &under, rp, rp + core * uy, core * 0.15, chord(core * (uy + 0.1)), dim);
 }
 
-/// The dial into `px`, a square `d` pixels a side, upright; `pressed` is the key a finger is on (`Dial::key_at`), drawn lit.
-/// Front to back in every part: words first, then the key's body under them, then the ground. What does not change between two paints is kept (`Kept`): the outline, and the keys with their faces.
-pub fn paint(px: &mut [G2t16], d: usize, dial: &Dial, layer: usize, screen: &Screen, g: &mut Glyphs, kept: &mut Kept, pressed: Option<usize>) {
+/// The dial into `px`, a square `d` pixels a side whose rows are `row` pixels apart, upright; `pressed` is the key a finger is on (`Dial::key_at`), drawn lit; `held` is what `px` holds from the last paint into it, None for pixels never drawn or drawn at another size.
+/// Front to back in every part: words first, then the key's body under them, then the ground. Only what changed since `held` is drawn (`Kept`).
+pub fn paint(px: &mut [G2t16], d: usize, row: usize, dial: &Dial, layer: usize, screen: &Screen, g: &mut Glyphs, kept: &mut Kept, pressed: Option<usize>, held: &mut Option<Drawn>) {
     if !kept.plate.as_ref().is_some_and(|p| p.base == screen.base) {
         kept.plate = Some(Plate::new(screen.base, dial));
         kept.of = None;
     }
-    let Some(plate) = &kept.plate else { return };
-    let faces = labels(d, dial, layer, screen);
-    let core = G2t16::from_g2t8(CORE);
-    // The keys with their faces, drawn when anything they show has changed.
-    if !kept.of.as_ref().is_some_and(|(side, l, r, f, i, o)| *side == d && *l == layer && *r == screen.radians && *f == screen.following && *i == dial.inner && *o == dial.outer) {
-        kept.keys.clear();
-        kept.keys.resize(d * d, 0);
+    // The keys with their faces and the masks, drawn when anything they show has changed.
+    if !kept.of.as_ref().is_some_and(|(side, r, l, rad, f, i, o)| *side == d && *r == row && *l == layer && *rad == screen.radians && *f == screen.following && *i == dial.inner && *o == dial.outer) {
+        let Some(plate) = &kept.plate else { return };
+        let faces = labels(d, dial, layer, screen);
+        let (mut keys, mut slot, mut cover) = (core::mem::take(&mut kept.keys), core::mem::take(&mut kept.slot), core::mem::take(&mut kept.cover));
+        keys.clear();
+        keys.resize(row * d, 0);
+        slot.clear();
+        slot.resize(row * d, OFF);
+        cover.clear();
+        cover.resize(row * d, 0);
+        let mut boxes = vec![[row, 0, d, 0]; 1 + faces.len()];
         for f in &faces {
-            words(&mut kept.keys, d, g, &f.s, f.x, f.y, f.size, f.room, G2t16::from_g2t8(INK));
+            words(&mut keys, row, g, &f.s, f.x, f.y, f.size, f.room, G2t16::from_g2t8(INK));
         }
-        let ground = G2t16::from_g2t8(GROUND);
+        let (core, ground) = (G2t16::from_g2t8(CORE), G2t16::from_g2t8(GROUND));
         for y in 0..d {
             for x in 0..d {
-                let Some((slot, cov, rim)) = plate.at(x, y, d) else { continue };
-                let body = if slot == 0 { core } else { faces[slot - 1].body };
-                let p = &mut kept.keys[y * d + x];
-                *p = p.under(G2t16::from_cov(body, cov), BlendMode::Normal);
-                *p = p.under(G2t16::from_cov(ground, rim), BlendMode::Normal);
+                let Some((k, cov, rim)) = plate.at(x, y, d) else { continue };
+                let i = y * row + x;
+                slot[i] = k as u8;
+                cover[i] = cov as u16;
+                // A key's corners grow to hold each of its pixels.
+                let b = &mut boxes[k];
+                *b = [b[0].min(x), b[1].max(x + 1), b[2].min(y), b[3].max(y + 1)];
+                let body = if k == 0 { core } else { faces[k - 1].body };
+                keys[i] = keys[i].under(G2t16::from_cov(body, cov), BlendMode::Normal);
+                keys[i] = keys[i].under(G2t16::from_cov(ground, rim), BlendMode::Normal);
             }
         }
-        kept.of = Some((d, layer, screen.radians, screen.following, dial.inner.clone(), dial.outer.clone()));
+        (kept.keys, kept.slot, kept.cover, kept.boxes) = (keys, slot, cover, boxes);
+        kept.of = Some((d, row, layer, screen.radians, screen.following, dial.inner.clone(), dial.outer.clone()));
+        kept.made += 1;
     }
-    px.copy_from_slice(&kept.keys);
-    plate.key(px, d, 0, core, pressed == Some(0), |px| readout(px, d, dial, screen, g));
-    // WHY the look-up: the pressed key was numbered on the dial as it stood when the finger landed, and a key can change the base, and so the keys, before it lifts.
-    if let Some((k, f)) = pressed.filter(|k| *k > 0).and_then(|k| Some((k, faces.get(k - 1)?))) {
-        plate.key(px, d, k, f.body, true, |px| words(px, d, g, &f.s, f.x, f.y, f.size, f.room, G2t16::from_g2t8(INK)));
+    let now = Drawn { made: kept.made, readout: (screen.expr.to_string(), screen.value.to_string(), screen.error, screen.dim, screen.base, screen.following, screen.copied), pressed };
+    // What the square holds: nothing of this drawing of the keys, so all of it copied; else its readout and its lit key as they were left.
+    let (was_readout, mut was_pressed) = match held.as_ref().filter(|h| h.made == kept.made) {
+        Some(h) => (Some(&h.readout), h.pressed),
+        None => {
+            px.copy_from_slice(&kept.keys);
+            (None, None)
+        }
+    };
+    // The readout again when its words changed, or when it was lit and is no longer: its pixels cleared, the words, the kept disc under them.
+    if was_readout != Some(&now.readout) || (was_pressed == Some(0) && pressed != Some(0)) {
+        kept.each(0, row, |i| px[i] = 0);
+        readout(px, d, row, dial, screen, g);
+        // The kept pixel is itself a finished stack (its darkness already times its α): `under_premult`.
+        // A pixel no word touched is the kept one as it is (nothing under anything is that thing), which is nearly all of the disc.
+        kept.each(0, row, |i| px[i] = if px[i] == 0 { kept.keys[i] } else { px[i].under_premult(kept.keys[i], BlendMode::Normal) });
+        if was_pressed == Some(0) {
+            was_pressed = None;
+        }
     }
+    if was_pressed != pressed {
+        // The key that was lit, as kept (the readout was drawn again above).
+        if let Some(k) = was_pressed.filter(|k| *k > 0 && *k < kept.boxes.len()) {
+            kept.each(k, row, |i| px[i] = kept.keys[i]);
+        }
+        // The key that is: a layer of the ink's colour over a part of its body (`PRESS`), in front of what is there. Its face is the ink's colour too, so it reads the same under the layer as over it.
+        // WHY the bound: the pressed key was numbered on the dial as it stood when the finger landed, and a key can change the base, and so the keys, before it lifts.
+        if let Some(k) = pressed.filter(|k| *k < kept.boxes.len()) {
+            let ink = G2t16::from_g2t8(INK);
+            kept.each(k, row, |i| px[i] = (0 as G2t16).under(G2t16::from_cov(ink, kept.cover[i] as u32 >> PRESS), BlendMode::Normal).under_premult(px[i], BlendMode::Normal));
+        }
+    }
+    *held = Some(now);
 }
