@@ -523,6 +523,8 @@ fn words(px: &mut [G2t16], d: usize, g: &mut Glyphs, s: &str, cx: f32, cy: f32, 
 
 /// How much of a pressed key's body its light covers: 1 part in 2^`PRESS`.
 const PRESS: u32 = 2;
+/// A whole drawing's rows are shared among 2^`SHARE` threads.
+const SHARE: u32 = 2;
 /// The plate's samples across the dial's diameter, and the samples it carries past the rim on each side so that the four about any point of the disc all exist.
 const FINE: usize = 1 << 9;
 const PAST: usize = 2;
@@ -606,7 +608,7 @@ impl Plate {
 /// A pixel past the dial's rim (`Kept`'s `slot`).
 const OFF: u8 = u8::MAX;
 
-/// What a paint keeps for the next, at the size last drawn (owner, 2026-12-15: "Store masks and TL/BR corners of each button alpha"): the dial's outline for the base (`Plate`); the keys as drawn with their faces, the readout's disc empty (`keys`); each pixel's key (`slot`) and how much of it that key's body covers (`cover`, of 65535): the masks; each key's corners, columns [0] up to [1] and rows [2] up to [3] (`boxes`); what all that was drawn for; and a count that goes up each time it is drawn again (`made`).
+/// What a paint keeps for the next, at the size last drawn (owner, 2026-12-15: "Store masks and TL/BR corners of each button alpha"): the dial's outline for the base (`Plate`); the keys as drawn with their faces, the readout's disc empty (`keys`); each pixel's key (`slot`) and how much of it that key's body covers (`cover`, of 65535): the masks; each key's corners, columns [0] up to [1] and rows [2] up to [3] (`boxes`); the size all that was drawn at; and a count that goes up each time it is drawn again whole (`made`).
 /// With these a paint touches only what changed since the square it draws into was last drawn (`Drawn`): the readout's words when they changed, the key that was lit and the key that is.
 #[derive(Default)]
 pub struct Kept {
@@ -615,14 +617,19 @@ pub struct Kept {
     slot: Vec<u8>,
     cover: Vec<u16>,
     boxes: Vec<[usize; 4]>,
-    of: Option<(usize, usize, usize, bool, bool, Vec<Act>, Vec<Act>)>,
+    of: Option<(usize, usize)>,
     made: u64,
+    /// Each key's face and body colour as `keys` holds it, and a count that goes up each time that key alone is drawn again (a layer, a page of digits, a setting it shows).
+    faces: Vec<(String, G2t16)>,
+    faced: Vec<u64>,
 }
 
 /// What a square holds after a paint: which drawing of the keys (`Kept`'s `made`), the readout's words and state, the lit key. A puck's two squares (the one the display reads, the one drawn next) each have one, and each paint goes into the square two paints old.
 #[derive(PartialEq)]
 pub struct Drawn {
     made: u64,
+    /// Each key's count (`Kept`'s `faced`) when this square last took it.
+    faced: Vec<u64>,
     readout: (String, String, bool, bool, u8, bool, bool),
     pressed: Option<usize>,
 }
@@ -708,6 +715,22 @@ fn readout(px: &mut [G2t16], d: usize, row: usize, dial: &Dial, screen: &Screen,
     words(px, row, g, &under, rp, rp + core * uy, core * 0.15, chord(core * (uy + 0.1)), dim);
 }
 
+/// How much of a pixel the dial covers (of 65535), for a pixel inside the rim: whole but within a pixel of the rim, where it is `Plate::at`'s own figure.
+#[inline]
+fn rim_of(x: usize, y: usize, d: usize) -> u32 {
+    let rp = d as f32 * 0.5;
+    let (ux, uy) = ((x as f32 + 0.5 - rp) / rp, (y as f32 + 0.5 - rp) / rp);
+    let (r2, whole) = (ux * ux + uy * uy, 1. - 1. / rp);
+    if r2 < whole * whole { 65535 } else { (edge((1. - f32::sqrt(r2)) * rp) * 65535.) as u32 }
+}
+
+/// Each key's corners grown to hold another band's (`paint`).
+fn waits_merge(into: &mut [[usize; 4]], from: Vec<[usize; 4]>) {
+    for (a, b) in into.iter_mut().zip(from) {
+        *a = [a[0].min(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].max(b[3])];
+    }
+}
+
 /// The dial into `px`, a square `d` pixels a side whose rows are `row` pixels apart, upright; `pressed` is the key a finger is on (`Dial::key_at`), drawn lit; `held` is what `px` holds from the last paint into it, None for pixels never drawn or drawn at another size.
 /// Front to back in every part: words first, then the key's body under them, then the ground. Only what changed since `held` is drawn (`Kept`).
 pub fn paint(px: &mut [G2t16], d: usize, row: usize, dial: &Dial, layer: usize, screen: &Screen, g: &mut Glyphs, kept: &mut Kept, pressed: Option<usize>, held: &mut Option<Drawn>) {
@@ -715,10 +738,11 @@ pub fn paint(px: &mut [G2t16], d: usize, row: usize, dial: &Dial, layer: usize, 
         kept.plate = Some(Plate::new(screen.base, dial));
         kept.of = None;
     }
-    // The keys with their faces and the masks, drawn when anything they show has changed.
-    if !kept.of.as_ref().is_some_and(|(side, r, l, rad, f, i, o)| *side == d && *r == row && *l == layer && *rad == screen.radians && *f == screen.following && *i == dial.inner && *o == dial.outer) {
+    let faces = labels(d, dial, layer, screen);
+    let (core, ground, ink) = (G2t16::from_g2t8(CORE), G2t16::from_g2t8(GROUND), G2t16::from_g2t8(INK));
+    // The keys with their faces and the masks, drawn whole for a new size or base (a base's keys are its plate's). Measured on the Pro at 1344 pixels: 52 to 74 ms on one core, so the rows are shared among `1 << SHARE` threads, each a band of whole rows of its own.
+    if kept.of != Some((d, row)) || kept.faces.len() != faces.len() {
         let Some(plate) = &kept.plate else { return };
-        let faces = labels(d, dial, layer, screen);
         let (mut keys, mut slot, mut cover) = (core::mem::take(&mut kept.keys), core::mem::take(&mut kept.slot), core::mem::take(&mut kept.cover));
         keys.clear();
         keys.resize(row * d, 0);
@@ -726,33 +750,91 @@ pub fn paint(px: &mut [G2t16], d: usize, row: usize, dial: &Dial, layer: usize, 
         slot.resize(row * d, OFF);
         cover.clear();
         cover.resize(row * d, 0);
-        let mut boxes = vec![[row, 0, d, 0]; 1 + faces.len()];
         for f in &faces {
-            words(&mut keys, row, g, &f.s, f.x, f.y, f.size, f.room, G2t16::from_g2t8(INK));
+            words(&mut keys, row, g, &f.s, f.x, f.y, f.size, f.room, ink);
         }
-        let (core, ground) = (G2t16::from_g2t8(CORE), G2t16::from_g2t8(GROUND));
-        for y in 0..d {
-            for x in 0..d {
-                let Some((k, cov, rim)) = plate.at(x, y, d) else { continue };
-                let i = y * row + x;
-                slot[i] = k as u8;
-                cover[i] = cov as u16;
-                // A key's corners grow to hold each of its pixels.
-                let b = &mut boxes[k];
-                *b = [b[0].min(x), b[1].max(x + 1), b[2].min(y), b[3].max(y + 1)];
-                let body = if k == 0 { core } else { faces[k - 1].body };
-                keys[i] = keys[i].under(G2t16::from_cov(body, cov), BlendMode::Normal);
-                keys[i] = keys[i].under(G2t16::from_cov(ground, rim), BlendMode::Normal);
+        let band = d.div_ceil(1 << SHARE);
+        let faces = &faces;
+        let rows = |y0: usize, keys: &mut [G2t16], slot: &mut [u8], cover: &mut [u16]| {
+            let mut boxes = vec![[row, 0, d, 0]; 1 + faces.len()];
+            for (j, ((keys, slot), cover)) in keys.chunks_mut(row).zip(slot.chunks_mut(row)).zip(cover.chunks_mut(row)).enumerate() {
+                let y = y0 + j;
+                for x in 0..d {
+                    let Some((k, cov, rim)) = plate.at(x, y, d) else { continue };
+                    slot[x] = k as u8;
+                    cover[x] = cov as u16;
+                    // A key's corners grow to hold each of its pixels.
+                    let b = &mut boxes[k];
+                    *b = [b[0].min(x), b[1].max(x + 1), b[2].min(y), b[3].max(y + 1)];
+                    let body = if k == 0 { core } else { faces[k - 1].body };
+                    keys[x] = keys[x].under(G2t16::from_cov(body, cov), BlendMode::Normal);
+                    keys[x] = keys[x].under(G2t16::from_cov(ground, rim), BlendMode::Normal);
+                }
             }
+            boxes
+        };
+        let rows = &rows;
+        let mut boxes = vec![[row, 0, d, 0]; 1 + faces.len()];
+        {
+            // The bands wait in one list; each thread, this one among them, takes the next until none is left, so a thread that does not start costs time and no rows.
+            let list = std::sync::Mutex::new(keys.chunks_mut(band * row).zip(slot.chunks_mut(band * row)).zip(cover.chunks_mut(band * row)).enumerate().collect::<Vec<_>>());
+            let work = || {
+                let mut boxes = vec![[row, 0, d, 0]; 1 + faces.len()];
+                loop {
+                    let next = list.lock().unwrap().pop();
+                    let Some((n, ((keys, slot), cover))) = next else { break };
+                    waits_merge(&mut boxes, rows(n * band, keys, slot, cover));
+                }
+                boxes
+            };
+            std::thread::scope(|sc| {
+                let others: Vec<_> = (1..1 << SHARE).filter_map(|_| std::thread::Builder::new().spawn_scoped(sc, &work).ok()).collect();
+                waits_merge(&mut boxes, work());
+                for h in others {
+                    // A thread that panicked has said so (the puck's panic hook), and the scope panics with it when it ends.
+                    if let Ok(b) = h.join() {
+                        waits_merge(&mut boxes, b);
+                    }
+                }
+            });
         }
         (kept.keys, kept.slot, kept.cover, kept.boxes) = (keys, slot, cover, boxes);
-        kept.of = Some((d, row, layer, screen.radians, screen.following, dial.inner.clone(), dial.outer.clone()));
+        kept.of = Some((d, row));
         kept.made += 1;
+        kept.faces = faces.iter().map(|f| (f.s.clone(), f.body)).collect();
+        kept.faced = vec![0; faces.len()];
     }
-    let now = Drawn { made: kept.made, readout: (screen.expr.to_string(), screen.value.to_string(), screen.error, screen.dim, screen.base, screen.following, screen.copied), pressed };
+    // A key whose face or colour changed (Shift's layer, a page of digits, a setting it shows): that key alone again in the kept picture, its pixels cleared, its words, its body and the ground under them. Measured on the Pro before this: a layer's change drew the whole dial again, 52 to 74 ms, and so did the next key, which goes back to the first layer.
+    for (n, f) in faces.iter().enumerate() {
+        if kept.faces[n].0 == f.s && kept.faces[n].1 == f.body {
+            continue;
+        }
+        let k = n + 1;
+        let mut keys = core::mem::take(&mut kept.keys);
+        kept.each(k, row, |i| keys[i] = 0);
+        words(&mut keys, row, g, &f.s, f.x, f.y, f.size, f.room, ink);
+        kept.each(k, row, |i| {
+            keys[i] = keys[i].under(G2t16::from_cov(f.body, kept.cover[i] as u32), BlendMode::Normal);
+            keys[i] = keys[i].under(G2t16::from_cov(ground, rim_of(i % row, i / row, d)), BlendMode::Normal);
+        });
+        kept.keys = keys;
+        kept.faces[n] = (f.s.clone(), f.body);
+        kept.faced[n] += 1;
+    }
+    let now = Drawn { made: kept.made, faced: kept.faced.clone(), readout: (screen.expr.to_string(), screen.value.to_string(), screen.error, screen.dim, screen.base, screen.following, screen.copied), pressed };
     // What the square holds: nothing of this drawing of the keys, so all of it copied; else its readout and its lit key as they were left.
     let (was_readout, mut was_pressed) = match held.as_ref().filter(|h| h.made == kept.made) {
-        Some(h) => (Some(&h.readout), h.pressed),
+        Some(h) => {
+            // The keys drawn again since this square took them: each from the kept picture (which leaves it unlit).
+            let mut lit = h.pressed;
+            for (n, _) in h.faced.iter().zip(&kept.faced).enumerate().filter(|(_, (a, b))| a != b) {
+                kept.each(n + 1, row, |i| px[i] = kept.keys[i]);
+                if lit == Some(n + 1) {
+                    lit = None;
+                }
+            }
+            (Some(&h.readout), lit)
+        }
         None => {
             px.copy_from_slice(&kept.keys);
             (None, None)
@@ -777,7 +859,6 @@ pub fn paint(px: &mut [G2t16], d: usize, row: usize, dial: &Dial, layer: usize, 
         // The key that is: a layer of the ink's colour over a part of its body (`PRESS`), in front of what is there. Its face is the ink's colour too, so it reads the same under the layer as over it.
         // WHY the bound: the pressed key was numbered on the dial as it stood when the finger landed, and a key can change the base, and so the keys, before it lifts.
         if let Some(k) = pressed.filter(|k| *k < kept.boxes.len()) {
-            let ink = G2t16::from_g2t8(INK);
             kept.each(k, row, |i| px[i] = (0 as G2t16).under(G2t16::from_cov(ink, kept.cover[i] as u32 >> PRESS), BlendMode::Normal).under_premult(px[i], BlendMode::Normal));
         }
     }
