@@ -1496,7 +1496,7 @@ impl Client {
             if f.revision > self.fleet_rev {
                 self.fleet_rev = f.revision;
             }
-            self.held_fan.borrow_mut().hold(&hp, f.revision, &fgtw::fanout::fanout_to_bytes(f.revision, &f.kfp, &f.rotator_ed, &f.epoch_pub, &f.wraps));
+            self.held_fan.borrow_mut().hold(&hp, f.revision, &fgtw::fanout::fanout_to_bytes_past(f.revision, &f.kfp, &f.rotator_ed, &f.epoch_pub, &f.wraps, &f.past));
             self.log.put(b"fgtw: fan-out: the published key is the one held here; the copy waits for the fleet");
             self.log.line();
             return FanCheck::Nothing;
@@ -1530,7 +1530,7 @@ impl Client {
         self.persist_secret(ferros_kept::secret::Kind::FleetKey, b"fleet_key", &key);
         wipe(&mut key);
         // Kept to answer a sibling's `fanout_req` (`on_fanout_req`): the blob as published, rebuilt from the verified fan-out.
-        self.held_fan.borrow_mut().hold(&hp, f.revision, &fgtw::fanout::fanout_to_bytes(f.revision, &f.kfp, &f.rotator_ed, &f.epoch_pub, &f.wraps));
+        self.held_fan.borrow_mut().hold(&hp, f.revision, &fgtw::fanout::fanout_to_bytes_past(f.revision, &f.kfp, &f.rotator_ed, &f.epoch_pub, &f.wraps, &f.past));
         self.log.put(b"fgtw: fan-out: THE FLEET KEY MOVES to fingerprint ");
         self.log.fp(&f.kfp);
         self.log.put(b" (revision A#");
