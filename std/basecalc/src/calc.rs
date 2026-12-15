@@ -39,6 +39,7 @@ pub struct Change {
     pub save: bool,
 }
 
+#[derive(Clone)]
 pub struct Calc {
     pub state: BasecalcState,
     /// The expression as the engine reads it.

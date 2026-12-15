@@ -400,6 +400,10 @@ const SLOP: i64 = 24;
 const PUCK_DRAG_DOWN: u8 = 0;
 const PUCK_DRAG_MOVE: u8 = 1;
 const PUCK_DRAG_UP: u8 = 2;
+/// The touch taken away from the puck with no lift (ferros_puck `call::DRAG_CANCEL`), a finger landed and not yet moved (`DRAG_LANDED`), and the display's answer when the circle's puck hears presses (`HEARS_PRESSES`).
+const PUCK_DRAG_CANCEL: u8 = 3;
+const PUCK_DRAG_LANDED: u8 = 4;
+const PUCK_HEARS_PRESSES: u8 = 2;
 /// The helm's swipe inward acts past this fraction of the screen's harmonic span (a sixth: 248 px on the 8a's 1080x2400, 309 on the Pro's 1344x2992), and only mostly inward; a finger that stays within the roll's fraction (a twelfth) and never swiped lifts as a tap (owner, 2026-11-12, on the 8a).
 const HELM_SWIPE: f64 = 6.;
 const HELM_ROLL: f64 = 12.;
@@ -4028,8 +4032,8 @@ impl Map {
         self.kist(i).is_some_and(|k| k.is_puck() && !k.unanswered()) && self.shows_centred(self.target.unwrap_or(self.cam), i)
     }
 
-    /// A point of a drag on circle i's puck to the display (op 90), which passes it to the puck in its face's frame.
-    fn puck_drag(&self, i: usize, x: i64, y: i64, phase: u8) {
+    /// A point of a drag on circle i's puck to the display (op 90), which passes it to the puck in its face's frame. The display's answer (`PUCK_HEARS_PRESSES` when the puck hears a finger from its landing).
+    fn puck_drag(&self, i: usize, x: i64, y: i64, phase: u8) -> u8 {
         // WHY the casts: the point is a finger on the glass (the touch's own u16 pixels), and i a scene circle, which the display hit-tested, so within the scene's byte (`SCENE_MOST`).
         let mut m = [0u8; 7];
         m[0] = 90;
@@ -4039,6 +4043,7 @@ impl Map {
         m[6] = phase;
         let mut r = [0u8; 1];
         call(self.display, &m, &mut r);
+        r[0]
     }
 
     /// Go to `to`: the camera flies there a display frame at a time (`step_cam`), each part of it on the critically damped spring (`spring`) in the space it looks even in (owner, 2026-11-05: the tap's flight follows the settings' snap; 2026-11-06: eased, as the pages are). From rest it eases in; a new target mid-flight keeps the speed the camera has, so a second tap turns the flight without a jolt.
@@ -9089,6 +9094,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut grab_n = 0usize;
     // A one-finger drag on the centred puck is the puck's own (display op 90; owner, 2026-11-28: "a drag is the puck's own only while it is centred, else it moves the puck as before"): its circle and the last point sent, from the drag's start to its lift.
     let mut puck_drag: Option<(usize, i64, i64)> = None;
+    // Whether that drag began at the finger's landing, on a puck that hears presses (`PUCK_HEARS_PRESSES`): its lift is the puck's, no tap.
+    let mut puck_press = false;
     // The shown frames between the pass before's touch read and this pass's (the frame wait's count either side of that pass), and whether the pass before ended in a frame wait at all: what a pass's finger travel is divided by for the speed at a lift (gesture.rs `Speed`).
     // One when it is not known (the pass before rested or went another way round the loop).
     let mut span = 1u32;
@@ -9805,6 +9812,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             grab = None;
             grab_n = 0;
             puck_drag = None;
+            puck_press = false;
             // A finger on the open settings catches the strip and the page where they are: the motion stops under it.
             map.swipe = 0;
             map.hold = gesture::Hold::new();
@@ -9889,6 +9897,22 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             if map.pressed.is_some() {
                 map.draw();
             }
+            // One finger landed on the centred puck: said at once (owner, 2026-12-15: "Keys do not light when finger goes down"). A puck that hears presses takes the touch from here; for any other the display does nothing with it and the touch is a tap or a drag as before.
+            if held == 1 && corner == 0 && !map.app_front && !map.landed_front && !matches!(map.view, View::Open(_)) {
+                if let Some(i) = map.grasp(f.1, f.2).filter(|&i| map.drags_puck(i)) {
+                    if map.puck_drag(i, f.1, f.2, PUCK_DRAG_LANDED) == PUCK_HEARS_PRESSES {
+                        puck_drag = Some((i, f.1, f.2));
+                        puck_press = true;
+                    }
+                }
+            }
+        }
+        // A second finger on a pressed puck takes the touch away from it: what the fingers do from here is the deck's.
+        if down && held > 1 && puck_press {
+            if let Some((i, x, y)) = puck_drag.take() {
+                map.puck_drag(i, x, y, PUCK_DRAG_CANCEL);
+            }
+            puck_press = false;
         }
         if down {
             most = most.max(held);
@@ -10167,7 +10191,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             map.draw();
             map.save_arranged();
             map.keep_view(&mut saved_view);
-            if !moved && most <= 2 {
+            // A press the puck heard from its landing to this lift is the puck's alone: no tap.
+            if !moved && most <= 2 && !core::mem::take(&mut puck_press) {
                 // Where the fingers landed, on average.
                 let (mut sx, mut sy, mut k) = (0i64, 0i64, 0i64);
                 for s in start.iter().filter(|s| s.0) {
@@ -10242,10 +10267,15 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     };
                 }
                 // A puck's drag ends when the fingers change (a second finger is the deck's two-finger move of the circle, as on every circle); one finger from the centred puck starts one, at the point it landed, so the turn made inside the slop is the puck's too, or, left from several, at the point it was last pass.
-                if let Some((i, x, y)) = puck_drag.take() {
-                    map.puck_drag(i, x, y, PUCK_DRAG_UP);
+                // A press begun at the landing goes on as the drag when its one finger leaves the slop on the same circle: nothing ends and nothing starts.
+                let goes_on = puck_press && nb == 1 && !fewer && puck_drag.is_some_and(|d| grab == Some(d.0));
+                if !goes_on {
+                    if let Some((i, x, y)) = puck_drag.take() {
+                        map.puck_drag(i, x, y, if puck_press { PUCK_DRAG_CANCEL } else { PUCK_DRAG_UP });
+                    }
+                    puck_press = false;
                 }
-                if nb == 1 {
+                if nb == 1 && !goes_on {
                     if let Some(i) = grab.filter(|&i| map.drags_puck(i)) {
                         let from = if fewer { prev[both[0]] } else { start[both[0]] };
                         let (x, y) = (from.1, from.2);

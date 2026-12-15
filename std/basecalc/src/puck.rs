@@ -17,9 +17,13 @@ const WATCH: u8 = 1;
 const SHOW: u8 = 3;
 const OK: u8 = 0;
 const TAPS: usize = 1 << 3;
-/// The most drag points a WATCH answer carries, and the phase of a finger lifting (ferros_puck `call::DRAGS`, `DRAG_UP`; the others are where it landed and where it is now).
+/// The most drag points a WATCH answer carries, and a drag point's phases (ferros_puck `call::DRAGS`, `DRAG_DOWN`, `DRAG_MOVE`, `DRAG_UP`): where the finger landed, where it is now, where it lifted; any other is the touch taken away (`DRAG_CANCEL`).
 const DRAGS: usize = 1 << 3;
+const DRAG_DOWN: u8 = 0;
+const DRAG_MOVE: u8 = 1;
 const DRAG_UP: u8 = 2;
+/// WATCH's `wants`: a finger's landing said at once (ferros_puck `call::PRESS`).
+const PRESS: u8 = 1 << 2;
 /// The most pixels a side of a square has (ferros_puck `SIDE_MAX`).
 const SIDE_MAX: u16 = (1 << 11) - 1;
 
@@ -44,6 +48,7 @@ fn watcher(heard: Arc<(Mutex<Heard>, Condvar)>) {
         let mut m = [0u8; 6];
         m[0] = WATCH;
         m[1..5].copy_from_slice(&seen.to_le_bytes());
+        m[5] = PRESS;
         let mut r = [0u8; 14 + 4 * TAPS + 1 + 5 * DRAGS];
         let n = sys::call(PUCK, &m, &mut r);
         // A display that ended holding the watch fails it; the next call waits for the display that comes after (ferros_puck::rt `watcher`, whose rule this is): once one has answered, every failure is a display ending and is called again; never answered, a second failure in a row is no display behind the grant.
@@ -135,27 +140,22 @@ pub fn main() {
         println!("basecalc: no square (a capsule without `puck`, or a kernel from before 2026-11-18)");
         return;
     }
-    let (mut held, mut shown): (u64, Option<(u64, u64)>) = (0, None);
+    let mut face = Face { base, held: 0, shown: None, kept: Kept::default(), squares: Vec::new(), glyphs, owed: false };
     let mut seen = 0u32;
     // The dial's state: the inner ring's layer (Shift), the outer ring's page of digits, (whether the base follows the device's is the calculator's own, kept: `Calc::base_overridden`), the side last drawn, and a key pressed since.
     let (mut layer, mut page) = (0usize, 0usize);
     let (mut drawn_d, mut dirty, mut copied) = (0usize, true, false);
-    // What the last paint left for the next (the dial's outline, the keys as drawn), and the key a finger is on, drawn lit (owner, 2026-12-15: "keys should brighten upon press").
-    let mut kept = Kept::default();
-    let mut pressed: Option<usize> = None;
-    // The last square was drawn smaller than its circle for want of a place in the slot (`next_offset`).
-    let mut owed = false;
-    // What each of the slot's squares holds from the last paint into it, by its offset (`Drawn`): two at most, the one the display reads and the one drawn next. Forgotten whenever the slot is resized (frames given back hold nothing when they return).
-    let mut squares: Vec<(u64, Drawn)> = Vec::new();
+    // The key a finger is on (`Press`), from its landing to its lift.
+    let mut press: Option<Press> = None;
     loop {
         let (count, on, d, taps, drags) = {
             let (lock, bell) = &*heard;
             let mut h = lock.lock().unwrap();
-            while h.count == seen && h.taps.is_empty() && h.drags.is_empty() && !h.renewed && !owed {
+            while h.count == seen && h.taps.is_empty() && h.drags.is_empty() && !h.renewed && !face.owed {
                 h = bell.wait(h).unwrap();
             }
             // A square drawn smaller than its circle for want of a place: drawn again at the circle's size.
-            if std::mem::take(&mut owed) {
+            if std::mem::take(&mut face.owed) {
                 dirty = true;
             }
             // A new display: the face again, at the size last heard (the hand-over waits for the display that comes; its own view follows by the watch).
@@ -172,7 +172,7 @@ pub fn main() {
         }
         // The device's base followed until overridden (the settings layer's base keys), its digits paged when it is past the ring.
         let dev = sys::device_base();
-        if !pad.calc.base_overridden && dev != 0 && pad.calc.state.base != dev {
+        if press.is_none() && !pad.calc.base_overridden && dev != 0 && pad.calc.state.base != dev {
             let change = pad.calc.press(Key::Base(dev));
             if change.save {
                 pad.save();
@@ -180,102 +180,188 @@ pub fn main() {
             page = 0;
             dirty = true;
         }
-        // Each tap on the dial as it was last drawn: its point in the face's frame (Q14 of the radius from the centre, the dial upright in it), the key whose cell holds it.
-        let mut dial = Dial::new(pad.calc.state.base, layer, page);
-        // A finger on the dial: the key under it is lit from where it lands, as it moves, until it lifts.
+        // A finger on the dial (owner, 2026-12-15: "Ideally act at touch down but remember the previous state, we also render it but don't point the buffer to the new one until release. if drag off-cancel then we just repaint only the button"). Where it lands: the key lit, shown at once; then the key done, what was before it kept, and what it gives painted into the square not shown. Where it lifts on that key: that square shown. Off the key, or the touch taken away (a second finger): what was before is put back and the key drawn unlit.
         for (x, y, phase) in drags {
-            let on = if phase == DRAG_UP { None } else { dial.key_at(x as f32 / 16384., y as f32 / 16384.) };
-            dirty |= on != pressed;
-            pressed = on;
+            let at = (x as f32 / 16384., y as f32 / 16384.);
+            match (phase, press.take()) {
+                (DRAG_DOWN, None) => {
+                    let dial = Dial::new(pad.calc.state.base, layer, page);
+                    let (Some(key), Some(act)) = (dial.key_at(at.0, at.1), dial.hit(at.0, at.1)) else { continue };
+                    let began = std::time::Instant::now();
+                    if let Some(s) = face.paint(d, &pad.calc, &dial, layer, copied, Some(key)) {
+                        face.show(s);
+                    }
+                    let lit = began.elapsed().as_micros();
+                    let before = (pad.calc.clone(), layer, page, copied);
+                    let save = act_on(act, &mut pad.calc, &mut layer, &mut page, &mut copied, dev, &dial);
+                    let staged = face.paint(d, &pad.calc, &Dial::new(pad.calc.state.base, layer, page), layer, copied, None);
+                    println!("basecalc: press at Q14 {x},{y}: {act:?}; lit in {lit} us, what it gives painted in {} us more", began.elapsed().as_micros() - lit);
+                    (drawn_d, dirty) = (d, false);
+                    press = Some(Press { key, before, save, staged });
+                }
+                (DRAG_MOVE | DRAG_UP, Some(p)) => {
+                    // The key is the one under the finger on the dial as it stood at the landing.
+                    let on = Dial::new(p.before.0.state.base, p.before.1, p.before.2).key_at(at.0, at.1) == Some(p.key);
+                    if on && phase == DRAG_MOVE {
+                        press = Some(p);
+                    } else if on {
+                        // Lifted on its key: the square painted at the landing, if it is still the one to show (the circle's size has not changed since).
+                        match p.staged.filter(|s| s.d == d && drawn_d == d) {
+                            Some(s) => face.show(s),
+                            None => dirty = true,
+                        }
+                        if p.save {
+                            pad.save();
+                        }
+                    } else {
+                        (pad.calc, layer, page, copied) = p.before;
+                        dirty = true;
+                    }
+                }
+                // The touch taken away, or a phase from a later display: what was before.
+                (_, Some(p)) => {
+                    (pad.calc, layer, page, copied) = p.before;
+                    dirty = true;
+                }
+                // A move or a lift of a touch that is on no key (it landed off the dial, or left its key already).
+                (_, None) => {}
+            }
         }
+        // Each tap on the dial as it was last drawn (a display or a deck from before presses, which says a touch at its lift): its point in the face's frame (Q14 of the radius from the centre, the dial upright in it), the key whose cell holds it.
         let tapped = !taps.is_empty();
         for (tx, ty) in taps {
+            let dial = Dial::new(pad.calc.state.base, layer, page);
             let Some(act) = dial.hit(tx as f32 / 16384., ty as f32 / 16384.) else { continue };
             println!("basecalc: tap at Q14 {tx},{ty}: {act:?}");
-            let base = pad.calc.state.base;
-            let key = match act {
-                Act::Calc(k) => Some(k),
-                // The readout: its value copied (the clipboard is only partly built: said for now).
-                Act::Copy => {
-                    copied = true;
-                    println!("basecalc: copied {}", value_text(&pad.calc.shown));
-                    None
-                }
-                Act::Shift => {
-                    layer = (layer + 1) % dial.layers;
-                    None
-                }
-                Act::BaseNext => {
-                    pad.calc.base_overridden = true;
-                    let next = QUICK.iter().copied().find(|&b| b > base).unwrap_or(QUICK[0]);
-                    page = 0;
-                    Some(Key::Base(next))
-                }
-                Act::BaseDevice => {
-                    pad.calc.base_overridden = false;
-                    page = 0;
-                    (dev != 0).then_some(Key::Base(dev))
-                }
-                Act::DigitPage => {
-                    let per = dial.n - 1;
-                    page = (page + 1) % (base as usize).div_ceil(per);
-                    None
-                }
-                Act::None => None,
-            };
-            if let Some(k) = key {
-                copied = false;
-                // A key pressed: the first page again (owner, 2026-12-15: "when a button is pressed it goes back to zero/zil"). The keys a person presses several times running stay on their page: the digits shown, fewer or more, and the next base.
-                if !matches!(k, Key::Fewer | Key::More) && act != Act::BaseNext {
-                    layer = 0;
-                }
-                let change = pad.calc.press(k);
-                if change.save {
-                    pad.save();
-                }
+            if act_on(act, &mut pad.calc, &mut layer, &mut page, &mut copied, dev, &dial) {
+                pad.save();
             }
             dirty = true;
-            dial = Dial::new(pad.calc.state.base, layer, page);
         }
         // Drawn again only for a new size or a key pressed: a turn alone is the display's to show (the square is upright and it turns it with the circle).
-        if !dirty && shown.is_some() && drawn_d == d {
+        if !dirty && face.shown.is_some() && drawn_d == d {
             continue;
         }
         dirty = false;
         drawn_d = d;
+        // A size that changed under a finger: the square painted at the landing is no longer the one to show (`Press`), and the dial is drawn as it will be, its key lit still.
+        if let Some(p) = press.as_mut() {
+            p.staged = None;
+        }
+        let began = std::time::Instant::now();
+        let Some(s) = face.paint(d, &pad.calc, &Dial::new(pad.calc.state.base, layer, page), layer, copied, press.as_ref().map(|p| p.key)) else { continue };
+        // What a key press costs to draw, said at a person's rate only (a tap), never per frame of a resize.
+        if tapped {
+            println!("basecalc: the dial drawn at {} pixels in {} us", s.d, began.elapsed().as_micros());
+        }
+        face.show(s);
+    }
+}
+
+/// A key under a finger: which (dial.rs `Dial::key_at`), the calculator and the dial's state as they were before it (the layer, the page, "copied"), whether the vault is owed a save when it lifts there, and the square that holds what the key gives, painted and not shown; None when no square had room or the size has changed since.
+struct Press {
+    key: usize,
+    before: (basecalc_kist::calc::Calc, usize, usize, bool),
+    save: bool,
+    staged: Option<Staged>,
+}
+
+/// A square painted and not yet handed to the display: where in the slot, its bytes, its side.
+#[derive(Clone, Copy)]
+struct Staged {
+    off: u64,
+    bytes: u64,
+    d: usize,
+}
+
+/// What a key does to the calculator and to the dial's state. Whether the vault is owed a save.
+fn act_on(act: Act, pad: &mut basecalc_kist::calc::Calc, layer: &mut usize, page: &mut usize, copied: &mut bool, dev: u8, dial: &Dial) -> bool {
+    let base = pad.state.base;
+    let key = match act {
+        Act::Calc(k) => Some(k),
+        // The readout: its value copied (the clipboard is only partly built: said for now).
+        Act::Copy => {
+            *copied = true;
+            println!("basecalc: copied {}", value_text(&pad.shown));
+            None
+        }
+        Act::Shift => {
+            *layer = (*layer + 1) % dial.layers;
+            None
+        }
+        Act::BaseNext => {
+            pad.base_overridden = true;
+            let next = QUICK.iter().copied().find(|&b| b > base).unwrap_or(QUICK[0]);
+            *page = 0;
+            Some(Key::Base(next))
+        }
+        Act::BaseDevice => {
+            pad.base_overridden = false;
+            *page = 0;
+            (dev != 0).then_some(Key::Base(dev))
+        }
+        Act::DigitPage => {
+            let per = dial.n - 1;
+            *page = (*page + 1) % (base as usize).div_ceil(per);
+            None
+        }
+        Act::None => None,
+    };
+    let Some(k) = key else { return false };
+    *copied = false;
+    // A key pressed: the first page again (owner, 2026-12-15: "when a button is pressed it goes back to zero/zil"). The keys a person presses several times running stay on their page: the digits shown, fewer or more, and the next base.
+    if !matches!(k, Key::Fewer | Key::More) && act != Act::BaseNext {
+        *layer = 0;
+    }
+    pad.press(k).save
+}
+
+/// The puck's slot and what is drawn in it: its address, the bytes it holds, the square the display reads, what the last paint left for the next (dial.rs `Kept`), what each of the slot's squares holds by its offset (`Drawn`: two at most, the one the display reads and the one drawn next; forgotten whenever the slot is resized, since frames given back hold nothing when they return), ferros's face, and whether the last square was drawn smaller than its circle for want of a place (`next_offset`).
+struct Face {
+    base: u64,
+    held: u64,
+    shown: Option<(u64, u64)>,
+    kept: Kept,
+    squares: Vec<(u64, Drawn)>,
+    glyphs: ferros_glyphs::Glyphs,
+    owed: bool,
+}
+
+impl Face {
+    /// The dial painted into the square clear of the one the display reads, at `d` pixels (or the largest that has a place), `pressed` lit. Not shown: `show` hands it over. None when the slot has no room.
+    fn paint(&mut self, d: usize, calc: &basecalc_kist::calc::Calc, dial: &Dial, layer: usize, copied: bool, pressed: Option<usize>) -> Option<Staged> {
         // The square's rows a multiple of 8 pixels apart in the slot (ferros_puck `row`, `call::SHOW`: the GPU's sampler reads the square where it lies, and its rows must be a multiple of 64 bytes).
         let size = |d: usize| (((d + 7) & !7) * d * 8) as u64;
         // No place for a square this size (the circle more than doubled its pixels in one step while large, the shown square not at the slot's start): the largest that fits before the shown one now, which the display shows at the circle's size, and the square at the circle's own size straight after it (`owed`), when the shown one is at the start and the place past it is free.
-        let (d, off) = match next_offset(shown, size(d)) {
+        let (d, off) = match next_offset(self.shown, size(d)) {
             Some(off) => (d, off),
             None => {
-                let before = shown.map_or(0, |s| s.0);
+                let before = self.shown.map_or(0, |s| s.0);
                 let mut less = d;
                 // Ends above 0: `before` is past 0 here and a multiple of 64 (`next_offset`), and a square of one pixel is 64 bytes.
                 while size(less) > before {
                     less -= 1;
                 }
-                owed = true;
+                self.owed = true;
                 (less, 0)
             }
         };
         let row = (d + 7) & !7;
         let bytes = size(d);
-        if off + bytes > held {
-            squares.clear();
+        if off + bytes > self.held {
+            self.squares.clear();
             match sys::puck_size(SQUARE, off + bytes) {
-                Some(n) => held = n,
+                Some(n) => self.held = n,
                 None => {
                     println!("basecalc: no room for a {d} pixel square");
                     // Nothing was drawn, so nothing is owed: the next view asks again.
-                    owed = false;
-                    continue;
+                    self.owed = false;
+                    return None;
                 }
             }
         }
         // SAFETY: [base + off, base + off + bytes) lies inside the frames this puck's slot holds (`held`, the kernel's answer), which nothing else writes; the display reads only the square it was last handed, which `next_offset` keeps clear of.
-        let px = unsafe { std::slice::from_raw_parts_mut((base + off) as *mut u64, row * d) };
-        let calc = &pad.calc;
+        let px = unsafe { std::slice::from_raw_parts_mut((self.base + off) as *mut u64, row * d) };
         // The expression and the value with their digits in ferros's glyphs (digit runs only: a function's name keeps its letters), each unit's label in the face's characters.
         let radix = calc.state.base;
         let expr: String = keys::units(&calc.expr)
@@ -289,34 +375,33 @@ pub fn main() {
             Shown::Error(why) => (why.clone(), true, false),
         };
         let screen = Screen { expr: &expr, value: &value, error, dim, base: radix, radians: calc.state.radians, following: !calc.base_overridden, copied };
-        let began = std::time::Instant::now();
         // Into the square as the last paint there left it: only what changed since is drawn (dial.rs `paint`). Its rows lie `row` apart in the slot as they are painted (ferros_puck `row`), the pixels past `d` in a row nothing.
-        let mut at = squares.iter().position(|s| s.0 == off).map(|i| squares.swap_remove(i).1);
-        paint(px, d, row, &dial, layer, &screen, &mut glyphs, &mut kept, pressed, &mut at);
+        let mut at = self.squares.iter().position(|s| s.0 == off).map(|i| self.squares.swap_remove(i).1);
+        paint(px, d, row, dial, layer, &screen, &mut self.glyphs, &mut self.kept, pressed, &mut at);
         // WHY two: the display reads one square and the next is drawn in another; a third offset is a size that changed, whose squares are drawn whole.
-        if squares.len() >= 2 {
-            squares.remove(0);
+        if self.squares.len() >= 2 {
+            self.squares.remove(0);
         }
-        squares.extend(at.map(|a| (off, a)));
-        // What a key press costs to draw, said at a person's rate only (a tap), never per frame of a resize.
-        if tapped {
-            println!("basecalc: the dial drawn at {d} pixels in {} us", began.elapsed().as_micros());
-        }
-        // Upright: the display turns it with the circle, and the taps come back in the same frame.
+        self.squares.extend(at.map(|a| (off, a)));
+        Some(Staged { off, bytes, d })
+    }
+
+    /// A painted square handed to the display, upright (the display turns it with the circle, and the touches come back in the same frame).
+    fn show(&mut self, s: Staged) {
         let mut m = [0u8; 11];
         m[0] = SHOW;
-        m[1..5].copy_from_slice(&(off as u32).to_le_bytes());
-        m[5..7].copy_from_slice(&(d as u16).to_le_bytes());
+        m[1..5].copy_from_slice(&(s.off as u32).to_le_bytes());
+        m[5..7].copy_from_slice(&(s.d as u16).to_le_bytes());
         m[7..9].copy_from_slice(&(1i16 << 14).to_le_bytes());
         let mut r = [0u8; 1];
         let n = sys::call(PUCK, &m, &mut r);
         if n != sys::ERR && n > 0 && r[0] == OK {
-            shown = Some((off, bytes));
+            self.shown = Some((s.off, s.bytes));
             // The slot back down once the display holds a square at its start and the slot is more than four times what two of this size need.
-            if off == 0 && held > 8 * bytes {
-                if let Some(n) = sys::puck_size(SQUARE, 2 * bytes) {
-                    held = n;
-                    squares.retain(|s| s.0 == off);
+            if s.off == 0 && self.held > 8 * s.bytes {
+                if let Some(n) = sys::puck_size(SQUARE, 2 * s.bytes) {
+                    self.held = n;
+                    self.squares.retain(|q| q.0 == s.off);
                 }
             }
         }

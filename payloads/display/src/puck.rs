@@ -67,6 +67,8 @@ struct Entry {
     /// A finger on it (op 90, from its down to its lift), or its own say that its picture is in motion a finger started (`call::MOVING`): its new squares are shown at the next panel frame (`quick`).
     finger: bool,
     moving: bool,
+    /// Asked to hear a finger's landing at once (`call::PRESS`).
+    press: bool,
     /// Taps not yet heard: (x, y) Q14 of the radius in the face's frame.
     taps: [(i16, i16); call::TAPS],
     ntaps: usize,
@@ -83,7 +85,7 @@ struct Entry {
     stretched_at: u64,
 }
 
-const FREE: Entry = Entry { id: [0; 64], cur: None, pending: None, seq: 0, view: HIDDEN, view_n: 0, frames: false, finger: false, moving: false, taps: [(0, 0); call::TAPS], ntaps: 0, drags: [(0, 0, 0); call::DRAGS], ndrags: 0, held: None, heard: false, bytes: 0, stretched_at: 0 };
+const FREE: Entry = Entry { id: [0; 64], cur: None, pending: None, seq: 0, view: HIDDEN, view_n: 0, frames: false, finger: false, moving: false, press: false, taps: [(0, 0); call::TAPS], ntaps: 0, drags: [(0, 0, 0); call::DRAGS], ndrags: 0, held: None, heard: false, bytes: 0, stretched_at: 0 };
 static mut ENTRIES: [Entry; N] = [FREE; N];
 /// The deck's binding: icon `PUCK0 + j` is the puck with identity `BOUND[j]` (zeros: none).
 static mut BOUND: [[u8; 64]; N] = [[0; 64]; N];
@@ -234,9 +236,10 @@ fn face_point(j: usize, m: &[u8]) -> (i16, i16) {
     (q(fx), q(fy))
 }
 
-/// Op 90 from the deck (the system's alone): `[scene index u8][x u16][y u16][phase u8]`, a finger dragged on that circle while it is the centred one (`call::DRAG_DOWN` where it landed, `DRAG_MOVE` where it is each frame it moves, `DRAG_UP` where it lifted), passed thru to its puck in the face's own frame as a tap is. Answers 0, or 1 when the circle is no puck's or the phase is none of the three.
+/// Op 90 from the deck (the system's alone): `[scene index u8][x u16][y u16][phase u8]`, a finger dragged on that circle while it is the centred one (`call::DRAG_DOWN` where it landed, `DRAG_MOVE` where it is each frame it moves, `DRAG_UP` where it lifted), passed thru to its puck in the face's own frame as a tap is. Answers 0, or 1 when the circle is no puck's or the phase is none it knows.
+/// A puck that asked for presses (`call::PRESS`; owner, 2026-12-15: "Keys do not light when finger goes down") hears a finger from its landing: the deck says it at once (`DRAG_LANDED`, heard as a down), then the moves, and the lift or the touch taken away (`DRAG_CANCEL`); the deck's down after the slop is nothing to it, nor is a point with no landing before it, and the answer is 2 (`HEARS_PRESSES`), by which the deck knows the lift is no tap. Any other puck hears what it did before: nothing of a landing, and a touch taken away as a lift.
 pub fn drag(m: &[u8]) -> u8 {
-    if m.len() < 6 || m[5] > call::DRAG_UP {
+    if m.len() < 6 || m[5] > call::DRAG_LANDED {
         return 1;
     }
     let j = unsafe { BY_SCENE[m[0] as usize] } as usize;
@@ -244,10 +247,23 @@ pub fn drag(m: &[u8]) -> u8 {
         return 1;
     }
     let (x, y) = face_point(j, &m[1..5]);
-    let phase = m[5];
     let id = unsafe { (*(&raw const BOUND))[j] };
     let es = lock();
+    let mut said = 0;
     if let Some(e) = es.iter_mut().find(|e| e.id == id && id != [0; 64]) {
+        let phase = match (e.press, m[5]) {
+            (true, call::DRAG_LANDED) => Some(call::DRAG_DOWN),
+            (true, call::DRAG_DOWN) => None,
+            (true, p) => e.finger.then_some(p),
+            (false, call::DRAG_LANDED) => None,
+            (false, call::DRAG_CANCEL) => Some(call::DRAG_UP),
+            (false, p) => Some(p),
+        };
+        said = if e.press { call::HEARS_PRESSES } else { 0 };
+        let Some(phase) = phase else {
+            unlock();
+            return said;
+        };
         // A puck that has not heard the last `DRAGS`: a move takes the place of the move before it (the puck hears where the finger is, the steps between lost), so the down and the up are never the ones dropped; else the oldest goes.
         if e.ndrags == call::DRAGS && phase == call::DRAG_MOVE && e.drags[e.ndrags - 1].2 == call::DRAG_MOVE {
             e.ndrags -= 1;
@@ -257,11 +273,11 @@ pub fn drag(m: &[u8]) -> u8 {
         }
         e.drags[e.ndrags] = (x, y, phase);
         e.ndrags += 1;
-        e.finger = phase != call::DRAG_UP;
+        e.finger = phase < call::DRAG_UP;
         tell(e);
     }
     unlock();
-    0
+    said
 }
 
 static mut PUCK_STACK: [u8; 1 << 15] = [0; 1 << 15];
@@ -308,6 +324,7 @@ extern "C" fn receive(grants: u64) -> ! {
                 let seen = u32::from_le_bytes(m[1..5].try_into().unwrap());
                 let frames = m.get(5).is_some_and(|w| w & call::FRAMES != 0);
                 let moving = m.get(5).is_some_and(|w| w & call::MOVING != 0);
+                let press = m.get(5).is_some_and(|w| w & call::PRESS != 0);
                 let es = lock();
                 let Some(e) = entry(es, &id) else {
                     unlock();
@@ -316,6 +333,7 @@ extern "C" fn receive(grants: u64) -> ! {
                 };
                 e.frames = frames;
                 e.moving = moving;
+                e.press = press;
                 e.bytes = held;
                 if let Some(old) = e.held.take() {
                     answer(e, &old);

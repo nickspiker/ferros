@@ -585,6 +585,7 @@ pub mod call {
     /// The drags are a finger dragged on the circle while it is the centred one (display op 90 from the deck), each point in the same frame as a tap, oldest first, with its phase (`DRAG_DOWN`, `DRAG_MOVE`, `DRAG_UP`); a reply without them (every reply from a display before drags) is no drag.
     /// `wants` bit 0 (`FRAMES`): answered at every frame the deck shows while the circle is on the glass, for a puck whose picture moves continuously (the clock's rings); without it, only when the view changes or a tap comes.
     /// `wants` bit 1 (`MOVING`): the puck's picture is in motion a finger started (a drag, the settle after its lift): each new square goes to the glass at the next panel frame, not the next 10 Hz flip, as it does while the finger is down. Cleared when the motion ends, so the deck goes back to its idle rate.
+    /// `wants` bit 2 (`PRESS`): the puck hears a finger's landing on its centred circle at once (`DRAG_DOWN` at the landing, before it has moved at all), then its moves, and its lift (`DRAG_UP`) or the touch taken away by a second finger (`DRAG_CANCEL`); the lift of a still finger is then no tap. Without it a finger is heard only once it has moved past the deck's slop, and a still one is a tap at its lift.
     pub const WATCH: u8 = 1;
     /// `[SHOW][offset u32][d u16][c i16][s i16]` → `[status]`: the puck's square, `d` pixels a side drawn at turn (c, s), lies `offset` bytes past the porch of its slot (G2t16 pixels, row by row). Answered once the display has taken it: from then on the display reads that square alone until the next SHOW, so the puck draws its next one anywhere else in its slot.
     /// A SHOW may go on `[kind u8][the fill]` (fill.rs; `fill::WEEK_SPIRAL` and `fill::WEEK_SPIRAL_BYTES` of it): what the display works out at every pixel under the square's ink, each frame it shows, so the square holds the ink alone. A display from before fills answers such a call `REFUSED` (its buffer is shorter than the call), and the puck draws its whole face into the square as before.
@@ -596,6 +597,8 @@ pub mod call {
     pub const FRAMES: u8 = 1;
     /// WATCH's `wants`: in motion a finger started; each new square shown at the next panel frame.
     pub const MOVING: u8 = 1 << 1;
+    /// WATCH's `wants`: a finger's landing said at once.
+    pub const PRESS: u8 = 1 << 2;
     /// The most taps one WATCH answer carries (more between two watches: the oldest kept).
     pub const TAPS: usize = 1 << 3;
     /// The most drag points one WATCH answer carries (more between two watches: the newest move takes the last move's place, so the down and the up are never lost).
@@ -604,6 +607,12 @@ pub mod call {
     pub const DRAG_DOWN: u8 = 0;
     pub const DRAG_MOVE: u8 = 1;
     pub const DRAG_UP: u8 = 2;
+    /// The touch taken away with no lift on the circle (a second finger landed, or the fingers changed): heard only by a puck that asked for presses (`PRESS`), any other hears a lift.
+    pub const DRAG_CANCEL: u8 = 3;
+    /// The deck's word to the display alone (op 90), never in a WATCH answer: a finger landed on the centred circle and has not moved. A puck that asked for presses hears it as `DRAG_DOWN`; for any other nothing is done.
+    pub const DRAG_LANDED: u8 = 4;
+    /// Op 90's answer when the circle's puck hears presses (`PRESS`).
+    pub const HEARS_PRESSES: u8 = 2;
     /// The longest WATCH answer: the view, every tap and every drag point.
     pub const WATCH_REPLY: usize = 14 + 4 * TAPS + 1 + 5 * DRAGS;
     /// SHOW's statuses.
