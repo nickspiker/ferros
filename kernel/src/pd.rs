@@ -695,6 +695,22 @@ pub fn diag(args: &str, out: &mut alloc::vec::Vec<u8>) -> Follow {
         // `diag pd fresh gpu`: the GPU's crowbar by hand (`gpu_fresh` with its own power-down first, then the fence to gpu-mem and the GPU service), refused while a GPU service runs.
         (Some("fresh"), Some("gpu")) => return gpu_by_hand(Power::Cycle, out),
         (Some("words"), Some("g3d")) => g3d_words(out),
+        // `diag pd words nocl1a`: every word of Linux's `nocl1a_save` (flexpmu_cal_local_zuma.h, 134 of them) as it reads now, offset from G#2640_0000 then value: three dividers, the user mux, the Q-channel words (G#3000, G#3084 to G#3178), their second bank (G#7000, G#7084 to G#7178), the controller option, the divider step, and the bus's DRCG and MEMCLK.
+        // Read to tell a jumped session from a cold one word by word (2026-12-15: `diag pd nocl1a`'s five words read the same on both). Refused with the domain down, where a CMU read is answered with an error.
+        (Some("words"), Some("nocl1a")) => {
+            const CMU: usize = 0x2640_0000;
+            if status(0x2880) & 1 == 0 {
+                out.extend_from_slice(b"nocl1a: down: not read\n");
+                return Follow::Nothing;
+            }
+            let head = [0x1800usize, 0x1804, 0x1808, 0x0600, 0x3000];
+            let q = (0x3084usize..=0x3178).step_by(4).chain(core::iter::once(0x7000)).chain((0x7084..=0x7178).step_by(4));
+            for o in head.into_iter().chain(q).chain([0x0800, 0x0840, 0x2_0104, 0x2_0108]) {
+                let v = rd(CMU + o);
+                let e = crate::platform::take_serror();
+                out.extend_from_slice(alloc::format!("G#{o:X} G#{v:X}{}\n", if e { " (an error answered)" } else { "" }).as_bytes());
+            }
+        }
         // `diag pd nocl1a`: the domain the GPU's four bus links end in (BLK_NOCL1A, its CMU at G#2640_0000, its PMU words at G#2880; Linux powers it on and off, flexpmu_cal_local_zuma.h `nocl1a_on`), read only: its CONFIGURATION and STATUS, and with it on its controller option and the four links' Q-channel words (LH_ACEL_MI_D0 to D3_G3D).
         // Read to tell a jumped session from a cold one (2026-12-15, b163: the GPU powered on after a jump and its first memory access was answered with a bus error, nothing latched in its S2MPU).
         (Some("nocl1a"), None) => {
