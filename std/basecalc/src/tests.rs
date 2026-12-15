@@ -356,3 +356,59 @@ fn hex_dial_geometry() {
         }
     }
 }
+
+/// The decimal dial's geometry (hex.rs `five`): every key's middle is its own key's, the ten and the fifteen are each there once and where a clock has them, every point of the disc is a key with a fair share of it.
+#[test]
+fn five_dial_geometry() {
+    use crate::hex::{self, five, Place};
+    let (mut digits, mut outer) = ([0u32; 10], [0u32; 15]);
+    for s in 0..5 {
+        for (a, b) in five::CELLS {
+            match five::place(s, a, b) {
+                Place::Readout => assert_eq!(hex::ring(a, b), 1),
+                Place::Digit(k) => digits[k] += 1,
+                Place::Outer(j) => outer[j] += 1,
+            }
+            let (x, y) = five::middle(s, a, b);
+            assert!(x * x + y * y < 1., "key {s} {a},{b} lies outside the disc");
+            let (qx, qy, _, s2) = five::warp(x, y);
+            assert_eq!(five::at(qx, qy, s2), (s, a, b), "key {s} {a},{b} at {x},{y}");
+            // Where a clock has it: a digit k at k tenths of a turn, an outer key j in the j-th fifteenth.
+            let t = f32::atan2(x, -y) / core::f32::consts::TAU;
+            let t = if t < -0.01 { t + 1. } else { t };
+            match five::place(s, a, b) {
+                Place::Digit(k) => assert!((t * 10. - k as f32).abs() < 0.01, "digit {k} at turn {t}"),
+                Place::Outer(j) => assert_eq!((t * 15.) as usize, j, "outer {j} at turn {t}"),
+                Place::Readout => {}
+            }
+        }
+    }
+    assert_eq!(digits, [1; 10]);
+    assert_eq!(outer, [1; 15]);
+    let n = 1 << 9;
+    let mut area = [0u32; 81];
+    let mut all = 0u32;
+    for j in 0..n {
+        for i in 0..n {
+            let (x, y) = ((i as f32 + 0.5) / (n / 2) as f32 - 1., (j as f32 + 0.5) / (n / 2) as f32 - 1.);
+            if x * x + y * y > 1. {
+                continue;
+            }
+            let (qx, qy, scale, s) = five::warp(x, y);
+            assert!(scale > 0., "the squish folds at {x},{y}");
+            let (s, a, b) = five::at(qx, qy, s);
+            assert!(hex::ring(a, b) <= 3 && (hex::ring(a, b) == 0 || (a >= 1 && b >= 0)), "{x},{y} is in no key: {s} {a},{b}");
+            area[five::slot(s, a, b)] += 1;
+            all += 1;
+        }
+    }
+    let mut shares = alloc_shares(&area, all);
+    shares.sort_by(|p, q| p.partial_cmp(q).unwrap());
+    println!("five: readout {} of 31; keys {} to {}", area[80] as f32 * 31. / all as f32, shares[0], shares[shares.len() - 1]);
+    assert!(shares[0] > 0.6 && shares[shares.len() - 1] < 1.4, "a key has {} or {} of an even share", shares[0], shares[shares.len() - 1]);
+}
+
+/// Each key's share of the disc against an even one (31 cells: the pentagon, and six a fifth), the readout left out.
+fn alloc_shares(area: &[u32; 81], all: u32) -> Vec<f32> {
+    area[..80].iter().filter(|n| **n != 0).map(|n| *n as f32 * 31. / all as f32).collect()
+}

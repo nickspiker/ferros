@@ -33,21 +33,31 @@ fn six(x: f32, y: f32) -> f32 {
 
 /// A point of the unit disc on the grid, and the grid's lengths per disc length there (the geometric mean of along the radius and across it).
 pub fn warp(x: f32, y: f32) -> (f32, f32, f32) {
+    warp_by(x, y, C)
+}
+
+/// `warp` with the disc's radius `c` cell widths.
+pub fn warp_by(x: f32, y: f32, c: f32) -> (f32, f32, f32) {
     let s = six(x, y);
-    let across = C + D * s;
-    let along = C + 7. * D * s;
+    let across = c + D * s;
+    let along = c + 7. * D * s;
     (x * across, y * across, f32::sqrt(along * across))
 }
 
 /// The disc's point for a point of the grid other than the middle: Newton's steps along the radius, on which the squish is r · (C + D·k·r⁶) with k the direction's cos 6θ.
 pub fn unwarp(qx: f32, qy: f32) -> (f32, f32) {
+    unwarp_by(qx, qy, C)
+}
+
+/// `unwarp` with the disc's radius `c` cell widths.
+pub fn unwarp_by(qx: f32, qy: f32, c: f32) -> (f32, f32) {
     let big = f32::sqrt(qx * qx + qy * qy);
     let (ux, uy) = (qx / big, qy / big);
     let k = D * six(ux, uy);
-    let mut r = big / C;
+    let mut r = big / c;
     for _ in 0..1 << 3 {
         let r6 = r * r * r * r * r * r;
-        r -= (r * (C + k * r6) - big) / (C + 7. * k * r6);
+        r -= (r * (c + k * r6) - big) / (c + 7. * k * r6);
     }
     (ux * r, uy * r)
 }
@@ -149,4 +159,75 @@ pub fn inside(qx: f32, qy: f32, a: i32, b: i32, sides: u8) -> (f32, f32) {
         }
     }
     (lo, hi)
+}
+
+/// The decimal dial (owner, 2026-12-15: "Can we use the penta soccer ball idea to get ten since it divides like shit?"): the same grid with one of its six sextants left out and the five that stay opened to fill the turn, as the hexagons round a football's pentagon lie. The middle cell is then a pentagon, the rings hold 5, 10 and 15 cells: the middle and the five the readout, the ten the digits, the fifteen the operators.
+/// A point z of the disc lies at z^(6/5) of the six-fold disc (its turn within its fifth made that within a sextant, its radius to the 6/5: the one way that changes no angle), and from there on the grid as `warp` has it. Each fifth is the same sextant of the grid, so a key is its fifth and its cell in that sextant.
+pub mod five {
+    use super::{cell, centre, ring, Place};
+    use core::f32::consts::TAU;
+
+    /// The sextant every fifth is drawn from: between the grid's neighbour directions (1, 0) and (1/2, √3/2), a sixth of a turn.
+    const SIXTH: f32 = TAU / 6.;
+    /// The disc's radius in cell widths: more than the dozenal dial's, since the turn's opening makes the middle cells larger and the outer ones smaller, and a wider disc gives the outer ring more of its cells. With D it reaches 3.6875 widths at the corners, short of the fifth ring's 3.75.
+    pub const C: f32 = 3. + 7. / (1 << 4) as f32;
+
+    /// A point of the unit disc on the grid (in the one sextant), the grid's lengths per disc length there, and its fifth: fifth 0 is centred on twelve o'clock, the fifths clockwise.
+    pub fn warp(x: f32, y: f32) -> (f32, f32, f32, usize) {
+        let r = f32::sqrt(x * x + y * y);
+        // The turn from the first fifth's start (a tenth before twelve o'clock), clockwise, in fifths: [0, 5).
+        let t = f32::atan2(x, -y) * (1. / TAU);
+        let v = (if t < -0.1 { t + 1.1 } else { t + 0.1 }) * 5.;
+        let s = v as usize;
+        let (s, part) = if s >= 5 { (0, 0.) } else { (s, v - s as f32) };
+        let grown = f32::powf(r, 0.2);
+        let big = r * grown;
+        let (qx, qy, scale) = super::warp_by(big * f32::cos(part * SIXTH), big * f32::sin(part * SIXTH), C);
+        (qx, qy, scale * 1.2 * grown, s)
+    }
+
+    /// The key a cell of the sextant is, as its fifth and the cell with its middle inside that fifth: a cell on the sextant's far side (a = 0) is the next fifth's cell on its near side.
+    pub fn key(s: usize, a: i32, b: i32) -> (usize, i32, i32) {
+        if a == 0 && b > 0 { (if s == 4 { 0 } else { s + 1 }, b, 0) } else { (s, a, b) }
+    }
+
+    /// The key at a point of the grid in fifth s.
+    pub fn at(qx: f32, qy: f32, s: usize) -> (usize, i32, i32) {
+        let (a, b) = cell(qx, qy);
+        key(s, a, b)
+    }
+
+    /// A key in a table of 81: the readout's cells are all the last.
+    pub fn slot(s: usize, a: i32, b: i32) -> usize {
+        if ring(a, b) <= 1 { 80 } else { s * 16 + (a * 4 + b) as usize }
+    }
+
+    /// What a key is: of the ten digits the even ones are the fifths' middles (0 at twelve o'clock) and the odd ones their starts; of the fifteen outer keys, 0 is the first clockwise of twelve o'clock.
+    pub fn place(s: usize, a: i32, b: i32) -> Place {
+        match (ring(a, b), b) {
+            (0 | 1, _) => Place::Readout,
+            (2, 0) => Place::Digit((2 * s + 9) % 10),
+            (2, _) => Place::Digit(2 * s),
+            (_, 0) => Place::Outer((3 * s + 13) % 15),
+            (_, 1) => Place::Outer((3 * s + 14) % 15),
+            _ => Place::Outer(3 * s),
+        }
+    }
+
+    /// The six cells of a fifth, by ring: one of the readout, two digits, three outer keys.
+    pub const CELLS: [(i32, i32); 6] = [(1, 0), (2, 0), (1, 1), (3, 0), (2, 1), (1, 2)];
+
+    /// The disc's point for a point of the grid (in the sextant, not the middle) in fifth s.
+    pub fn unwarp(qx: f32, qy: f32, s: usize) -> (f32, f32) {
+        let (ux, uy) = super::unwarp_by(qx, qy, C);
+        let r = f32::powf(f32::sqrt(ux * ux + uy * uy), 5. / 6.);
+        let t = ((s as f32 + f32::atan2(uy, ux) * (1. / SIXTH)) * 0.2 - 0.1) * TAU;
+        (r * f32::sin(t), -r * f32::cos(t))
+    }
+
+    /// A key's middle on the disc.
+    pub fn middle(s: usize, a: i32, b: i32) -> (f32, f32) {
+        let (cx, cy) = centre(a, b);
+        unwarp(cx, cy, s)
+    }
 }

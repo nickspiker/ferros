@@ -6,6 +6,7 @@
 //! - **The readout.** A tap there copies the value (owner: "tapping in the middle should copy to clipboard"; the clipboard is a capability handed on a gesture and only partly built, so it is said for now).
 //! - **The words** are ferros's face (ferros_glyphs, Oxanium with tatau's dozenal digits at G#10-G#1B), so a dozenal digit is its own glyph (owner: "use the lower control set of ascii, not 0-B").
 //! - **The base** follows the device's until the settings keys override it; following comes back by its key.
+//! - **Base ten is the same dial with a fifth for a sixth** (owner, 2026-12-15: "Can we use the penta soccer ball idea to get ten since it divides like shit?"; hex.rs `five`): the grid with one sextant left out and the rest opened to the whole turn, as the hexagons lie round a football's pentagon, so its rings hold 5, 10 and 15: a pentagon and five cells the readout, ten digits at a clock's tenths, fifteen operators, six of them the layer's (eight layers).
 //! - **Base twelve is its own dial** (owner, 2026-12-14, from his drawing; hex.rs has the geometry): hexagons, the seven middle cells the readout, the ring of twelve the digits at a clock's places, the ring of eighteen the operators, squished smoothly so the outer ring runs to the rim. Its right side is the same on every layer (del, AC, the four of arithmetic, the point, =), Shift is left of twelve o'clock, and the nine keys down the left and along the bottom are the layer's: the brackets and powers, the functions, their inverses and the cuts, the complex numbers, the settings. Every other base keeps the two rows above.
 
 use basecalc_kist::hex::{self, Place};
@@ -188,6 +189,30 @@ const HEX_LAYERS: [[Act; 9]; 5] = [
     ],
 ];
 
+/// The decimal dial's outer ring (hex.rs `five`; owner, 2026-12-15: "Can we use the penta soccer ball idea to get ten"), fifteen keys, key 0 the first clockwise of twelve o'clock. As the dozenal dial's: del, AC and arithmetic down the right side, here ending with = at six o'clock, and Shift left of twelve o'clock.
+const FIVE_FIXED: [(usize, Act); 9] = [
+    (14, Act::Shift),
+    (0, Act::Calc(Key::Back)),
+    (1, Act::Calc(Key::Clear)),
+    (2, Act::Calc(Key::Write(keys::DIV))),
+    (3, Act::Calc(Key::Write(keys::MUL))),
+    (4, Act::Calc(Key::Write(keys::SUB))),
+    (5, Act::Calc(Key::Write(keys::ADD))),
+    (6, Act::Calc(Key::Write(keys::POINT))),
+    (7, Act::Calc(Key::Equals)),
+];
+/// The six keys Shift changes, down the left side (keys 13 down to 8), a layer a row.
+const FIVE_LAYERS: [[Act; 6]; 8] = [
+    [Act::Calc(Key::Write(keys::SQRT)), Act::Calc(Key::Square), Act::Calc(Key::Write(keys::POW)), Act::Calc(Key::Write(keys::PREV)), Act::Calc(Key::Write(keys::OPEN)), Act::Calc(Key::Write(keys::CLOSE))],
+    [Act::Calc(Key::Write(keys::PI)), Act::Calc(Key::Write(keys::E)), Act::Calc(Key::Write(keys::RECIP)), Act::Calc(Key::Write(keys::MOD)), Act::Calc(Key::Write(keys::ABS)), Act::Calc(Key::Write(keys::LOGB))],
+    [Act::Calc(Key::Write(keys::SIN)), Act::Calc(Key::Write(keys::COS)), Act::Calc(Key::Write(keys::TAN)), Act::Calc(Key::Write(keys::LN)), Act::Calc(Key::Write(keys::LOG)), Act::Calc(Key::Write(keys::ERF))],
+    [Act::Calc(Key::Write(keys::ASIN)), Act::Calc(Key::Write(keys::ACOS)), Act::Calc(Key::Write(keys::ATAN)), Act::Calc(Key::Write(keys::INT)), Act::Calc(Key::Write(keys::FRAC)), Act::Calc(Key::Write(keys::SIGN))],
+    [Act::Calc(Key::Write(keys::CEIL)), Act::Calc(Key::Write(keys::FLOOR)), Act::Calc(Key::Write(keys::ROUND)), Act::Calc(Key::Write(keys::RAND)), Act::Calc(Key::Write(keys::GRAND)), Act::Calc(Key::Write(keys::CATALAN))],
+    [Act::Calc(Key::Write(keys::I)), Act::Calc(Key::Write(keys::RE)), Act::Calc(Key::Write(keys::IM)), Act::Calc(Key::Write(keys::ARG)), Act::Calc(Key::Write(keys::PHI)), Act::Calc(Key::Write(keys::GAMMA))],
+    [Act::Calc(Key::Angle), Act::Calc(Key::Fewer), Act::Calc(Key::More), Act::Calc(Key::Write(keys::CPLX_OPEN)), Act::Calc(Key::Write(keys::CPLX_COMMA)), Act::Calc(Key::Write(keys::CPLX_CLOSE))],
+    [Act::BaseNext, Act::BaseDevice, Act::None, Act::None, Act::None, Act::None],
+];
+
 /// The quick bases the settings layer steps thru.
 pub const QUICK: [u8; 6] = [2, 8, 10, 12, 16, 36];
 
@@ -209,6 +234,8 @@ pub struct Dial {
     pub layers: usize,
     /// The dozenal dial (hex.rs): `inner` is the twelve digits by their place on the clock and `outer` the eighteen keys of the outer ring.
     pub hex: bool,
+    /// The decimal dial (hex.rs `five`), with `hex`: `inner` the ten digits and `outer` the fifteen keys of the outer ring.
+    pub five: bool,
 }
 
 impl Dial {
@@ -221,7 +248,17 @@ impl Dial {
             for (k, act) in HEX_LAYERS[layer % HEX_LAYERS.len()].iter().enumerate() {
                 outer[16 - k] = *act;
             }
-            return Dial { n: 12, core: 0., mid: 0., inner: (0..12).map(|d| Act::Calc(Key::Digit(d))).collect(), outer, layers: HEX_LAYERS.len(), hex: true };
+            return Dial { n: 12, core: 0., mid: 0., inner: (0..12).map(|d| Act::Calc(Key::Digit(d))).collect(), outer, layers: HEX_LAYERS.len(), hex: true, five: false };
+        }
+        if base == 10 {
+            let mut outer = vec![Act::None; 15];
+            for (j, act) in FIVE_FIXED {
+                outer[j] = act;
+            }
+            for (k, act) in FIVE_LAYERS[layer % FIVE_LAYERS.len()].iter().enumerate() {
+                outer[13 - k] = *act;
+            }
+            return Dial { n: 10, core: 0., mid: 0., inner: (0..10).map(|d| Act::Calc(Key::Digit(d))).collect(), outer, layers: FIVE_LAYERS.len(), hex: true, five: true };
         }
         let n = ring_of(base);
         let core = 0.25 + n as f32 / 64.;
@@ -263,7 +300,7 @@ impl Dial {
                 }
             })
             .collect();
-        Dial { n, core, mid, inner, outer, layers, hex: false }
+        Dial { n, core, mid, inner, outer, layers, hex: false, five: false }
     }
 
     /// The key at a point of the unit circle (y down, the dial upright): Copy in the readout, None past the rim.
@@ -273,9 +310,16 @@ impl Dial {
             return None;
         }
         if self.hex {
-            let (qx, qy, _) = hex::warp(x, y);
-            let (a, b) = hex::cell(qx, qy);
-            return Some(match hex::place(a, b) {
+            let place = if self.five {
+                let (qx, qy, _, s) = hex::five::warp(x, y);
+                let (s, a, b) = hex::five::at(qx, qy, s);
+                hex::five::place(s, a, b)
+            } else {
+                let (qx, qy, _) = hex::warp(x, y);
+                let (a, b) = hex::cell(qx, qy);
+                hex::place(a, b)
+            };
+            return Some(match place {
                 Place::Readout => Act::Copy,
                 Place::Digit(k) => self.inner[k],
                 Place::Outer(j) => self.outer[j],
@@ -530,54 +574,71 @@ pub fn paint(px: &mut [G2t16], d: usize, dial: &Dial, layer: usize, screen: &Scr
     }
 }
 
-/// The dozenal dial (hex.rs) into `px`, as `paint` does: the words first (the readout's, then each key's face at its cell's middle), then each key under them, then the ground.
+/// The dozenal or the decimal dial (hex.rs) into `px`, as `paint` does: the words first (the readout's, then each key's face at its cell's middle), then each key under them, then the ground.
 fn paint_hex(px: &mut [G2t16], d: usize, dial: &Dial, layer: usize, screen: &Screen, g: &mut Glyphs) {
     let rp = d as f32 * 0.5;
     let base = screen.base;
+    let five = dial.five;
     let (ink, dim, error) = (G2t16::from_g2t8(INK), G2t16::from_g2t8(INK_DIM), G2t16::from_g2t8(INK_ERROR));
-    // The readout, the seven middle cells as one: the value across the middle row (three cells wide), the expression in the two cells above and the base (a dot when overridden) or "copied" in the two below. The squish is plain scaling this near the middle, so a cell's width is the radius over `hex::C`.
+    // The readout, the middle cells as one: the value across the middle, the expression in the cells above and the base (a dot when overridden) or "copied" in those below. The dozenal squish is plain scaling this near the middle, so a cell's width is the radius over `hex::C`; the decimal one opens the middle wider, its lines set by the radius.
     let u = rp * (1. / hex::C);
-    words(px, d, g, screen.expr, rp, rp - u * 0.72, u * 0.26, u * 1.7, dim);
-    words(px, d, g, screen.value, rp, rp, u * 0.5, u * 2.7, if screen.error { error } else if screen.dim { dim } else { ink });
+    let (line, value, value_room, small, small_room) = if five { (rp * 0.25, rp * 0.16, rp * 0.82, rp * 0.085, rp * 0.5) } else { (u * 0.72, u * 0.5, u * 2.7, u * 0.26, u * 1.7) };
+    words(px, d, g, screen.expr, rp, rp - line, small, small_room, dim);
+    words(px, d, g, screen.value, rp, rp, value, value_room, if screen.error { error } else if screen.dim { dim } else { ink });
     let under = if screen.copied { "copied".to_string() } else { format!("{}{}", keys::base_label(base), if screen.following { "" } else { " \u{2022}" }) };
-    words(px, d, g, &under, rp, rp + u * 0.72, u * 0.2, u * 1.7, dim);
-    // Every cell of the three rings: what its key is, its body's colour, which of its sides are the key's edges; and each key's face at its cell's middle, as big as the cell is there.
+    words(px, d, g, &under, rp, rp + line, small * 0.77, small_room, dim);
+    // Every key: what it is, its body's colour, and its face at its cell's middle, as big as the cell is there. A table entry a key: the dozenal dial's by its cell (`hex::slot`), the decimal one's by its fifth and cell (`hex::five::slot`).
     let (core_px, ground) = (G2t16::from_g2t8(CORE), G2t16::from_g2t8(GROUND));
-    let mut body = [ground; 49];
+    let mut body = [core_px; 81];
+    // (what the key is, its table entry, its middle on the disc, the point half a cell in from its middle on the disc, whether it is of the outer ring)
+    let mut keys_at: Vec<(Place, usize, (f32, f32), (f32, f32), bool)> = Vec::new();
+    if five {
+        for s in 0..5 {
+            for (a, b) in hex::five::CELLS {
+                let (cx, cy) = hex::centre(a, b);
+                let far = f32::sqrt(cx * cx + cy * cy);
+                keys_at.push((hex::five::place(s, a, b), hex::five::slot(s, a, b), hex::five::unwarp(cx, cy, s), hex::five::unwarp(cx * (1. - 0.5 / far), cy * (1. - 0.5 / far), s), hex::ring(a, b) == 3));
+            }
+        }
+    } else {
+        for a in -3i32..=3 {
+            for b in -3i32..=3 {
+                if hex::ring(a, b) == 0 || hex::ring(a, b) > 3 {
+                    continue;
+                }
+                let (cx, cy) = hex::centre(a, b);
+                let far = f32::sqrt(cx * cx + cy * cy);
+                keys_at.push((hex::place(a, b), hex::slot(a, b), hex::unwarp(cx, cy), hex::unwarp(cx * (1. - 0.5 / far), cy * (1. - 0.5 / far)), hex::ring(a, b) == 3));
+            }
+        }
+    }
+    for (place, at, (mut x, mut y), (ix, iy), outer) in keys_at {
+        let act = match place {
+            Place::Readout => continue,
+            Place::Digit(k) => dial.inner[k],
+            Place::Outer(j) => dial.outer[j],
+        };
+        let (s, colour) = face(act, base, layer, screen.radians, screen.following);
+        body[at] = G2t16::from_g2t8(colour);
+        let mut room = f32::MAX;
+        if outer {
+            // A key of the outer ring runs from its inner side (half a cell in from its middle) to the rim: its face sits midway between the two, and is no wider than the circle leaves it there.
+            let (near, r) = (f32::sqrt(ix * ix + iy * iy), f32::sqrt(x * x + y * y));
+            let mid = (near + 1.) * 0.5 / r;
+            (x, y) = (x * mid, y * mid);
+            room = (f32::sqrt(1. - y * y) - x.abs()) * rp * 1.75;
+        }
+        let wide = rp / if five { hex::five::warp(x, y).2 } else { hex::warp(x, y).2 };
+        // WHY the lesser: the words must fit both the key's width and what the rim leaves beside its middle; neither is a guard, each is a length the face is fitted to (as `words` fits it to `room`).
+        words(px, d, g, &s, rp + x * rp, rp + y * rp, wide * if s.chars().count() > 2 { 0.36 } else { 0.55 }, f32::min(wide * 0.8, room), ink);
+    }
+    // Which of each cell's sides are its key's edges, by the grid's cell (the decimal dial's fifths are all the one sextant of it).
     let mut sides = [0u8; 49];
     for a in -3i32..=3 {
         for b in -3i32..=3 {
-            if hex::ring(a, b) > 3 {
-                continue;
+            if hex::ring(a, b) <= 3 {
+                sides[hex::slot(a, b)] = hex::sides(a, b);
             }
-            let act = match hex::place(a, b) {
-                Place::Readout => Act::Copy,
-                Place::Digit(k) => dial.inner[k],
-                Place::Outer(j) => dial.outer[j],
-            };
-            let (s, colour) = face(act, base, layer, screen.radians, screen.following);
-            let at = hex::slot(a, b);
-            sides[at] = hex::sides(a, b);
-            if act == Act::Copy {
-                body[at] = core_px;
-                continue;
-            }
-            body[at] = G2t16::from_g2t8(colour);
-            let (cx, cy) = hex::centre(a, b);
-            let (mut x, mut y) = hex::unwarp(cx, cy);
-            let mut room = f32::MAX;
-            if hex::ring(a, b) == 3 {
-                // A key of the outer ring runs from its inner side (half a cell in from its middle) to the rim: its face sits midway between the two, and is no wider than the circle leaves it there.
-                let far = f32::sqrt(cx * cx + cy * cy);
-                let (ix, iy) = hex::unwarp(cx * (1. - 0.5 / far), cy * (1. - 0.5 / far));
-                let (near, r) = (f32::sqrt(ix * ix + iy * iy), f32::sqrt(x * x + y * y));
-                let mid = (near + 1.) * 0.5 / r;
-                (x, y) = (x * mid, y * mid);
-                room = (f32::sqrt(1. - y * y) - x.abs()) * rp * 1.75;
-            }
-            let wide = rp / hex::warp(x, y).2;
-            // WHY the lesser: the words must fit both the key's width and what the rim leaves beside its middle; neither is a guard, each is a length the face is fitted to (as `words` fits it to `room`).
-            words(px, d, g, &s, rp + x * rp, rp + y * rp, wide * if s.chars().count() > 2 { 0.36 } else { 0.55 }, f32::min(wide * 0.8, room), ink);
         }
     }
     // The keys under the words: each pixel's point on the grid, its key, its distance in from the key's two nearest edges in pixels (the corners rounded by the soft minimum), half a gutter in; the ground under all.
@@ -591,10 +652,17 @@ fn paint_hex(px: &mut [G2t16], d: usize, dial: &Dial, layer: usize, screen: &Scr
             if rim <= 0. {
                 continue;
             }
-            let (qx, qy, scale) = hex::warp(ux, uy);
-            let (a, b) = hex::cell(qx, qy);
-            let at = hex::slot(a, b);
-            let (lo, hi) = hex::inside(qx, qy, a, b, sides[at]);
+            let (qx, qy, scale, at, a, b) = if five {
+                let (qx, qy, scale, s) = hex::five::warp(ux, uy);
+                let (a, b) = hex::cell(qx, qy);
+                let (s, ka, kb) = hex::five::key(s, a, b);
+                (qx, qy, scale, hex::five::slot(s, ka, kb), a, b)
+            } else {
+                let (qx, qy, scale) = hex::warp(ux, uy);
+                let (a, b) = hex::cell(qx, qy);
+                (qx, qy, scale, if hex::ring(a, b) <= 1 { 80 } else { hex::slot(a, b) }, a, b)
+            };
+            let (lo, hi) = hex::inside(qx, qy, a, b, sides[hex::slot(a, b)]);
             let wide = rp / scale;
             let i = y * d + x;
             let cov = edge(soft_min(lo * wide, hi * wide, gutter) - gutter * 0.5) * rim;
