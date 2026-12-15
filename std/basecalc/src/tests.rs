@@ -320,7 +320,7 @@ fn hex_dial_geometry() {
             }
         }
     }
-    // Each ring's middles lie at one radius of the disc (the squish's E and K).
+    // Each ring's middles lie at one radius of the disc (the squish's A and B).
     for n in [2, 3] {
         let radii: Vec<f32> = (-3i32..=3).flat_map(|a| (-3i32..=3).map(move |b| (a, b))).filter(|&(a, b)| hex::ring(a, b) == n).map(|(a, b)| {
             let (cx, cy) = hex::centre(a, b);

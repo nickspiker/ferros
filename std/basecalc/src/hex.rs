@@ -1,16 +1,18 @@
 //! The dozenal dial's geometry (owner, 2026-12-14, with two drawings: "For the dozenal calculator, whatever you think fits for the outer operators. However you think would be best to kinda squish it to make it fit the circle").
 //!
 //! - **The grid.** Hexagons with a point up, a cell's width the unit: the middle cell and the six round it are the readout, the twelve of the next ring the digits (twelve o'clock is 0, clockwise, a clock's own places), the eighteen of the ring after the operators.
-//! - **The squish.** A point z of the unit disc (as a complex number) lies at C · z · (1 + E · Re(z⁶) / (k⁶ + |z|⁶)) of the grid, k being K / C: polynomials over a polynomial that is never 0, so smooth at every order everywhere, with no point turned about the middle. Re(z⁶) is r⁶ · cos 6θ, the lowest term with a hexagon's symmetry that is smooth at the middle: nothing near the middle, and growing to E toward the rim, so a circle of the disc is a rounded hexagon of the grid. E and K are the two numbers that put a ring's cells at one radius (owner, 2026-12-15: "distort the grid smoothly such that the centerpoint of the inner honeycomb centers are all at the same radi from the center"): the twelve digits' middles lie 2 and √3 cells out on the grid, the eighteen operators' 3 and √7, and both rings come out as circles on the disc. At the rim the corner keys and the side keys come out near the same size.
+//! - **The squish.** A point of the unit disc that plain scaling would put p cells from the middle, in the direction θ, lies p · (1 + (A + B · p) · cos 6θ) cells out in that same direction: the cells toward the grid's corners drawn in and those toward its sides let out by a share of their own distance, inner points and outer alike, so each hexagonal ring of the grid is a circle of the disc (owner, 2026-12-15: "distort the grid smoothly such that the centerpoint of the inner honeycomb centers are all at the same radi from the center", then of a first form whose term grew as the sixth power: "the linear out idea rather than the squared distort out ... it seems to stretch the outer points too far and the inner points not enough"). A and B are the two numbers that put both rings' middles on circles: the twelve digits' lie 2 and √3 cells out on the grid, the eighteen operators' 3 and √7. A direction has no meaning at the middle itself, so there the term is faded in over the first cell (`S`), which leaves the squish smooth to the sixth order at that one point and at every order everywhere else.
 //! - **The rim.** A key of the outer ring has no neighbour beyond it, so it runs to the circle: the grid's cells past the third ring belong to the nearest key of the third.
 //! - Nothing here draws: dial.rs paints and hits thru these, and the host's tests run them.
 
 /// The squish: the disc's radius in cell widths.
 pub const C: f32 = 3. + 1. / (1 << 2) as f32;
-/// The squish's two numbers, the grid's own and no knobs: the hexagon's term is E · R⁶ / (K⁶ + R⁶) for a point that would lie R cells out with no such term.
-/// The digits' ring is a circle when the term is 7 − 4√3 where R is (2 + √3) / 2 (then a corner cell is at 2 and a side cell at √3), the operators' when it is 1/11 where R is 11/4 (3 and √7, the side cell 19.1 degrees off the corner, where cos 6θ is −5/12); E and K are what gives both.
-pub const E: f32 = 0.093604481;
-pub const K: f32 = 1.52991892;
+/// The squish's two numbers, the grid's own and no knobs: the hexagon's term is (A + B · p) · cos 6θ for a point plain scaling would put p cells out.
+/// The digits' ring is a circle when the term is 7 − 4√3 at p = (2 + √3) / 2 (then a corner cell is at 2 and a side cell at √3), the operators' when it is 1/11 at p = 11/4 (3 and √7, the side cell 19.1 degrees off the corner, where cos 6θ is −5/12); A and B are the line thru both, the fade (`S`) reckoned in.
+pub const A: f32 = 0.032314249;
+pub const B: f32 = 0.021320819;
+/// Where the term fades in, cells from the middle: p⁶ / (p⁶ + S⁶) of it is there, all but a 240th by the digits' ring.
+pub const S: f32 = 0.75;
 /// The rows' spacing in cell widths (√3/2).
 pub const ROW: f32 = 0.866_025_4;
 /// Farther than any edge of a cell from a point of it: the distance said for an edge that is not there.
@@ -39,20 +41,23 @@ pub fn warp(x: f32, y: f32) -> (f32, f32, f32) {
     warp_by(x, y, C)
 }
 
-/// The hexagon's term at a point of the disc for a disc `c` cells in radius: (the term times cos 6θ, how much faster it grows along the radius than the point's own distance).
+/// The hexagon's term at a point of the disc for a disc `c` cells in radius: (the term, what it adds to the grid's lengths along the radius beyond the term itself).
 fn term(x: f32, y: f32, c: f32) -> (f32, f32) {
-    let r2 = x * x + y * y;
-    let k = K / c;
-    let k6 = k * k * k * k * k * k;
-    let den = k6 + r2 * r2 * r2;
-    (E * six(x, y) / den, 6. * k6 / den)
+    let p2 = c * c * (x * x + y * y);
+    let p = f32::sqrt(p2);
+    let c2 = c * c;
+    let s6 = S * S * S * S * S * S;
+    let den = p2 * p2 * p2 + s6;
+    // cos 6θ times the fade: Re(z⁶) · c⁶ over p⁶ + S⁶, with no division at the middle.
+    let turn = six(x, y) * c2 * c2 * c2 / den;
+    ((A + B * p) * turn, turn * (B * p + (A + B * p) * 6. * s6 / den))
 }
 
 /// `warp` with the disc's radius `c` cell widths.
 pub fn warp_by(x: f32, y: f32, c: f32) -> (f32, f32, f32) {
     let (t, grow) = term(x, y, c);
     let across = c * (1. + t);
-    let along = c * (1. + t * (1. + grow));
+    let along = c * (1. + t + grow);
     (x * across, y * across, f32::sqrt(along * across))
 }
 
@@ -68,7 +73,7 @@ pub fn unwarp_by(qx: f32, qy: f32, c: f32) -> (f32, f32) {
     let mut r = big / c;
     for _ in 0..1 << 3 {
         let (t, grow) = term(ux * r, uy * r, c);
-        r -= (c * r * (1. + t) - big) / (c * (1. + t * (1. + grow)));
+        r -= (c * r * (1. + t) - big) / (c * (1. + t + grow));
     }
     (ux * r, uy * r)
 }
@@ -83,7 +88,7 @@ pub fn centre(a: i32, b: i32) -> (f32, f32) {
     (a as f32 + b as f32 * 0.5, b as f32 * ROW)
 }
 
-/// The key holding a point of the grid: the cell whose middle is nearest, and past the third ring the nearest cell of the third (the disc reaches C · (1 + E) at the most, 3.55 widths, and the fifth ring begins at 3.75, so only the fourth is ever met).
+/// The key holding a point of the grid: the cell whose middle is nearest, and past the third ring the nearest cell of the third (the disc reaches C · (1 + A + B · C) at the most, 3.58 widths, and the fifth ring begins at 3.75, so only the fourth is ever met).
 pub fn cell(qx: f32, qy: f32) -> (i32, i32) {
     let fb = qy * (1. / ROW);
     let fa = qx - fb * 0.5;
@@ -180,8 +185,8 @@ pub mod five {
 
     /// The sextant every fifth is drawn from: between the grid's neighbour directions (1, 0) and (1/2, √3/2), a sixth of a turn.
     const SIXTH: f32 = TAU / 6.;
-    /// The disc's radius in cell widths: more than the dozenal dial's, since the turn's opening makes the middle cells larger and the outer ones smaller, and a wider disc gives the outer ring more of its cells. It reaches C · (1 + E) at the most, 3.69 widths, short of the fifth ring's 3.75.
-    pub const C: f32 = 3. + 3. / (1 << 3) as f32;
+    /// The disc's radius in cell widths: a little more than the dozenal dial's, since the turn's opening makes the middle cells larger and the outer ones smaller, and a wider disc gives the outer ring more of its cells. It reaches C · (1 + A + B · C) at the most, 3.65 widths, short of the fifth ring's 3.75 by more than the rim's last pixel.
+    pub const C: f32 = 3. + 5. / (1 << 4) as f32;
 
     /// A point of the unit disc on the grid (in the one sextant), the grid's lengths per disc length there, and its fifth: fifth 0 is centred on twelve o'clock, the fifths clockwise.
     pub fn warp(x: f32, y: f32) -> (f32, f32, f32, usize) {
