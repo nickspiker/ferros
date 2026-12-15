@@ -404,8 +404,9 @@ fn face(act: Act, base: u8, layer: usize, radians: bool, following: bool) -> (St
         Act::Calc(Key::More) => ("+dig".into(), CONTROL),
         Act::Calc(Key::Write(u)) => (label_in(u, base).into(), kind_colour(u)),
         Act::Calc(k) => (k.label(), FUNCTION),
-        // WHY the floor on the base: the layer is written in the base in use, and a base under 2 has no digits (never: the engine holds 2 to 36).
-        Act::Shift => (if layer == 0 { "\u{2191}".into() } else { format!("\u{2191}{}", digits(&keys::in_base(layer, base.max(2)), base)) }, if layer == 0 { CONTROL } else { SHIFTED }),
+        // The page's number always, in the base in use (owner, 2026-12-15: "we should always show the page select/shift key thing ... shows 0 or -": 0, or Zil's glyph in base twelve).
+        // WHY the floor on the base: the number is written in the base in use, and a base under 2 has no digits (never: the engine holds 2 to 36).
+        Act::Shift => (format!("\u{2191}{}", digits(&keys::in_base(layer, base.max(2)), base)), if layer == 0 { CONTROL } else { SHIFTED }),
         Act::BaseNext => (keys::base_label(base), if following { CONTROL } else { SHIFTED }),
         Act::BaseDevice => ("dev#".into(), if following { SHIFTED } else { CONTROL }),
         Act::DigitPage => ("\u{2026}".into(), CONTROL),

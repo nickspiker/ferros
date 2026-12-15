@@ -180,6 +180,10 @@ pub fn main() {
             };
             if let Some(k) = key {
                 copied = false;
+                // A key pressed: the first page again (owner, 2026-12-15: "when a button is pressed it goes back to zero/zil"). The keys a person presses several times running stay on their page: the digits shown, fewer or more, and the next base.
+                if !matches!(k, Key::Fewer | Key::More) && act != Act::BaseNext {
+                    layer = 0;
+                }
                 let change = pad.calc.press(k);
                 if change.save {
                     pad.save();
