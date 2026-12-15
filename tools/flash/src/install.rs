@@ -144,6 +144,53 @@ pub struct AndroidFacts {
     pub unlock_allowed: Option<bool>,
     /// `ro.boot.verifiedbootstate` (green on a locked device running Google's build, orange when unlocked).
     pub verified_boot: String,
+    /// `ro.boot.hardware.sku`: the model code printed on the box and under Regulatory labels (G8HHN), which tells the variants of one product apart. Empty when Android names none.
+    pub sku: String,
+    /// What Android says of who sold the device and whose network it is on, each property as read and only when present (`CARRIER_PROPS`): kept in the run log so a report of a refused unlock says which variant refused, and never judged here (which of them a carrier's lock shows in is not yet known: the first reports will say).
+    pub carrier: Vec<(&'static str, String)>,
+}
+
+/// The properties kept in `AndroidFacts::carrier`, each with its field name in the run log. None of them names the device or its person: a carrier's code, a network's name, a hardware revision.
+pub const CARRIER_PROPS: [(&str, &str); 6] = [
+    ("ro.boot.cid", "boot_cid"),
+    ("ro.oem_unlock_supported", "oem_unlock_supported"),
+    ("ro.carrier", "carrier"),
+    ("gsm.sim.operator.alpha", "sim_operator"),
+    ("gsm.operator.alpha", "network_operator"),
+    ("ro.boot.hardware.revision", "hardware_revision"),
+];
+
+/// What a model code is, for the codes known (the Pixel 8a's four, from iFixit's and PhoneMore's listings and GrapheneOS's forum, read 2026-12-15; Google publishes no such table): where it is sold, and for one of them who sells it.
+/// A code not here is shown bare.
+pub fn variant(product: &str, sku: &str) -> Option<&'static str> {
+    match (product, sku.trim().to_ascii_uppercase().as_str()) {
+        ("akita", "G8HHN") => Some("the US model with mmWave, the one Verizon sells"),
+        ("akita", "GKV4X") => Some("the North American model"),
+        ("akita", "G6GPR") => Some("the international model"),
+        ("akita", "G576D") => Some("the Japanese model"),
+        _ => None,
+    }
+}
+
+/// The model code and what it is, as a clause after the model's name: ", model G8HHN (the US model with mmWave, the one Verizon sells)"; empty when Android named no code.
+pub fn variant_words(product: &str, sku: &str) -> String {
+    let sku = sku.trim();
+    if sku.is_empty() {
+        return String::new();
+    }
+    match variant(product, sku) {
+        Some(what) => format!(", model {sku} ({what})"),
+        None => format!(", model {sku}"),
+    }
+}
+
+/// What a person can do when the switch stays grey, by the variant: the one case where the answer is the seller's and not theirs or ours.
+/// The Verizon line says "may": Verizon's Pixels have kept their bootloaders locked after the carrier's release (CalyxOS's install notes; Verizon's own forum disputes it), and no run of ours has seen one.
+pub fn grey_words(product: &str, sku: &str) -> &'static str {
+    match (product, sku.trim().to_ascii_uppercase().as_str()) {
+        ("akita", "G8HHN") => "If the switch stays grey once the device has been online, the carrier that sold it holds it. Bought from Verizon, it may stay grey for good, even paid off: ask Verizon whether they allow a bootloader unlock on it, and if they do not, ferros cannot go on this device. Bought elsewhere, the seller releases it on request once it is paid off, and the switch lights the next time the device is online.",
+        _ => "If the switch stays grey once the device has been online, the carrier that sold it holds it: they release it on request once it is paid off, and the switch lights the next time the device is online.",
+    }
 }
 
 impl AndroidFacts {
@@ -167,6 +214,8 @@ impl AndroidFacts {
             locked: flag("ro.boot.flash.locked"),
             unlock_allowed: flag("sys.oem_unlock_allowed"),
             verified_boot: s("ro.boot.verifiedbootstate"),
+            sku: s("ro.boot.hardware.sku").trim().to_string(),
+            carrier: CARRIER_PROPS.iter().filter_map(|&(prop, field)| p.get(prop).map(|v| (field, v.trim().to_string()))).filter(|(_, v)| !v.is_empty()).collect(),
         }
     }
 
@@ -178,6 +227,12 @@ impl AndroidFacts {
         }
         if let Some(a) = self.unlock_allowed {
             e = e.flag("unlock_allowed", a);
+        }
+        if !self.sku.is_empty() {
+            e = e.id("sku", &self.sku);
+        }
+        for (field, v) in &self.carrier {
+            e = e.id(field, v);
         }
         e
     }
@@ -223,7 +278,14 @@ impl Android {
             Android::DebuggingOff => format!("The device is in Android, but USB debugging is off.\n  {}\n  {}", FIRST_STEP[1], FIRST_STEP[2]),
             Android::NotAllowed => "The device has not allowed this computer yet. Unlock its screen and tap Allow on the question \"Allow USB debugging?\".".into(),
             Android::NotABoard { device } => format!("This device answers `{device}`: ferros runs on the Pixel 8a and the Pixel 8 Pro only. Nothing was changed."),
-            Android::UnlockOff { .. } => UNLOCK_OFF.into(),
+            // The variant and what a grey switch means for it follow the switch's words: this is the screen a person whose device is held by a carrier ends on.
+            Android::UnlockOff { facts } => {
+                let product = facts.device.trim();
+                let model = Board::for_product(product).map(|b| b.model).unwrap_or_default();
+                let which = variant_words(product, &facts.sku);
+                let this = if model.is_empty() || which.is_empty() { String::new() } else { format!(" This is a {model}{which}.") };
+                format!("{UNLOCK_OFF}{this} {}", grey_words(product, &facts.sku))
+            }
             Android::Ready { facts, board, validated } => {
                 let base = release.base(&board.product).map(|b| b.build.to_uppercase()).unwrap_or_default();
                 let build = if *validated {
@@ -232,7 +294,7 @@ impl Android {
                     format!("Android {} ({}). ferros is checked against {base}: the installer puts that build's bootloader, radio and firmware on first, whatever the device runs now.", facts.version, facts.build)
                 };
                 let ask = if facts.unlock_shown() { "" } else { " Android does not say whether OEM unlocking is on, so its bootloader is asked." };
-                format!("This is a {}. {build}{ask}", board.model)
+                format!("This is a {}{}. {build}{ask}", board.model, variant_words(&board.product, &facts.sku))
             }
         }
     }
@@ -278,7 +340,7 @@ pub fn android<T: Transport>(t: T, key: &adb::Key, name: &str, release: &Release
     let out = judge(facts, release, refused);
     match &out {
         Android::Ready { facts, board, validated } => {
-            r.ev(Ev::info("android", "a {}; the base build: {}").t(&board.model).t(if *validated { "yes" } else { "no" }).flag("validated", *validated));
+            r.ev(Ev::info("android", "a {}{}; the base build: {}").t(&board.model).t(&variant_words(&board.product, &facts.sku)).t(if *validated { "yes" } else { "no" }).flag("validated", *validated));
             if !facts.unlock_shown() {
                 let prop = if facts.unlock_allowed.is_some() { "reads 0" } else { "absent" };
                 r.ev(Ev::info("android", "Android does not show OEM unlocking on (sys.oem_unlock_allowed {}): the bootloader is asked").t(prop).id("unlock_allowed_prop", prop));
@@ -961,6 +1023,26 @@ mod tests {
         let p = Props::parse("[ro.build.version.release]: [16]\n[ro.build.id]: [CP2A.260805.005]\n[ro.product.device]: [akita]\n[ro.boot.flash.locked]: [1]\n[sys.oem_unlock_allowed]: [1]\n[ro.boot.verifiedbootstate]: [green]\n");
         let f = AndroidFacts::from_props(&p);
         assert_eq!((f.version.as_str(), f.locked, f.unlock_allowed, f.verified_boot.as_str()), ("16", Some(true), Some(true), "green"));
+    }
+
+    /// The variant: the model code and the carrier's properties read when present, said beside the model's name, and a grey switch's words by the variant.
+    #[test]
+    fn android_variant_said() {
+        let r = Release { channel: String::new(), made: 0, commit: [0; 20], ordinal: None, artefacts: vec![], bases: vec![], values: vec![] };
+        let p = Props::parse("[ro.build.version.release]: [17]\n[ro.build.id]: [CP41.260828.004.A8]\n[ro.product.device]: [akita]\n[ro.boot.flash.locked]: [1]\n[ro.boot.hardware.sku]: [G8HHN]\n[ro.boot.cid]: [00000000]\n[gsm.sim.operator.alpha]: []\n");
+        let f = AndroidFacts::from_props(&p);
+        assert_eq!(f.sku, "G8HHN");
+        assert_eq!(f.carrier, vec![("boot_cid", "00000000".to_string())]);
+        let w = judge(f.clone(), &r, false).words(&r);
+        assert!(w.starts_with("This is a Pixel 8a, model G8HHN (the US model with mmWave, the one Verizon sells)."), "{w}");
+        let w = judge(f.clone(), &r, true).words(&r);
+        assert!(w.contains("This is a Pixel 8a, model G8HHN") && w.contains("ask Verizon"), "{w}");
+        // A code not known is shown bare, with the plain carrier line; none at all says nothing of a model.
+        let mut g = f.clone();
+        g.sku = "GXXXX".into();
+        let w = judge(g, &r, true).words(&r);
+        assert!(w.contains("This is a Pixel 8a, model GXXXX.") && !w.contains("Verizon"), "{w}");
+        assert_eq!(variant_words("akita", ""), "");
     }
 
     /// A device made of memory: named partitions, one LU's whole disk, a vault.
