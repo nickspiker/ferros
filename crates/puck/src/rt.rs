@@ -388,12 +388,24 @@ fn scratch(h: &mut Held, bytes: usize) -> Option<&'static mut [u64]> {
     Some(unsafe { core::slice::from_raw_parts_mut(h.scratch.as_mut_ptr(), words) })
 }
 
-/// Where the next square of `bytes` goes: at the slot's start when that clears the one the display has, else just past it (the two never overlap, so the display reads a whole square while the next is drawn).
-fn next_offset(shown: Option<(u64, u64)>, bytes: u64) -> u64 {
-    match shown {
-        Some((off, len)) if off < bytes => (off + len + 63) & !63,
-        _ => 0,
+/// The bytes a slot holds past its porch (ferros_sys `PUCK_BYTES`).
+const ROOM: u64 = ferros_sys::PUCK_BYTES as u64 - PORCH;
+
+/// Where the next square of `bytes` goes, clear of the one the display has (the two never overlap, so the display reads a whole square while the next is drawn); None when neither side of that one has the room.
+/// At the slot's start when the shown one lies past that many bytes. With the shown one at the start: past it, and farther out when the slot has the room, as far as twice the new square's bytes, so that the square after this one, up to twice this one's bytes, fits at the start again. Until 2026-12-15 it went straight after the shown one, and a circle pinched larger step by step needed a third place past both (the Pro: basecalc asked for 78 MB at 2014 pixels, 31 times, and showed no square at those sizes).
+/// WHY the two limits: `far` is a place, the lesser of the headroom wanted and the last place the square still ends inside the slot; the greater of it and `after` keeps the square clear of the shown one. PROOF it fits: a square is at most half the slot (`SIDE_MAX`), so `after` + bytes and `far` + bytes are each at most the slot.
+fn next_offset(shown: Option<(u64, u64)>, bytes: u64) -> Option<u64> {
+    let Some((off, len)) = shown else { return Some(0) };
+    if bytes <= off {
+        return Some(0);
     }
+    let after = (off + len + 63) & !63;
+    if off == 0 {
+        let far = (2 * bytes).min(ROOM - bytes) & !63;
+        return Some(after.max(far));
+    }
+    // The shown one is not at the start and the new one is larger than what lies before it: past the shown one, if the slot reaches (WHY: the slot's addresses end there, and a square past them is refused by the kernel).
+    (after + bytes <= ROOM).then_some(after)
 }
 
 /// Draw `list` into the square at the view's size and turn and hand it to the display. Nothing while the circle is not on the glass. The display's status (`call::OK`, `REFUSED`, `NOT_ON_DECK`), or None when nothing was drawn.
@@ -420,8 +432,20 @@ pub fn show_filled(link: Link, v: &View, paint: impl FnOnce(&mut [u64], usize, (
     let h = unsafe { &mut *(&raw mut HELD) };
     // WHY the bound: the side is the display's word; past `SIDE_MAX` two squares would not fit the slot.
     let d = v.d.min(crate::SIDE_MAX) as u64;
+    // No place for a square this size (a circle that more than doubled its pixels in one step while large, the shown square not at the slot's start): the largest that fits before the shown one, which the display shows at the circle's size until the next view.
+    let (d, off) = match next_offset(h.shown, crate::square_bytes(d)) {
+        Some(off) => (d, off),
+        None => {
+            let before = h.shown.map_or(0, |s| s.0);
+            let mut less = d;
+            // Ends above 0: `before` is past 0 here and a multiple of 64 (`next_offset`), and a square of one pixel is 64 bytes.
+            while crate::square_bytes(less) > before {
+                less -= 1;
+            }
+            (less, 0)
+        }
+    };
     let (row, bytes) = (crate::row(d) as usize, crate::square_bytes(d));
-    let off = next_offset(h.shown, bytes);
     if off + bytes > h.held {
         match ferros_sys::puck_size(cap(link.grants, link.square), off + bytes) {
             Some(n) => h.held = n,
