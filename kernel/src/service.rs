@@ -3573,9 +3573,9 @@ pub fn run(mut b: Boot) -> ! {
         let r = crate::s2mpu::fence_aoc();
         crate::flashlog::line(&alloc::format!("aoc: its S2MPU fenced to its carve-out after the jump: G#{r:X} (1 = fenced)"));
     }
-    // The GPU at every boot from its reset, then held to its own memory (gpu-mem) before any process can program it (its page tables are a process's): hard reset and fenced (pd.rs `gpu_fresh`; a GPU found with a domain down stays down and denied until its power-on is proven, b879 found g3d off after a jump), the GPU service then starting below and loading the MCU's firmware afresh. After a jump this is the crowbar (owner, 2026-11-21: "if we can bring up GPU and all hardware after a jump, that would be excellent"; the jump is a killswitch: nothing of Android's GPU adopted); after a reload or a restart it ends the last session's MCU and page tables; on a cold boot ABL's GPU is at reset already and the reset costs nothing. A GPU that does not come to reset stays denied and no service starts: a call on `gpu` is then answered ERR (process.rs `gpu_absent`).
+    // The GPU at every boot from its reset, then held to its own memory (gpu-mem) before any process can program it (its page tables are a process's): hard reset and fenced (pd.rs `gpu_fresh`; a GPU found with a domain down is powered on first, `Power::On`, proven on the Pro 2026-12-15, b157: a reload onto a GPU powered down came up composing), the GPU service then starting below and loading the MCU's firmware afresh. After a jump this is the crowbar (owner, 2026-11-21: "if we can bring up GPU and all hardware after a jump, that would be excellent"; the jump is a killswitch: nothing of Android's GPU adopted); after a reload or a restart it ends the last session's MCU and page tables; on a cold boot ABL's GPU is at reset already and the reset costs nothing. A GPU that does not come to reset stays denied and no service starts: a call on `gpu` is then answered ERR (process.rs `gpu_absent`).
     let mut out = alloc::vec::Vec::new();
-    let fresh = crate::pd::gpu_fresh(&mut out, crate::pd::Power::Leave);
+    let fresh = crate::pd::gpu_fresh(&mut out, crate::pd::Power::On);
     for l in out.split(|&c| c == b'\n').filter(|l| !l.is_empty()) {
         crate::flashlog::line(&alloc::format!("gpu fresh: {}", core::str::from_utf8(l).unwrap_or("?")));
     }
