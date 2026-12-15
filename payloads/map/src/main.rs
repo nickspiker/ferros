@@ -7962,7 +7962,7 @@ impl Map {
                     if i > 0 {
                         let Some(k) = self.kist(i) else { return };
                         let capsule = k.capsule;
-                        // A puck answered (docs/PUCKS.md "What a tap does"; owner, 2026-11-18: "Tap/drag with one finger moves it, with two scales/rotates and a simple tap passes thru so we can make our dozenal calculator work too"): never opened; the tap goes to the puck itself (display op 74, which knows where the circle was drawn and its face's turn), launched first if it is not up.
+                        // A puck answered (docs/PUCKS.md "What a tap does"; owner, 2026-11-18: "Tap/drag with one finger moves it, with two scales/rotates and a simple tap passes thru so we can make our dozenal calculator work too"): never opened; the tap goes to the puck itself when it is the centred one (display op 74, which knows where the circle was drawn and its face's turn), launched first if it is not up.
                         if k.is_puck() && !k.unanswered() {
                             // A tap on a puck that is not up starts it (one that stopped on a fault included: the tap is the person asking again).
                             if !self.pucks_up.contains(&capsule) || self.live.as_ref().is_some_and(|l| !l.contains(&capsule)) {
@@ -7971,16 +7971,8 @@ impl Map {
                                 self.pucks_held.retain(|c| *c != capsule);
                                 self.launch(i);
                             }
-                            // WHY the casts: a tap that placed a finger on a circle is on the glass, so its pixel fits a u16.
-                            let mut m = [0u8; 6];
-                            m[0] = 74;
-                            m[1] = i as u8;
-                            m[2..4].copy_from_slice(&(sx as u16).to_le_bytes());
-                            m[4..6].copy_from_slice(&(sy as u16).to_le_bytes());
-                            let mut r = [0u8; 1];
-                            call(self.display, &m, &mut r);
-                            // And the camera centres it, upright and tangent left and right (`centred`; owner, 2026-11-28: "I'm finding myself accidentally scaling the pucks"), still never opened: the face draws larger as the display samples its square at the new size.
-                            // Judged by where the camera is going, not where it is: a second tap during the flight, or one on the puck already centred, is the face's tap alone.
+                            // A puck the camera does not show centred takes no tap: the tap centres it, upright and tangent left and right (`centred`; owner, 2026-11-28: "I'm finding myself accidentally scaling the pucks"), still never opened, and the face draws larger as the display samples its square at the new size. Only the centred puck's face gets the tap (owner, 2026-12-15: "if not focused, we should probably not accept taps since it then focuses after the tap"; until then the tap went to the face as well, and pressed whatever key of basecalc's dial lay under the finger on the way).
+                            // Judged by where the camera is going, not where it is: a second tap during the flight, or one on the puck already centred, is the face's tap.
                             let dest = self.target.unwrap_or(self.cam);
                             if !self.shows_centred(dest, i) {
                                 // The view to come back to (the helm's Deck) is the one before the first puck was centred: a tap on another puck while one is centred keeps it.
@@ -7990,7 +7982,16 @@ impl Map {
                                 let to = self.centred(i);
                                 self.fly(to);
                                 self.draw();
+                                return;
                             }
+                            // WHY the casts: a tap that placed a finger on a circle is on the glass, so its pixel fits a u16.
+                            let mut m = [0u8; 6];
+                            m[0] = 74;
+                            m[1] = i as u8;
+                            m[2..4].copy_from_slice(&(sx as u16).to_le_bytes());
+                            m[4..6].copy_from_slice(&(sy as u16).to_le_bytes());
+                            let mut r = [0u8; 1];
+                            call(self.display, &m, &mut r);
                             return;
                         }
                         // A stop it has not said yet (it crashed while the person was elsewhere, `stopped`): this tap opens the circle on that, once, and the next tap launches.
