@@ -3316,14 +3316,15 @@ fn gauge_poll() {
 
 /// The Type-C port controller's USB switch (the MAX77759's TCPC, G#25 on hsi2c_11, vendor register G#93 USBSW_CTRL: G#09 connects D+/D- to the SoC's PHY, 0 parks them): after the cable came out and went back in, the link never came back (2026-10-25, four times) — VBUS present and CC attached on the replug, the eUSB2 repeater correctly tuned, the charger in its mode, yet the host never saw the device. The chip opens the switch for its own BC1.2 charger detection on a new VBUS, and Google's driver closes it on every attach ("switches will not be configured by HW", tcpci_max77759.c enable_data_path_locked); ABL closes it at power-on and ferros never had. So: attached, VBUS present and the switch not G#09 — close it. The controller's role, CC, power status and the switch go into the flash log when `log` is set and whenever it acts. Called by the kernel's USB re-initialisation and by the `usb` power switch (ptlink.rs), both on the kernel's core, which the battery gauge sharing the bus also polls from.
 pub(crate) fn tcpc_usb_switch(log: bool) {
-    use crate::hsi2c::{read_byte, write_byte, HSI2C_11};
+    use crate::hsi2c::{read_byte, write_byte};
+    let bus = crate::hsi2c::tcpc_bus();
     const TCPC: u8 = 0x25;
-    let r = |reg: u8| read_byte(HSI2C_11, TCPC, reg).map(|v| v as u32).unwrap_or(0x8000);
+    let r = |reg: u8| read_byte(bus, TCPC, reg).map(|v| v as u32).unwrap_or(0x8000);
     let (role, mut cc, mut pwr, sw) = (r(0x1A), r(0x1D), r(0x1E), r(0x93));
     // The port as a device needs it (TCPCI): sink on both CC lines (ROLE_CONTROL G#0A, Rd/Rd) with VBUS detection on (POWER_STATUS bit 3). ABL leaves it so on a cold boot (role G#0A, power G#0D). A jump from an Android that had the port in its low-power state (2026-11-04: role G#11, a pull-up as a source, CC_STATUS G#20 looking for a connection, power G#40, detection off) left the host seeing no attach at all, and the USB process never configured. So: detection on (COMMAND G#33, EnableVbusDetect) and the sink role, then the switch below once the host shows on CC with VBUS. A read that failed (G#8000) is left alone.
     if role & 0x8000 == 0 && pwr & 0x8000 == 0 && (role != 0x0A || pwr & 0x08 == 0) {
-        let w_cmd = write_byte(HSI2C_11, TCPC, 0x23, 0x33).is_ok();
-        let w_role = write_byte(HSI2C_11, TCPC, 0x1A, 0x0A).is_ok();
+        let w_cmd = write_byte(bus, TCPC, 0x23, 0x33).is_ok();
+        let w_role = write_byte(bus, TCPC, 0x1A, 0x0A).is_ok();
         let role_back = r(0x1A);
         // A quarter second for the port to see the host on CC and VBUS (tCCDebounce is 100-200 ms), then read again, so this USB process's start closes the switch rather than the next one's.
         let (f, t0) = (cntfrq(), cntpct());
@@ -3339,7 +3340,7 @@ pub(crate) fn tcpc_usb_switch(log: bool) {
     let vbus = pwr & 0x8000 == 0 && pwr & 0x4 != 0;
     let act = attached && vbus && sw != 0x09;
     if act {
-        let _ = write_byte(HSI2C_11, TCPC, 0x93, 0x09);
+        let _ = write_byte(bus, TCPC, 0x93, 0x09);
     }
     if log || act {
         crate::flashlog::line_once(crate::flashlog::once::USB_TCPC, &alloc::format!("usb: tcpc role G#{role:X} cc G#{cc:X} power G#{pwr:X} usb switch G#{sw:X}{}", if act { " -> closed (G#09)" } else { "" }));

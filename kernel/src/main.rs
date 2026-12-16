@@ -1782,9 +1782,10 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
 
     // eUSB2 repeater: snapshot what ABL left, then apply Google's calibrated tune (ABL never does; only the Android driver does).
     // Not after the jump: Android's driver has tuned the repeater already, and its bus (hsi2c_11, shared with the TCPC and the PMIC chain) is still in Android's state. The jump of 2026-11-07 morning died right here (crumbs: C0 set, C1 never; the cluster watchdog reset it), before any of the boot's I2C (feedback: the jump is a killswitch, never adopt what Android started). G#FFFF_FFFF marks the snapshot as not taken, and rep_tuned G#FE as skipped for the jump.
-    // Not on komodo yet: its repeater is on another bus (hsi2c at G#10C9_0000 in its device tree, husky's at G#10CB_0000) with its own tune table, and what answers at husky's bus there is not known.
-    let rep_snap: [u32; 9] = if platform::jumped() || board::komodo() { [0xFFFF_FFFF; 9] } else {
-        let i2c = ferros_hal::hsi2c::Hsi2c::new(ferros_hal::hsi2c::PIXEL8_HSI2C11_BASE);
+    // komodo: its repeater is on hsi2c 9 (G#10C9_0000 in its device tree, husky's on hsi2c 11), with its own tune table.
+    let rep_base = if board::komodo() { ferros_hal::hsi2c::KOMODO_HSI2C9_BASE } else { ferros_hal::hsi2c::PIXEL8_HSI2C11_BASE };
+    let rep_snap: [u32; 9] = if platform::jumped() { [0xFFFF_FFFF; 9] } else {
+        let i2c = ferros_hal::hsi2c::Hsi2c::new(rep_base);
         i2c.init();
         let rep = |reg: u8| match i2c.read_reg(ferros_hal::hsi2c::PIXEL8_EUSB_REPEATER_ADDR, reg) {
             Ok(v) => v as u32,
@@ -1798,9 +1799,9 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // Gated on a positive REV_ID identification: the bus is shared with the PMIC chain, so if the snapshot couldn't identify the repeater we write nothing.
     // rep_tuned: count of verified tune registers (8 on husky, 5 on akita = full success), G#FF = skipped (REV_ID gate).
     let rep_tuned: u32 = if rep_snap[0] == 0x3 {
-        let i2c = ferros_hal::hsi2c::Hsi2c::new(ferros_hal::hsi2c::PIXEL8_HSI2C11_BASE);
+        let i2c = ferros_hal::hsi2c::Hsi2c::new(rep_base);
         let mut ok = 0u32;
-        let tune: &[(u8, u8)] = if board::akita() { &ferros_hal::hsi2c::AKITA_REPEATER_TUNE } else { &ferros_hal::hsi2c::PIXEL8_REPEATER_TUNE };
+        let tune: &[(u8, u8)] = if board::akita() { &ferros_hal::hsi2c::AKITA_REPEATER_TUNE } else if board::komodo() { &ferros_hal::hsi2c::KOMODO_REPEATER_TUNE } else { &ferros_hal::hsi2c::PIXEL8_REPEATER_TUNE };
         for &(reg, val) in tune.iter() {
             let addr = ferros_hal::hsi2c::PIXEL8_EUSB_REPEATER_ADDR;
             if i2c.write_reg(addr, reg, val).is_ok() && i2c.read_reg(addr, reg) == Ok(val) {
@@ -1818,6 +1819,9 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     checklist::at("repeater read + tuned");
     checklist::step(checklist::Step::Repeater);
     platform::pstore(b"ferros: repeater read and tuned\n");
+    if board::komodo() {
+        platform::pstore(alloc::format!("ferros: komodo repeater: B0 G#{:X} 60 G#{:X} 70 G#{:X} 71 G#{:X} 72 G#{:X} 73 G#{:X} 77 G#{:X} 78 G#{:X} 79 G#{:X}, tuned G#{:X}\n", rep_snap[0], rep_snap[1], rep_snap[2], rep_snap[3], rep_snap[4], rep_snap[5], rep_snap[6], rep_snap[7], rep_snap[8], rep_tuned).as_bytes());
+    }
 
     // How this boot began, for the ring's centre: a RELOAD's tag, the hv's jump, then what the RAM kept — the previous session's report survives a warm reset and not a power-on, and its crumb says whether it ended in a panic.
     let gate = ready::GATE_TELEMETRY.load(core::sync::atomic::Ordering::Relaxed) & 0xFF;

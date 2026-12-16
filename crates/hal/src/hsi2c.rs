@@ -72,6 +72,20 @@ pub const AKITA_REPEATER_TUNE: [(u8, u8); 5] = [
     (0x79, 0x40), // eusb_rx_adjust_port1
 ];
 
+/// The Pixel 9 Pro XL's (komodo) repeater bus: hsi2c 9 in its device tree (`hsi2c@10C90000`, with the NFC chip and the haptics driver), the repeater at the same address G#3E.
+pub const KOMODO_HSI2C9_BASE: usize = 0x10C9_0000;
+/// komodo's repeater tune, from its own live device tree (`hs_tune_eusb`, `repeater_tune1..8`, 2026-12-15); its Android's driver had written all eight when the chip was read thru the same bus that day.
+pub const KOMODO_REPEATER_TUNE: [(u8, u8); 8] = [
+    (0x50, 0x0A), // eusb_mode_control
+    (0x70, 0x7C), // u_tx_adjust_port1
+    (0x71, 0x3C), // u_hs_tx_pre_emphasus_p1
+    (0x72, 0x92), // u_rx_adjust_port1
+    (0x73, 0x83), // u_disconnect_squelch_port1
+    (0x77, 0x00), // e_hs_tx_pre_emphasus_p1
+    (0x78, 0x0B), // e_tx_adjust_port1
+    (0x79, 0x60), // e_rx_adjust_port1
+];
+
 pub struct Hsi2c {
     base: usize,
 }

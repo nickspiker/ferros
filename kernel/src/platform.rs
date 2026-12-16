@@ -1101,6 +1101,14 @@ pub fn android_once() {
 }
 
 pub fn reboot() -> ! {
+    // komodo bring-up: a firmware reset there loses the RAM and with it the session's lines (every quick reset of 2026-12-15 came back with no log), while a watchdog reset keeps them, so on komodo a reset is the watchdogs left unpetted.
+    if crate::board::komodo() {
+        pstore(b"ferros: komodo: a reset was asked for; the watchdogs are left to do it, so this log is kept\n");
+        RESET_ORDERED.store(true, core::sync::atomic::Ordering::Relaxed);
+        loop {
+            core::hint::spin_loop();
+        }
+    }
     before_reset();
     dss_mark_clean_reboot();
     unsafe { core::arch::asm!("smc #0", in("x0") 0x8400_0009u64, options(noreturn)) }

@@ -5,6 +5,13 @@
 use core::ptr::{read_volatile, write_volatile};
 
 pub const HSI2C_11: usize = 0x10CB_0000;
+/// komodo's bus for its port controller (max77759tcpc at G#25), charger and gauge: hsi2c 6 in its device tree (`hsi2c@108D0000`).
+pub const KOMODO_HSI2C_6: usize = 0x108D_0000;
+
+/// The bus the Type-C port controller answers on: husky's and akita's hsi2c 11, komodo's hsi2c 6. The charger and the gauge stay on `HSI2C_11`, which komodo refuses: its are other chips (max77779).
+pub fn tcpc_bus() -> usize {
+    if crate::board::komodo() { KOMODO_HSI2C_6 } else { HSI2C_11 }
+}
 const SYSREG_PERIC1_USI11: usize = 0x10C2_100C;
 
 const CTL: usize = 0x00;
@@ -62,10 +69,10 @@ pub const E_EMPTY: u32 = 0x20;
 
 /// Whether the bootloader (or Linux before a handoff) left the controller running: USI in I2C mode, not in USI reset, auto mode on, a clock divider programmed, master idle.
 pub fn up(base: usize) -> bool {
-    // komodo: USI11 is not an I2C bus there (hsi2c@10CB0000 is disabled in its device tree; its charger, gauge and port controller sit on hsi2c@108D0000, its repeater on hsi2c@10C90000), and the first gauge read thru this driver reset the device (probe 164 reached, probe 165 not, 2026-12-15).
-    // No bus of this driver is up on komodo until its own are written.
+    // komodo: USI11 is not an I2C bus there (hsi2c@10CB0000 is disabled in its device tree), and a read of PERIC1's system words reset the device at once (2026-12-15: the clock words alone read back, the same run with the four system words did not come back, and the first gauge read thru this test did the same).
+    // So on komodo that bus is refused, and another is judged by its controller's own signs with no system word read.
     if crate::board::komodo() {
-        return false;
+        return base != HSI2C_11 && rd(base + USI_CON) & 1 == 0 && rd(base + CONF) & CONF_AUTO_MODE != 0 && (rd(base + TIMING_FS3) >> 16) & 0xFF != 0 && rd(base + TRANS_STATUS) & TRANS_MASTER_BUSY == 0;
     }
     rd(SYSREG_PERIC1_USI11) & 7 == 4
         && rd(base + USI_CON) & 1 == 0
@@ -95,8 +102,8 @@ fn wait_done(base: usize) -> Result<(), u32> {
 
 /// One auto-mode transfer: `tx` bytes written to `target`, or `rx.len()` bytes read from it (one or the other per call), with STOP after it unless `hold` keeps the bus for a following read.
 fn transfer(base: usize, target: u8, tx: &[u8], rx: &mut [u8], hold: bool) -> Result<(), u32> {
-    // komodo: as `up` says, none of these controllers is its.
-    if crate::board::komodo() {
+    // komodo: as `up` says, husky's bus is not one of its.
+    if crate::board::komodo() && base == HSI2C_11 {
         return Err(E_NOT_UP);
     }
     // The previous transfer's STOP can still be on the wire when the next one is asked for (measured 2026-10-19 on the camera-PMIC bus: back-to-back reads failed busy with TRANS_STATUS G#A000D); wait it out rather than fail.
