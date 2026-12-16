@@ -9,10 +9,15 @@
                               and composes the canvas on your GPU thru WebGPU.
     ferros_web_deck.js        Written by wasm-bindgen, not by hand: the calls the WebAssembly makes
                               into the browser (the canvas, WebGPU, the pointer, the clock).
-    the six lines below       Load the two files above and start them.
+    worker.js                 Six lines, written by hand: start the same WebAssembly again on a second thread,
+                              which draws the attest mark's fine pass and holds the vault.
+    the six lines below       Load the first two files above and start them.
 
   It fetches nothing from anyone else's computer, sets no cookie and sends nothing anywhere.
   It reads your clock and your clock's offset from UTC, and nothing else about you.
+  It keeps one thing in your browser, and only once you present a handle: the demo device's vault,
+  two files (vault.0, vault.1) in this site's private storage, sealed under the handle you typed.
+  The handle itself is kept nowhere. "Wipe this device" under the glass removes both files.
   Build it yourself: tools/web-deck.sh.
 -->
 <html lang="en">
@@ -74,18 +79,31 @@
          color: var(--ink);
       }
 
-      /* The glass: a Pixel 8 Pro's shape, as tall as the window allows. */
+      /* The Glyph from the front (docs/GLYPH.md): a sapphire face in a flush rubber rim, no port, no button, no opening, as tall as the window allows.
+         Every length is a share of the glass's width, taken as 1344 units (the panel the layout is drawn for, 2992 tall), a 6 inch face making a millimetre about 21.5 of them:
+         the rim 1.5 mm (32), the case's corners 6 mm (129), the sapphire's 8.5 mm (183), so the rubber is widest at the corners, where a drop lands. */
+      #glyph {
+         height: min(88vh, calc(92vw * 3056 / 1408));
+         aspect-ratio: 1408 / 3056;
+         margin: 0 auto;
+         display: grid;
+         place-items: center;
+         background: #08090a;
+         border-radius: calc(100% * 129 / 1408) / calc(100% * 129 / 3056);
+         outline: calc(0.15 * var(--ru)) solid var(--line);
+      }
+
+      /* The glass. */
       #deck {
          display: block;
-         height: min(88vh, calc(92vw * 2992 / 1344));
-         aspect-ratio: 1344 / 2992;
-         margin: 0 auto;
-         border-radius: calc(100% * 96 / 1344) / calc(100% * 96 / 2992);
-         outline: calc(0.15 * var(--ru)) solid var(--line);
+         width: calc(100% * 1344 / 1408);
+         height: calc(100% * 2992 / 3056);
+         border-radius: calc(100% * 183 / 1344) / calc(100% * 183 / 2992);
          touch-action: none;
          user-select: none;
       }
 
+      #kept,
       #deck-says {
          font-family: var(--mono);
          font-size: calc(1.8 * var(--ru));
@@ -138,13 +156,17 @@
          <a href="/">ferros.org</a> · <a href="https://github.com/nickspiker/ferros/tree/forge/tools/web-deck">this demo's source</a>
       </nav>
 
-      <canvas id="deck"></canvas>
+      <div id="glyph"><canvas id="deck"></canvas></div>
       <p id="deck-says"></p>
+      <p id="kept" hidden>This device is kept in your browser, sealed under the handle you presented, and goes nowhere else. <a id="wipe" href="#">Wipe this device</a></p>
 
-      <p>This is a ferros deck. Each circle is a puck: a small program with a round face. Drag one and the deck packs itself around where you drop it. Tap or turn a face and the puck answers: set the timer, flip the calendar, do a sum.</p>
+      <p>This is ferros on a Glyph, the device it is made for. It opens where a device no one has used opens: the attest screen. Type a handle, any handle, on its keys or yours, and present it. The mark follows every letter, and what you typed becomes this device's seed: its wallpaper is that handle's and no other's.</p>
+      <p>Then the deck. Each circle is a puck: a small program with a round face. Drag one and the deck packs itself around where you drop it. Tap or turn a face and the puck answers: set the timer, flip the calendar, do a sum.</p>
 
       <h2>What is real here</h2>
       <table class="ledger">
+         <tr><td>The attest screen</td><td>The device's own mark, drawn again at every letter, its own keyboard and its own words.</td></tr>
+         <tr><td>The wallpaper</td><td>The device's own picture of a seed: the same seed draws the same picture on every device. Here your processor draws it, a few rows a frame; a device draws it once on its GPU and keeps it.</td></tr>
          <tr><td>The faces</td><td>The device's own drawing code, compiled for your browser instead of the device. The sun, moon and tide are worked out here, now, from the same ephemeris and the same tide constituents.</td></tr>
          <tr><td>The pack</td><td>The device's own: the circles grow until they jam against each other and the glass.</td></tr>
          <tr><td>The colour</td><td>The device's own pixels (opacity and darkness, 16 bits a channel, composed front to back), turned into your screen's sRGB in one last step.</td></tr>
@@ -152,17 +174,23 @@
 
       <h2>What is not</h2>
       <table class="ledger">
-         <tr><td>The operating system</td><td>No kernel, no vault, no identity and no radio is in this page. On a device each puck is its own process and the kernel keeps them apart; here they share one.</td></tr>
+         <tr><td>The vault</td><td>The device's own storage engine and its own sealing, writing two copies and reading each back, as a device does on its flash. Reload and the device is bound: it asks for its handle, and takes no other.</td></tr>
+         <tr><td>The operating system</td><td>No kernel and no radio is in this page. On a device each puck is its own process and the kernel keeps them apart; here they share one.</td></tr>
+         <tr><td>The identity</td><td>A handle typed here is looked up nowhere, minted nowhere and sent nowhere: no fleet, no proof, no key. Any handle is taken, and its seed here is the demo's own, so this is not the wallpaper that handle has on a device.</td></tr>
+         <tr><td>The Glyph</td><td>A drawing of a device that is not built yet: a sapphire face in a rubber rim, sealed, with nothing to press.</td></tr>
          <tr><td>The place</td><td>The page does not ask where you are. It reads your clock's offset from UTC and stands the device on that meridian, 32 degrees north; the tide is the nearest of four stations it carries.</td></tr>
-         <tr><td>Memory</td><td>Nothing is kept. Reload and the timer is gone; on a device it is in the vault before your finger lifts.</td></tr>
+         <tr><td>The seal</td><td>On a device the vault's keys are held by hardware and never leave it. A browser has no such place, so here they are made from the handle you type: what is kept is as safe as that handle is hard to guess.</td></tr>
+         <tr><td>Memory</td><td>The vault keeps that the device is bound, and to which seed. The deck's own state is not in it yet: reload and the timer is gone; on a device it is in the vault before your finger lifts. Your browser may also clear the vault with the rest of this site's data.</td></tr>
       </table>
 
       <h2>What runs on this page</h2>
       <table class="ledger">
          <tr><td>ferros_web_deck_bg.wasm</td><td>The demo: Rust from the repository's tools/web-deck, compiled to WebAssembly.</td></tr>
          <tr><td>ferros_web_deck.js</td><td>Written by wasm-bindgen: the calls the WebAssembly makes into your browser (the canvas, WebGPU, the pointer, the clock).</td></tr>
-         <tr><td>Six lines in this file</td><td>Load those two and start them.</td></tr>
+         <tr><td>worker.js</td><td>Six lines, written by hand: start the same WebAssembly on a second thread, for the mark's fine pass and the vault.</td></tr>
+         <tr><td>Six lines in this file</td><td>Load the first two and start them.</td></tr>
          <tr><td>Fetched from elsewhere</td><td>Nothing.</td></tr>
+         <tr><td>Kept in your browser</td><td>Nothing until you present a handle. Then the vault: two files in this site's private storage, 2 MiB each to start, sealed under the handle. The handle is kept nowhere. "Wipe this device" under the glass removes both.</td></tr>
          <tr><td>Cookies, trackers, things sent</td><td>None.</td></tr>
       </table>
       <p class="audit-note">View source. Build it yourself: tools/web-deck.sh.</p>

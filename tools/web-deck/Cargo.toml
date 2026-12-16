@@ -2,7 +2,7 @@
 name = "ferros-web-deck"
 version = "0.1.0"
 edition = "2021"
-description = "The ferros.org demo: real pucks on a deck in a browser. The puck faces are the device's own code (ferros_faces, ferros_puck); the compose is this crate's, on WebGPU thru wgpu, front to back; none of the OS is here"
+description = "The ferros.org demo: real pucks on a deck in a browser. The puck faces, the attest screen's mark, keyboard and words, and the wallpaper are the device's own code; the compose is this crate's, on WebGPU thru wgpu, front to back; no kernel is here"
 publish = false
 
 # Its own workspace: it builds for wasm32 with its own lock, outside the kernel's.
@@ -24,13 +24,27 @@ ferros_tide = { path = "../../crates/tide", features = ["vsf"] }
 basecalc_kist = { package = "basecalc-ferros", path = "../../std/basecalc" }
 basecalc = { path = "../../../basecalc", default-features = false }
 fluor = { path = "../../../fluor", default-features = false, features = ["std"] }
+# The attest screen (attest.rs): the mark (tapuwae, without std: rows one after another, as ferros's processes draw it on the CPU), the honeycomb keyboard, the handle's identity seed and the wallpaper seed made from it (ahau_core), and the screen's words (ferros_lang, without `process`: the language is named here).
+tapuwae = { path = "../../../tapuwae", default-features = false }
+honeycomb = { path = "../../crates/honeycomb" }
+ahau_core = { path = "../../crates/ahau_core" }
+ferros_lang = { path = "../../crates/lang" }
+# The keys' rainbow: a keyed hash of the handle, and VSF RGB's photopic share of each hue (ahau's `tint_for`).
+blake3 = { version = "1", default-features = false, features = ["pure"] }
+vsf = { version = "0.11", path = "../../../vsf", default-features = false }
+# What the demo device keeps (keep.rs): the vault's engine without std, as the kernel builds it; the vault process's sealed values over it; and the wallpaper seed's document as ahau keeps it.
+manifestus = { path = "../../../manifestus", default-features = false }
+ferros_store = { path = "../../crates/store" }
+ferros_kept = { path = "../../crates/kept" }
+# The person's wallpaper from their wallpaper seed (wall.rs): the crate's CPU rows, the one source the device's GPU kernels are recorded from.
+wallpaper = { path = "../../crates/wallpaper" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wgpu = { version = "28", default-features = false, features = ["wgsl", "webgpu"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "PointerEvent", "MouseEvent", "Event", "EventTarget", "DomRect", "Performance", "console"] }
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "PointerEvent", "MouseEvent", "KeyboardEvent", "Location", "Worker", "WorkerOptions", "WorkerType", "MessageEvent", "DedicatedWorkerGlobalScope", "Event", "EventTarget", "DomRect", "Performance", "console"] }
 console_error_panic_hook = "0.1"
 bytemuck = "1"
 

@@ -1,4 +1,4 @@
-//! The deck on WebGPU thru wgpu: the squares in one atlas texture, the circles in a buffer as long as the deck, and one pass that composes them front to back (shader.wgsl).
+//! The glass on WebGPU thru wgpu: the squares in one atlas texture, the circles in a buffer as long as the deck, the ground (the wallpaper, or the attest screen) in a texture the canvas's size, and one pass that composes them front to back (shader.wgsl).
 //! Nothing is drawn on the CPU here: the faces paint their squares (the device's pucks do the same), and every pixel of the canvas is the GPU's.
 
 use crate::deck::{Deck, Puck};
@@ -36,6 +36,8 @@ pub struct Gpu {
     /// How many circles `circles` holds.
     room: usize,
     atlas: wgpu::Texture,
+    /// The ground, the canvas's size.
+    ground: wgpu::Texture,
     bind: wgpu::BindGroup,
 }
 
@@ -73,6 +75,7 @@ impl Gpu {
                 entry(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
                 entry(1, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }),
                 entry(2, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
+                entry(3, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("deck"), bind_group_layouts: &[&layout], immediate_size: 0 });
@@ -90,15 +93,16 @@ impl Gpu {
         let uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("deck"), size: core::mem::size_of::<Uniform>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let circles = Self::circle_buffer(&device, 1);
         let atlas = Self::atlas_texture(&device, (1, 1));
-        let bind = Self::bind(&device, &layout, &uniform, &circles, &atlas);
-        Ok(Gpu { device, queue, surface, config, pipeline, layout, uniform, circles, room: 1, atlas, bind })
+        let ground = Self::atlas_texture(&device, (w, h));
+        let bind = Self::bind(&device, &layout, &uniform, &circles, &atlas, &ground);
+        Ok(Gpu { device, queue, surface, config, pipeline, layout, uniform, circles, room: 1, atlas, ground, bind })
     }
 
     fn circle_buffer(device: &wgpu::Device, room: usize) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor { label: Some("circles"), size: (room * core::mem::size_of::<Circle>()) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
     }
 
-    /// An atlas of `size` texels, every one empty (WebGPU hands a new texture zeroed), which the squares' gutters rest on.
+    /// A texture of `size` texels of G2t16, every one empty (WebGPU hands a new texture zeroed): the atlas, whose squares' gutters rest on that, and the ground, whose rows not drawn yet do.
     fn atlas_texture(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Texture {
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some("atlas"),
@@ -112,8 +116,9 @@ impl Gpu {
         })
     }
 
-    fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, circles: &wgpu::Buffer, atlas: &wgpu::Texture) -> wgpu::BindGroup {
+    fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, circles: &wgpu::Buffer, atlas: &wgpu::Texture, ground: &wgpu::Texture) -> wgpu::BindGroup {
         let view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+        let under = ground.create_view(&wgpu::TextureViewDescriptor::default());
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("deck"),
             layout,
@@ -121,6 +126,7 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: circles.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&under) },
             ],
         })
     }
@@ -130,17 +136,36 @@ impl Gpu {
         self.device.limits().max_texture_dimension_2d
     }
 
-    /// The canvas is now `w` by `h` pixels.
+    /// The canvas is now `w` by `h` pixels: its ground is a new one, empty, to be drawn again at that size.
     pub fn resize(&mut self, w: u32, h: u32) {
         self.config.width = w;
         self.config.height = h;
         self.surface.configure(&self.device, &self.config);
+        self.clear_ground();
+    }
+
+    /// The ground emptied: a new texture the canvas's size, every texel α 0, so the field shows until rows land.
+    pub fn clear_ground(&mut self) {
+        self.ground = Self::atlas_texture(&self.device, (self.config.width, self.config.height));
+        self.bind = Self::bind(&self.device, &self.layout, &self.uniform, &self.circles, &self.atlas, &self.ground);
+    }
+
+    /// Rows of the ground from row `y0`: `px` holds whole rows of the canvas's width, G2t16 as they are.
+    pub fn ground_rows(&self, y0: u32, px: &[u64]) {
+        let w = self.config.width;
+        let rows = px.len() as u32 / w;
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &self.ground, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
+            bytemuck::cast_slice(px),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 8), rows_per_image: Some(rows) },
+            wgpu::Extent3d { width: w, height: rows, depth_or_array_layers: 1 },
+        );
     }
 
     /// A new atlas for a deck whose squares changed size or place: empty, every square to be uploaded again.
     pub fn relay(&mut self, size: (u32, u32)) {
         self.atlas = Self::atlas_texture(&self.device, size);
-        self.bind = Self::bind(&self.device, &self.layout, &self.uniform, &self.circles, &self.atlas);
+        self.bind = Self::bind(&self.device, &self.layout, &self.uniform, &self.circles, &self.atlas, &self.ground);
     }
 
     /// A puck's square into its place in the atlas: the u64 pixels as they are, blue's darkness in the first lane and α in the last.
@@ -154,11 +179,12 @@ impl Gpu {
         );
     }
 
-    /// One frame: the deck's circles as they stand, over `field` (an opaque G2t16 pixel).
-    pub fn frame(&mut self, deck: &Deck, field: u64) -> Result<(), String> {
+    /// One frame: the deck's circles as they stand when `circles` (none on the attest screen, where the ground is the whole glass), over the ground, over `field` (an opaque G2t16 pixel).
+    pub fn frame(&mut self, deck: &Deck, circles: bool, field: u64) -> Result<(), String> {
         let list: Vec<Circle> = deck
             .order
             .iter()
+            .filter(|_| circles)
             .map(|&i| {
                 let p = &deck.pucks[i];
                 Circle {
@@ -174,7 +200,7 @@ impl Gpu {
         if list.len() > self.room {
             self.room = list.len();
             self.circles = Self::circle_buffer(&self.device, self.room);
-            self.bind = Self::bind(&self.device, &self.layout, &self.uniform, &self.circles, &self.atlas);
+            self.bind = Self::bind(&self.device, &self.layout, &self.uniform, &self.circles, &self.atlas, &self.ground);
         }
         self.queue.write_buffer(&self.circles, 0, bytemuck::cast_slice(&list));
         let lane = |sh: u32| (field >> sh & 0xFFFF) as f32;

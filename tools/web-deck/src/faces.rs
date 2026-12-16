@@ -2,7 +2,7 @@
 //!
 //! - **What is the device's**: every pixel (ferros_faces, ferros_puck's `square::paint`, basecalc's dial.rs taken in by path) and every engine (ferros_sky, ferros_tide, basecalc on Spirix).
 //! - **What is this file's**: each puck's main loop, which on the device is its binary (payloads/pucks/src/*.rs, std/basecalc/src/puck.rs) and here is a struct holding the same state and calling the same functions with the same arguments.
-//! - **The clock is not here**: its face is a private function of payloads/clock/src/main.rs, one file with the payload's entry point, so it cannot be taken in without a copy.
+//! - **The clock is beside this file** (clock.rs): its face is payloads/clock/src/face.rs, taken in by path.
 //! - **Units**: a tap and a drag come in pixels from the square's centre, y down, and go to the faces as the display hands them on the device, Q14 of the radius in the face's own frame (`q14`).
 //! - **Upright**: `Face` carries no turn, so every square is drawn at the turn (1, 0).
 

@@ -1,9 +1,13 @@
-//! The page's side: the canvas, the pointer, the clock and the frames.
-//! A frame is drawn when something changed and at no other time: a pointer event, a circle still easing, or the moment a face says it next looks different (its deadline, a real one: the device's puck wakes at the same moment).
+//! The page's side: the canvas, the pointer, the keys, the clock and the frames.
+//! The glass opens on the attest screen; a handle presented there is taken as it stands, its seed becomes the demo device's, and the deck comes up over that seed's wallpaper.
+//! A frame is drawn when something changed and at no other time: a pointer or key event, a circle still easing, wallpaper rows still to draw, or the moment a face says it next looks different (its deadline, a real one: the device's puck wakes at the same moment).
 
+use crate::attest::{Attest, Did};
 use crate::deck::Deck;
 use crate::gpu::Gpu;
+use crate::pixel::Codes;
 use crate::puck::Env;
+use crate::wall::Wall;
 use ferros_glyphs::Glyphs;
 use std::cell::RefCell;
 use wasm_bindgen::prelude::*;
@@ -15,9 +19,45 @@ const LATITUDE: f64 = (1 << 5) as f64;
 /// A deadline nearer than this many milliseconds is met by the next shown frame instead of a timeout.
 const NEXT_FRAME_MS: f64 = (1 << 4) as f64;
 
+/// The milliseconds of a frame the wallpaper's rows may take: half of a frame at 60 a second, so the deck's own drawing and a finger on it keep the rest.
+const WALL_MS: f64 = (1 << 3) as f64;
+
+/// What the demo device's seed is made from a handle's identity seed under: BLAKE3's key derivation in a context of the demo's own, so nothing here (the wallpaper, a key) is what the same handle has on a device.
+const DEVICE_CONTEXT: &str = "ferros.org demo 2026-12-16 device seed";
+/// The key a demo device no one has attested on draws its mark and its keys' colours from, where a device has one its ira derives: the same for every reader until they present a handle.
+const MARK_CONTEXT: &str = "ferros.org demo 2026-12-16 attest mark";
+
+/// Which screen has the glass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Attest,
+    Deck,
+}
+
 struct App {
     gpu: Gpu,
     deck: Deck,
+    attest: Attest,
+    screen: Screen,
+    codes: Codes,
+    /// The attest screen changed since its ground was sent.
+    stale: bool,
+    /// The worker has been asked what the device keeps and has not said: nothing is drawn until it does, so a bound device never shows the unbound screen first.
+    probing: bool,
+    /// The worker holds a vault this page may keep things in.
+    keeps: bool,
+    /// A device seed is with the vault, its answer not back yet.
+    unlocking: Option<[u8; 32]>,
+    /// The worker that draws the mark's fine pass and holds the vault (work.rs), when the browser gave one; without it the mark keeps its quick pass and nothing is kept.
+    worker: Option<web_sys::Worker>,
+    /// The handle the mark was last drawn for.
+    shown: String,
+    /// The mark's generation: one more at every change to what it shows. A fine pass that comes back for an older one is dropped.
+    mark_gen: u32,
+    /// The worker is drawing a pass, and the generation it was asked for.
+    fining: Option<u32>,
+    /// The person's wallpaper and the seed it is drawn from, once a handle is presented.
+    wall: Option<(Wall, [u8; 32])>,
     glyphs: Glyphs,
     canvas: web_sys::HtmlCanvasElement,
     theme: usize,
@@ -37,6 +77,13 @@ thread_local! {
 
 fn window() -> web_sys::Window {
     web_sys::window().expect("a page has a window")
+}
+
+/// The page's line that says something is kept here, with its way to wipe it (index.html `kept`): shown while this browser holds a vault.
+fn show_kept(shown: bool) {
+    if let Some(e) = window().document().and_then(|d| d.get_element_by_id("kept")) {
+        let _ = if shown { e.remove_attribute("hidden") } else { e.set_attribute("hidden", "") };
+    }
 }
 
 /// What the page's reader is told when the deck cannot be shown, in the page's own words.
@@ -76,6 +123,32 @@ impl App {
         // A frame after stillness starts the ease from no time passed, not from however long the deck sat.
         let dt = if self.moving { (at - self.last) * (1. / 1000.) } else { 0. };
         self.last = at;
+        if self.probing {
+            return;
+        }
+        if self.screen == Screen::Attest {
+            if self.stale {
+                self.attest.draw(&mut self.glyphs, &self.codes);
+                self.gpu.ground_rows(0, &self.attest.out);
+                self.stale = false;
+            }
+            // The ground is the whole glass, opaque: no circle, and a field nothing shows of.
+            if let Err(e) = self.gpu.frame(&self.deck, false, 0xFFFF << 48) {
+                say(&e);
+            }
+            return;
+        }
+        // The wallpaper's next rows, for as long as this frame can spare, each band sent as it lands.
+        let mut more = false;
+        if let Some((wall, _)) = self.wall.as_mut() {
+            let perf = window().performance().expect("a page has a clock");
+            let rows = wall.step(&self.codes, || perf.now() - at < WALL_MS);
+            if !rows.is_empty() {
+                let w = wall.size().0;
+                self.gpu.ground_rows(rows.start as u32, &wall.out[rows.start * w..rows.end * w]);
+            }
+            more = !wall.done();
+        }
         self.moving = self.deck.step(dt) || dt == 0. && self.deck.pucks.iter().any(|p| p.pos != p.goal || p.r != p.goal_r);
         if self.deck.relaid {
             let widest = self.gpu.widest();
@@ -91,15 +164,124 @@ impl App {
         let now = env.now;
         let soonest = deck.paint(&mut env, |p| gpu.upload(p));
         let field = ferros_puck::square::solid(ferros_theme::THEMES[*theme].field());
-        if let Err(e) = gpu.frame(deck, field) {
+        if let Err(e) = gpu.frame(deck, true, field) {
             say(&e);
             return;
         }
         let wait = (soonest - now) * 1000.;
-        if self.moving || wait < NEXT_FRAME_MS {
+        if self.moving || more || wait < NEXT_FRAME_MS {
             self.ask();
         } else if wait.is_finite() {
             self.timeout = window().set_timeout_with_callback_and_timeout_and_arguments_0(&self.frame, wait as i32).ok();
+        }
+    }
+
+    /// The mark's fine pass asked of the worker, for the mark as it stands: when the worker is free and has not drawn this generation yet. A pass under way is let finish (a worker cannot be reached while it draws) and this is asked again when it comes back.
+    fn refine(&mut self) {
+        let Some(worker) = &self.worker else { return };
+        if self.fining.is_some() || self.screen != Screen::Attest {
+            return;
+        }
+        let msg = js_sys::Array::new();
+        msg.push(&JsValue::from(crate::work::JOB_MARK));
+        msg.push(&JsValue::from(self.mark_gen));
+        msg.push(&JsValue::from(self.attest.mark.radius() as u32));
+        msg.push(&JsValue::from(self.attest.is_bound() as u32));
+        msg.push(&js_sys::Uint8Array::from(&self.attest.salt()[..]));
+        msg.push(&JsValue::from(self.attest.handle()));
+        if worker.post_message(&msg).is_ok() {
+            self.fining = Some(self.mark_gen);
+        }
+    }
+
+    /// The worker's answer: a fine pass for generation `generation`. Taken when the mark is still that one; either way the worker is free, and a newer mark is asked for.
+    fn refined(&mut self, generation: u32, px: &[u64]) {
+        let was = self.fining.take();
+        if generation == self.mark_gen && self.screen == Screen::Attest {
+            if self.attest.mark.take(px) {
+                self.stale = true;
+                self.ask();
+            }
+        } else if was.is_some() {
+            self.refine();
+        }
+    }
+
+    /// What the attest screen did with a touch or a key: drawn again, or the handle presented and the deck brought up.
+    fn did(&mut self, did: Did) {
+        match did {
+            Did::Nothing => {}
+            Did::Drew => {
+                // The mark shows the handle: a handle that changed is a new mark, to be cleared up by the worker.
+                if self.attest.handle() != self.shown {
+                    self.shown = self.attest.handle().into();
+                    self.mark_gen += 1;
+                    self.refine();
+                }
+                self.stale = true;
+                self.ask();
+            }
+            // One handle at a time is with the vault.
+            Did::Attested(_) if self.unlocking.is_some() => {}
+            Did::Attested(identity) => {
+                let device = blake3::derive_key(DEVICE_CONTEXT, &identity);
+                // The vault says whether this device takes the seed (and binds an empty one to it); a page that keeps nothing takes any.
+                let msg = js_sys::Array::of2(&JsValue::from(crate::work::JOB_UNLOCK), &js_sys::Uint8Array::from(&device[..]));
+                match &self.worker {
+                    Some(worker) if self.keeps && worker.post_message(&msg).is_ok() => self.unlocking = Some(device),
+                    _ => self.open(&device),
+                }
+            }
+        }
+    }
+
+    /// The device opened by its seed: the deck comes up over the seed's wallpaper.
+    fn open(&mut self, device: &[u8; 32]) {
+        let seed = ahau_core::wallpaper_seed(device);
+        let (w, h) = (self.canvas.width() as usize, self.canvas.height() as usize);
+        self.wall = Some((Wall::new(&seed, w, h), seed));
+        self.gpu.clear_ground();
+        self.screen = Screen::Deck;
+        self.ask();
+    }
+
+    /// The worker's answer to what the device keeps (work.rs job 1): the first frame waits for it.
+    fn probed(&mut self, state: u32, words: &str) {
+        self.probing = false;
+        self.keeps = state != 0;
+        if state == 0 {
+            say(&format!("Nothing is kept in this tab ({words})."));
+        }
+        if state == 2 {
+            self.attest.bind();
+            self.mark_gen += 1;
+            show_kept(true);
+        }
+        self.stale = true;
+        self.refine();
+        self.ask();
+    }
+
+    /// The vault's answer to a seed presented (work.rs job 2).
+    fn unlocked(&mut self, result: u32, words: &str) {
+        let Some(device) = self.unlocking.take() else { return };
+        match result {
+            // Denied: the screen says so, and stays.
+            3 => {
+                self.attest.deny();
+                self.stale = true;
+                self.ask();
+            }
+            // The vault failed: the device opens with nothing kept, and the page says why.
+            0 => {
+                self.keeps = false;
+                say(&format!("Nothing is kept in this tab ({words})."));
+                self.open(&device);
+            }
+            _ => {
+                show_kept(true);
+                self.open(&device);
+            }
         }
     }
 }
@@ -123,6 +305,10 @@ fn listen<E: wasm_bindgen::convert::FromWasmAbi + 'static>(target: &web_sys::Eve
 #[wasm_bindgen(start)]
 pub fn start() {
     console_error_panic_hook::set_once();
+    // In the worker (work.rs) there is no window and no glass: its jobs come as messages.
+    if web_sys::window().is_none() {
+        return;
+    }
     wasm_bindgen_futures::spawn_local(async {
         if let Err(e) = run().await {
             say(&e);
@@ -144,7 +330,8 @@ async fn run() -> Result<(), String> {
     let frame = Closure::<dyn FnMut()>::new(|| with(App::draw));
     let frame_fn: js_sys::Function = frame.as_ref().unchecked_ref::<js_sys::Function>().clone();
     frame.forget();
-    APP.with(|a| *a.borrow_mut() = Some(App { gpu, deck, glyphs, canvas: canvas.clone(), theme: 0, base: 10, last: 0., moving: false, asked: false, timeout: None, frame: frame_fn }));
+    let attest = Attest::new(w as usize, h as usize, blake3::derive_key(MARK_CONTEXT, &[]));
+    APP.with(|a| *a.borrow_mut() = Some(App { gpu, deck, attest, screen: Screen::Attest, codes: Codes::new(), stale: true, probing: false, keeps: false, unlocking: None, worker: None, mark_gen: 0, fining: None, shown: String::new(), wall: None, glyphs, canvas: canvas.clone(), theme: 0, base: 10, last: 0., moving: false, asked: false, timeout: None, frame: frame_fn }));
 
     // The pointer, in device pixels of the canvas.
     let at = |e: &web_sys::PointerEvent| {
@@ -154,6 +341,12 @@ async fn run() -> Result<(), String> {
     listen(&canvas, "pointerdown", move |e: web_sys::PointerEvent| {
         with(|app| {
             let (x, y) = at(&e);
+            if app.screen == Screen::Attest {
+                let did = app.attest.press(x as i64, y as i64);
+                let _ = app.canvas.set_pointer_capture(e.pointer_id());
+                e.prevent_default();
+                return app.did(did);
+            }
             if app.deck.press(x, y) {
                 // The canvas keeps the pointer until it lifts, wherever it goes.
                 let _ = app.canvas.set_pointer_capture(e.pointer_id());
@@ -163,6 +356,9 @@ async fn run() -> Result<(), String> {
     });
     listen(&canvas, "pointermove", move |e: web_sys::PointerEvent| {
         with(|app| {
+            if app.screen == Screen::Attest {
+                return;
+            }
             let (x, y) = at(&e);
             let App { deck, glyphs, theme, base, .. } = app;
             if deck.moved(x, y, &mut env(glyphs, *theme, *base)) {
@@ -173,6 +369,10 @@ async fn run() -> Result<(), String> {
     listen(&canvas, "pointerup", move |e: web_sys::PointerEvent| {
         with(|app| {
             let (x, y) = at(&e);
+            if app.screen == Screen::Attest {
+                let did = app.attest.release(x as i64, y as i64);
+                return app.did(did);
+            }
             let App { deck, glyphs, theme, base, .. } = app;
             if deck.release(x, y, &mut env(glyphs, *theme, *base)) {
                 app.ask();
@@ -181,9 +381,32 @@ async fn run() -> Result<(), String> {
     });
     listen(&canvas, "pointercancel", move |_: web_sys::PointerEvent| {
         with(|app| {
+            if app.screen == Screen::Attest {
+                let did = app.attest.cancel();
+                return app.did(did);
+            }
             if app.deck.cancel() {
                 app.ask();
             }
+        })
+    });
+    // The reader's own keyboard types on the attest screen as the glass's does: a character the honeycomb keyboard has, backspace, enter to present, escape to clear. A key held with control, alt or the command key is the browser's.
+    listen(&window(), "keydown", move |e: web_sys::KeyboardEvent| {
+        with(|app| {
+            if app.screen != Screen::Attest || e.ctrl_key() || e.alt_key() || e.meta_key() {
+                return;
+            }
+            let key = e.key();
+            let mut chars = key.chars();
+            let did = match (key.as_str(), chars.next(), chars.next()) {
+                ("Backspace", ..) => app.attest.back(),
+                ("Enter", ..) => app.attest.attest(),
+                ("Escape", ..) => app.attest.clear(),
+                (_, Some(c), None) => app.attest.typed(c),
+                _ => return,
+            };
+            e.prevent_default();
+            app.did(did);
         })
     });
     listen(&window(), "resize", move |_: web_sys::Event| {
@@ -194,10 +417,66 @@ async fn run() -> Result<(), String> {
                 app.canvas.set_height(h);
                 app.gpu.resize(w, h);
                 app.deck.resize(w as f64, h as f64);
+                app.attest.resize(w as usize, h as usize);
+                app.stale = true;
+                app.mark_gen += 1;
+                app.refine();
+                // The wallpaper is a picture of its frame's size: the same seed's, drawn again.
+                if let Some((wall, seed)) = app.wall.as_mut() {
+                    *wall = Wall::new(seed, w as usize, h as usize);
+                }
                 app.ask();
             }
         })
     });
+    // The second thread, for the mark's fine pass. A browser that gives none leaves the mark at its quick pass.
+    let options = web_sys::WorkerOptions::new();
+    options.set_type(web_sys::WorkerType::Module);
+    if let Ok(worker) = web_sys::Worker::new_with_options("./worker.js", &options) {
+        listen(&worker, "message", move |e: web_sys::MessageEvent| {
+            let msg: js_sys::Array = e.data().unchecked_into();
+            // The worker is this crate too (work.rs): its answers have the shape written there.
+            let num = |i: u32| msg.get(i).as_f64().expect("an answer's numbers are numbers") as u32;
+            let words = msg.get(2).as_string().unwrap_or_default();
+            match num(0) {
+                crate::work::JOB_MARK => {
+                    let bytes = js_sys::Uint8Array::new(&msg.get(2)).to_vec();
+                    let px: Vec<u64> = bytemuck::pod_collect_to_vec(&bytes);
+                    with(|app| app.refined(num(1), &px));
+                }
+                crate::work::JOB_PROBE => with(|app| app.probed(num(1), &words)),
+                crate::work::JOB_UNLOCK => with(|app| app.unlocked(num(1), &words)),
+                // Wiped: the page starts again, on a device no one has used. Not wiped: the page says why.
+                crate::work::JOB_WIPE if num(1) == 1 => window().location().reload().expect("a page reloads"),
+                crate::work::JOB_WIPE => say(&format!("The device was not wiped ({words}).")),
+                job => panic!("no answer {job}"),
+            }
+        });
+        // The page's wipe (index.html `wipe`): the worker closes the vault and removes its files.
+        if let Some(wipe) = window().document().and_then(|d| d.get_element_by_id("wipe")) {
+            let worker = worker.clone();
+            listen(&wipe, "click", move |e: web_sys::Event| {
+                e.prevent_default();
+                let _ = worker.post_message(&js_sys::Array::of1(&JsValue::from(crate::work::JOB_WIPE)));
+            });
+        }
+        // A worker whose script does not load answers nothing: the page goes on without one.
+        listen(&worker, "error", move |_: web_sys::Event| {
+            with(|app| {
+                app.worker = None;
+                app.fining = None;
+                app.probed(0, "the page's worker did not start");
+            })
+        });
+        with(|app| {
+            // What the device keeps, before the first frame.
+            if worker.post_message(&js_sys::Array::of1(&JsValue::from(crate::work::JOB_PROBE))).is_ok() {
+                app.probing = true;
+            }
+            app.worker = Some(worker);
+            app.refine();
+        });
+    }
     with(App::ask);
     Ok(())
 }

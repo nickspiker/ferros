@@ -1,4 +1,4 @@
-// The deck's compose: one pass over the canvas, every circle front to back under what is already there, the field last, then the one step back to light for the browser's sRGB canvas.
+// The glass's compose: one pass over the canvas, every circle front to back under what is already there, then the ground (the person's wallpaper behind the deck, or the attest screen whole), the field last, then the one step back to light for the browser's sRGB canvas.
 // A pixel is ferros's α + darkness (G2t16): four counts of 65536ths, α and each channel's premultiplied darkness of a VSF RGB gamma2tanh code.
 
 struct Circle {
@@ -22,6 +22,8 @@ struct Deck {
 @group(0) @binding(0) var<uniform> deck: Deck;
 @group(0) @binding(1) var<storage, read> circles: array<Circle>;
 @group(0) @binding(2) var atlas: texture_2d<u32>;
+// The ground: the canvas's own size, a texel a pixel, empty (α 0) where nothing is drawn yet.
+@group(0) @binding(3) var ground: texture_2d<u32>;
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -80,6 +82,10 @@ fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
                 break;
             }
         }
+    }
+    // The ground under the circles, and the field under a ground not drawn yet: the same `under`, and an opaque ground leaves the field no room.
+    if acc.w < 65535. {
+        acc += vec4f(textureLoad(ground, vec2i(p), 0)) * ((65536. - acc.w) * (1. / 65536.));
     }
     acc += deck.field * ((65536. - acc.w) * (1. / 65536.));
     // The panel boundary: light over black is α − darkness, a gamma2tanh code; its light is atanh(code)² (vsf's linearize_gamma2tanh).
