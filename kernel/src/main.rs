@@ -1700,7 +1700,11 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     platform::pstore(b"\nferros: entry\n");
     // The board first (board.rs): husky's high RAM is not there on akita, and the next line reads it on husky.
     board::detect(dtb_addr);
-    platform::pstore(if board::akita() { b"ferros: board akita\n" as &[u8] } else { b"ferros: board husky\n" });
+    platform::pstore(match board::get() {
+        board::Board::Akita => b"ferros: board akita\n" as &[u8],
+        board::Board::Komodo => b"ferros: board komodo\n",
+        board::Board::Husky => b"ferros: board husky\n",
+    });
     // akita's ABL leaves its splash at G#FAC0_0000, outside the regions the display engine's fence lets it read (s2mpu::fence_dpu: display-fb and display-phases, one GiB lower): fenced at the service's start, every scan-out read of it was refused and the panel went black a few frames into the boot (2026-11-06). So akita draws into ferros's own framebuffer from the first adoption (the layer re-pointed at display-fb; translation is off on a cold boot).
     // husky's ABL leaves its splash at the same G#FAC0_0000, outside the fence too: its HK3 panel holds the last frame it was sent, so nothing went black at the fence, but every frame sent after it (the ring's wedges drawn on the service core, BOOT.md "The boot ring"; the install door's words) was refused and never reached the glass.
     // Both boards now draw into ferros's own framebuffer from the first adoption (2026-12-06).

@@ -12,17 +12,38 @@ use core::sync::atomic::{AtomicU8, Ordering};
 pub enum Board {
     Husky = 0,
     Akita = 1,
+    /// Pixel 9 Pro XL, Tensor G4 (zumapro), in bring-up since 2026-12-15: "ZUMA PRO KOMODO MP board based on ZUMA PRO".
+    /// From its own Android's device tree, the same as husky: the GIC, the cluster watchdogs, the PMU and its reboot word (G#1546_0810), the RAM log (G#FD3F_F000) and the debug-snapshot header (G#D810_0000). Different: 8 cores (4, 3 and 1), 16 GB with the high RAM to G#C_0000_0000.
+    /// Nothing past its last checked step runs on it (`probe`): every later step still assumes husky's cores, memory, charger and rails.
+    Komodo = 2,
 }
 
 static BOARD: AtomicU8 = AtomicU8::new(Board::Husky as u8);
 
 /// The board, as `detect` found it (husky until then, and on a boot with no device tree).
 pub fn get() -> Board {
-    if BOARD.load(Ordering::Relaxed) == Board::Akita as u8 { Board::Akita } else { Board::Husky }
+    match BOARD.load(Ordering::Relaxed) {
+        1 => Board::Akita,
+        2 => Board::Komodo,
+        _ => Board::Husky,
+    }
 }
 
 pub fn akita() -> bool {
     get() == Board::Akita
+}
+
+pub fn komodo() -> bool {
+    get() == Board::Komodo
+}
+
+/// The board's name in a log line.
+pub fn name() -> &'static str {
+    match get() {
+        Board::Husky => "husky",
+        Board::Akita => "akita",
+        Board::Komodo => "komodo",
+    }
 }
 
 /// Where the side keys sit, in panel rows (top and bottom, inclusive), measured with `display ruler`: the row beside each key's edge read off the binary ruler. The gate's marks are made from these (ready.rs).
@@ -38,7 +59,8 @@ pub fn keys() -> Keys {
         // Measured by the owner, 2026-11-06.
         Board::Akita => Keys { power: (629, 797), rocker: (932, 1271) },
         // Measured by the owner, 2026-11-06 (the hv's gate.rs carries the same).
-        Board::Husky => Keys { power: (933, 1124), rocker: (1279, 1660) },
+        // komodo's are not measured: husky's until they are (nothing draws them before komodo's last checked step).
+        Board::Husky | Board::Komodo => Keys { power: (933, 1124), rocker: (1279, 1660) },
     }
 }
 
@@ -99,9 +121,12 @@ pub fn detect(dtb: u64) {
                 let v = base + p + 12;
                 let is_model = ss + name + 6 <= total && (0..6).all(|k| byte(base + ss + name + k) == b"model\0"[k]);
                 if is_model {
-                    let akita = len >= 5 && (0..=len - 5).any(|k| (0..5).all(|j| byte(v + k + j) == b"AKITA"[j]));
-                    if akita {
+                    // WHY `len >= w.len()`: the range below is `0..=len - w.len()`, and a model shorter than the word would wrap it.
+                    let has = |w: &[u8]| len >= w.len() && (0..=len - w.len()).any(|k| (0..w.len()).all(|j| byte(v + k + j) == w[j]));
+                    if has(b"AKITA") {
                         BOARD.store(Board::Akita as u8, Ordering::Relaxed);
+                    } else if has(b"KOMODO") {
+                        BOARD.store(Board::Komodo as u8, Ordering::Relaxed);
                     }
                     return;
                 }
@@ -121,6 +146,11 @@ pub fn probe(n: u32) {
     // A probe also fires for its sub-probes (71 and 72 in a FERROS_PROBE=7 build): every way out of a step answers.
     if akita() && want.is_some_and(|w| w == n || (n >= 10 && w == n / 10)) {
         crate::platform::pstore(b"ferros: akita probe reached, to the bootloader\n");
+        crate::platform::reboot_to_bootloader();
+    }
+    // komodo goes no further than the probe its build names, and a build that names none stops at the first one it meets: no step past the last one checked on it runs by accident.
+    if komodo() && want.is_none_or(|w| w == n || (n >= 10 && w == n / 10)) {
+        crate::platform::pstore(b"ferros: komodo probe reached, to the bootloader\n");
         crate::platform::reboot_to_bootloader();
     }
 }

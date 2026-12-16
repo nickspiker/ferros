@@ -728,3 +728,20 @@ Measured on slot a (2026-11-05):
 - **The production boot (2026-12-06, DISPLAY.md "The first frame from ferros"):** ABL's Google logo stayed under the ring (the clear was skipped on the hv's gate mark, which a production hv sets without clearing anything), and the display server lit the kernel's surface at the present stage's panel setting until the attest screen; the clear always runs now, display-fb is written black before the layer points at it, and the setting waits for the first frame of the present stage's.
 
 **The install door's line and the first boot after the install (2026-12-06; FLASHER.md "The door on the glass"):** while the install door is open the kernel keeps the ring and writes one line under it, the station the installer is at, changed by the door's commands; the first boot after `init` was stored writes "starting ferros" under the ring just before init starts, until the display server draws over it.
+
+## komodo (Pixel 9 Pro XL, Tensor G4): bring-up, from 2026-12-15
+
+The owner, 2026-12-15: "This is the full on test device ... Flash anything you want".
+Its captures (device tree, boot log, memory map, the bootloader's log and variables) are in the keys folder under komodo, not in the repo.
+
+**What its own Android says, against husky.** Of 277 addressed nodes in husky's kernel sources, 274 have the same name and address in komodo's live device tree: the GIC (G#1040_0000, G#1044_0000), the cluster watchdogs (G#1006_0000, G#1007_0000), UFS (G#1320_0000), the GPU (G#1F00_0000) and its S2MPU (G#1EE7_0000), the PMU (G#1546_0000) with every power domain's word and the reboot word at G#810, the RAM log (G#FD3F_F000, 4 MiB) and the debug-snapshot header (G#D810_0000).
+Different: 8 cores (four small, three middle, one big; husky has 9), 16 GB (the high RAM runs G#8_8000_0000 to G#C_0000_0000), the TPU firmware's region at G#92E0_0000, a timer block at G#1005_0000, the bootloader (ripcurrentpro) and the modem.
+The bootloader has husky's verbs: `fastboot oem pkvm status` ("pKVM is enabled (fastboot=auto misc=auto)" as shipped), `fastboot oem dmesg`.
+
+**The board** (kernel board.rs `Board::Komodo`, told by KOMODO in the device tree's model). komodo stops at the probe its build names (`FERROS_PROBE=<n>`), and a build that names none stops at the first probe it meets: back to the bootloader. Every step past the last one checked on it still assumes husky's cores, memory, charger and rails.
+
+**From RAM, nothing written.** `ferros-mkimg boot <kernel>`, then `ferros-mkimg avb-footer --google-boot <komodo's own boot.img>` (a whole signed partition, as on husky), then `fastboot boot`. The bootloader runs it unlocked, its key not the device's.
+
+**Probe 1, run 2026-12-15:** the bootloader took the image ("Booting OKAY"), left fastboot, and came back to fastboot 53 s after; its log then read "RST_STAT: G#1 - CLUSTER0_NONCPU_WDTRESET" and "Reboot mode: G#FC - Bootloader". That mode word is the one the probe stamps thru EL3 before it fires the watchdogs, so the kernel was entered, read the model from the device tree as komodo, and the EL3 call and the watchdog behave as on husky.
+- Not seen: any ferros line in the RAM log. The next Android's /sys/fs/pstore/console-ramoops-0 held only the bootloader's own log, which says "No kernel logs" where the kernel's would be. Why the kernel's `pstore` wrote nothing there is not known (its header check, or the bootloader keeping its log elsewhere). Until that is found, the probes are the only word back.
+- Next: what lies between probes 1 and 2 (the cache map over husky's memory constants, the big core at husky's ninth, the watchdogs) against komodo's reserved memory, then probe 2.
