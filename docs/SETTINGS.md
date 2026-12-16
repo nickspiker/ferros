@@ -155,6 +155,43 @@ Every number a person reads is drawn in one of four bases (`Code/tatau`): arabic
 - **Set** on the units page of the settings (SHELL.md), where each base is a row showing two seconds and a mebibyte written in it, and a tap chooses: while the device follows the identity, the choice goes into the person's identity space (payloads/fgtw op 35) and from there to every device of theirs that follows it, this one first; otherwise it is this device's own (SYS_BASE op 0). The identity service writes the person's base to the kernel at attest and whenever the space changes (SYS_BASE op 2). From the host: `ferros-bridge diag "pref base <code>"` (this device's own) and `diag "pref base_follow 0|1"`.
 - **Drawn** as glyphs only where the font is ours and as words everywhere else. Ours: fluor with the Oxanium `+glyphs` face (the shell and the apps), and the glass console (the kernel's panic screen and notices, `ferros_glass`), whose 8x16 font carries the twelve digits, the radix point and the sign arrows rasterised from the same face at build time, a digit two cells wide; the glass writes its lines' typed numbers (`ferros_glass::Num`) in the base each time it draws. Terminals, bash and anything else without font control are not a supported surface for glyphs.
 
+### The units (`tatau::units`)
+
+What one is on every scale (owner, 2026-12-15 and 16).
+Every unit is a product of whole powers of six constants, at offset zero: the bit, one cycle of the hydrogen-1 hyperfine line (f, vsf's Eagle second in cycles), light (c), Planck's constant (h, the cycle's and not the radian's ħ: "nobody actually likes radians"), Boltzmann's constant (k) and the electron's charge (e).
+Mass alone is a count, how many protium atoms; energy, force and pressure come from the line's photon and never from the atom, whose rest energy is 2^47.18 photons, the one measured constant.
+A unit is a row of those powers (`Unit`), and its size against the SI unit a driver measures in is derived from the constants' own digits as a count of doublings in fixed point (`lb`, `Unit::lb`): a DMS reading is the value's doublings less the unit's, an addend and never a factor.
+
+| scale | one is | in SI | the SI unit reads |
+|---|---|---|---|
+| information | a bit | | a byte 3 |
+| duration | 1/f | 0.704 ns | a second 30.40 |
+| frequency, bit rate | f | 1420 MHz | a hertz −30.40 |
+| length | c/f | 0.2111 m | a metre 2.24 |
+| speed | c | 2.998e8 m/s | −28.16 |
+| acceleration | c·f | 4.258e17 m/s² | −58.56 |
+| energy | h·f | 9.412e-25 J | a joule 79.81 |
+| power | h·f² | 1.337e-15 W | a watt 49.41 |
+| force | h·f²/c | 4.459e-24 N | a newton 77.57 |
+| pressure | h·f⁴/c³ | 1.001e-22 Pa | a pascal 73.08 |
+| temperature | h·f/k | 0.06817 K | a kelvin 3.87 |
+| mass | a protium atom | 1.674e-27 kg | a kilogram 88.95 |
+| charge | e | 1.602e-19 C | a coulomb 62.44 |
+| current | e·f | 0.2276 nA | an ampere 32.03 |
+| voltage | h·f/e | 5.874 µV | a volt 17.38 |
+| resistance | h/e² | 25 812.8 Ω | an ohm −14.66 |
+| capacitance | e²/(h·f) | 27.27 fF | a farad 45.06 |
+| inductance | h/(e²·f) | 18.17 µH | a henry 15.75 |
+| magnetic flux | h/e | 4.136e-15 Wb | a weber 47.78 |
+| flux density | h·f²/(e·c²) | 9.284e-14 T | a tesla 43.29 |
+
+- **Signed.** Every scale but size and duration can lie below its unit, and always shows its arrow: `↑` at the unit or above, `↓` below.
+- **Below one** the whole part is the floor and the fraction counts up from it ("A it is"): 50 Ω is 9.01 halvings and reads `↓Stela·Stelor`. The arrow belongs to the whole part; a fraction digit always adds, as a clock's minutes do.
+- **Fraction digits** by what a person notices on the scale (`Unit::frac`): one for durations, sizes, counts and a radio's power; two by default (0.48 %); three for temperature, air pressure and mass (0.04 %). A twelfth of a doubling of a frequency is a semitone.
+- **The linear bases** keep SI: arabic with its prefixes (`350 mA`; a temperature in degrees Celsius), hexadecimal the value in the SI unit, DLS the value in dozenal with the SI unit. Customary units are not built (owner: "I'll ship it without until someone asks").
+- **Not defined:** light as the eye weighs it (the candela) and angle; coordinates stay degrees, minutes and seconds.
+- **On the units page**, under the bases: this device's own readings, one row a scale (the time since power on, its memory, the cell's voltage, current and power, the WiFi carrier, the battery's temperature), each in the base in effect with the scale's name and what one of it is beneath. Drawn again at the facts' bell. The battery's and the links' own pages still write whole milli-units with their SI names in every base; they have not been moved to these readings.
+
 ## Names under circles (`device.labels`)
 
 Whether the map writes a circle's name under it: one byte, 0 off (the default: icons identify) or 1 on, preference 1 in every process's block. Set from the same back of the device's circle, kept and applied exactly as the base is.

@@ -4997,6 +4997,67 @@ impl Map {
                     sh.at(y + uu(11, 8));
                     y += uu(4, 1);
                 }
+                // The scales (owner, 2026-12-15: "get the units solidified and put into the ferros units page"; tatau::units): each a row as a base's is, this device's own reading of it now in the base in effect, and beneath it the scale's name and what one of it is, in the constants' letters (f the hydrogen line's cycle).
+                // Drawn again at the facts' bell; a reading the device does not have now leaves its row out.
+                let f = ferros_sys::numbers(Style::Glyphs);
+                let facts = ferros_sys::facts();
+                split(b, &mut y);
+                label(b, &mut y, tr(Msg::PageDevice));
+                {
+                    use tatau::units as u;
+                    let mut scale = |b: &mut Batch, name: &str, one: &str, v: &Line| {
+                        let mut under = Line::new();
+                        under.s(name);
+                        under.s("   ");
+                        under.s(one);
+                        sh.row(b, y);
+                        b.text(gut, y, (uu(3, 2)) as u16, white(), 0, v.as_str());
+                        b.text(gut, y + uu(11, 8), note as u16, sh.look.note, 0, under.as_str());
+                        sh.at(y + uu(11, 8));
+                        y += uu(4, 1);
+                    };
+                    // The counter runs from the SoC's reset (About's "since power on").
+                    let (t, hz) = (now(), freq());
+                    let mut v = Line::new();
+                    if let Ok(tatau::Out::Written) = tatau::duration_ns(&mut v, f, t / hz * 1_000_000_000 + t % hz * 1_000_000_000 / hz, u::DURATION.frac as usize) {
+                        scale(b, tr(Msg::SincePowerOn), u::DURATION.one, &v);
+                    }
+                    if let Some((_, pool)) = ferros_sys::arc::free() {
+                        let mut v = Line::new();
+                        if let Ok(tatau::Out::Written) = tatau::size_bits(&mut v, f, pool as u64 * 8, 1) {
+                            scale(b, tr(Msg::DeviceMemory), "bit", &v);
+                        }
+                    }
+                    let (uv, ua) = (facts.cell_uv(), facts.battery_ua().map(i64::unsigned_abs));
+                    let mut reading = |b: &mut Batch, name: &str, unit: &u::Unit, num: u64, den: u64| {
+                        let mut v = Line::new();
+                        if let Ok(tatau::Out::Written) = u::quantity(&mut v, f, unit, num, den) {
+                            scale(b, name, unit.one, &v);
+                        }
+                    };
+                    if let Some(uv) = uv {
+                        reading(b, tr(Msg::Voltage), &u::VOLTAGE, uv, 1_000_000);
+                    }
+                    if let Some(ua) = ua {
+                        reading(b, tr(Msg::Current), &u::CURRENT, ua, 1_000_000);
+                    }
+                    // Microvolts times microamps, in watts: a cell's 5e6 of each is 2.5e13, far inside 64 bits.
+                    if let (Some(uv), Some(ua)) = (uv, ua) {
+                        reading(b, tr(Msg::PowerDraw), &u::POWER, uv * ua, 1_000_000_000_000);
+                    }
+                    // The WiFi link's carrier (its measures' slots, kHz), when it has one.
+                    let carrier = facts.0[41..49].iter().filter_map(|&m| ferros_sys::measure_of(m)).find(|m| m.0 == ferros_sys::measure::FREQ).map(|m| m.1);
+                    if let Some(khz) = carrier.filter(|&k| k > 0) {
+                        reading(b, tr(Msg::Frequency), &u::FREQUENCY, khz as u64 * 1000, 1);
+                    }
+                    // Hundredths of a degree C to millikelvin; a gauge reading below absolute zero is no reading.
+                    if let Some(mk) = facts.battery_temp_cc().map(|cc| cc * 10 + 273_150).filter(|&mk| mk > 0) {
+                        let mut v = Line::new();
+                        if let Ok(tatau::Out::Written) = u::temperature_mk(&mut v, f, mk as u64) {
+                            scale(b, tr(Msg::Temperature), u::TEMPERATURE.one, &v);
+                        }
+                    }
+                }
                 if let Some(t) = self.zone_note {
                     row(self, b, &mut y, note, white(), tr(t), None);
                 }
@@ -9548,7 +9609,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             let v = w.load(core::sync::atomic::Ordering::Acquire);
             if v != bells_seen[s] {
                 bells_seen[s] = v;
-                page_dirty |= open && if s < LINKS.len() { page == "connections" || page == LINKS[s] } else { matches!(page, "about" | "battery") };
+                page_dirty |= open && if s < LINKS.len() { page == "connections" || page == LINKS[s] } else { matches!(page, "about" | "battery" | "units") };
                 // The facts' bell also rings when the process table changes: a display that restarted (its frame count, op 5 bytes 4-7, starts again from zero) has no scene, and showed black until a touch woke the map (owner, 2026-11-11: "it showed black until I touched it"); so the scene goes again at once.
                 if s == ferros_sys::BELL_FACTS as usize {
                     let mut q = [0u8; 16];
