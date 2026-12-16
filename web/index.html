@@ -1,7 +1,10 @@
 <!DOCTYPE html>
 <!--
   You read source. Of course you do :)
-  This page is the whole site: no scripts, no cookies, no trackers,
+  This page has one script, at the bottom of this file: the copy button
+  beside the install command. It reads nothing and sends nothing.
+  The demo (demo/) is the other page, and it lists its own.
+  No cookies, no trackers,
   no fonts fetched, no favicon fetched from anyone else's computer,
   no analytics, no consent banner because there is nothing to consent to.
   Everything it claims is checkable in the repository it links to.
@@ -377,6 +380,19 @@
          user-select: none;
       }
 
+      /* The copy button, made by the page's one script: without scripts there is none, and the command still selects whole at a click. */
+      .install .copy {
+         display: block;
+         margin: 0 0 calc(2 * var(--ru)) auto;
+         font-family: var(--mono);
+         font-size: calc(1.6 * var(--ru));
+         color: var(--ink);
+         background: none;
+         border: calc(0.1 * var(--ru)) solid var(--line);
+         padding: calc(0.4 * var(--ru)) calc(1.6 * var(--ru));
+         cursor: pointer;
+      }
+
       .install .tag {
          font-family: var(--mono);
          font-size: calc(1.6 * var(--ru));
@@ -389,7 +405,7 @@
 <body>
    <main>
       <nav>
-         <a href="https://passless.org/">passless.org</a> · <a href="https://passless.org/photon/">photon</a> · <a href="https://github.com/nickspiker/ferros">source</a> · <a href="#install">install</a>
+         <a href="https://passless.org/">passless.org</a> · <a href="https://passless.org/photon/">photon</a> · <a href="https://github.com/nickspiker/ferros">source</a> · <a href="demo/">demo</a> · <a href="#install">install</a>
       </nav>
 
       <img class="logo" src="logo.svg" alt="The ferros mark">
@@ -409,17 +425,19 @@
          until only the operating system is left.
       </p>
       <p class="thesis">Now stop imagining.</p>
+      <p class="thesis"><a href="demo/">Or try the deck in your browser.</a></p>
 
       <p class="audit-note">View source.</p>
 
       <table class="ledger">
-         <tr><td>Scripts running on this page</td><td>0</td></tr>
+         <tr><td>Scripts running on this page</td><td>1</td></tr>
          <tr><td>Cookies, trackers, fonts fetched</td><td>0</td></tr>
          <tr><td>Lines of C in the kernel</td><td>0</td></tr>
          <tr><td>Passwords, accounts, phone numbers</td><td>0</td></tr>
          <tr><td>Companies between you and your device</td><td>0</td></tr>
       </table>
       <p class="audit-note">The first two from this file. The rest from the repository.</p>
+      <p class="audit-note">The one script is the copy button beside the install command: the last lines of this file.</p>
 
       <p class="one">&lt;1</p>
       <p><strong>Under one second</strong> from the bootloader to the deck, from cold, every time.</p>
@@ -619,5 +637,18 @@ powershell -ExecutionPolicy Bypass -File $env:TEMP\ferros-install.ps1</code>
          <p><code>ferros.org · passless.org · github.com/nickspiker/ferros</code></p>
       </footer>
    </main>
+   <!--
+     The page's one script. For each install command that is live, it makes a Copy button under it;
+     pressed, the button puts that command's text on your clipboard and says so. Nothing else.
+   -->
+   <script>
+      for (const cmd of document.querySelectorAll(".install > .cmd")) {
+         const b = document.createElement("button");
+         b.className = "copy";
+         b.textContent = "Copy";
+         b.onclick = () => navigator.clipboard.writeText(cmd.textContent).then(() => { b.textContent = "Copied"; }, () => { b.textContent = "Not copied: select it instead"; });
+         cmd.after(b);
+      }
+   </script>
 </body>
 </html>
