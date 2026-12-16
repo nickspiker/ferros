@@ -3,6 +3,9 @@
 # The `fastboot` function below then asks the phone for its product again before anything that writes or reboots, and refuses unless it is the pinned one. `fastboot devices` lists the pinned phone only, so a wait loop cannot take the other phone in fastboot for this one.
 
 FERROS_DEVICE=""
+# adb's server on its older USB backend (usbfs), wherever a script here starts it.
+# WHY: on the dev box, 2026-12-15, the libusb backend opened a Pixel 9 Pro XL and the device left the bus and came back within a second ("read failed", a USB disconnect in the host's log each time), after which the server no longer listed it or answered every command with "error: closed"; with ADB_LIBUSB=0 the same port and cable held. A server already running keeps its backend: `adb kill-server` first.
+export ADB_LIBUSB=0
 FERROS_DEVICES_DIR=/mnt/Harbor/Code/ferros/target/devices
 
 device_pin() {
