@@ -35,3 +35,7 @@ tools/kistcat/worker/.wrangler/
 toka/tests/apk/pad/build/
 toka/tests/apk/keep/build/
 toka/tests/apk/iface/build/
+
+# The demo page: built by tools/web-deck.sh, not kept.
+web/demo/ferros_web_deck.js
+web/demo/ferros_web_deck_bg.wasm

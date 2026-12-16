@@ -1,0 +1,98 @@
+// The deck's compose: one pass over the canvas, every circle front to back under what is already there, the field last, then the one step back to light for the browser's sRGB canvas.
+// A pixel is ferros's α + darkness (G2t16): four counts of 65536ths, α and each channel's premultiplied darkness of a VSF RGB gamma2tanh code.
+
+struct Circle {
+    // The centre and radius on the canvas, pixels.
+    centre: vec2f,
+    radius: f32,
+    // Texels of the square a canvas pixel: 1 at rest, other while the circle eases to a new size.
+    scale: f32,
+    // The square's first texel in the atlas, and its side.
+    origin: vec2f,
+    side: f32,
+    pad: f32,
+}
+
+struct Deck {
+    // The field under every circle: darkness of blue, green, red, then α, the atlas's lane order.
+    field: vec4f,
+    count: u32,
+}
+
+@group(0) @binding(0) var<uniform> deck: Deck;
+@group(0) @binding(1) var<storage, read> circles: array<Circle>;
+@group(0) @binding(2) var atlas: texture_2d<u32>;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    // One triangle over the whole canvas.
+    let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4f(p * 2. - 1., 0., 1.);
+}
+
+// ferros_puck::draw::edge: coverage from a signed distance in pixels, smoothstep across the pixel on the rim, slope 0 at both joins.
+fn edge(d: f32) -> f32 {
+    let t = 0.5 - d;
+    if t <= 0. {
+        return 0.;
+    }
+    if t >= 1. {
+        return 1.;
+    }
+    return t * t * (3. - 2. * t);
+}
+
+fn texel(at: vec2f) -> vec4f {
+    return vec4f(textureLoad(atlas, vec2i(at), 0));
+}
+
+// The circle's square at canvas pixel `p`, between its four nearest texels.
+// A read past the square's side lands in its gutter (deck.rs GUTTER), which is empty: no address is limited here.
+fn square(k: Circle, p: vec2f) -> vec4f {
+    let s = (p - k.centre) * k.scale + k.side * 0.5 - 0.5;
+    let f = floor(s);
+    let t = s - f;
+    let q = k.origin + f;
+    let top = texel(q) * (1. - t.x) + texel(q + vec2f(1., 0.)) * t.x;
+    let low = texel(q + vec2f(0., 1.)) * (1. - t.x) + texel(q + vec2f(1., 1.)) * t.x;
+    return top * (1. - t.y) + low * t.y;
+}
+
+// The sRGB transfer, for the canvas.
+fn oetf(v: f32) -> f32 {
+    if v <= 0.0031308 {
+        return 12.92 * v;
+    }
+    return 1.055 * pow(v, 1. / 2.4) - 0.055;
+}
+
+@fragment
+fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let p = at.xy;
+    // Front to back: each layer lands in the room the α so far leaves (`under`: d + s · (65536 − α) / 65536, every lane alike), and an opaque pixel ends the walk.
+    var acc = vec4f(0.);
+    for (var i = 0u; i < deck.count; i++) {
+        let k = circles[i];
+        let cover = edge(distance(p, k.centre) - k.radius);
+        if cover > 0. {
+            acc += square(k, p) * cover * ((65536. - acc.w) * (1. / 65536.));
+            if acc.w >= 65535. {
+                break;
+            }
+        }
+    }
+    acc += deck.field * ((65536. - acc.w) * (1. / 65536.));
+    // The panel boundary: light over black is α − darkness, a gamma2tanh code; its light is atanh(code)² (vsf's linearize_gamma2tanh).
+    let code = (vec3f(acc.w) - acc.zyx) * (1. / 65536.);
+    let root = atanh(code);
+    let light = root * root;
+    // VSF RGB to linear sRGB, vsf's VSF_RGB2SRGB (column-major).
+    let m = mat3x3f(2.0357785, -0.22416154, -0.013291905, -0.82268447, 1.2170213, -0.07314528, -0.008118144, -0.044580925, 0.9950618);
+    var c = m * light;
+    // vsf's scale_to_gamut: a colour above white is brought in whole, its hue kept.
+    let top = max(c.x, max(c.y, c.z));
+    if top > 1. {
+        c = c / top;
+    }
+    return vec4f(oetf(c.x), oetf(c.y), oetf(c.z), 1.);
+}

@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<!--
+  You read source. Of course you do :)
+  Unlike the front page, this page runs scripts, and here is every one of them:
+
+    ferros_web_deck_bg.wasm   The demo itself: tools/web-deck in the repository, Rust compiled to WebAssembly.
+                              It draws the pucks with the same code the device's pucks draw with,
+                              packs the deck with the same code the device packs it with,
+                              and composes the canvas on your GPU thru WebGPU.
+    ferros_web_deck.js        Written by wasm-bindgen, not by hand: the calls the WebAssembly makes
+                              into the browser (the canvas, WebGPU, the pointer, the clock).
+    the six lines below       Load the two files above and start them.
+
+  It fetches nothing from anyone else's computer, sets no cookie and sends nothing anywhere.
+  It reads your clock and your clock's offset from UTC, and nothing else about you.
+  Build it yourself: tools/web-deck.sh.
+-->
+<html lang="en">
+<head>
+   <meta charset="utf-8">
+   <meta name="viewport" content="width=device-width, initial-scale=1">
+   <title>ferros: the deck</title>
+   <meta name="description" content="A ferros deck in your browser: the device's own pucks, drawn by the device's own code.">
+   <style>
+      :root {
+         --ru: 1vw;
+         /* relative units: the one scaling base, no pixels anywhere */
+      }
+
+      @media (min-aspect-ratio: 1/1) {
+         :root {
+            --ru: 1vh;
+         }
+      }
+
+      :root {
+         --bg: #0a0e13;
+         --ink: #e1e8f0;
+         --dim: #8b949e;
+         --faint: #55606b;
+         --line: #30363d;
+         --zero: #32ff00;
+         --mono: ui-monospace, 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, monospace;
+      }
+
+      * {
+         margin: 0;
+         padding: 0;
+         box-sizing: border-box;
+      }
+
+      body {
+         background: var(--bg);
+         color: var(--ink);
+         font-family: Charter, 'Bitstream Charter', Georgia, serif;
+         font-size: calc(2.2 * var(--ru));
+         line-height: 1.75;
+      }
+
+      main {
+         width: min(calc(94 * var(--ru)), 72ch);
+         margin: 0 auto;
+         padding: calc(3 * var(--ru)) calc(2 * var(--ru)) calc(12 * var(--ru));
+         text-align: center;
+      }
+
+      nav {
+         font-family: var(--mono);
+         font-size: calc(1.8 * var(--ru));
+         margin-bottom: calc(3 * var(--ru));
+      }
+
+      a {
+         color: var(--ink);
+      }
+
+      /* The glass: a Pixel 8 Pro's shape, as tall as the window allows. */
+      #deck {
+         display: block;
+         height: min(88vh, calc(92vw * 2992 / 1344));
+         aspect-ratio: 1344 / 2992;
+         margin: 0 auto;
+         border-radius: calc(100% * 96 / 1344) / calc(100% * 96 / 2992);
+         outline: calc(0.15 * var(--ru)) solid var(--line);
+         touch-action: none;
+         user-select: none;
+      }
+
+      #deck-says {
+         font-family: var(--mono);
+         font-size: calc(1.8 * var(--ru));
+         color: var(--dim);
+         margin: calc(2 * var(--ru)) 0;
+      }
+
+      h2 {
+         font-size: calc(2.8 * var(--ru));
+         font-weight: 400;
+         margin: calc(6 * var(--ru)) 0 calc(2 * var(--ru));
+      }
+
+      p {
+         margin: calc(2 * var(--ru)) 0;
+      }
+
+      .ledger {
+         width: 100%;
+         border-collapse: collapse;
+         margin: calc(3 * var(--ru)) 0 calc(1.5 * var(--ru));
+         font-family: var(--mono);
+         font-size: calc(1.7 * var(--ru));
+      }
+
+      .ledger td {
+         padding: calc(0.9 * var(--ru)) 0;
+         border-bottom: calc(0.1 * var(--ru)) solid var(--line);
+         color: var(--dim);
+         text-align: left;
+         vertical-align: top;
+      }
+
+      .ledger td:first-child {
+         color: var(--ink);
+         padding-right: calc(2 * var(--ru));
+         white-space: nowrap;
+      }
+
+      .audit-note {
+         font-family: var(--mono);
+         font-size: calc(1.7 * var(--ru));
+         color: var(--faint);
+      }
+   </style>
+</head>
+<body>
+   <main>
+      <nav>
+         <a href="/">ferros.org</a> · <a href="https://github.com/nickspiker/ferros/tree/forge/tools/web-deck">this demo's source</a>
+      </nav>
+
+      <canvas id="deck"></canvas>
+      <p id="deck-says"></p>
+
+      <p>This is a ferros deck. Each circle is a puck: a small program with a round face. Drag one and the deck packs itself around where you drop it. Tap or turn a face and the puck answers: set the timer, flip the calendar, do a sum.</p>
+
+      <h2>What is real here</h2>
+      <table class="ledger">
+         <tr><td>The faces</td><td>The device's own drawing code, compiled for your browser instead of the device. The sun, moon and tide are worked out here, now, from the same ephemeris and the same tide constituents.</td></tr>
+         <tr><td>The pack</td><td>The device's own: the circles grow until they jam against each other and the glass.</td></tr>
+         <tr><td>The colour</td><td>The device's own pixels (opacity and darkness, 16 bits a channel, composed front to back), turned into your screen's sRGB in one last step.</td></tr>
+      </table>
+
+      <h2>What is not</h2>
+      <table class="ledger">
+         <tr><td>The operating system</td><td>No kernel, no vault, no identity and no radio is in this page. On a device each puck is its own process and the kernel keeps them apart; here they share one.</td></tr>
+         <tr><td>The place</td><td>The page does not ask where you are. It reads your clock's offset from UTC and stands the device on that meridian, 32 degrees north; the tide is the nearest of four stations it carries.</td></tr>
+         <tr><td>Memory</td><td>Nothing is kept. Reload and the timer is gone; on a device it is in the vault before your finger lifts.</td></tr>
+      </table>
+
+      <h2>What runs on this page</h2>
+      <table class="ledger">
+         <tr><td>ferros_web_deck_bg.wasm</td><td>The demo: Rust from the repository's tools/web-deck, compiled to WebAssembly.</td></tr>
+         <tr><td>ferros_web_deck.js</td><td>Written by wasm-bindgen: the calls the WebAssembly makes into your browser (the canvas, WebGPU, the pointer, the clock).</td></tr>
+         <tr><td>Six lines in this file</td><td>Load those two and start them.</td></tr>
+         <tr><td>Fetched from elsewhere</td><td>Nothing.</td></tr>
+         <tr><td>Cookies, trackers, things sent</td><td>None.</td></tr>
+      </table>
+      <p class="audit-note">View source. Build it yourself: tools/web-deck.sh.</p>
+   </main>
+   <script type="module">
+      import init from "./ferros_web_deck.js";
+      const says = document.getElementById("deck-says");
+      if (!navigator.gpu) says.textContent = "This browser has no WebGPU, which the deck is composed on. Chrome, Edge and Safari have it; Firefox has it on some systems.";
+      else init().catch(e => { says.textContent = String(e); });
+   </script>
+</body>
+</html>

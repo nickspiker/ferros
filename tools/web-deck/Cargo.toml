@@ -1,0 +1,39 @@
+[package]
+name = "ferros-web-deck"
+version = "0.1.0"
+edition = "2021"
+description = "The ferros.org demo: real pucks on a deck in a browser. The puck faces are the device's own code (ferros_faces, ferros_puck); the compose is this crate's, on WebGPU thru wgpu, front to back; none of the OS is here"
+publish = false
+
+# Its own workspace: it builds for wasm32 with its own lock, outside the kernel's.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libm = "0.2"
+ferros_puck = { path = "../../crates/puck" }
+ferros_faces = { path = "../../crates/faces" }
+ferros_glyphs = { path = "../../crates/glyphs" }
+ferros_theme = { path = "../../crates/theme" }
+ferros_sky = { path = "../../crates/sky" }
+# With `vsf`: the station documents and their catalog, as the tide puck reads them.
+ferros_tide = { path = "../../crates/tide", features = ["vsf"] }
+# basecalc's puck: its dial (std/basecalc/src/dial.rs, taken in by path in faces.rs) over the pad's own library, the engine beside it, and fluor's pixels, which the dial draws with.
+basecalc_kist = { package = "basecalc-ferros", path = "../../std/basecalc" }
+basecalc = { path = "../../../basecalc", default-features = false }
+fluor = { path = "../../../fluor", default-features = false, features = ["std"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "28", default-features = false, features = ["wgsl", "webgpu"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "PointerEvent", "MouseEvent", "Event", "EventTarget", "DomRect", "Performance", "console"] }
+console_error_panic_hook = "0.1"
+bytemuck = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
