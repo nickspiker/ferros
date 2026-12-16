@@ -161,6 +161,19 @@ pub fn x3() -> bool {
     !komodo() && option_env!("FERROS_X3") != Some("0")
 }
 
+/// A log line built on the stack, for the places that cannot take the heap's lock (a watchdog pet, a worker catching a stall).
+pub struct Line(pub [u8; 1 << 10], pub usize);
+impl core::fmt::Write for Line {
+    fn write_str(&mut self, t: &str) -> core::fmt::Result {
+        // WHY the test: the line is as long as its words make it and the buffer is fixed; what does not fit is dropped, where an unchecked copy would write past the array.
+        if self.1 + t.len() <= self.0.len() {
+            self.0[self.1..self.1 + t.len()].copy_from_slice(t.as_bytes());
+            self.1 += t.len();
+        }
+        Ok(())
+    }
+}
+
 /// komodo bring-up, `FERROS_PROBE=<1000 + n>` builds only: the boot runs on past every probe, and `n` seconds after the first pet the watchdogs are petted no more (platform.rs `pet_watchdogs`), so the chip resets warm into Android with the session's lines in the RAM log.
 /// WHY a clock: komodo has no way back yet but the cable (no chord, no USB link proven), and a session that ran on needs the owner's hands on the keys (the first free run, 2026-12-15, stayed up past 8 minutes with no USB); this is the bring-up harness's way out, never a part of a boot that ships.
 /// In the pet and not the service loop: that run's loop never came back to a check placed in it, while something went on petting.
@@ -175,7 +188,31 @@ pub fn probe_spent() -> bool {
         Ok(_) => now,
         Err(s) => s,
     };
-    now.wrapping_sub(since) > (w - 1000) * crate::platform::cntfrq()
+    let spent = now.wrapping_sub(since) > (w - 1000) * crate::platform::cntfrq();
+    // Once, as the time runs out: where every core last was, for the log the reset keeps (each core's last eight crumbs, the newest by its count, with ms before now).
+    static SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if spent && !SAID.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        use core::fmt::Write;
+        use core::sync::atomic::Ordering::Relaxed;
+        // On the stack, not the heap: the pet runs wherever the watchdogs are petted, the heap's lock held or not.
+        let mut s = Line([0; 1 << 10], 0);
+        let _ = s.write_str("ferros: komodo ran its time; crumbs by core (newest first, G#crumb@ms before):");
+        let f = crate::platform::cntfrq() / 1000;
+        for (c, p) in crate::platform::CORE_CRUMBS.iter().enumerate() {
+            let n = p[2 * crate::platform::CORE_CRUMB_N].load(Relaxed) as usize;
+            if n == 0 {
+                continue;
+            }
+            let _ = write!(s, " c{c}:");
+            for back in 1..=crate::platform::CORE_CRUMB_N {
+                let k = n.wrapping_sub(back) & (crate::platform::CORE_CRUMB_N - 1);
+                let _ = write!(s, " {:X}@{}", p[2 * k].load(Relaxed), now.wrapping_sub(p[2 * k + 1].load(Relaxed)) / f);
+            }
+        }
+        let _ = s.write_str("\n");
+        crate::platform::pstore(&s.0[..s.1]);
+    }
+    spent
 }
 
 /// akita bring-up, `FERROS_PROBE=<n>` builds only: at log checkpoint `n`, a plain reset (PSCI), not the bootloader. ABL boots slot a again and counts its retries down, then falls back to slot b's Android, which shows the RAM log of the last ferros session (/sys/fs/pstore; tools/husky-pstore.sh): the flash log's lines and the processes' consoles up to here, read without hands.

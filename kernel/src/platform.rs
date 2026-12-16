@@ -528,6 +528,20 @@ pub fn stall_check() {
     let (ufs, ranks) = crate::process::stall_extra(target);
     // And in the counter's place the hold's own account (devsched `WHAT`: bit 63 a syscall, its number, x1's low byte, the thread).
     let words = if d[0] == 0 { [head, 0, ufs, ranks, note_read(0), crate::devsched::WHAT.load(Relaxed)] } else { [head, d[0], d[9], d[1], note_read(0), now] };
+    // komodo bring-up: the catch into the RAM log as well, with the stalled core's last crumbs: its next boot is Android, which shows that log and not the record below.
+    if crate::board::komodo() {
+        use core::fmt::Write;
+        let mut s = crate::board::Line([0; 1 << 10], 0);
+        let _ = write!(s, "ferros: komodo stall A#{n}: core A#{target} silent A#{ms} ms, caught by core A#{me}, lock holder+1 A#{holder}, answered {}, words G#{:X} G#{:X} G#{:X}; its crumbs, newest first (G#crumb@ms before):", d[0] != 0, words[1], words[2], words[3]);
+        let p = &CORE_CRUMBS[target];
+        let k0 = p[2 * CORE_CRUMB_N].load(Relaxed) as usize;
+        for back in 1..=CORE_CRUMB_N {
+            let k = k0.wrapping_sub(back) & (CORE_CRUMB_N - 1);
+            let _ = write!(s, " {:X}@{}", p[2 * k].load(Relaxed), now.wrapping_sub(p[2 * k + 1].load(Relaxed)) * 1000 / f);
+        }
+        let _ = s.write_str("\n");
+        pstore(&s.0[..s.1]);
+    }
     unsafe {
         for (i, &w) in words.iter().enumerate() {
             write_volatile((STALL + i * 8) as *mut u64, w);
