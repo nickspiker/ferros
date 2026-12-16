@@ -1870,13 +1870,20 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // UFS: the seed's link adopted where the seed started this kernel (cold_ufs.rs `adopt_seed`); else ABL leaves the flash unpowered (cold_ufs::power_on_device); bring the link up, then open the ira-rooted vault on the ferros partition exactly as the handoff path does.
     let t_ufs = platform::cntpct();
     // akita too since its per-unit partitions are backed up (2026-11-06, /mnt/Harbor/tmp/akita-backup-2026-11-06): the link for its flash log and its vault, both in its ferros partition. Write protect stays off there, and its slot is marked only through the hv's gate (below).
-    // Not on komodo yet: the power-up writes husky's VCC pin, pin mux and system register (cold_ufs.rs), none of them checked against komodo's device tree. Storage off, as akita began.
-    let link_up = !board::komodo() && cold_ufs::bring_up();
+    // komodo since 2026-12-16, read only: its device tree names the same controller, the same VCC pin (gpp0-1 of pinctrl G#1084_0000), the same reset and clock pins (gph5-1, gph5-0) and the same coherence bits (+G#710) as husky's, and Google's kernel builds its UFS with zuma's calibration unchanged (docs/BOOT.md "komodo").
+    // Its flash holds its Android and no ferros partition, and every write path in this kernel was written for husky's partitions: the driver refuses every write there (ferros_hal ufs `READ_ONLY`).
+    if board::komodo() {
+        ferros_hal::ufs::READ_ONLY.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    let link_up = cold_ufs::bring_up();
     partfs::NO_LINK.store(!link_up, core::sync::atomic::Ordering::Relaxed);
     checklist::step(checklist::Step::Disk);
     board::probe(42);
     let ufs_ms = (platform::cntpct().wrapping_sub(t_ufs) / (platform::cntfrq() / 1000)) as u32;
     platform::pstore(if link_up { b"ferros: UFS link up\n" as &[u8] } else { b"ferros: UFS link DOWN\n" });
+    if board::komodo() {
+        platform::pstore(alloc::format!("ferros: komodo {}; {}\n", cold_ufs::path_line(), partfs::names_line()).as_bytes());
+    }
     if link_up {
         checklist::mark(checklist::Item::Disk);
         // The ferros partition by its GPT name: where the flash log and the vault live (ufs_device::locate; on husky only if it is where it always was).
@@ -1950,7 +1957,7 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // The one vault (docs/ONE-VAULT.md, 2026-12-10): opened if the partition holds one, a line on what it holds and on where this kernel stands in it; no vault is made (onevault.rs). The open vault goes to the kernel's store below, which lives in it and holds it for the whole boot; with none on the partition the store is on its older regions as before.
     let one = if link_up { onevault::boot() } else { onevault::Found::None };
     // akita too since 2026-11-06: its ira's sources read alike across eight boots (`diag "ira sources"`), its ira under its own context (ira.rs), its vault in its own ferros partition (ufs_device::locate; refused without one). Not with no link: the ira's sources include a read of the flash (devinfo), which could then wait past the cluster watchdog.
-    let (probe, mut store) = if (board::akita() || board::komodo()) && !link_up { (vault_boot::VaultProbe::none(), None) } else { vault_boot::vault_probe(link_up, one) };
+    let (probe, mut store) = if board::komodo() || board::akita() && !link_up { (vault_boot::VaultProbe::none(), None) } else { vault_boot::vault_probe(link_up, one) };
     // A power-on has no last length in RAM for the ring's scale: the disk's, now that the vault is open.
     if let Some(doc) = store.as_mut().and_then(|s| s.get_by_key(checklist::SPAN_KEY).ok().flatten()) {
         checklist::span_from_disk(&doc);

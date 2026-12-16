@@ -298,6 +298,10 @@ pub struct UfsController {
 pub static UFS_LOST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// The link hibernates when idle (POWER.md, 2026-10-25), as Linux's clock gating does on this host (zuma's device tree has no auto-hibernate, so Linux enters by hand): `h8_enter_if_idle` after an idle stretch — DME_HIBERN8_ENTER, IS.UHES, the post-enter PHY cal, the internal clocks stopped — and every command first brings the link back (`h8_wake`: clocks on, the pre-exit PHY cal, DME_HIBERN8_EXIT, IS.UHXS). On by default (`H8_ENABLED`; `diag ufs h8 off` holds the link awake): only the service loop ever enters it, after the boot. Measured 2026-10-25: screen off 1.69 → 1.04 W, screen on 2.2 → 1.61 W — the link had idled at full speed for as long as ferros ran. Counts for DIAG: entries, exits, failures (an enter or exit that did not complete; the link is then treated as awake and the next command shows whether it lives).
+/// Nothing on the device is changed while this is set: every command that carries data out (a write) and every query that writes (an attribute, a flag set or cleared) is refused here, unsent, as an aborted command.
+/// For a board whose storage ferros reads before it has any business writing it (komodo, 2026-12-16: its flash holds its Android, and every write path in the kernel was written for husky's partitions). The link's own bring-up (`full_init`, its fDeviceInit flag) is not a write to what the device keeps and is not refused.
+pub static READ_ONLY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 pub static H8_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 static H8_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static H8_LAST_USE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -561,6 +565,10 @@ impl UfsController {
 
     /// The query with a VALUE field (TSF bytes 8..12, big-endian): WRITE ATTRIBUTE carries the new value there; every other query ignores it.
     fn query_tsf_fn_value(&self, function: u8, opcode: u8, idn: u8, index: u8, value: u32) -> ([u8; 20], u8) {
+        // Function G#81 is the standard write request: refused under `READ_ONLY`.
+        if function == 0x81 && READ_ONLY.load(core::sync::atomic::Ordering::Relaxed) {
+            return ([0u8; 20], ocs::ABORTED);
+        }
         let mut tsf = [0u8; 20];
         unsafe {
             let buf = &raw mut UFS_BUF;
@@ -787,6 +795,10 @@ impl UfsController {
 
     /// `send_command` with the PRDT's bytes in use and the data's range (address, length) named: what the caches are cleaned and invalidated over.
     fn send_command_on(&self, cmd_type: u32, direction: u32, prdt_count: u16, prdt_bytes: usize, data: (usize, usize)) -> u8 {
+        // Direction 1 is data out: a write, refused under `READ_ONLY`.
+        if direction == 1 && READ_ONLY.load(core::sync::atomic::Ordering::Relaxed) {
+            return ocs::ABORTED;
+        }
         self.h8_wake();
         let r = self.send_command_awake(cmd_type, direction, prdt_count, prdt_bytes, data);
         H8_LAST_USE.store(ticks(), core::sync::atomic::Ordering::Relaxed);
@@ -1024,6 +1036,9 @@ impl UfsController {
     /// The PRDT's stride must be known (`PRDT_STRIDE` 16 or 128); 0 commands otherwise.
     pub fn run_queued(&self, lun: u8, lba: u32, n: usize, cmds: usize, depth: usize, buf: usize, write: bool) -> (usize, u64) {
         use core::sync::atomic::Ordering::Relaxed;
+        if write && READ_ONLY.load(Relaxed) {
+            return (0, 0);
+        }
         let stride = PRDT_STRIDE.load(Relaxed) as usize;
         if !(stride == 16 || stride == 128) {
             return (0, 0);

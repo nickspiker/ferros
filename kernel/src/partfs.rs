@@ -32,6 +32,36 @@ pub fn find(name: &str) -> Option<Part> {
 }
 
 fn find_locked(name: &str) -> Option<Part> {
+    let mut found = None;
+    walk(|n, part| {
+        if n == name {
+            found = Some(part);
+        }
+        found.is_some()
+    });
+    found
+}
+
+/// Every partition's name on LUs 0-7 with its LU, as one line: what a board's flash holds, for a bring-up's log.
+pub fn names_line() -> String {
+    if NO_LINK.load(core::sync::atomic::Ordering::Relaxed) {
+        return String::from("partitions: no UFS link");
+    }
+    let mut s = String::from("partitions (name@LU):");
+    crate::process::UFS.with(|| {
+        walk(|n, part| {
+            s.push(' ');
+            s.push_str(n);
+            s.push('@');
+            s.push((b'0' + part.lun) as char);
+            false
+        })
+    });
+    s
+}
+
+/// Every GPT entry on LUs 0-7 handed to `each` with its name, until `each` answers true. The caller holds the UFS lock.
+fn walk(mut each: impl FnMut(&str, Part) -> bool) {
     let ufs = UfsController::new(UFS_BASE);
     for lun in 0..8u8 {
         if ufs.read_block_lun(lun, 1) != 0 || ufs.last_response_status() != 0 {
@@ -64,13 +94,12 @@ fn find_locked(name: &str) -> Option<Part> {
                     continue;
                 }
                 let n: String = ent[56..128].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).filter_map(|c| char::from_u32(c as u32)).collect();
-                if n == name {
-                    return Some(Part { lun, first: u64::from_le_bytes(ent[32..40].try_into().unwrap()), last: u64::from_le_bytes(ent[40..48].try_into().unwrap()) });
+                if each(&n, Part { lun, first: u64::from_le_bytes(ent[32..40].try_into().unwrap()), last: u64::from_le_bytes(ent[40..48].try_into().unwrap()) }) {
+                    return;
                 }
             }
         }
     }
-    None
 }
 
 /// The slot whose Android firmware the drivers read, `modem_<s>` and `vendor_<s>` (service.rs grants): the one whose `vendor` super's metadata lists. The installer's base flash writes the slot the device runs at install (it never switches slots) and `fastboot update` leaves only that slot's logical partitions in super, so that is where the base build's firmware is; an A/B update of ferros later boots the other slot, and the firmware stays where it was put (docs/FLASHER.md "Which slot's vendor"). When both slots list one (a development device Android still updates), or neither reads, the board's development slot: akita b, husky a, as the grants were fixed before 2026-12-04.
