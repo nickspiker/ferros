@@ -1782,7 +1782,8 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
 
     // eUSB2 repeater: snapshot what ABL left, then apply Google's calibrated tune (ABL never does; only the Android driver does).
     // Not after the jump: Android's driver has tuned the repeater already, and its bus (hsi2c_11, shared with the TCPC and the PMIC chain) is still in Android's state. The jump of 2026-11-07 morning died right here (crumbs: C0 set, C1 never; the cluster watchdog reset it), before any of the boot's I2C (feedback: the jump is a killswitch, never adopt what Android started). G#FFFF_FFFF marks the snapshot as not taken, and rep_tuned G#FE as skipped for the jump.
-    let rep_snap: [u32; 9] = if platform::jumped() { [0xFFFF_FFFF; 9] } else {
+    // Not on komodo yet: its repeater is on another bus (hsi2c at G#10C9_0000 in its device tree, husky's at G#10CB_0000) with its own tune table, and what answers at husky's bus there is not known.
+    let rep_snap: [u32; 9] = if platform::jumped() || board::komodo() { [0xFFFF_FFFF; 9] } else {
         let i2c = ferros_hal::hsi2c::Hsi2c::new(ferros_hal::hsi2c::PIXEL8_HSI2C11_BASE);
         i2c.init();
         let rep = |reg: u8| match i2c.read_reg(ferros_hal::hsi2c::PIXEL8_EUSB_REPEATER_ADDR, reg) {
@@ -1865,7 +1866,8 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // UFS: the seed's link adopted where the seed started this kernel (cold_ufs.rs `adopt_seed`); else ABL leaves the flash unpowered (cold_ufs::power_on_device); bring the link up, then open the ira-rooted vault on the ferros partition exactly as the handoff path does.
     let t_ufs = platform::cntpct();
     // akita too since its per-unit partitions are backed up (2026-11-06, /mnt/Harbor/tmp/akita-backup-2026-11-06): the link for its flash log and its vault, both in its ferros partition. Write protect stays off there, and its slot is marked only through the hv's gate (below).
-    let link_up = cold_ufs::bring_up();
+    // Not on komodo yet: the power-up writes husky's VCC pin, pin mux and system register (cold_ufs.rs), none of them checked against komodo's device tree. Storage off, as akita began.
+    let link_up = !board::komodo() && cold_ufs::bring_up();
     checklist::step(checklist::Step::Disk);
     board::probe(42);
     let ufs_ms = (platform::cntpct().wrapping_sub(t_ufs) / (platform::cntfrq() / 1000)) as u32;
@@ -1911,6 +1913,8 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // Which way this kernel was entered, and the seed's stage word and stage times as its block held them at entry (platform.rs `entered`, `seed_line`): every boot records the seed's timeline.
     flashlog::line(&alloc::format!("boot: {}; {}", platform::entered(), platform::seed_line()));
     // The charger's fast-charge safety timer off at every boot, as Android's driver does at probe (hsi2c.rs `charger::safety_timer_off`, docs/CHARGING.md; owner, 2026-11-24: "Turn the safety timer off, yes."). One try: a failure is said and the boot goes on.
+    // Not on komodo: its charger is not husky's chip at husky's bus until its device tree says so.
+    if !board::komodo() {
     flashlog::line(&match hsi2c::charger::safety_timer_off() {
         Ok((b, a, p)) if a & hsi2c::charger::FCHGTIME_MASK == 0 => alloc::format!("charger safety timer off: CHG_CNFG_01 G#{b:02X} -> G#{a:02X} (CHG_CNFG_06 G#{p:02X})"),
         Ok((b, a, p)) => alloc::format!("charger safety timer NOT off: CHG_CNFG_01 G#{b:02X}, reads G#{a:02X} after the write (CHG_CNFG_06 G#{p:02X}, CHGPROT [3:2] 3 = open); booting on"),
@@ -1927,9 +1931,11 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         Ok((was, now)) => alloc::format!("charger input limit NOT taken: CHG_CNFG_09 G#{was:02X}, reads G#{now:02X} after the write; booting on"),
         Err(e) => alloc::format!("charger input limit NOT set: hsi2c_11 G#{e:X}; booting on"),
     });
+    }
     checklist::step(checklist::Step::Log);
     // The wall clock before the vault opens (docs/VSF-AUDIT.md P10, 2026-11-17): every commit and document the vault writes is stamped with Eagle time from it (kvault `now`). A failed read leaves it unknown (0, the Eagle epoch: settings.rs), never made up; the service reads it again at its start and every hour.
-    let clock = rtc::sync_early();
+    // Not on komodo yet: the RTC's bus and chip are husky's.
+    let clock = if board::komodo() { Err(0xC0_0D0) } else { rtc::sync_early() };
     if link_up {
         flashlog::line(&match clock {
             Ok(eagle) => alloc::format!("wall clock read before the vault opens: Eagle second A#{eagle}"),
@@ -1939,7 +1945,7 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // The one vault (docs/ONE-VAULT.md, 2026-12-10): opened if the partition holds one, a line on what it holds and on where this kernel stands in it; no vault is made (onevault.rs). The open vault goes to the kernel's store below, which lives in it and holds it for the whole boot; with none on the partition the store is on its older regions as before.
     let one = if link_up { onevault::boot() } else { onevault::Found::None };
     // akita too since 2026-11-06: its ira's sources read alike across eight boots (`diag "ira sources"`), its ira under its own context (ira.rs), its vault in its own ferros partition (ufs_device::locate; refused without one). Not with no link: the ira's sources include a read of the flash (devinfo), which could then wait past the cluster watchdog.
-    let (probe, mut store) = if board::akita() && !link_up { (vault_boot::VaultProbe::none(), None) } else { vault_boot::vault_probe(link_up, one) };
+    let (probe, mut store) = if (board::akita() || board::komodo()) && !link_up { (vault_boot::VaultProbe::none(), None) } else { vault_boot::vault_probe(link_up, one) };
     // A power-on has no last length in RAM for the ring's scale: the disk's, now that the vault is open.
     if let Some(doc) = store.as_mut().and_then(|s| s.get_by_key(checklist::SPAN_KEY).ok().flatten()) {
         checklist::span_from_disk(&doc);

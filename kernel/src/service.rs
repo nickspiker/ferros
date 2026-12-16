@@ -3578,7 +3578,8 @@ pub fn run(mut b: Boot) -> ! {
     // The power-on is proven after ferros's own restart or reload (b157) and not after the hv's jump from Android: b159, 2026-12-15, the owner's power and volume up in Android, stopped the device at this point with the glass black until the watchdog's cold start.
     // So after that jump a GPU found down is left down, as every start left it before, until the jump's case is measured by hand (`diag pd on g3d`).
     let power = if crate::platform::from_android() { crate::pd::Power::Leave } else { crate::pd::Power::On };
-    let fresh = crate::pd::gpu_fresh(&mut out, power);
+    // Not on komodo yet: the power-on writes husky's PLL and divider words (pd.rs `g3d_on`), none checked against komodo's clocks. Its GPU is left as the bootloader left it, with no GPU service.
+    let fresh = !crate::board::komodo() && crate::pd::gpu_fresh(&mut out, power);
     for l in out.split(|&c| c == b'\n').filter(|l| !l.is_empty()) {
         crate::flashlog::line(&alloc::format!("gpu fresh: {}", core::str::from_utf8(l).unwrap_or("?")));
     }
@@ -4247,11 +4248,18 @@ pub fn run(mut b: Boot) -> ! {
         // The kernel heap's window gives its free top back past its cushion (kheap.rs), holding no lock here.
         crate::kheap::tend();
         platform::crumb(0xF4);
-        crate::odpm::poll();
+        // Not on komodo yet (this, the domains' gate and the clock policy below): husky's power meters, husky's list of unused domains and husky's clusters.
+        if !crate::board::komodo() {
+            crate::odpm::poll();
+        }
         // The SoC's unused power domains off, once, as the clock policy starts (pd.rs). After a jump at once, on the first pass: the jump is a killswitch, and a domain Android left on may hold a bus master still running Android's work (the GPU, a codec, the camera's chain, the TPU); its power cut stops it dead, through EL3 as every domain switch goes, where its S2MPU could not be touched safely (owner, 2026-11-04: "kill the rails").
-        crate::pd::gate_at_boot(now.wrapping_sub(t_boot), if platform::jumped() { 0 } else { 16 * cntfrq() });
+        if !crate::board::komodo() {
+            crate::pd::gate_at_boot(now.wrapping_sub(t_boot), if platform::jumped() { 0 } else { 16 * cntfrq() });
+        }
         platform::crumb(0xD7);
-        clock_policy(false, now.wrapping_sub(t_boot));
+        if !crate::board::komodo() {
+            clock_policy(false, now.wrapping_sub(t_boot));
+        }
         platform::crumb(0xF5);
         // The UFS link into hibernate once it has been idle 16 ms (ferros_hal ufs `h8_enter_if_idle`), under the UFS lock as every command is; every command brings it back.
         if ferros_hal::ufs::H8_ENABLED.load(core::sync::atomic::Ordering::Relaxed) {

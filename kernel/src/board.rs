@@ -157,7 +157,25 @@ pub fn probe(n: u32) {
 
 /// Whether the kernel moves onto the Cortex-X3 (x3.rs): every build unless `FERROS_X3=0`, husky since 2026-10-22 and akita since 2026-11-06. akita stayed on CPU0 that morning on a misreading: the "never came back from the hop" was read from probe 5, which a successful hop never reaches (CPU0 parks), while three other faults could stop its boot; its X3 probe looked dead too, but only because the probe's completion word never matched (x3.rs). With those fixed, the hop works there: the service on the X3 at ~2.9 GHz, the vault, the store and `reboot fastboot` checked.
 pub fn x3() -> bool {
-    option_env!("FERROS_X3") != Some("0")
+    // Not on komodo yet: x3.rs names husky's ninth core (MPIDR G#800), and komodo's big core is its eighth (G#700).
+    !komodo() && option_env!("FERROS_X3") != Some("0")
+}
+
+/// komodo bring-up, `FERROS_PROBE=<1000 + n>` builds only: the boot runs on past every probe, and `n` seconds after the first pet the watchdogs are petted no more (platform.rs `pet_watchdogs`), so the chip resets warm into Android with the session's lines in the RAM log.
+/// WHY a clock: komodo has no way back yet but the cable (no chord, no USB link proven), and a session that ran on needs the owner's hands on the keys (the first free run, 2026-12-15, stayed up past 8 minutes with no USB); this is the bring-up harness's way out, never a part of a boot that ships.
+/// In the pet and not the service loop: that run's loop never came back to a check placed in it, while something went on petting.
+pub fn probe_spent() -> bool {
+    static SINCE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let Some(w) = option_env!("FERROS_PROBE").and_then(|s| s.parse::<u64>().ok()) else { return false };
+    if w < 1000 || !komodo() {
+        return false;
+    }
+    let now = crate::platform::cntpct();
+    let since = match SINCE.compare_exchange(0, now, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed) {
+        Ok(_) => now,
+        Err(s) => s,
+    };
+    now.wrapping_sub(since) > (w - 1000) * crate::platform::cntfrq()
 }
 
 /// akita bring-up, `FERROS_PROBE=<n>` builds only: at log checkpoint `n`, a plain reset (PSCI), not the bootloader. ABL boots slot a again and counts its retries down, then falls back to slot b's Android, which shows the RAM log of the last ferros session (/sys/fs/pstore; tools/husky-pstore.sh): the flash log's lines and the processes' consoles up to here, read without hands.

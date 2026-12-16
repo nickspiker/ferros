@@ -467,7 +467,7 @@ pub fn pet_for_panic() {
 }
 
 pub fn pet_watchdogs() {
-    if RESET_ORDERED.load(core::sync::atomic::Ordering::Relaxed) || PET_HOLD.load(core::sync::atomic::Ordering::Relaxed) {
+    if RESET_ORDERED.load(core::sync::atomic::Ordering::Relaxed) || PET_HOLD.load(core::sync::atomic::Ordering::Relaxed) || crate::board::probe_spent() {
         return;
     }
     use core::sync::atomic::Ordering::Relaxed;
@@ -564,7 +564,13 @@ const PSTORE_BUF: u32 = 0x20_0000 - 12;
 pub fn pstore(bytes: &[u8]) {
     unsafe {
         if read_volatile(PSTORE_ZONE as *const u32) != 0x4347_4244 {
-            return;
+            // komodo: its bootloader hands the zone over with no header on most starts from fastboot ("unable to get a real pram. create a dummy pram buffer" in its log; of five sessions on 2026-12-15 one left lines), so there the kernel starts an empty ring of its own.
+            if !crate::board::komodo() {
+                return;
+            }
+            write_volatile(PSTORE_ZONE as *mut u32, 0x4347_4244);
+            write_volatile((PSTORE_ZONE + 4) as *mut u32, 0);
+            write_volatile((PSTORE_ZONE + 8) as *mut u32, 0);
         }
         let mut start = read_volatile((PSTORE_ZONE + 4) as *const u32);
         let mut size = read_volatile((PSTORE_ZONE + 8) as *const u32);

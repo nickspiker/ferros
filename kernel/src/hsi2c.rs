@@ -62,6 +62,11 @@ pub const E_EMPTY: u32 = 0x20;
 
 /// Whether the bootloader (or Linux before a handoff) left the controller running: USI in I2C mode, not in USI reset, auto mode on, a clock divider programmed, master idle.
 pub fn up(base: usize) -> bool {
+    // komodo: USI11 is not an I2C bus there (hsi2c@10CB0000 is disabled in its device tree; its charger, gauge and port controller sit on hsi2c@108D0000, its repeater on hsi2c@10C90000), and the first gauge read thru this driver reset the device (probe 164 reached, probe 165 not, 2026-12-15).
+    // No bus of this driver is up on komodo until its own are written.
+    if crate::board::komodo() {
+        return false;
+    }
     rd(SYSREG_PERIC1_USI11) & 7 == 4
         && rd(base + USI_CON) & 1 == 0
         && rd(base + CONF) & CONF_AUTO_MODE != 0
@@ -90,6 +95,10 @@ fn wait_done(base: usize) -> Result<(), u32> {
 
 /// One auto-mode transfer: `tx` bytes written to `target`, or `rx.len()` bytes read from it (one or the other per call), with STOP after it unless `hold` keeps the bus for a following read.
 fn transfer(base: usize, target: u8, tx: &[u8], rx: &mut [u8], hold: bool) -> Result<(), u32> {
+    // komodo: as `up` says, none of these controllers is its.
+    if crate::board::komodo() {
+        return Err(E_NOT_UP);
+    }
     // The previous transfer's STOP can still be on the wire when the next one is asked for (measured 2026-10-19 on the camera-PMIC bus: back-to-back reads failed busy with TRANS_STATUS G#A000D); wait it out rather than fail.
     let mut idle = false;
     for _ in 0..WAIT_POLLS {
