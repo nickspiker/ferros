@@ -1872,6 +1872,7 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // akita too since its per-unit partitions are backed up (2026-11-06, /mnt/Harbor/tmp/akita-backup-2026-11-06): the link for its flash log and its vault, both in its ferros partition. Write protect stays off there, and its slot is marked only through the hv's gate (below).
     // Not on komodo yet: the power-up writes husky's VCC pin, pin mux and system register (cold_ufs.rs), none of them checked against komodo's device tree. Storage off, as akita began.
     let link_up = !board::komodo() && cold_ufs::bring_up();
+    partfs::NO_LINK.store(!link_up, core::sync::atomic::Ordering::Relaxed);
     checklist::step(checklist::Step::Disk);
     board::probe(42);
     let ufs_ms = (platform::cntpct().wrapping_sub(t_ufs) / (platform::cntfrq() / 1000)) as u32;

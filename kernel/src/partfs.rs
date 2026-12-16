@@ -10,6 +10,10 @@ use ferros_hal::ufs::UfsController;
 
 const UFS_BASE: usize = 0x1320_0000;
 
+/// No UFS link this boot (main.rs sets it where the bring-up is skipped or fails): nothing on storage can be read, and a command to a controller with no link does not come back.
+/// Measured on komodo, 2026-12-16: the service loop's first pass stopped inside `find` holding the UFS lock with its interrupts masked (the stall line named partfs.rs line 23), nothing petted the watchdogs, and the chip reset 76 s in.
+pub static NO_LINK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// A partition: the LU it lives on and its first and last LBA (4 KiB blocks).
 #[derive(Clone, Copy, Debug)]
 pub struct Part {
@@ -19,7 +23,11 @@ pub struct Part {
 }
 
 /// Find a partition by GPT name on LUs 0-7. Its reads hold the UFS lock (process.rs `UFS`), as every UFS command must while processes use the vault: they read the controller's one data block between commands.
+/// With no link (`NO_LINK`) there is no partition to find.
 pub fn find(name: &str) -> Option<Part> {
+    if NO_LINK.load(core::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     crate::process::UFS.with(|| find_locked(name))
 }
 
