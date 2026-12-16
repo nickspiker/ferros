@@ -96,7 +96,7 @@ fn rd(a: usize) -> u32 {
 fn on_x3() -> bool {
     let mpidr: u64;
     unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr) };
-    (mpidr >> 8) & 0xFF == 8
+    ((mpidr >> 8) & 0xFF) as usize == crate::board::big()
 }
 
 /// Whether a divider block can be read now. CPUCL0 always (Linux reads it unconditionally). CPUCL1 while any A715 worker is up (the dark profile stops them, and their cluster may then be down). CPUCL2 while the kernel runs on the X3. G3D while its power domain is on.

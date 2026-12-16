@@ -2134,7 +2134,7 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // On the X3 if it is parked by now (every build since 2026-10-22, proven on a cold boot; FERROS_X3=0 keeps CPU0); otherwise here.
     // CPU0 is about to park: the ira and wairua it holds go sealed to the X3 and the workers, and its own registers are cleared (keys.rs).
     if crate::board::x3() && x3::parked() {
-        keys::leave(keys::AFTER_HOP);
+        keys::leave(keys::after_hop());
     }
     board::probe(45);
     let boot = if crate::board::x3() { x3::hand_over(boot) } else { boot };

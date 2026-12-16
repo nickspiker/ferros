@@ -706,7 +706,7 @@ pub fn crumb(c: u64) {
         p[2 * k].store(c, Relaxed);
         p[2 * k + 1].store(cntpct(), Relaxed);
     }
-    if core == 8 {
+    if core == crate::board::big() {
         use core::sync::atomic::Ordering::Relaxed;
         let t = cntpct();
         let gap = t.wrapping_sub(CRUMB_AT.swap(t, Relaxed));

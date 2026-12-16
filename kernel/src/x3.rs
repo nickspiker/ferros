@@ -141,7 +141,7 @@ pub fn trace() -> (u64, u64, u64, i64) {
 
 fn affinity_info() -> i64 {
     let info: i64;
-    unsafe { core::arch::asm!("smc #0", inout("x0") PSCI_AFFINITY_INFO => info, in("x1") 0x800u64, in("x2") 0u64) };
+    unsafe { core::arch::asm!("smc #0", inout("x0") PSCI_AFFINITY_INFO => info, in("x1") (crate::board::big() as u64) << 8, in("x2") 0u64) };
     info
 }
 
@@ -165,7 +165,7 @@ pub fn probe() -> (i64, u64, u64, u64) {
         r(64, hcr);
         core::arch::asm!("dsb sy");
         let ret: i64;
-        core::arch::asm!("smc #0", inout("x0") PSCI_CPU_ON => ret, in("x1") 0x800u64, in("x2") ferros_x3_probe as usize as u64, in("x3") RESULT as u64);
+        core::arch::asm!("smc #0", inout("x0") PSCI_CPU_ON => ret, in("x1") (crate::board::big() as u64) << 8, in("x2") ferros_x3_probe as usize as u64, in("x3") RESULT as u64);
         if ret != 0 {
             return (ret, 0, 0, 0);
         }
@@ -339,7 +339,7 @@ pub fn launch() {
         w(H_GO, 0);
         w(H_STARTED, 0);
         core::arch::asm!("dsb sy");
-        let ret = crate::platform::start_core(8, 0x800, ferros_x3_entry as usize as u64, HOP as u64);
+        let ret = crate::platform::start_core(crate::board::big(), (crate::board::big() as u64) << 8, ferros_x3_entry as usize as u64, HOP as u64);
         if ret == 0 {
             LAUNCHED_AT.store(crate::platform::cntpct(), core::sync::atomic::Ordering::Relaxed);
         }
@@ -413,7 +413,10 @@ extern "C" fn ferros_x3_main(hop: usize) -> ! {
         crate::killswitch::arm();
         crate::killswitch::arm_power_key();
         // Its clock: the bootloader leaves the X3's cluster at 1164 MHz; 2.91 GHz is its top step (ACPM DVFS, `diag dvfs`). The service loop sleeps in WFI between work, so the clock costs only while something is being done.
-        let _ = crate::acpm::dvfs_set(4, 2_910_000);
+        // Not on komodo yet: the rate is the X3's own top step, and komodo's Cortex-X4 has its own table, not read yet (it runs at the clock its bootloader left).
+        if !crate::board::komodo() {
+            let _ = crate::acpm::dvfs_set(4, 2_910_000);
+        }
         crate::checklist::at("service on the X3");
         crate::service::run(b)
     }

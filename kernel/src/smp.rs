@@ -201,11 +201,10 @@ fn cpu_on(c: usize) -> i64 {
     }
 }
 
-/// A one-shot job on core 7 (an A715) during the boot, before `launch_all` (2026-11-01: KOHI's firmware TRNG words, 329 ms of SMCs, gathered beside the boot core's own work instead of in front of the first process). The core starts with the boot core's tables, runs the job with every interrupt masked, and switches itself off; `launch_all` waits for that before bringing it up as a worker. False when the core did not start: the job never runs, and whoever waits on it does the work itself.
+/// A one-shot job on the last middle core (board.rs `early_core`: husky's core 7, an A715) during the boot, before `launch_all` (2026-11-01: KOHI's firmware TRNG words, 329 ms of SMCs, gathered beside the boot core's own work instead of in front of the first process). The core starts with the boot core's tables, runs the job with every interrupt masked, and switches itself off; `launch_all` waits for that before bringing it up as a worker. False when the core did not start: the job never runs, and whoever waits on it does the work itself.
 static EARLY: AtomicU64 = AtomicU64::new(0);
 /// 0 none, 1 started, 2 the job has run and the core is switching itself off.
 static EARLY_STATE: AtomicU32 = AtomicU32::new(0);
-const EARLY_CORE: usize = 7;
 
 pub fn early(job: fn()) -> bool {
     if option_env!("FERROS_SMP") == Some("0") {
@@ -213,8 +212,8 @@ pub fn early(job: fn()) -> bool {
     }
     EARLY.store(job as usize as u64, Ordering::Release);
     EARLY_STATE.store(1, Ordering::Release);
-    let ret = cpu_on(EARLY_CORE);
-    ON_RESULT[EARLY_CORE].store(ret as u64, Ordering::Relaxed);
+    let ret = cpu_on(crate::board::early_core());
+    ON_RESULT[crate::board::early_core()].store(ret as u64, Ordering::Relaxed);
     if ret != 0 {
         EARLY.store(0, Ordering::Release);
         EARLY_STATE.store(0, Ordering::Release);
@@ -225,7 +224,7 @@ pub fn early(job: fn()) -> bool {
 
 /// Whether `launch_all` starts the A510s now: not built out, not switched off by hand, and the kernel on the X3 (with the kernel on CPU0, akita's or a FERROS_X3=0 build's, its own cluster's clock is the A510s', and they stay off as before).
 fn little_wanted() -> bool {
-    option_env!("FERROS_LITTLE") != Some("0") && LITTLE_ON.load(Ordering::Relaxed) && crate::process::core() == 8
+    option_env!("FERROS_LITTLE") != Some("0") && LITTLE_ON.load(Ordering::Relaxed) && crate::process::core() == crate::board::big()
 }
 
 /// Start every worker that is not up, from the core the kernel runs on (its registers are what they copy). The early job's core first finishes and is off (a second at most each).
@@ -244,7 +243,7 @@ pub fn launch_all() {
         }
         let t1 = crate::platform::cntpct();
         loop {
-            if affinity_info(EARLY_CORE) == 1 || crate::platform::cntpct().wrapping_sub(t1) > f {
+            if affinity_info(crate::board::early_core()) == 1 || crate::platform::cntpct().wrapping_sub(t1) > f {
                 break;
             }
             core::hint::spin_loop();
@@ -284,7 +283,7 @@ extern "C" fn ferros_core_main(_block: usize) -> ! {
     // An A510: it takes only threads whose mask names it (process.rs `RUNNABLE_LITTLE`), wakes for events and not for deadlines, and leaves the background wipe to the A715s.
     let little = c < 4;
     // Started for the boot's one-shot job (`early`): run it, say so, and switch off; `launch_all` starts this core again as a worker.
-    if c == EARLY_CORE && EARLY_STATE.load(Ordering::Acquire) == 1 {
+    if c == crate::board::early_core() && EARLY_STATE.load(Ordering::Acquire) == 1 {
         let job = EARLY.swap(0, Ordering::AcqRel);
         if job != 0 {
             let f: fn() = unsafe { core::mem::transmute::<usize, fn()>(job as usize) };

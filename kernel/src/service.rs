@@ -2794,7 +2794,7 @@ fn governor(now: u64, f: u64, boost: bool) -> u8 {
 
 /// Whether the governor sets `domain` rather than the tier tables: the X3 and the A715s always; the A510s only while the kernel runs on the X3, as then they run only pinned threads (smp.rs). With the kernel on CPU0 (akita, a FERROS_X3=0 build) the A510s' cluster is the kernel's own and keeps the tiers' rates, as before.
 fn gov_owns(domain: u32) -> bool {
-    domain != 2 || crate::process::kernel_mask() == crate::process::MASK_BIG
+    domain != 2 || crate::board::x3()
 }
 
 /// The operating point input boosts a cluster to: `GOV_BOOST` points under its top (0: the top).
@@ -6410,7 +6410,7 @@ pub fn run(mut b: Boot) -> ! {
                     continue;
                 }
                 }
-                resp.extend_from_slice(if crate::board::akita() { b"ferros on Pixel 8a (Tensor G3), ".as_slice() } else { b"ferros on Pixel 8 Pro (Tensor G3), ".as_slice() });
+                resp.extend_from_slice(if crate::board::akita() { b"ferros on Pixel 8a (Tensor G3), ".as_slice() } else if crate::board::komodo() { b"ferros on Pixel 9 Pro XL (Tensor G4), ".as_slice() } else { b"ferros on Pixel 8 Pro (Tensor G3), ".as_slice() });
                 resp.extend_from_slice(match b.kind {
                     BootKind::Handoff => b"chainloaded from Linux\n".as_slice(),
                     // The kernel's own restart answers 7 with no hv in it (platform.rs `detect_jump`).

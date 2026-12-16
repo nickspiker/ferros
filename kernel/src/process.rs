@@ -550,7 +550,7 @@ pub fn kick(mask: u16) {
     unsafe {
         core::arch::asm!("sev");
         // Only when a worker may run it: the render thread, pinned to the X3, sat in the queue whenever the X3 was busy, and every kick for it woke four cores to find nothing (2026-10-23).
-        if mask & (MASK_WORKERS | MASK_LITTLE) != 0 || mask & cores_up() == 0 {
+        if mask & ((MASK_WORKERS | MASK_LITTLE) & !kernel_mask()) != 0 || mask & cores_up() == 0 {
             core::arch::asm!("msr S3_0_C12_C11_5, {v}", "isb", v = in(reg) (1u64 << 40) | (1u64 << 24));
         }
     }
@@ -561,13 +561,16 @@ fn mask_of(t: usize) -> u16 {
 /// The cores thread `x` may run on now, among those up: its mask (a pin to the X3 meaning the kernel's core), narrowed by the dedicated core (devsched `core`: a device thread whose mask holds it runs there alone, every other thread anywhere else it may), and every core up when none of its own is.
 fn may_run(x: &Thread) -> u16 {
     let up = cores_up();
+    // The thread's own cores, without the kernel's core where that is one of the middle four's bits (komodo, whose big core is core 7): there `MASK_WORKERS` names a core that is not a worker, and only the pin to the big core or `sched x3 on` below puts a thread on it.
+    let km = kernel_mask();
+    let own = x.mask & !MASK_BIG & !(km & MASK_WORKERS);
     let mask = if x.mask & MASK_BIG != 0 {
-        (x.mask & !MASK_BIG) | kernel_mask()
+        own | km
     } else if x.mask == MASK_WORKERS && !x.device && X3_SHARE.load(core::sync::atomic::Ordering::Relaxed) {
         // `sched x3 on`: an unpinned thread may run on the kernel's core too while it is free.
-        x.mask | kernel_mask()
+        own | km
     } else {
-        x.mask
+        own
     };
     let dc = crate::devsched::CORE.load(core::sync::atomic::Ordering::Relaxed) & up;
     let m = if dc == 0 {
@@ -1384,7 +1387,7 @@ pub const MASK_LITTLE: u16 = 0x000F;
 pub const MASK_BIG: u16 = 0x0100;
 /// The kernel's core as a mask: the X3 when the kernel moved there (board::x3), else CPU0, where it stayed. "Big" means this core: a thread pinned to the X3 runs here, and the kernel-side switches (SYS_POWER) are served here. Until 2026-11-06 it was the X3 always, so with the kernel on CPU0 (akita, or husky's FERROS_X3=0) a pinned thread waited for a core that never started and every power switch was refused.
 pub fn kernel_mask() -> u16 {
-    if crate::board::x3() { MASK_BIG } else { 0x0001 }
+    if crate::board::x3() { 1 << crate::board::big() } else { 0x0001 }
 }
 /// The cores that are up: the kernel's, and the workers smp.rs reports (its mask is by core already: bit = MPIDR Aff1).
 fn cores_up() -> u16 {
