@@ -1871,9 +1871,9 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     let t_ufs = platform::cntpct();
     // akita too since its per-unit partitions are backed up (2026-11-06, /mnt/Harbor/tmp/akita-backup-2026-11-06): the link for its flash log and its vault, both in its ferros partition. Write protect stays off there, and its slot is marked only through the hv's gate (below).
     // komodo since 2026-12-16, read only: its device tree names the same controller, the same VCC pin (gpp0-1 of pinctrl G#1084_0000), the same reset and clock pins (gph5-1, gph5-0) and the same coherence bits (+G#710) as husky's, and Google's kernel builds its UFS with zuma's calibration unchanged (docs/BOOT.md "komodo").
-    // Its flash holds its Android and no ferros partition, and every write path in this kernel was written for husky's partitions: the driver refuses every write there (ferros_hal ufs `READ_ONLY`).
+    // Its flash holds its Android beside its ferros partition (carved 2026-12-16), and every write path in this kernel was written for husky's partitions: the driver refuses every write there (ferros_hal ufs `WRITE_RULE` 1) until the ferros partition is found below, and then lets writes land inside it and nowhere else (rule 2).
     if board::komodo() {
-        ferros_hal::ufs::READ_ONLY.store(true, core::sync::atomic::Ordering::Relaxed);
+        ferros_hal::ufs::WRITE_RULE.store(1, core::sync::atomic::Ordering::Relaxed);
     }
     let link_up = cold_ufs::bring_up();
     partfs::NO_LINK.store(!link_up, core::sync::atomic::Ordering::Relaxed);
@@ -1888,6 +1888,15 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         checklist::mark(checklist::Item::Disk);
         // The ferros partition by its GPT name: where the flash log and the vault live (ufs_device::locate; on husky only if it is where it always was).
         platform::pstore(if ufs_device::locate() { b"ferros: the ferros partition found\n" as &[u8] } else { b"ferros: NO ferros partition\n" });
+        // komodo: writes inside the ferros partition from here, and nowhere else on its flash.
+        if board::komodo() {
+            if let Some((first, blocks)) = ufs_device::part() {
+                use core::sync::atomic::Ordering::Relaxed;
+                ferros_hal::ufs::WRITE_WINDOW[0].store(first as u64, Relaxed);
+                ferros_hal::ufs::WRITE_WINDOW[1].store(first as u64 + blocks as u64 - 1, Relaxed);
+                ferros_hal::ufs::WRITE_RULE.store(2, Relaxed);
+            }
+        }
     }
     platform::crumb(0xC2);
     let t_vault = platform::cntpct();
@@ -1957,7 +1966,7 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // The one vault (docs/ONE-VAULT.md, 2026-12-10): opened if the partition holds one, a line on what it holds and on where this kernel stands in it; no vault is made (onevault.rs). The open vault goes to the kernel's store below, which lives in it and holds it for the whole boot; with none on the partition the store is on its older regions as before.
     let one = if link_up { onevault::boot() } else { onevault::Found::None };
     // akita too since 2026-11-06: its ira's sources read alike across eight boots (`diag "ira sources"`), its ira under its own context (ira.rs), its vault in its own ferros partition (ufs_device::locate; refused without one). Not with no link: the ira's sources include a read of the flash (devinfo), which could then wait past the cluster watchdog.
-    let (probe, mut store) = if board::komodo() || board::akita() && !link_up { (vault_boot::VaultProbe::none(), None) } else { vault_boot::vault_probe(link_up, one) };
+    let (probe, mut store) = if (board::akita() || board::komodo()) && !link_up { (vault_boot::VaultProbe::none(), None) } else { vault_boot::vault_probe(link_up, one) };
     // A power-on has no last length in RAM for the ring's scale: the disk's, now that the vault is open.
     if let Some(doc) = store.as_mut().and_then(|s| s.get_by_key(checklist::SPAN_KEY).ok().flatten()) {
         checklist::span_from_disk(&doc);
@@ -2024,7 +2033,8 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // A slot not yet marked proves itself first when this boot runs its own set and the bootloader started it (ferros_kist::proving `at_boot`; owner, 2026-12-09; docs/BOOT.md "The slot proves itself"): it is left unmarked here (`UNPROVEN`) and marked by the service loop once the GPU ran a job, the display's frame started on the panel and the attest screen's process is up (proving.rs).
     // Until then a build that cannot draw still loses a retry at every reset and falls back. On the plain names, and after a jump, the slot is marked here as before; a slot an earlier boot marked is never unmarked.
     let prove = ferros_kist::proving::at_boot(own_set, platform::jumped()) == ferros_kist::proving::Boot::Prove;
-    let mark = if dtb_addr != 0 && dtb_addr & 1 == 0 && store.is_some() && (!board::akita() || through_hv || cfg!(ferros_production)) {
+    // Not on komodo: it is started from RAM while its slots hold its Android, and the mark is a write to husky's place in devinfo.
+    let mark = if dtb_addr != 0 && dtb_addr & 1 == 0 && store.is_some() && !board::komodo() && (!board::akita() || through_hv || cfg!(ferros_production)) {
         let m = slot::mark_booted_slot(dtb_addr, prove);
         if m.result == slot::MARKED || m.result == slot::ALREADY {
             checklist::mark(checklist::Item::Slot);

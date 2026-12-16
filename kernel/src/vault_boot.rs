@@ -10,7 +10,13 @@ const UFS_BASE: usize = 0x1320_0000;
 /// Display fingerprints: the first 64 bits of BLAKE3 derive_key under a context of their own, so a fingerprint is one-way and matches no other hash of the same secret anywhere.
 /// The ira's, one per board as the ira's own context is (ira.rs `ira_context`).
 fn ira_fp_context() -> &'static str {
-    if crate::board::akita() { "ferros akita 2026-11-06 ira display fingerprint v0" } else { "ferros husky 2026-10-14 ira display fingerprint v1" }
+    if crate::board::akita() {
+        "ferros akita 2026-11-06 ira display fingerprint v0"
+    } else if crate::board::komodo() {
+        "ferros komodo 2026-12-16 ira display fingerprint v0"
+    } else {
+        "ferros husky 2026-10-14 ira display fingerprint v1"
+    }
 }
 
 fn fingerprint(context: &str, secret: &[u8; 32]) -> [u8; 8] {

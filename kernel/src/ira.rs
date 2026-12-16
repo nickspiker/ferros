@@ -41,7 +41,14 @@ const OFF_DVFS_VERSION: usize = 0x900C;
 
 /// BLAKE3 KDF context for the interim ira, one per board (owner, 2026-11-06: akita its own, husky's untouched). Versioned: bump on any change to that board's material set below, since that re-keys every vault derived from it; each board's line moves on its own (akita's starts at v0, its sources proven with `diag "ira sources"` before a vault was sealed under it).
 fn ira_context() -> &'static str {
-    if crate::board::akita() { "ferros.ira.akita.v0" } else { "ferros.ira.husky.v2" }
+    if crate::board::akita() {
+        "ferros.ira.akita.v0"
+    } else if crate::board::komodo() {
+        // komodo its own, as akita (the owner's rule of 2026-11-06: a board its own context, after its sources are proven): `diag "ira sources"` read all seven alike across eight starts from its bootloader, 2026-12-16 (docs/BOOT.md "komodo").
+        "ferros.ira.komodo.v0"
+    } else {
+        "ferros.ira.husky.v2"
+    }
 }
 
 /// Read husky's 16-byte hardware identity: `[product_id, unique_id0, unique_id1, revision]`, each u32 little-endian.

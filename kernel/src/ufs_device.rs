@@ -30,7 +30,7 @@ static PART: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(
 pub fn locate() -> bool {
     let Some(p) = crate::partfs::find("ferros") else { return false };
     let (base, blocks) = (p.first as u32, (p.last - p.first + 1) as u32);
-    if p.lun != 0 || (!crate::board::akita() && !cfg!(ferros_production) && (base != FERROS_BASE_LBA || blocks != FERROS_BLOCKS)) {
+    if p.lun != 0 || (!crate::board::akita() && !crate::board::komodo() && !cfg!(ferros_production) && (base != FERROS_BASE_LBA || blocks != FERROS_BLOCKS)) {
         return false;
     }
     PART.store((base as u64) << 32 | blocks as u64, core::sync::atomic::Ordering::Relaxed);
