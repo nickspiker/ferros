@@ -2657,7 +2657,13 @@ impl Online {
         let mut t = u64::MAX;
         // WHY the mins: the earliest of the deadlines, not a bound on anyone's value.
         if let (Some(t1), false, true) = (self.idle_since, LINK_DOWN.load(core::sync::atomic::Ordering::Relaxed), self.probe == SERVICE) {
-            t = t.min(t1 + 30_000 * f / 1_000_000 + 1);
+            // Only while the 30 ms are still ahead. Once they have passed, what holds the link up is a ring the CP has not emptied or its wakeup line, and neither changes by the clock: offered as a deadline then, it ended every wait at once.
+            // Measured on the Pro, 2026-12-16: A#1478365 passes and as many waits in 64 s with "deadlines due now G#01", the command ring at head 1352 tail 1376 for hours, the A715s busy A#238/256 and the chip at A#72 C with the screen off.
+            // The step looks again at every pass an interrupt or a call brings (`service_poll`).
+            let d = t1 + 30_000 * f / 1_000_000 + 1;
+            if d > ferros_sys::now() {
+                t = t.min(d);
+            }
         }
         if self.probe >= 3 {
             t = t.min(at(self.next_reg));
