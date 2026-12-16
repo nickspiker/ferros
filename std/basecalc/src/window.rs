@@ -60,7 +60,7 @@ fn role_ink(role: Role) -> u32 {
         Role::Exponent => 0x00_A0_5C_C0,
         Role::Tilde => 0x00_78_88_B8,
         Role::Error => 0x00_D8_40_38,
-        Role::Nan => 0x00_B0_40_C2,
+        Role::State => 0x00_B0_40_C2,
         Role::Brackets => 0x00_90_B8_58,
         Role::Comma | Role::Colon => 0x00_8C_90_98,
         Role::Carat => 0x00_C2_A0_10,
@@ -352,7 +352,7 @@ impl Pad {
         }
         // The precision, in the base in use, between its two keys.
         let cell = layout.precision_label();
-        let digits = format!("{}{}", keys::base_label(base), keys::in_base(calc.state.digits, base));
+        let digits = format!("{}{}", keys::base_label(base), keys::in_base(calc.state.digits_held(), base));
         let (cx, cy) = (cell.x + cell.w * 0.5, cell.y + cell.h * 0.5);
         text.draw_text_center(canvas, &digits, cx, cy - cell.h * (1. / (1 << 3) as f32), &TextStyle::new(cell.h * (3. / (1 << 3) as f32), INK), None, None);
         text.draw_text_center(canvas, "digits", cx, cy + cell.h * (1. / (1 << 2) as f32), &TextStyle::new(cell.h * (1. / (1 << 3) as f32), INK_DIM), None, None);

@@ -3,7 +3,6 @@
 //! Built for ferros alone (tools/basecalc-build.sh); on another target the binary only says so, and the pad's tests are `cargo test --lib`.
 
 #[cfg(target_os = "ferros")]
-mod cshim;
 #[cfg(all(target_os = "ferros", feature = "puck"))]
 mod dial;
 #[cfg(all(target_os = "ferros", feature = "puck"))]

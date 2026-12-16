@@ -476,6 +476,7 @@ basecalc is the owner's calculator (its own repository, beside this one): bases 
 The kist keeps its engine and puts a keypad in front of it.
 
 - **The engine** is basecalc's own, as a library: basecalc's branch `ferros-engine` splits it into src/lib.rs (the tokenizer, the evaluator over rug's Complex, the formatter, with each piece of text tagged by its role) and the terminal (src/main.rs, behind the default `cli` feature), and adds `evaluate`, a keypad's call; the kist takes it with `default-features = false`.
+Since 2026-12-15 the engine's numbers are Spirix's, pure Rust (PUCKS.md "The engine on Spirix: no NaN"): rug, GMP, MPFR, MPC, the C shim and the script's C build are gone, and what this says of them is how it was.
 Its numbers are rug's, over GMP, MPFR and MPC in C; tools/basecalc-build.sh builds those for ferros from rug's own sources (STD-TARGET.md "basecalc on the device").
 - **The kist** is std/basecalc: the pad as a library with no screen (keys.rs, layout.rs, calc.rs, store.rs, host-tested with `cargo test --lib` from std/basecalc) and the window (window.rs, fluor's ferros host).
 It asks for nothing: slots 1 to 6 are the implicit set (display, touch, surface, ira, its vault domain, entropy).

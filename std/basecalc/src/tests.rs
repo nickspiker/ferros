@@ -25,7 +25,7 @@ fn shown(base: u8, expr: &str) -> String {
 /// An expression's value, real and imaginary parts as doubles.
 fn value(base: u8, radians: bool, expr: &str) -> (f64, f64) {
     let (v, _) = evaluate(expr, &mut engine(base, 12, radians)).unwrap_or_else(|e| panic!("{expr}: {e}"));
-    (v.real().to_f64(), v.imag().to_f64())
+    (v.r().to_f64(), v.i().to_f64())
 }
 
 fn near(got: (f64, f64), want: (f64, f64)) -> bool {
@@ -119,7 +119,7 @@ fn engine_constants_and_previous() {
     let mut s = engine(10, 12, true);
     evaluate("6*7", &mut s).unwrap();
     let (v, _) = evaluate("&+1", &mut s).unwrap();
-    assert_eq!(v.real().to_f64(), 43.);
+    assert_eq!(v.r().to_f64(), 43.);
 }
 
 /// Each base's digit block: the grid holds every digit with no empty row, digits in reading order, and every base of a family puts each digit where the family's largest base does.
@@ -207,18 +207,18 @@ fn keys_write_the_engines_syntax() {
     assert!(matches!(c.shown, Shown::Preview(_)));
     press(&mut c, &[Key::Equals]);
     assert_eq!(c.expr, "#sin(0)");
-    assert_eq!(c.value.as_ref().unwrap().real().to_f64(), 0.);
+    assert_eq!(c.value.as_ref().unwrap().r().to_f64(), 0.);
     // An operator after a result goes on from it.
     press(&mut c, &[Key::Write(keys::ADD), Key::Digit(5), Key::Equals]);
     assert_eq!(c.history.last().unwrap().line.expr, "&+5");
-    assert_eq!(c.value.as_ref().unwrap().real().to_f64(), 5.);
+    assert_eq!(c.value.as_ref().unwrap().r().to_f64(), 5.);
     // The delete key takes a unit back whole.
     press(&mut c, &[Key::Write(keys::ASIN), Key::Back]);
     assert_eq!(c.expr, "");
     // i next to a number is a product.
     press(&mut c, &[Key::Digit(3), Key::Write(keys::I), Key::Equals]);
     assert_eq!(c.history.last().unwrap().line.expr, "3*[0,1]");
-    assert_eq!(c.value.as_ref().unwrap().imag().to_f64(), 3.);
+    assert_eq!(c.value.as_ref().unwrap().i().to_f64(), 3.);
     // Half an expression is an error only at `=`.
     press(&mut c, &[Key::Digit(1), Key::Write(keys::ADD)]);
     assert_eq!(c.shown, Shown::Nothing);
@@ -232,7 +232,7 @@ fn the_square_writes_two_in_the_base() {
     press(&mut c, &[Key::Base(2), Key::Digit(1), Key::Digit(1), Key::Square]);
     assert_eq!(c.expr, "11^10");
     press(&mut c, &[Key::Equals]);
-    assert_eq!(c.value.as_ref().unwrap().real().to_f64(), 9.);
+    assert_eq!(c.value.as_ref().unwrap().r().to_f64(), 9.);
 }
 
 #[test]
@@ -265,7 +265,11 @@ fn the_precision_steps_in_half_stops() {
     for _ in 0..64 {
         c.press(Key::More);
     }
-    assert_eq!(c.state.digits, 1 << 12);
+    // The last stop is what the engine's fraction holds in base ten: 480 bits' worth.
+    assert_eq!(c.state.digits, 144);
+    assert_eq!(c.state.digits, c.state.digits_most());
+    press(&mut c, &[Key::Fewer]);
+    assert_eq!(c.state.digits, 128);
     for _ in 0..64 {
         c.press(Key::Fewer);
     }

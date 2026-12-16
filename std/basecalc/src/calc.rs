@@ -4,7 +4,7 @@
 use crate::keys::{self, Key, Kind};
 use crate::store::{Line, Saved};
 use basecalc::{evaluate, num2string, BasecalcState, Span};
-use rug::Complex;
+use basecalc::Complex;
 
 /// The most lines the history keeps (and the vault holds); the oldest goes first.
 pub const HISTORY: usize = 1 << 8;
@@ -155,11 +155,15 @@ impl Calc {
         }
     }
 
-    /// The precision one step along: 1, 2, 3, 4, 6, 8, 12, 16 and on to 2^12, each a power of two or one and a half of one, as a camera's half stops.
+    /// The precision one step along: 1, 2, 3, 4, 6, 8, 12, 16 and on, each a power of two or one and a half of one, as a camera's half stops, as far as the digits the engine holds.
     fn step_digits(&mut self, more: bool) -> Change {
         let d = self.state.digits;
         let stops = (0..=12).map(|k| 1usize << k).chain((0..11).map(|k| 3usize << k));
-        let next = if more { stops.filter(|&s| s > d).min() } else { stops.filter(|&s| s < d).max() };
+        // The digits the engine's fraction holds in this base are the last stop (Spirix's 512 bits, less the engine's padding: 144 in base ten): past them there is nothing to show.
+        // A count left above them by a change of base steps down from what is held.
+        let most = self.state.digits_most();
+        let d = d.min(most);
+        let next = if more { stops.filter(|&s| s > d).map(|s| s.min(most)).min() } else { stops.filter(|&s| s < d).max() };
         match next {
             Some(n) => {
                 self.state.digits = n;

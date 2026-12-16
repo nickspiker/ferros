@@ -1,8 +1,8 @@
 [package]
 name = "basecalc-ferros"
-version = "0.3.12"
+version = "0.3.13"
 edition = "2021"
-description = "basecalc on ferros as a kist: the owner's calculator (basecalc's own engine: bases 2 to 36, complex numbers, adjustable precision, trig, logs, constants) behind a scientific keypad whose digit block follows the base, under fluor's ferros host, its settings and history as VSF in the kist's vault domain (docs/KISTS.md \"basecalc\", tools/basecalc-build.sh)."
+description = "basecalc on ferros as a kist: the owner's calculator (basecalc's own engine on Spirix: bases 2 to 36, complex numbers, a 512-bit fraction, trig, logs, constants) behind a scientific keypad whose digit block follows the base, under fluor's ferros host, its settings and history as VSF in the kist's vault domain (docs/KISTS.md \"basecalc\", tools/basecalc-build.sh)."
 license = "GPL-3.0"
 
 [lib]
@@ -14,12 +14,8 @@ name = "basecalc"
 path = "src/main.rs"
 
 [dependencies]
-# The engine, without its terminal (on basecalc's main since 2026-11-23, 90cb1b6).
+# The engine, without its terminal (on basecalc's main since 2026-11-23, 90cb1b6). Its numbers are Spirix's since 2026-12-15 (`basecalc::Complex`), pure Rust: no C library in the kist.
 basecalc = { path = "../../../basecalc", default-features = false }
-# The engine's numbers (rug's Complex over MPC, MPFR and GMP); the same rug the engine takes.
-rug = { version = "1.28", features = ["complex", "integer"] }
-# GMP, MPFR and MPC for ferros come from tools/basecalc-build.sh's own build of rug's C sources (GMP_MPFR_SYS_CACHE), and the crate is told to take a cross build.
-gmp-mpfr-sys = { version = "1.6", features = ["force-cross"] }
 # The settings and the history, a complete VSF document in the kist's vault domain.
 vsf = { path = "../../../vsf", features = ["text-encode"] }
 
@@ -54,7 +50,7 @@ opt-level = 3
 [workspace]
 
 [patch.crates-io]
-# libc with a ferros arm (the C scalar types, for the crates that spell their types through it: rug and gmp-mpfr-sys among them), on every target so the host's tests and the ferros build share one lockfile.
+# libc with a ferros arm (the C scalar types, for the crates that spell their types through it), on every target so the host's tests and the ferros build share one lockfile.
 libc = { path = "../../forks/libc" }
 
 [lints.rust]
