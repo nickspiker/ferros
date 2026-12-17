@@ -875,8 +875,7 @@ unsafe impl Sync for Bump {}
 unsafe impl GlobalAlloc for Bump {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         // The console's worker allocates from its own arena (COMPOSITOR.md, step 1: producers off the render thread), told by its stack pointer: this bump is not shared between threads, and the render thread resets it every frame. Swash allocates as it scales a glyph, so the worker cannot draw text without a heap of its own.
-        let sp: usize;
-        core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        let sp = ferros_sys::stack_pointer();
         if sp.wrapping_sub(CON_STACK_LO) < CON_STACK_LEN {
             return CON_HEAP.bump(l);
         }
@@ -1613,10 +1612,17 @@ fn sqrt(x: f32) -> f32 {
     r
 }
 
+#[cfg(target_arch = "aarch64")]
 fn fsqrt_probe(x: f32) -> f32 {
     let r: f32;
     unsafe { core::arch::asm!("fsqrt {0:s}, {1:s}", out(vreg) r, in(vreg) x, options(pure, nomem, nostack)) };
     r
+}
+
+/// The WebAssembly build's twin: the machine's own root there.
+#[cfg(target_arch = "wasm32")]
+fn fsqrt_probe(x: f32) -> f32 {
+    libm::sqrtf(x)
 }
 
 /// tanh from the exp2 that works: tanh(x) = (e^{2x} − 1) / (e^{2x} + 1).
@@ -5165,7 +5171,15 @@ fn show_parts(log: &mut Log, t_pub: u64, t_wait: u64) {
         let (c0, t0) = (ferros_sys::pmu::cycles(), now());
         let mut v = 0u64;
         for _ in 0..1 << 14 {
-            unsafe { core::arch::asm!("add {v}, {v}, #1", "add {v}, {v}, #1", "add {v}, {v}, #1", "add {v}, {v}, #1", v = inout(reg) v, options(nomem, nostack)) };
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                core::arch::asm!("add {v}, {v}, #1", "add {v}, {v}, #1", "add {v}, {v}, #1", "add {v}, {v}, #1", v = inout(reg) v, options(nomem, nostack))
+            };
+            // The WebAssembly build's twin: the four adds as one the compiler may not fold away.
+            #[cfg(target_arch = "wasm32")]
+            {
+                v = core::hint::black_box(v + 4);
+            }
         }
         let (c1, t1) = (ferros_sys::pmu::cycles(), now());
         log.s(b"; chain MHz by cycles ");
@@ -9374,8 +9388,7 @@ pub extern "C" fn display_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         unsafe extern "C" {
             static __image_end: u8;
         }
-        let sp: usize;
-        unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+        let sp = ferros_sys::stack_pointer();
         let end = unsafe { &raw const __image_end } as usize;
         let gap = sp.wrapping_sub(end);
         if gap < 1 << 16 {
@@ -9548,7 +9561,14 @@ fn server(grants: u64) -> ! {
     let t_clk = now();
     let mut acc = 0u64;
     for _ in 0..(1u64 << 20) {
-        unsafe { core::arch::asm!("add {0}, {0}, #1", inout(reg) acc) };
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!("add {0}, {0}, #1", inout(reg) acc)
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            acc = core::hint::black_box(acc + 1);
+        }
     }
     let us = crate::us_since(t_clk).max(1);
     log.s(b"display: core clock ~");

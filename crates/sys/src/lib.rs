@@ -2915,6 +2915,23 @@ pub fn arc_base() -> u64 {
     b
 }
 
+/// This thread's stack pointer: how a payload with several stacks of its own tells which thread it is on (the display's publish workers, its allocator's arenas).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub fn stack_pointer() -> usize {
+    let sp: usize;
+    unsafe { asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+    sp
+}
+
+/// The WebAssembly build's twin: the address of a local, which lies on the thread's stack in memory 0 (the machine's own stack holds no addressable data).
+#[cfg(target_arch = "wasm32")]
+#[inline(always)]
+pub fn stack_pointer() -> usize {
+    let here = 0u8;
+    core::hint::black_box(&here) as *const u8 as usize
+}
+
 /// The WebAssembly build's arc base as an address in memory 0: what added to an arc offset gives the place memory 0 has it at (memory 0 lies somewhere in the arc, `arc_offset`), so the heap's arithmetic over offsets is the native build's.
 #[cfg(target_arch = "wasm32")]
 #[inline(always)]
@@ -3675,6 +3692,15 @@ impl core::fmt::Write for PanicText {
 #[inline(never)]
 pub fn panic_tell(message: &[u8], file: &[u8], line: u32, column: u32) {
     svc(nr::PANIC, off(message.as_ptr()), message.len() as u64, off(file.as_ptr()), file.len() as u64, line as u64 | (column as u64) << 32);
+}
+
+/// The WebAssembly build's performance monitors: a module has no cycle counter to read, so the one count payloads print (`cycles`) is the timer's, which only ever stands in a development line.
+#[cfg(target_arch = "wasm32")]
+pub mod pmu {
+    #[inline(always)]
+    pub fn cycles() -> u64 {
+        super::now()
+    }
 }
 
 /// The performance monitors, which the kernel opens to EL0 on every core (kernel/src/pmu.rs). Core-wide: counts include whatever else ran on the core, so a measurement wants the process pinned and the loop long against a slice. Event counters are 32 bits.

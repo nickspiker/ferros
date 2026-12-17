@@ -59,8 +59,7 @@ pub static mut OWN_STACK: (usize, usize) = (0, 0);
 /// This thread's place among the publish threads: a worker by its stack, else the render thread (the one past the workers).
 #[inline(always)]
 pub fn thread_slot() -> usize {
-    let sp: usize;
-    unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+    let sp = ferros_sys::stack_pointer();
     let (base, size, n) = unsafe { WORKER_STACKS };
     let i = sp.wrapping_sub(base) / size;
     // WHY the test: a thread outside the workers' stacks lands past the last of them; it is the render thread.
@@ -70,8 +69,7 @@ pub fn thread_slot() -> usize {
 /// `CLIP` on this surface: (x0, y0, x1, y1), half-open; while the scene is drawn by rows, this thread's own band of it.
 #[inline(always)]
 pub fn bounds(width: usize, height: usize) -> (i64, i64, i64, i64) {
-    let sp: usize;
-    unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+    let sp = ferros_sys::stack_pointer();
     let (base, size) = unsafe { OWN_STACK };
     // WHY the test: the circles' thread draws a circle's own buffer, whole, while the render thread's clip and the workers' bands are whatever the scene under way set them to; they are not its.
     let c = if sp.wrapping_sub(base) < size { Rect { x0: 0, y0: 0, x1: i32::MAX, y1: i32::MAX } } else { unsafe { if BANDED { BAND_CLIP[thread_slot()] } else { CLIP } } }.clip(width, height);
