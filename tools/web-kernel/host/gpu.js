@@ -20,15 +20,37 @@ const ROW = 1 << 15;
 // What a mirror compares at a time, in 32-bit words.
 const CHUNK = 1 << 14;
 
+// The comparers (diff.js): as many as the machine's cores less two, at most eight and at least one.
+class Comparers {
+    constructor(base) {
+        const n = Math.max(1, Math.min(8, (navigator.hardwareConcurrency ?? 4) - 2));
+        this.workers = Array.from({ length: n }, () => new Worker(base + "diff.js"));
+        this.waiting = new Map();
+        this.next = 0;
+        for (const w of this.workers) w.onmessage = ({ data }) => { this.waiting.get(data.id)(data.ranges); this.waiting.delete(data.id); };
+    }
+    // `words` words of the memory at `base` against `sent`, a slice a comparer: every range that differed, as [first word, words] pairs, `sent` brought up to date.
+    async diff(memory, sent, base, words) {
+        const n = this.workers.length, step = Math.ceil(words / n / CHUNK) * CHUNK;
+        const parts = await Promise.all(this.workers.map((w, k) => new Promise((done) => {
+            const id = this.next++;
+            this.waiting.set(id, done);
+            w.postMessage({ id, memory, sent, base, from: Math.min(k * step, words), to: Math.min((k + 1) * step, words) });
+        })));
+        return parts.flat();
+    }
+}
+
 // A range of the page's memory kept on the GPU: a buffer of the same bytes and a copy of what was last sent, so only the words written since are sent again.
 class Mirror {
-    constructor(device, memory) {
+    constructor(device, memory, comparers) {
         this.device = device;
         this.memory = memory;
+        this.comparers = comparers;
         this.buffer = device.createBuffer({ size: 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
         this.base = 0;
         this.bytes = 0;
-        this.sent = new Uint32Array(0);
+        this.sent = new SharedArrayBuffer(0);
     }
     // The range it mirrors: a new buffer when it moved or grew, all zero as a new copy is.
     fit(base, bytes) {
@@ -37,24 +59,17 @@ class Mirror {
         this.buffer = this.device.createBuffer({ size: Math.max(bytes, 4), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
         this.base = base;
         this.bytes = bytes;
-        this.sent = new Uint32Array(bytes >>> 2);
+        this.sent = new SharedArrayBuffer(bytes);
     }
     // Every word the processes changed since the last call, sent: the bytes sent.
-    sync() {
-        const now = new Uint32Array(this.memory.buffer, this.base, this.bytes >>> 2), sent = this.sent;
+    async sync() {
+        const sent = this.sent, buffer = this.buffer;
+        const ranges = await this.comparers.diff(this.memory, sent, this.base, this.bytes >>> 2);
         let total = 0;
-        for (let c = 0; c < now.length; c += CHUNK) {
-            const end = Math.min(c + CHUNK, now.length);
-            let first = c;
-            while (first < end && now[first] === sent[first]) first++;
-            if (first === end) continue;
-            let last = end - 1;
-            while (now[last] === sent[last]) last--;
-            const words = now.subarray(first, last + 1);
-            sent.set(words, first);
-            // A copy out of the shared memory: a browser's write takes no shared bytes everywhere.
-            this.device.queue.writeBuffer(this.buffer, first * 4, sent, first, words.length);
-            total += words.length * 4;
+        for (let r = 0; r < ranges.length; r += 2) {
+            // A copy out of the shared bytes: a browser's write takes none everywhere.
+            this.device.queue.writeBuffer(buffer, ranges[r] * 4, new Uint32Array(sent, ranges[r] * 4, ranges[r + 1]).slice());
+            total += ranges[r + 1] * 4;
         }
         return total;
     }
@@ -82,8 +97,11 @@ export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }
     say("gpu: the browser's adapter: " + [adapter.info.vendor, adapter.info.architecture, adapter.info.description].filter(Boolean).join(", ") + (adapter.info.isFallbackAdapter ? " (a software one)" : ""));
     const memory = os.memory;
     const words = (addr, n) => new BigUint64Array(memory.buffer, addr, n);
-    const arena = new Mirror(device, memory), glass = new Mirror(device, memory);
-    const others = layers.map((region) => ({ region, mirror: new Mirror(device, memory) }));
+    const comparers = new Comparers(base);
+    const arena = new Mirror(device, memory, comparers), glass = new Mirror(device, memory, comparers);
+    const others = layers.map((region) => ({ region, mirror: new Mirror(device, memory, comparers) }));
+    // The display said its phases are the GPU's to write and no process's (crates/sys gpu `OP_CACHED`, `CACHED_PHASES`): then nothing of them is compared, the GPU's copy being the only one written.
+    let phasesCached = false;
     const none = [0, 1].map(() => device.createBuffer({ size: 4, usage: GPUBufferUsage.STORAGE }));
     const layout = device.createBindGroupLayout({
         entries: [0, 1, 2, 3, 4].map((binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: binding === 0 ? "read-only-storage" : "storage" } })),
@@ -124,8 +142,9 @@ export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }
         }
         arena.fit(block.base, block.bytes);
         glass.fit(p.base, p.bytes);
-        arena.sync();
-        glass.sync();
+        const t0 = performance.now();
+        const sent = await arena.sync() + (phasesCached ? 0 : await glass.sync());
+        c.sync = [performance.now() - t0, sent];
         const record = device.createBuffer({ size: j.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
         device.queue.writeBuffer(record, 0, j);
         const bound = device.createBindGroup({ layout, entries: [record, arena.buffer, glass.buffer, none[0], none[1]].map((buffer, binding) => ({ binding, resource: { buffer } })) });
@@ -165,7 +184,7 @@ export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }
             rec[STATUS] = status;
             c.done = n + 1n;
             // The first jobs' times said, a browser's GPU being whatever the machine has.
-            if (c.jobs++ < 4) say("gpu: job " + n + " ended with status " + status + " after " + Number(t1 - t0) / 1000 + " ms");
+            if (c.jobs++ < 4) say("gpu: job " + n + " ended with status " + status + " after " + Number(t1 - t0) / 1000 + " ms, " + c.sync[0].toFixed(1) + " of them comparing the block and the phases with what the GPU holds (" + (c.sync[1] >> 10) + " KiB sent)");
             Atomics.store(head, DONE, c.done);
             os.wake(c.ring + DONE * 8);
         }
@@ -223,8 +242,12 @@ export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }
                 r[0] = r[1] = 0;
                 return reply(r);
             }
-            // The queue closed, the client's standing given up, what is cached on the GPU declared, a kernel let go: taken, and nothing to do for a browser's GPU.
-            case 4: case 7: case 8: case 11:
+            // What is cached on the GPU declared: the phases' flag kept.
+            case 8:
+                phasesCached = (m[1] & 1) === 1;
+                return reply(new Uint8Array([0]));
+            // The queue closed, the client's standing given up, a kernel let go: taken, and nothing to do for a browser's GPU.
+            case 4: case 7: case 11:
                 return reply(new Uint8Array([0]));
             default:
                 once("gpu: request " + m[0] + " is not answered yet");
@@ -239,7 +262,7 @@ export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }
     const module = device.createShaderModule({ code: PRESENT });
     const present = device.createRenderPipeline({ layout: "auto", vertex: { module, entryPoint: "v" }, fragment: { module, entryPoint: "f", targets: [{ format }] } });
     const view = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    return {
+    const service = {
         device,
         jobs: () => [...clients.values()].reduce((n, c) => n + c.jobs, 0),
         show(address, width, height) {
@@ -257,7 +280,13 @@ export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }
                 }
             }
             if (!mirror) return once("gpu: the layer's address " + address.toString(16) + " is in no region the page shows");
-            mirror.sync();
+            // A layer some process writes is brought up to date first, the frame drawn once it is; the phases while they are the GPU's alone are drawn as they stand.
+            if (mirror !== glass || !phasesCached) return mirror.sync().then(() => draw(mirror, at, width, height));
+            draw(mirror, at, width, height);
+        },
+    };
+    function draw(mirror, at, width, height) {
+        {
             if (canvas.width !== width || canvas.height !== height) [canvas.width, canvas.height] = [width, height];
             device.queue.writeBuffer(view, 0, new Uint32Array([at >>> 2, width, height, 0]));
             const bound = device.createBindGroup({ layout: present.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: mirror.buffer } }, { binding: 1, resource: { buffer: view } }] });
@@ -268,6 +297,7 @@ export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }
             pass.draw(3);
             pass.end();
             device.queue.submit([encoder.finish()]);
-        },
-    };
+        }
+    }
+    return service;
 }
