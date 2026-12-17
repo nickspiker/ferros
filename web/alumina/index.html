@@ -78,6 +78,10 @@
          margin: 0 auto;
          padding: calc(3 * var(--ru)) calc(2 * var(--ru)) calc(12 * var(--ru));
          text-align: center;
+         /* A column whose things are centred each on its own: the device may be wider than the text's measure on a narrow window, and stays in the middle of it. */
+         display: flex;
+         flex-direction: column;
+         align-items: center;
       }
 
       nav {
@@ -95,21 +99,21 @@
          No curve here is CSS's: the glass's corners are ferros's own trim, and the body round it is drawn by the same code (two large corners, two small, every one a superellipse); outside the body the canvas is empty and the page shows. */
       #deck {
          display: block;
-         height: min(88vh, calc(92vw * 2752 / 1408));
+         height: min(80vh, calc(92vw * 2752 / 1408));
+         flex: none;
          aspect-ratio: 1408 / 2752;
-         margin: 0 auto;
          touch-action: none;
          user-select: none;
          -webkit-user-select: none;
          -webkit-touch-callout: none;
       }
 
-      /* The two controls beside the device: the Glyph's one physical control, and the page's way back to a device no one has used. */
+      /* The two controls over the device: the Glyph's one physical control, and the page's way back to a device no one has used. */
       #controls {
          display: flex;
          justify-content: center;
          gap: calc(2 * var(--ru));
-         margin: calc(2 * var(--ru)) 0 0;
+         margin: calc(2 * var(--ru)) 0;
       }
 
       #controls button {
@@ -143,9 +147,9 @@
          <a href="/">ferros.org</a>
       </nav>
 
+      <p id="controls"><button id="kill" type="button">Power on</button><button id="wipe" type="button">Start over</button></p>
       <canvas id="deck"></canvas>
       <p id="deck-says"></p>
-      <p id="controls"><button id="kill" type="button">Power on</button><button id="wipe" type="button">Start over</button></p>
       <p class="fine">Power on, then present any handle. Nothing leaves this page; what you arrange is kept in this browser, sealed under that handle.</p>
    </main>
 
