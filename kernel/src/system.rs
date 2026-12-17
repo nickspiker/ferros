@@ -22,6 +22,23 @@ pub fn chosen() -> Option<&'static Set> {
     unsafe { CHOSEN.load(Ordering::Acquire).as_ref() }
 }
 
+/// What this boot found it lacks (`boot`; ferros_kist::system `lacking`): written once at boot as `CHOSEN` is, null before it.
+static LACKING: AtomicPtr<Vec<sys::Lack>> = AtomicPtr::new(core::ptr::null_mut());
+
+/// What this boot lacks of what it should hold, as found at boot: empty on a whole device, and before `boot`.
+pub fn lacking() -> &'static [sys::Lack] {
+    // SAFETY: written once (`boot`) with a leaked box that is never freed or written again.
+    unsafe { LACKING.load(Ordering::Acquire).as_ref() }.map_or(&[], |v| v.as_slice())
+}
+
+/// `boot`'s last step: what the boot lacks kept for `lacking`, and said when there is any.
+fn lacks(l: Vec<sys::Lack>) {
+    if !l.is_empty() {
+        crate::flashlog::line(&alloc::format!("system: this device lacks A#{} of what it should hold: {} (nothing fetches them yet: docs/FLASHER.md \"A fresh device comes up whole\")", l.len(), l.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(" ")));
+    }
+    LACKING.store(Box::leak(Box::new(l)), Ordering::Release);
+}
+
 /// The running set's id (ferros_kist::system `set_id`), zeros for the plain names: the door's Read [15], the update's "nothing to update".
 pub fn running_id() -> [u8; 32] {
     chosen().map_or([0; 32], |s| s.id())
@@ -107,7 +124,7 @@ pub fn boot(s: &mut ShimStore) -> bool {
     match sys::choose(set.as_ref(), booted, &crate::update::COMMIT) {
         Choice::Set => {
             let Some(Ok(set)) = set else { return false };
-            let gone: Vec<&str> = set.capsules.iter().chain(&set.values).filter(|c| !matches!(s.object_len(OBJECTS, &c.blake3), Ok(Some(n)) if n as u64 == c.size)).map(|c| c.name.as_str()).collect();
+            let gone = sys::lacking(Some(&set), &[], |c| matches!(s.object_len(OBJECTS, &c.blake3), Ok(Some(n)) if n as u64 == c.size));
             crate::flashlog::line(&alloc::format!(
                 "system: this boot starts the programs of release {} bound to slot {} ({}, A#{} board values, its set G#{:02X}{:02X}{:02X}{:02X}){}",
                 ferros_kist::update::commit_words(&set.release),
@@ -118,13 +135,15 @@ pub fn boot(s: &mut ShimStore) -> bool {
                 set.id()[1],
                 set.id()[2],
                 set.id()[3],
-                if gone.is_empty() { String::new() } else { alloc::format!("; NOT in the vault: {}", gone.join(" ")) }
+                if gone.is_empty() { String::new() } else { alloc::format!("; NOT in the vault: {}", gone.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(" ")) }
             ));
+            lacks(gone);
             CHOSEN.store(Box::leak(Box::new(set)), Ordering::Release);
             true
         }
         Choice::Plain(why) => {
             crate::flashlog::line(&alloc::format!("system: this boot starts the programs by their plain names: {why}"));
+            lacks(sys::lacking(None, &s.keys().unwrap_or_default(), |_| false));
             false
         }
     }

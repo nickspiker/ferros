@@ -223,6 +223,22 @@ pub fn missing<'a>(capsules: &[Capsule], needs: impl IntoIterator<Item = &'a str
     needs.into_iter().find(|n| !capsules.iter().any(|c| c.name == *n))
 }
 
+/// One thing a boot should hold and does not (`lacking`): its name, and its BLAKE3 when the running set names one (a boot on the plain names knows the name alone, and learns the BLAKE3 from a release).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lack {
+    pub name: String,
+    pub blake3: Option<[u8; 32]>,
+}
+
+/// What a boot lacks of what it should hold (owner, 2026-12-17: "Can't be having someone flash a new OS, mint an identity, then get a blank screen"), in the set's or the lists' order.
+/// On a set (`set`): each program and value it names whose object the vault does not hold whole (`object`). On the plain names: each of `NAMES` and `VALUE_NAMES` that is not among the vault's names (`plain`); a board's scoped values are not known there without a release.
+pub fn lacking(set: Option<&Set>, plain: &[String], mut object: impl FnMut(&Capsule) -> bool) -> Vec<Lack> {
+    match set {
+        Some(s) => s.capsules.iter().chain(&s.values).filter(|c| !object(c)).map(|c| Lack { name: c.name.clone(), blake3: Some(c.blake3) }).collect(),
+        None => NAMES.iter().chain(&VALUE_NAMES).filter(|n| !plain.iter().any(|k| k == *n)).map(|n| Lack { name: String::from(*n), blake3: None }).collect(),
+    }
+}
+
 /// The objects (`objects`, 32 bytes each, the vault's list) that none of `sets` names, as a capsule or as a board value.
 pub fn unreferenced(objects: &[u8], sets: &[&Set]) -> Vec<[u8; 32]> {
     objects.chunks_exact(32).filter(|a| !sets.iter().any(|s| s.holds(a))).map(|a| <[u8; 32]>::try_from(a).unwrap()).collect()
@@ -382,6 +398,19 @@ mod tests {
     }
 
     /// `NAMES` is tools/production-capsules.sh's set, name for name.
+    /// What a boot lacks (2026-12-17): on the plain names, the programs and the kernel's values the vault does not name, by name alone; on a set, what it names and the vault holds no object of, with its BLAKE3; a whole device lacks nothing either way.
+    #[test]
+    fn a_boot_knows_what_it_lacks() {
+        let all: Vec<String> = NAMES.iter().chain(&VALUE_NAMES).map(|n| String::from(*n)).collect();
+        assert_eq!(lacking(None, &all, |_| false), []);
+        let some: Vec<String> = all.iter().filter(|n| !["wallgen", "icons", "zones"].contains(&n.as_str())).cloned().collect();
+        let l = lacking(None, &some, |_| true);
+        assert_eq!(l.iter().map(|l| (l.name.as_str(), l.blake3)).collect::<Vec<_>>(), [("wallgen", None), ("icons", None), ("zones", None)]);
+        let s = Set { values: alloc::vec![cap("zones", 7)], ..set(0, 1, &[cap("init", 1), cap("wallgen", 2)]) };
+        assert_eq!(lacking(Some(&s), &[], |_| true), []);
+        assert_eq!(lacking(Some(&s), &all, |c| c.name == "init"), [Lack { name: String::from("wallgen"), blake3: Some([2; 32]) }, Lack { name: String::from("zones"), blake3: Some([7; 32]) }]);
+    }
+
     /// The kernel's own values (2026-12-17): each whole name is a value's and no program's, nothing near it is, and a set keeps one and reads it back beside a scoped one.
     #[test]
     fn the_kernel_values_are_no_programs() {
