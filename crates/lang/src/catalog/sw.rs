@@ -293,6 +293,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::LangIdentityNone => "utambulisho wako bado hauna lugha: ukiiweka hapa, inakuwa yake",
         Msg::BaseOwn => "imezimwa: kifaa hiki kina msingi wake wa namba",
         Msg::BaseIdentityNone => "utambulisho wako bado hauna msingi wa namba: ukiuweka hapa, unakuwa wake",
+        // The units page's key: English until translated.
+        Msg::UnitsDigits | Msg::UnitsReading | Msg::UnitsArrows | Msg::UnitsShares | Msg::UnitsLetters | Msg::UnitsLinear => super::en::text(m),
         Msg::MoreLanguagesNeedFace => "lugha zaidi zitakuja pamoja na fonti inayoweza kuziandika",
         Msg::NotALanguage => "si lugha iliyo kwenye kifaa hiki",
         // ---- About ----

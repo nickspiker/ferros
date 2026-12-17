@@ -5004,6 +5004,23 @@ impl Map {
                     sh.at(y + uu(11, 8));
                     y += uu(4, 1);
                 }
+                // The key (owner, 2026-12-16; English in every language for now): the twelve digits with their names, a stem a row (the stems count by threes, the endings add one and two), then how a measure, an arrow and a share read, and what the other two bases show.
+                split(b, &mut y);
+                label(b, &mut y, tr(Msg::UnitsDigits));
+                for stem in 0..4u32 {
+                    let mut l = Line::new();
+                    for d in stem * 3..stem * 3 + 3 {
+                        let _ = l.write_char(char::from_u32(tatau::GLYPH_ZERO + d).unwrap_or('?'));
+                        l.s(" ");
+                        l.s(tatau::NAMES[d as usize]);
+                        l.s("    ");
+                    }
+                    row(self, b, &mut y, small, white(), l.as_str(), None);
+                }
+                split(b, &mut y);
+                for m in [Msg::UnitsReading, Msg::UnitsArrows, Msg::UnitsShares, Msg::UnitsLinear] {
+                    rows(self, b, &mut y, note, dim(), tr(m));
+                }
                 // The scales (owner, 2026-12-15: "get the units solidified and put into the ferros units page"; tatau::units): each a row as a base's is, this device's own reading of it now in the base in effect, and beneath it the scale's name and what one of it is, in the constants' letters (f the hydrogen line's cycle).
                 // Drawn again at the facts' bell; a reading the device does not have now leaves its row out.
                 let f = ferros_sys::numbers(Style::Glyphs);
@@ -5065,6 +5082,7 @@ impl Map {
                         }
                     }
                 }
+                rows(self, b, &mut y, note, dim(), tr(Msg::UnitsLetters));
                 if let Some(t) = self.zone_note {
                     row(self, b, &mut y, note, white(), tr(t), None);
                 }

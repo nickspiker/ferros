@@ -293,6 +293,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::LangIdentityNone => "twoja tożsamość nie ma jeszcze języka: ustawiony tutaj stanie się jej językiem",
         Msg::BaseOwn => "wyłączone: to urządzenie zachowuje własny system liczbowy",
         Msg::BaseIdentityNone => "twoja tożsamość nie ma jeszcze systemu liczbowego: ustawiony tutaj stanie się jej systemem",
+        // The units page's key: English until translated.
+        Msg::UnitsDigits | Msg::UnitsReading | Msg::UnitsArrows | Msg::UnitsShares | Msg::UnitsLetters | Msg::UnitsLinear => super::en::text(m),
         Msg::MoreLanguagesNeedFace => "więcej języków przyjdzie z krojem pisma, który je narysuje",
         Msg::NotALanguage => "tego języka nie ma na tym urządzeniu",
         // ---- About ----

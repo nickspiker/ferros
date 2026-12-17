@@ -293,6 +293,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::LangIdentityNone => "у твоей личности пока нет языка: заданный здесь станет её языком",
         Msg::BaseOwn => "выкл: у этого устройства своя система счисления",
         Msg::BaseIdentityNone => "у твоей личности пока нет системы счисления: заданная здесь станет её системой",
+        // The units page's key: English until translated.
+        Msg::UnitsDigits | Msg::UnitsReading | Msg::UnitsArrows | Msg::UnitsShares | Msg::UnitsLetters | Msg::UnitsLinear => super::en::text(m),
         Msg::MoreLanguagesNeedFace => "другие языки появятся вместе со шрифтом, который их рисует",
         Msg::NotALanguage => "такого языка на этом устройстве нет",
         // ---- About ----

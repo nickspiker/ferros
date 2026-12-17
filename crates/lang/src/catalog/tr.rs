@@ -293,6 +293,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::LangIdentityNone => "kimliğinin henüz dili yok: burada ayarlanan onun olur",
         Msg::BaseOwn => "kapalı: bu cihaz kendi sayı tabanını kullanır",
         Msg::BaseIdentityNone => "kimliğinin henüz sayı tabanı yok: burada ayarlanan onun olur",
+        // The units page's key: English until translated.
+        Msg::UnitsDigits | Msg::UnitsReading | Msg::UnitsArrows | Msg::UnitsShares | Msg::UnitsLetters | Msg::UnitsLinear => super::en::text(m),
         Msg::MoreLanguagesNeedFace => "daha fazla dil, onları çizebilen bir yazı tipiyle gelecek",
         Msg::NotALanguage => "bu cihazda olan bir dil değil",
         // ---- About ----

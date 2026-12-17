@@ -293,6 +293,12 @@ pub fn text(m: Msg) -> &'static str {
         Msg::LangIdentityNone => "your identity has no language yet: set here, it becomes it",
         Msg::BaseOwn => "off: this device keeps a number base of its own",
         Msg::BaseIdentityNone => "your identity has no number base yet: set here, it becomes it",
+        Msg::UnitsDigits => "the digits",
+        Msg::UnitsReading => "in dozenal a measure is one number: how many times its unit has doubled.\none more is twice as much, so a bit and a terabyte, a second and a lifetime, each fit in two digits.",
+        Msg::UnitsArrows => "\u{2191} counts doublings from one of the unit up, \u{2193} halvings below it.\nthe digits after the point are twelfths of a doubling, and they always add.",
+        Msg::UnitsShares => "a share of a whole is a point and the digits after it: \u{B7}Lun a half, \u{B7}Tera a third, \u{B7}Ter a quarter.",
+        Msg::UnitsLetters => "under each reading is what one of it is. f is one cycle of the hydrogen line, the clock's own tick.\nc is light, h one photon's action, k the constant of heat, e one electron's charge.",
+        Msg::UnitsLinear => "arabic and hexadecimal show the value itself, in SI units.",
         Msg::MoreLanguagesNeedFace => "more languages come with a typeface that draws them",
         Msg::NotALanguage => "not a language this device has",
         // ---- About ----

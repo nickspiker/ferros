@@ -492,6 +492,18 @@ messages! {
     BaseOwn,
     /// Under it, checked, before the identity has a number base.
     BaseIdentityNone,
+    /// The units page's key (owner, 2026-12-16: "english only, and yes, go ahead"): English in every language until translated, each language's arm handing it to en.rs. The digits' card's label.
+    UnitsDigits,
+    /// How a measure reads in dozenal: its unit's doublings (two lines).
+    UnitsReading,
+    /// The arrows, and the digits after the point (two lines).
+    UnitsArrows,
+    /// A share of a whole.
+    UnitsShares,
+    /// The letters under the device's readings: f, c, h, k, e (two lines).
+    UnitsLetters,
+    /// What arabic and hexadecimal show instead.
+    UnitsLinear,
     /// Under the list: the languages the face cannot draw yet (`Lang::renders`).
     MoreLanguagesNeedFace,
     NotALanguage,

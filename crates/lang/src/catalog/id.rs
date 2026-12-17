@@ -293,6 +293,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::LangIdentityNone => "identitasmu belum punya bahasa: atur di sini, maka itulah bahasanya",
         Msg::BaseOwn => "mati: perangkat ini memakai basis bilangannya sendiri",
         Msg::BaseIdentityNone => "identitasmu belum punya basis bilangan: atur di sini, maka itulah basisnya",
+        // The units page's key: English until translated.
+        Msg::UnitsDigits | Msg::UnitsReading | Msg::UnitsArrows | Msg::UnitsShares | Msg::UnitsLetters | Msg::UnitsLinear => super::en::text(m),
         Msg::MoreLanguagesNeedFace => "bahasa lain menyusul bersama jenis huruf yang bisa menggambarnya",
         Msg::NotALanguage => "bukan bahasa yang ada di perangkat ini",
         // ---- About ----

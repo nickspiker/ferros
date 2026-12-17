@@ -293,6 +293,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::LangIdentityNone => "sua identidade ainda não tem idioma: o que você definir aqui passa a ser o dela",
         Msg::BaseOwn => "desligado: este dispositivo tem uma base numérica própria",
         Msg::BaseIdentityNone => "sua identidade ainda não tem base numérica: a que você definir aqui passa a ser a dela",
+        // The units page's key: English until translated.
+        Msg::UnitsDigits | Msg::UnitsReading | Msg::UnitsArrows | Msg::UnitsShares | Msg::UnitsLetters | Msg::UnitsLinear => super::en::text(m),
         Msg::MoreLanguagesNeedFace => "mais idiomas virão com uma fonte que os desenhe",
         Msg::NotALanguage => "não é um idioma que este dispositivo tem",
         // ---- About ----

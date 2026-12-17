@@ -293,6 +293,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::LangIdentityNone => "у твоєї ідентичності ще немає мови: задана тут стане її мовою",
         Msg::BaseOwn => "вимк: цей пристрій має власну систему числення",
         Msg::BaseIdentityNone => "у твоєї ідентичності ще немає системи числення: задана тут стане її системою",
+        // The units page's key: English until translated.
+        Msg::UnitsDigits | Msg::UnitsReading | Msg::UnitsArrows | Msg::UnitsShares | Msg::UnitsLetters | Msg::UnitsLinear => super::en::text(m),
         Msg::MoreLanguagesNeedFace => "інші мови з'являться разом зі шрифтом, що їх малює",
         Msg::NotALanguage => "такої мови на цьому пристрої немає",
         // ---- About ----

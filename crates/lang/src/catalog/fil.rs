@@ -293,6 +293,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::LangIdentityNone => "wala pang wika ang pagkakakilanlan mo: itakda rito, iyon ang magiging wika nito",
         Msg::BaseOwn => "patay: may sariling batayan ng numero ang device na ito",
         Msg::BaseIdentityNone => "wala pang batayan ng numero ang pagkakakilanlan mo: itakda rito, iyon ang magiging batayan nito",
+        // The units page's key: English until translated.
+        Msg::UnitsDigits | Msg::UnitsReading | Msg::UnitsArrows | Msg::UnitsShares | Msg::UnitsLetters | Msg::UnitsLinear => super::en::text(m),
         Msg::MoreLanguagesNeedFace => "may darating pang mga wika kasama ng typeface na kayang gumuhit sa kanila",
         Msg::NotALanguage => "hindi wikang mayroon ang device na ito",
         // ---- About ----

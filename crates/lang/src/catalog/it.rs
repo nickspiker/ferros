@@ -293,6 +293,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::LangIdentityNone => "la tua identità non ha ancora una lingua: quella che imposti qui diventa la sua",
         Msg::BaseOwn => "disattivato: questo dispositivo ha una base numerica tutta sua",
         Msg::BaseIdentityNone => "la tua identità non ha ancora una base numerica: quella che imposti qui diventa la sua",
+        // The units page's key: English until translated.
+        Msg::UnitsDigits | Msg::UnitsReading | Msg::UnitsArrows | Msg::UnitsShares | Msg::UnitsLetters | Msg::UnitsLinear => super::en::text(m),
         Msg::MoreLanguagesNeedFace => "altre lingue arriveranno con un carattere che le disegni",
         Msg::NotALanguage => "non è una lingua di questo dispositivo",
         // ---- About ----

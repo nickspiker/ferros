@@ -293,6 +293,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::LangIdentityNone => "तुम्हारी पहचान की अभी कोई भाषा नहीं: यहाँ सेट करो, वही उसकी हो जाएगी",
         Msg::BaseOwn => "बंद: इस डिवाइस का अपना संख्या आधार है",
         Msg::BaseIdentityNone => "तुम्हारी पहचान का अभी कोई संख्या आधार नहीं: यहाँ सेट करो, वही उसका हो जाएगा",
+        // The units page's key: English until translated.
+        Msg::UnitsDigits | Msg::UnitsReading | Msg::UnitsArrows | Msg::UnitsShares | Msg::UnitsLetters | Msg::UnitsLinear => super::en::text(m),
         Msg::MoreLanguagesNeedFace => "और भाषाएँ उन्हें दिखा सकने वाले फ़ॉन्ट के साथ आएँगी",
         Msg::NotALanguage => "यह भाषा इस डिवाइस पर नहीं है",
         // ---- About ----
