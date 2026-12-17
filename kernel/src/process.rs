@@ -6229,6 +6229,8 @@ fn approve_settle(r: Result<u64, ()>, present: bool, unlock: fn(u8, Option<&[u8;
 /// 28 restart into a written update (Settings, never a kist, a person present) → 0, ERR when no update is written or nobody is present. Asking for the approve is op 16 with ahau_core::approve::UPDATE.
 /// 29 the programs' record (Settings, Unlock or Stow; update.rs `programs`, the door's Read [15]) into the buffer at x2, x3 its room → the record's whole length (what fits is written).
 /// 30 a piece of a wanted program (the Stow right, never a kist): x2 [its BLAKE3 32][the bytes], x3 their length, x4 the byte it starts at → the bytes of it taken so far, ERR refused. The last piece of the last thing wanted is checked before the answer (update.rs `check_staged`, the kernel lock let go).
+/// 35 what the device lacks now (Settings, Unlock or Stow; system.rs `lacks_now`) into the buffer at x2, x3 its room → the record's whole length (what fits is written).
+/// 36 a heal offered (the Stow right, never a kist; update.rs `heal`): x2 the release of the running kernel, x3 its length, or a length of 0 for the running set → 0, ERR refused (said on the flash log). What it stages is listed by 29 and handed over by 30.
 /// Op 25's answer follows the programs' read against the vault (update.rs `resolve`, the kernel lock let go): ERR when the release lacks a program the device runs.
 fn update_syscall(p: &Process, f: &Frame) -> u64 {
     let token = p.read(f.x[0], 32);
@@ -6295,6 +6297,28 @@ fn update_syscall(p: &Process, f: &Frame) -> u64 {
                 Err(_) => ERR,
             }
         }
+        // What the device lacks now (system.rs `lacks_now`): [count u32 LE][per lack: 1 and its BLAKE3 when the set names one, else 0 and 32 zeros][name length u16 LE][name].
+        35 if settings || unlock_right || stow => {
+            let mut r = alloc::vec::Vec::new();
+            let lacks = crate::system::lacks_now();
+            r.extend_from_slice(&(lacks.len() as u32).to_le_bytes());
+            for l in &lacks {
+                r.push(l.blake3.is_some() as u8);
+                r.extend_from_slice(&l.blake3.unwrap_or([0; 32]));
+                r.extend_from_slice(&(l.name.len() as u16).to_le_bytes());
+                r.extend_from_slice(l.name.as_bytes());
+            }
+            // WHY the min: x3 is the caller's room; only what it holds is written, and the whole length is returned.
+            let n = r.len().min(f.x[3] as usize);
+            p.write(f.x[2], &r[..n]);
+            r.len() as u64
+        }
+        // A heal offered by the stower (update.rs `heal`): a release, or nothing for the running set.
+        // WHY the bound: the length is the caller's, as op 25's.
+        36 if stow && !p.kist && f.x[3] as usize <= STORE_MAX => match crate::update::heal(&p.read(f.x[2], f.x[3] as usize)) {
+            Ok(_) => 0,
+            Err(_) => ERR,
+        },
         27 if (stow || settings) && !p.kist => {
             if crate::update::drop_stage() {
                 0
@@ -7883,8 +7907,8 @@ fn el0_trap(f: &mut Frame) -> u64 {
             identity_bell();
             0
         }
-        // The A/B updater, ops 24 to 30 and the write's progress, op 33 (`update_syscall`; docs/FLASHER.md "Updating while locked" (a), "The programs ride with the kernel").
-        SYS_UNLOCK if (24..=30).contains(&f.x[1]) || f.x[1] == 33 => {
+        // The A/B updater, ops 24 to 30, the write's progress, op 33, and the heal, ops 35 and 36 (`update_syscall`; docs/FLASHER.md "Updating while locked" (a), "The programs ride with the kernel").
+        SYS_UNLOCK if (24..=30).contains(&f.x[1]) || f.x[1] == 33 || f.x[1] == 35 || f.x[1] == 36 => {
             f.x[0] = update_syscall(p, f);
             0
         }

@@ -67,6 +67,8 @@ struct Stage {
     programs: Vec<Program>,
     /// The programs read against the vault (`resolve`): until then none is asked for and none taken.
     resolved: bool,
+    /// A heal (`heal`): no image, no approve, no slot written; only what the device lacks, kept as soon as it is checked.
+    heal: bool,
 }
 
 /// One of the release's programs in the stage.
@@ -107,7 +109,7 @@ impl Stage {
 
     /// The image and every wanted program whole: the check may run.
     fn whole(&self) -> bool {
-        self.resolved && self.got == self.offer.size && self.programs.iter().all(Program::here)
+        self.resolved && (self.heal || self.got == self.offer.size) && self.programs.iter().all(Program::here)
     }
 
     /// The count in words, the state's and the flash log's.
@@ -189,8 +191,89 @@ pub fn offer(doc: &[u8]) -> Result<String, &'static str> {
     let words = if o.values.is_empty() { words } else { alloc::format!("{words}, with A#{} board values ({})", o.values.len(), o.values.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(" ")) };
     crate::flashlog::line(&alloc::format!("update: {words}"));
     let programs = o.carried().into_iter().map(|(c, value)| Program { c: c.clone(), have: Have::Unread, value }).collect();
-    *stage() = Some(Stage { offer: o, image, got: 0, phase: STAGING, words: words.clone(), target: None, programs, resolved: false });
+    *stage() = Some(Stage { offer: o, image, got: 0, phase: STAGING, words: words.clone(), target: None, programs, resolved: false, heal: false });
     Ok(words)
+}
+
+/// A heal offered (SYS_UNLOCK op 36; docs/FLASHER.md "A fresh device comes up whole"; owner, 2026-12-17: "Can't be having someone flash a new OS, mint an identity, then get a blank screen", and of the source "If it's someone I don't even know and the hash checks out? We good."): what this device lacks (system.rs `lacks_now`) staged to be taken, each by its BLAKE3, from whoever has it.
+/// With a release (`doc`): checked against the ferros key as an update's is, and taken only when its boot image is this kernel's own (`built` is `COMMIT`), so the programs it names are the ones released with the kernel that runs; a release of another kernel is the update's to bring, behind its approve.
+/// With none (`doc` empty): from the running set, which names each lacked object's BLAKE3 already.
+/// No image is taken, no slot written and no approve asked: every byte is held to a BLAKE3 the ferros key signed, and a capsule to the vault's own check, before it is kept (`heal_keep`).
+/// A person's update in hand is never dropped for a heal.
+pub fn heal(doc: &[u8]) -> Result<String, &'static str> {
+    if let Some(s) = stage().as_ref() {
+        if s.phase == CHECKING || s.phase == WRITING || (!s.heal && (s.phase == STAGING || s.phase == READY)) {
+            return Err("an update is in hand: the heal waits for its end");
+        }
+    }
+    let lacks = crate::system::lacks_now();
+    if lacks.is_empty() {
+        return Err("this device lacks nothing");
+    }
+    let o = if doc.is_empty() {
+        let set = crate::system::chosen().ok_or("this boot runs the plain names: a heal needs the release")?;
+        Offer { commit: set.release, built: set.kernel, production: cfg!(ferros_production), size: 0, blake3: [0; 32], capsules: set.capsules.clone(), values: set.values.clone() }
+    } else {
+        let o = ferros_kist::update::release(doc, board(), cfg!(ferros_production)).inspect_err(|e| crate::flashlog::line(&alloc::format!("heal: a release refused: {e}")))?;
+        if COMMIT == [0; 20] || o.built != COMMIT {
+            crate::flashlog::line(&alloc::format!("heal: the release's kernel is {}, this one is {}: its programs are not this kernel's, so nothing is taken (the update brings that release)", ferros_kist::update::commit_words(&o.built), ferros_kist::update::commit_words(&COMMIT)));
+            return Err("the release is another kernel's");
+        }
+        o
+    };
+    let programs: Vec<Program> = ferros_kist::system::heal(&lacks, &o.capsules, &o.values).into_iter().map(|(c, value)| Program { c: c.clone(), have: Have::Coming(Vec::new()), value }).collect();
+    if programs.is_empty() {
+        crate::flashlog::line(&alloc::format!("heal: nothing this device lacks ({}) is named for it", lacks.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(" ")));
+        return Err("nothing this device lacks is named for it");
+    }
+    let words = alloc::format!("heal: A#{} of the A#{} lacked to fetch ({}), named by {}", programs.len(), lacks.len(), programs.iter().map(|p| p.c.name.as_str()).collect::<Vec<_>>().join(" "), if doc.is_empty() { "the running set" } else { "the release of this kernel" });
+    crate::flashlog::line(&words);
+    *stage() = Some(Stage { offer: o, image: Vec::new(), got: 0, phase: STAGING, words: words.clone(), target: None, programs, resolved: true, heal: true });
+    Ok(words)
+}
+
+/// A heal's objects, whole and off the kernel lock: each checked as an update's is (`check_programs`), then kept at once and read back. On a set, as its object (`keep_program`); on the plain names, under each lacked name these bytes answer, as the install door stores one.
+/// Each name kept is no longer lacked (system.rs `healed`); the time zones are read again (zone.rs); a program is started when next asked for, or at the next start.
+fn heal_keep(offer: &Offer, came: Vec<(Capsule, bool, Vec<u8>)>) -> Result<String, String> {
+    let items: Vec<(Capsule, bool)> = came.iter().map(|(c, v, _)| (c.clone(), *v)).collect();
+    let checked = check_programs(came)?;
+    let lacks = crate::process::with_lock(crate::system::lacks_now);
+    let on_set = crate::system::chosen().is_some();
+    let mut kept: Vec<String> = Vec::new();
+    for ((c, value), got) in items.iter().zip(checked) {
+        let Some((bytes, seal)) = got else { return Err(alloc::format!("{} did not come whole", c.name)) };
+        let names: Vec<String> = ferros_kist::system::heal_names(&lacks, &offer.capsules, &offer.values, &c.blake3).into_iter().map(String::from).collect();
+        let r = crate::service::with_store(|st| -> Result<(), &'static str> {
+            if on_set {
+                return keep_program(st, c, &Have::Checked(bytes, seal));
+            }
+            for n in &names {
+                st.set(n, &bytes).map_err(|_| "the vault did not keep it")?;
+                if !matches!(st.value_blake3(n), Ok(Some(h)) if h == c.blake3) {
+                    return Err("it did not read back as its BLAKE3");
+                }
+            }
+            match seal {
+                Some(seal) => crate::service::seal_add(st, &seal),
+                None => Ok(()),
+            }
+        });
+        match r {
+            Some(Ok(())) => {}
+            Some(Err(why)) => {
+                crate::flashlog::line(&alloc::format!("heal: {} NOT kept: {why}", c.name));
+                return Err(alloc::format!("{} not kept: {why}", c.name));
+            }
+            None => return Err(String::from("no vault open")),
+        }
+        crate::process::with_lock(|| names.iter().for_each(|n| crate::system::healed(n)));
+        if *value && names.iter().any(|n| n == "zones") {
+            crate::zone::table_stale();
+        }
+        crate::flashlog::line(&alloc::format!("heal: {} kept (A#{} bytes, BLAKE3 G#{:02X}{:02X}{:02X}{:02X}), {}", names.join(" "), c.size, c.blake3[0], c.blake3[1], c.blake3[2], c.blake3[3], if on_set { "as the set's object" } else { "under its plain name" }));
+        kept.extend(names);
+    }
+    Ok(alloc::format!("heal: kept {}", kept.join(" ")))
 }
 
 /// The offered release's programs read against the vault (module docs), off the kernel lock, right after the offer (the door's Write [8], SYS_UNLOCK op 25): which the device holds (an object at the BLAKE3, or a plain name of the same bytes) and which it wants; a release lacking a program the device runs refused here, before anything is written. The words, or the refusal's.
@@ -262,6 +345,10 @@ pub fn program_piece(blake3: &[u8; 32], at: u64, bytes: &[u8]) -> Result<u64, &'
     let p = s.programs.iter_mut().find(|p| &p.c.blake3 == blake3).ok_or("the release names no program with that capsule")?;
     let size = p.c.size;
     let Have::Coming(b) = &mut p.have else { return Err("that program is held already: it is not sent") };
+    // A heal's object asked again from its start: another source took over from one that broke off, so what came so far is let go.
+    if s.heal && at == 0 {
+        b.clear();
+    }
     // WHY each check: `at` and the length are the sender's (USB or the stower's fetch); the size is the release's.
     if at != b.len() as u64 {
         return Err("a piece out of order");
@@ -308,7 +395,7 @@ pub fn programs(out: &mut Vec<u8>) {
 /// A piece of the image at byte `at`, in order: the bytes taken so far after it. The last piece makes it whole, and the service loop checks it.
 pub fn piece(at: u64, bytes: &[u8]) -> Result<u64, &'static str> {
     let s = stage().as_mut().ok_or("no release offered")?;
-    if s.phase != STAGING {
+    if s.phase != STAGING || s.heal {
         return Err("not taking pieces: offer the release again");
     }
     // WHY each check: `at` and the length are the sender's (USB or the stower's fetch).
@@ -410,13 +497,29 @@ pub fn state(out: &mut Vec<u8>) {
 /// An image made whole checked now (step 2), off the kernel lock: by the piece that made it whole (the door's Write [9] from the service loop, SYS_UNLOCK op 26 with the lock let go), so its sender hears the check in that answer; else by the service loop's next pass. Nothing when no whole image waits.
 pub fn check_staged() {
     let take = crate::process::with_lock(|| match stage().as_mut() {
-        Some(s) if s.phase == CHECKING && !s.image.is_empty() => {
+        Some(s) if s.phase == CHECKING && (s.heal || !s.image.is_empty()) => {
             let came: Vec<(Capsule, bool, Vec<u8>)> = s.programs.iter_mut().map(|p| (p.c.clone(), p.value, if let Have::Coming(b) = &mut p.have { core::mem::take(b) } else { Vec::new() })).collect();
-            Some((s.offer.clone(), core::mem::take(&mut s.image), came))
+            // A heal is marked taken here (its bytes are out of the stage), so a second pass finds nothing to check.
+            if s.heal {
+                s.phase = WRITING;
+            }
+            Some((s.offer.clone(), core::mem::take(&mut s.image), came, s.heal))
         }
         _ => None,
     });
-    let Some((offer, image, came)) = take else { return };
+    let Some((offer, image, came, heal)) = take else { return };
+    if heal {
+        let r = heal_keep(&offer, came);
+        crate::process::with_lock(|| {
+            if let Some(s) = stage().as_mut().filter(|s| s.heal) {
+                (s.phase, s.words) = match r {
+                    Ok(words) => (DONE, words),
+                    Err(why) => (REFUSED, why),
+                };
+            }
+        });
+        return;
+    }
     let r = check(&offer, &image);
     // The programs checked only when the image passed: a refusal says one reason.
     let progs = match &r {
@@ -498,7 +601,7 @@ fn check_programs(came: Vec<(Capsule, bool, Vec<u8>)>) -> Result<Vec<Option<(Vec
 
 /// Whether the stage is whole and waits for its check (`check_staged`).
 pub fn whole() -> bool {
-    stage().as_ref().is_some_and(|s| s.phase == CHECKING && !s.image.is_empty())
+    stage().as_ref().is_some_and(|s| s.phase == CHECKING && (s.heal || !s.image.is_empty()))
 }
 
 /// The service loop's pass: an image made whole is checked, an approved one written, a restart asked taken. Off the kernel lock.
@@ -509,7 +612,7 @@ pub fn step(store: &mut Option<crate::vault_boot::ShimStore>) {
     }
     check_staged();
     let take = crate::process::with_lock(|| match stage().as_mut() {
-        Some(s) if s.phase == WRITING && !s.image.is_empty() => {
+        Some(s) if s.phase == WRITING && !s.heal && !s.image.is_empty() => {
             let progs: Vec<(Capsule, Have)> = s.programs.iter_mut().map(|p| (p.c.clone(), core::mem::replace(&mut p.have, Have::Unread))).collect();
             Some((s.offer.clone(), core::mem::take(&mut s.image), s.target, progs))
         }

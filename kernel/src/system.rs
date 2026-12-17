@@ -31,10 +31,26 @@ pub fn lacking() -> &'static [sys::Lack] {
     unsafe { LACKING.load(Ordering::Acquire).as_ref() }.map_or(&[], |v| v.as_slice())
 }
 
+/// The names a heal has brought since boot (update.rs `heal`): only under the kernel lock, as the update's stage is.
+static mut HEALED: Vec<String> = Vec::new();
+
+/// What the device still lacks: `lacking` without what a heal has brought since. Under the kernel lock.
+pub fn lacks_now() -> Vec<sys::Lack> {
+    // SAFETY: only under the kernel lock, one core at a time.
+    let healed = unsafe { &*&raw const HEALED };
+    lacking().iter().filter(|l| !healed.contains(&l.name)).cloned().collect()
+}
+
+/// A heal brought `name`. Under the kernel lock.
+pub fn healed(name: &str) {
+    // SAFETY: only under the kernel lock, one core at a time.
+    unsafe { (*&raw mut HEALED).push(String::from(name)) };
+}
+
 /// `boot`'s last step: what the boot lacks kept for `lacking`, and said when there is any.
 fn lacks(l: Vec<sys::Lack>) {
     if !l.is_empty() {
-        crate::flashlog::line(&alloc::format!("system: this device lacks A#{} of what it should hold: {} (nothing fetches them yet: docs/FLASHER.md \"A fresh device comes up whole\")", l.len(), l.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(" ")));
+        crate::flashlog::line(&alloc::format!("system: this device lacks A#{} of what it should hold: {} (the stower fetches what a release names for this kernel: docs/FLASHER.md \"A fresh device comes up whole\")", l.len(), l.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(" ")));
     }
     LACKING.store(Box::leak(Box::new(l)), Ordering::Release);
 }

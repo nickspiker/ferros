@@ -239,6 +239,23 @@ pub fn lacking(set: Option<&Set>, plain: &[String], mut object: impl FnMut(&Caps
     }
 }
 
+/// What a heal takes from a release or a set (`capsules`, `values`) for a device that lacks `lacks`: each object once, with whether it is a value, in the release's order.
+/// An entry is taken when a lack has its name, and its BLAKE3 too when the lack names one (a boot on a set takes only the bytes its set names, never another release's under the same name).
+pub fn heal<'a>(lacks: &[Lack], capsules: &'a [Capsule], values: &'a [Capsule]) -> Vec<(&'a Capsule, bool)> {
+    let mut out: Vec<(&Capsule, bool)> = Vec::new();
+    for (c, value) in capsules.iter().map(|c| (c, false)).chain(values.iter().map(|v| (v, true))) {
+        if lacks.iter().any(|l| l.name == c.name && l.blake3.is_none_or(|h| h == c.blake3)) && !out.iter().any(|(o, _)| o.blake3 == c.blake3) {
+            out.push((c, value));
+        }
+    }
+    out
+}
+
+/// The lacked names a healed object answers (`heal`'s rule): every name of `lacks` the release or set gives these bytes, since two names may hold the same bytes and a boot on the plain names keeps each under its own.
+pub fn heal_names<'a>(lacks: &'a [Lack], capsules: &[Capsule], values: &[Capsule], blake3: &[u8; 32]) -> Vec<&'a str> {
+    lacks.iter().filter(|l| l.blake3.is_none_or(|h| &h == blake3) && capsules.iter().chain(values).any(|c| c.name == l.name && &c.blake3 == blake3)).map(|l| l.name.as_str()).collect()
+}
+
 /// The objects (`objects`, 32 bytes each, the vault's list) that none of `sets` names, as a capsule or as a board value.
 pub fn unreferenced(objects: &[u8], sets: &[&Set]) -> Vec<[u8; 32]> {
     objects.chunks_exact(32).filter(|a| !sets.iter().any(|s| s.holds(a))).map(|a| <[u8; 32]>::try_from(a).unwrap()).collect()
@@ -409,6 +426,22 @@ mod tests {
         let s = Set { values: alloc::vec![cap("zones", 7)], ..set(0, 1, &[cap("init", 1), cap("wallgen", 2)]) };
         assert_eq!(lacking(Some(&s), &[], |_| true), []);
         assert_eq!(lacking(Some(&s), &all, |c| c.name == "init"), [Lack { name: String::from("wallgen"), blake3: Some([2; 32]) }, Lack { name: String::from("zones"), blake3: Some([7; 32]) }]);
+    }
+
+    /// A heal (2026-12-17) takes from a release only what is lacked, each object once; a lack that names a BLAKE3 takes those bytes alone; every lacked name of the same bytes is answered by the one object.
+    #[test]
+    fn a_heal_takes_what_is_lacked() {
+        let lack = |n: &str, h: Option<u8>| Lack { name: String::from(n), blake3: h.map(|f| [f; 32]) };
+        let caps = [cap("init", 1), cap("wallgen", 2), cap("icons", 3)];
+        let vals = [cap("zones", 7), cap("cam.a.pdma", 9), cap("cam.b.pdma", 9)];
+        let plain = [lack("wallgen", None), lack("zones", None), lack("torch", None)];
+        assert_eq!(heal(&plain, &caps, &vals), [(&caps[1], false), (&vals[0], true)]);
+        assert_eq!(heal_names(&plain, &caps, &vals, &[7; 32]), ["zones"]);
+        assert_eq!(heal(&[], &caps, &vals), []);
+        let on_set = [lack("icons", Some(3)), lack("wallgen", Some(8)), lack("cam.a.pdma", Some(9)), lack("cam.b.pdma", Some(9))];
+        assert_eq!(heal(&on_set, &caps, &vals), [(&caps[2], false), (&vals[1], true)]);
+        assert_eq!(heal_names(&on_set, &caps, &vals, &[9; 32]), ["cam.a.pdma", "cam.b.pdma"]);
+        assert_eq!(heal_names(&on_set, &caps, &vals, &[2; 32]), [] as [&str; 0]);
     }
 
     /// The kernel's own values (2026-12-17): each whole name is a value's and no program's, nothing near it is, and a set keeps one and reads it back beside a scoped one.

@@ -4529,6 +4529,19 @@ pub mod update {
         }
     }
 
+    /// Op 35 (the Settings, the Unlock or the Stow right): what the device lacks of what it should hold, into `buf`: [count u32 LE][per lack: 1 and its BLAKE3 when the running set names one, else 0 and 32 zeros][name length u16 LE][name]. Its whole length (what fits is written), None without the right or from a kernel without it.
+    pub fn lacks(cap: u64, buf: &mut [u8]) -> Option<usize> {
+        match svc(nr::UNLOCK, cap, 35, off(buf.as_mut_ptr()), buf.len() as u64, 0) {
+            ERR => None,
+            n => Some(n as usize),
+        }
+    }
+
+    /// Op 36 (the Stow right): a heal offered, with the release of the running kernel (`doc`) or with nothing on a boot whose set names every BLAKE3; true when the kernel staged what it lacks, which op 29 then lists and op 30 hands over.
+    pub fn heal(stow: u64, doc: &[u8]) -> bool {
+        svc(nr::UNLOCK, stow, 36, off(doc.as_ptr()), doc.len() as u64, 0) == 0
+    }
+
     /// Op 30 (the Stow right): a piece of a wanted program at byte `at` of it, in order, `hashed` being [its BLAKE3 32][the bytes]; the bytes of it taken so far, None refused.
     pub fn program_piece(stow: u64, at: u64, hashed: &[u8]) -> Option<u64> {
         match svc(nr::UNLOCK, stow, 30, off(hashed.as_ptr()), hashed.len() as u64, at) {

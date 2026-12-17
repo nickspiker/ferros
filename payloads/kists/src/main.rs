@@ -225,6 +225,10 @@ struct State {
     tried: Vec<[u8; 32]>,
     /// The system update asked for (op 9): the worker fetches it next.
     update_wanted: bool,
+    /// What the device lacks is fetched (`heal`): at this process's start, and again when a link comes up after the network failed one (`heal_owed`).
+    heal_wanted: bool,
+    /// A heal ended for the network and no link has come up since.
+    heal_owed: bool,
     jobs: Vec<Job>,
     /// The fleet's ask for a capsule's first piece, made on its own thread while the worker asks the web (`fleet_probe`).
     probe: Probe,
@@ -492,7 +496,7 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     unsafe { ferros_sys::relocate() };
     unsafe { ALLOC.init((&raw const __bss_end) as usize, _input as usize, _input_len as usize) };
     GRANTS.store(grants, Ordering::Relaxed);
-    unsafe { *STATE.0.get() = Some(State { count: 0, watchers: Vec::new(), dir_state: 0, dir_checked: false, dir: None, dir_gen: 0, dir_wanted: false, restore_wanted: true, restore_more: false, tried: Vec::new(), update_wanted: false, jobs: Vec::new(), probe: Probe::Idle, fleet_quiet: false, owed: false, partials: Vec::new(), missing: Vec::new(), deck_gen: 0 }) };
+    unsafe { *STATE.0.get() = Some(State { count: 0, watchers: Vec::new(), dir_state: 0, dir_checked: false, dir: None, dir_gen: 0, dir_wanted: false, restore_wanted: true, restore_more: false, tried: Vec::new(), update_wanted: false, heal_wanted: true, heal_owed: false, jobs: Vec::new(), probe: Probe::Idle, fleet_quiet: false, owed: false, partials: Vec::new(), missing: Vec::new(), deck_gen: 0 }) };
     ferros_sys::thread_spawn(worker, unsafe { &mut *WORKER_STACK.0.get() }, grants);
     ferros_sys::thread_spawn(space_watch, unsafe { &mut *WATCHER_STACK.0.get() }, grants);
     ferros_sys::thread_spawn(offer_watch, unsafe { &mut *OFFER_STACK.0.get() }, grants);
@@ -773,6 +777,11 @@ extern "C" fn link_watch(grants: u64) -> ! {
                 with(|s| s.restore_wanted = true);
                 kick();
             }
+            if with(|s| core::mem::take(&mut s.heal_owed)) {
+                keep("kists: a link came up: the heal the network failed is tried again");
+                with(|s| s.heal_wanted = true);
+                kick();
+            }
         }
         flags = Some(r[0]);
     }
@@ -785,6 +794,7 @@ enum Task {
     /// A restore pass: a fresh round (true) or more of the round under way (false).
     Restore(bool),
     Update,
+    Heal,
 }
 
 extern "C" fn worker(grants: u64) -> ! {
@@ -813,6 +823,10 @@ extern "C" fn worker(grants: u64) -> ! {
                 s.update_wanted = false;
                 return Some(Task::Update);
             }
+            if s.heal_wanted {
+                s.heal_wanted = false;
+                return Some(Task::Heal);
+            }
             None
         });
         match task {
@@ -820,6 +834,7 @@ extern "C" fn worker(grants: u64) -> ! {
             Some(Task::Job(i)) => run(grants, i),
             Some(Task::Restore(fresh)) => restore_pass(grants, fresh),
             Some(Task::Update) => fetch_update(grants),
+            Some(Task::Heal) => heal(grants),
             None => {
                 ferros_sys::wait_world(&WORK, w, 0);
             }
@@ -946,6 +961,125 @@ fn fetch_update(grants: u64) {
         Ok(()) => keep(&alloc::format!("kists: update: the host ended the image at A#{at} of A#{size} bytes")),
         Err(e) => keep(&alloc::format!("kists: update: the boot image not fetched from {url}: {e:?} (A#{at} of A#{size} bytes)")),
     }
+    ring();
+}
+
+/// The kernel's lack record read (ferros_sys::update `lacks`): each name with its BLAKE3 when the running set names one. None when it does not read whole.
+fn lacks_read(b: &[u8]) -> Option<Vec<(String, Option<[u8; 32]>)>> {
+    // WHY each `get`: the record is the kernel's, but cut at this process's room; what does not fit is not read.
+    let n = u32::from_le_bytes(b.get(..4)?.try_into().unwrap());
+    let mut at = 4;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let has = *b.get(at)? == 1;
+        let h: [u8; 32] = b.get(at + 1..at + 33)?.try_into().unwrap();
+        let len = u16::from_le_bytes(b.get(at + 33..at + 35)?.try_into().unwrap()) as usize;
+        let name = core::str::from_utf8(b.get(at + 35..at + 35 + len)?).ok()?;
+        out.push((String::from(name), has.then_some(h)));
+        at += 35 + len;
+    }
+    Some(out)
+}
+
+/// A piece of a heal's object handed to the kernel (op 30, the BLAKE3 before the bytes), `at` moved on by what it took.
+fn heal_piece(stow: u64, h: &[u8; 32], size: u64, at: &mut u64, buf: &mut Vec<u8>, b: &[u8]) -> Result<(), &'static str> {
+    // WHY the bound: a source's body may run past the object's length; the kernel refuses past it anyway, and the stream stops here first.
+    if b.len() as u64 > size - *at {
+        return Err("the source sent more than the object's length");
+    }
+    buf.clear();
+    buf.extend_from_slice(h);
+    buf.extend_from_slice(b);
+    match ferros_sys::update::program_piece(stow, *at, buf) {
+        Some(n) => {
+            *at = n;
+            Ok(())
+        }
+        None => Err("the kernel refused a piece"),
+    }
+}
+
+/// What the device lacks of what it should hold, fetched unasked (docs/FLASHER.md "A fresh device comes up whole"; owner, 2026-12-17: "Can't be having someone flash a new OS, mint an identity, then get a blank screen"): at this process's start, and again when a link comes up after the network failed it (`link_watch`), never on a timer.
+/// The kernel says what it lacks (op 35). A boot on a set knows each BLAKE3; a boot on the plain names learns them from the release of its own kernel, fetched from the host and checked by the kernel against the ferros key (op 36), which takes none of another kernel's.
+/// Each object the kernel then asks for (op 29) is fetched by its BLAKE3, from the person's other devices first (`fleet_get`) and then from the host, and handed over as it comes (op 30); the kernel holds every byte to the BLAKE3 the ferros key signed and keeps it at once, with no approve (the owner, of the source: "If it's someone I don't even know and the hash checks out? We good.").
+fn heal(grants: u64) {
+    let stow = cap(grants, S_STOW);
+    // Read into room for a few dozen, then again into the record's whole length when it is longer: no count is a ceiling here.
+    let mut rec: Vec<u8> = alloc::vec![0u8; 1 << 12];
+    let mut got = ferros_sys::update::lacks(stow, &mut rec);
+    if let Some(n) = got.filter(|&n| n > rec.len()) {
+        rec = alloc::vec![0u8; n];
+        got = ferros_sys::update::lacks(stow, &mut rec);
+    }
+    // WHY the min: the record's whole length is returned even when it did not fit; only what was written is read.
+    let Some(lacks) = got.and_then(|n| lacks_read(&rec[..n.min(rec.len())])) else { return };
+    if lacks.is_empty() {
+        return;
+    }
+    let names = lacks.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(" ");
+    let mut doc: Vec<u8> = Vec::new();
+    if lacks.iter().any(|(_, h)| h.is_none()) {
+        // The plain names: only the release of this kernel names their bytes, and a development build's kernel names no commit, so no release is its own.
+        if ferros_sys::update::state(stow).is_none_or(|st| st.running == [0; 20]) {
+            keep(&alloc::format!("kists: heal: this device lacks {names}; its kernel names no commit (a development build), so no release is its own and nothing is fetched: store them over the cable"));
+            return;
+        }
+        let url = alloc::format!("http://{UPDATE_HOST}/release.vsf");
+        // WHY the cap: the release is read whole in the heap; one past 1 MiB is no release (`fetch_update`).
+        if let Err(e) = net::get(cap(grants, S_UDP), &url, |_| Ok(()), |b| if doc.len() + b.len() > 1 << 20 { Err("the release is too large") } else { Ok(doc.extend_from_slice(b)) }) {
+            keep(&alloc::format!("kists: heal: this device lacks {names}; the release not fetched from {url}: {e:?}; tried again when a link comes up"));
+            with(|s| s.heal_owed = true);
+            return;
+        }
+    }
+    if !ferros_sys::update::heal(stow, &doc) {
+        keep(&alloc::format!("kists: heal: this device lacks {names}; the kernel staged no heal (its words are on the flash log)"));
+        return;
+    }
+    let mut rec: Vec<u8> = alloc::vec![0u8; 1 << 12];
+    let mut got = ferros_sys::update::programs(stow, &mut rec);
+    if let Some(n) = got.filter(|&n| n > rec.len()) {
+        rec = alloc::vec![0u8; n];
+        got = ferros_sys::update::programs(stow, &mut rec);
+    }
+    // WHY the min: as above.
+    let Some(wanted) = got.and_then(|n| ferros_sys::update::Programs::read(&rec[..n.min(rec.len())])).map(|p| p.wanted().map(|(h, size, _)| (h, size)).collect::<Vec<_>>()) else {
+        keep("kists: heal: the kernel's record of what it asks for unread");
+        return;
+    };
+    let mut buf: Vec<u8> = Vec::new();
+    for (h, size) in wanted {
+        let hex: String = h.iter().map(|b| alloc::format!("{b:02x}")).collect();
+        // The person's other devices first; a device that broke off part way is followed by the host from the start (the kernel lets go of what came: update.rs `program_piece`).
+        let mut at = 0u64;
+        let length = core::cell::Cell::new(0u64);
+        let fleet = fleet_get(grants, &h, Some(size), None, &length, |b| heal_piece(stow, &h, size, &mut at, &mut buf, b));
+        if fleet.is_ok() && at == size {
+            keep(&alloc::format!("kists: heal: G#{} (A#{size} bytes) from a fleet device", &hex[..8]));
+            continue;
+        }
+        at = 0;
+        let url = alloc::format!("http://{UPDATE_HOST}/{hex}");
+        let r = net::get(
+            cap(grants, S_UDP),
+            &url,
+            |resp| match resp.body {
+                Some(Body::Length(n)) if n != size => Err("the host's length is not the release's"),
+                _ => Ok(()),
+            },
+            |b| heal_piece(stow, &h, size, &mut at, &mut buf, b),
+        );
+        match r {
+            Ok(()) if at == size => keep(&alloc::format!("kists: heal: G#{} (A#{size} bytes) from {UPDATE_HOST} (no fleet device had it: {fleet:?})", &hex[..8])),
+            r => {
+                keep(&alloc::format!("kists: heal: G#{} not fetched: no fleet device had it ({fleet:?}), and {url} gave A#{at} of A#{size} bytes ({r:?}); tried again when a link comes up", &hex[..8]));
+                with(|s| s.heal_owed = true);
+                ring();
+                return;
+            }
+        }
+    }
+    keep(&alloc::format!("kists: heal: everything asked for ({names}) handed to the kernel, which checks and keeps it (the flash log says how)"));
     ring();
 }
 
