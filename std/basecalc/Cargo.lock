@@ -1763,7 +1763,7 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "spirix"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "num-complex",
  "num-integer",
