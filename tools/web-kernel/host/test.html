@@ -4,9 +4,28 @@
 <pre id="console"></pre>
 <script type="module">
     // The page that tries the kernel: the console's lines as they come, the processes started as init starts them on the device.
-    import { boot } from "./kernel.js";
+    import { boot, ENDPOINT, REGION, DEVICE, LINE, SWITCH, SEND, RECV } from "./kernel.js";
     const out = document.getElementById("console");
     const os = await boot("./", (line) => { out.textContent += line + "\n"; console.log(line); });
     const display = os.endpoint("display"), touch = os.endpoint("touch");
-    await os.spawn("map", [[1, display, 1], [2, touch, 1]]);
+    const MiB = 1 << 20;
+    // The device as its facts say it (crates/sys `facts`): husky, its display unit powered, a cold start.
+    os.fact(30, 2);
+    os.fact(84, 1);
+    // The display unit as the display server finds it after the bootloader and the kernel's modeset: every block's registers by the slot its source names (payloads/display main.rs `S_DECON`, ...), 64 KiB each.
+    const dpu = {};
+    for (const [slot, name] of [[2, "decon"], [3, "win"], [4, "wincon"], [5, "dma0"], [6, "dpp0"], [7, "gpp0"], [10, "dsim"], [11, "dphy"], [12, "sramc0"], [13, "hdrcomm0"], [19, "decon-sub"], [20, "dqe"], [21, "dqe-cgc"], [22, "dpu-sysreg"]]) dpu[name] = [slot, os.device(name, 1 << 16)];
+    // The blend at 10 bits a channel (modeset.rs `GLOBAL_CON_TEN_BPC`), the TE pin on its function, the base layer on window 5, and husky's raster at the layer's reader (main.rs `RDMA_IMG_SIZE`).
+    os.set(dpu.decon[1], 0x20, 1 << 20);
+    os.set(dpu.gpp0[1], 0, 2 << 12);
+    os.set(dpu.wincon[1], 5 * 0x1000, 1);
+    os.set(dpu.dma0[1], 0x1C, 2992 * 65536 + 1344);
+    // The link up with its four data lanes and its clock lane, and its command FIFOs empty (crates/dsi `alive`, `wait_fifo`): what the display sends the panel goes nowhere, there being no panel but the page.
+    os.set(dpu.dsim[1], 0x4C, 0x1F);
+    os.set(dpu.dsim[1], 0x68, 1 << 10 | 1 << 8);
+    const frame = os.line("frame-start");
+    const grants = [[1, ENDPOINT, display, RECV], [8, REGION, os.region("display-fb", 32 * MiB), 3], [14, REGION, os.region("display-phases", 64 * MiB), 3], [17, REGION, os.region("display-sprites", 64 * MiB), 3], [18, REGION, os.region("display-canvas", 32 * MiB), 3], [16, LINE, frame, 3], [23, SWITCH, 0, 3], [24, SWITCH, 1, 3], [25, SWITCH, 2, 3]];
+    for (const [slot, device] of Object.values(dpu)) grants.push([slot, DEVICE, device, 3]);
+    await os.spawn("display", grants);
+    await os.spawn("map", [[1, ENDPOINT, display, SEND], [2, ENDPOINT, touch, SEND]]);
 </script>

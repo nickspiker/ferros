@@ -1,8 +1,9 @@
 //! The kernel a browser page is to ferros's own programs.
 //!
 //! A payload built for wasm32 imports seven functions from "ferros" (docs/TOKA.md "Intrinsics", crates/sys `toka`): this module exports them, so the device's map, display and pucks run in a page as they were written, their calls answered here.
-//! Each process is its payload's module over a shared memory of its own, each of its threads a worker; every worker also instantiates this module over the one kernel memory, so the kernel's state is plain statics behind a lock, and a thread that waits sleeps on a word of that memory.
-//! The page is the hardware: the workers, the clock, the copy between a process's memory and the kernel's (two memories, which one module cannot name), all asked of it thru the "host" imports (host/kernel.js, host/proc.js).
+//! There is one memory, shared, as a device has one RAM: the kernel and every process are modules linked each at its own place in it (tools/web-os.sh has the map), so a region two processes hold is the same bytes to both, as on the device, and the kernel reads a caller's buffer where it lies.
+//! Each thread is a worker that instantiates this module and its process's over that memory, so the kernel's state is plain statics behind a lock, and a thread that waits sleeps on a word of it.
+//! The page is the hardware: the workers and the clock, asked of it thru the "host" imports (host/kernel.js, host/proc.js).
 //!
 //! What it answers follows kernel/src/process.rs, call by call; a call it does not answer yet says so once on the console and gives ERR, as an older kernel gives a call it does not know.
 //! A token here names its object in the clear: the processes are this page's own, loaded by it, and nothing in a page is kept from the page.
@@ -16,18 +17,12 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::cell::Cell;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use ferros_heap::{Arc, ArcHeap, SpinLock};
 
 mod host {
     #[link(wasm_import_module = "host")]
     unsafe extern "C" {
-        /// `n` bytes of this worker's process, from its memory at `u` into the kernel's at `k`, and back.
-        pub fn user_read(u: u32, k: *mut u8, n: u32);
-        pub fn user_write(k: *const u8, u: u32, n: u32);
-        /// This worker's process's memory in pages, and `pages` more of it: the pages before, or -1 refused.
-        pub fn user_pages() -> u32;
-        pub fn user_grow(pages: u32) -> i32;
         /// Microseconds since a moment every worker of the page agrees on.
         pub fn now_us() -> f64;
         /// A console line.
@@ -54,37 +49,52 @@ mod nr {
     pub const CALL: u64 = 1;
     pub const RECV: u64 = 2;
     pub const REPLY: u64 = 3;
+    pub const MMIO_READ: u64 = 4;
+    pub const MMIO_WRITE: u64 = 5;
     pub const SLEEP: u64 = 9;
+    pub const FACTS: u64 = 12;
+    pub const IRQ_WAIT: u64 = 18;
+    pub const IRQ_ACK: u64 = 19;
+    pub const PIN: u64 = 20;
+    pub const POWER: u64 = 22;
     pub const THREAD_SPAWN: u64 = 14;
     pub const THREAD_EXIT: u64 = 15;
     pub const WAIT: u64 = 16;
     pub const WAKE: u64 = 17;
+    pub const DMA: u64 = 7;
     pub const PET: u64 = 28;
     pub const ARC: u64 = 40;
     pub const THREAD_NAME: u64 = 44;
     pub const PANIC: u64 = 46;
 }
 
-/// The kernel memory as the heap's arc: it starts at address 0 and grows by the module's own `memory.grow`, which every instance over it sees.
+/// The kernel's own place in the one memory as its heap's arc: from its image's end up to where the page said its place ends (`boot`), taken a piece at a time as the heap asks.
 struct Mem;
 
-/// The most a 32-bit memory holds, less its last page so the number fits an address: the address space's size, not a budget.
-const CEILING: usize = 0xFFFF_0000;
+/// The kernel's heap's top and the end of its place, as addresses.
+static KTOP: AtomicUsize = AtomicUsize::new(0);
+static KEND: AtomicUsize = AtomicUsize::new(0);
 
 impl Arc for Mem {
     fn base(&self) -> usize {
         0
     }
     fn size(&self) -> (usize, usize) {
-        (core::arch::wasm32::memory_size(0) << 16, CEILING)
+        (KTOP.load(Ordering::Acquire), KEND.load(Ordering::Acquire))
     }
     fn grow(&self, bytes: usize) -> Option<(usize, usize)> {
-        let pages = (bytes + 0xFFFF) >> 16;
-        let old = core::arch::wasm32::memory_grow(0, pages);
-        (old != usize::MAX).then_some(((old + pages) << 16, old << 16))
+        // One grow at a time: the heap calls this under its own lock.
+        let old = KTOP.load(Ordering::Acquire);
+        let new = old + ((bytes + 0xFFFF) & !0xFFFF);
+        // WHY the test: the kernel's place ends where the next thing in the memory begins; past it the heap is refused, as an arc at its ceiling is.
+        if new > KEND.load(Ordering::Acquire) {
+            return None;
+        }
+        KTOP.store(new, Ordering::Release);
+        Some((new, old))
     }
     fn shrink(&self, _keep: usize) -> Option<usize> {
-        // A WebAssembly memory never gets smaller.
+        // The memory is the page's, whole, from the start: there is nothing to give back.
         None
     }
 }
@@ -96,9 +106,15 @@ static ALLOC: ArcHeap<Mem> = ArcHeap::new(Mem);
 const T_CONSOLE: u8 = 1;
 const T_ENDPOINT: u8 = 2;
 const T_REPLY: u8 = 3;
+const T_REGION: u8 = 4;
+const T_DEVICE: u8 = 5;
+const T_LINE: u8 = 6;
+const T_SWITCH: u8 = 7;
 /// What its holder may do with an endpoint.
 pub const RIGHT_SEND: u8 = 1;
 pub const RIGHT_RECV: u8 = 2;
+/// The facts a process may read (crates/sys `facts`: 736 bytes).
+const FACTS: usize = 92;
 const MAGIC: [u8; 4] = *b"fwk\0";
 
 fn token(kind: u8, rights: u8, index: u64) -> [u8; 32] {
@@ -149,6 +165,33 @@ struct Proc {
     line: Vec<u8>,
     /// The calls it received and has not answered: a reply token's number and the caller's thread.
     replies: Vec<(u64, usize)>,
+    /// Its place in the memory: where its first stack ends and its image begins, where the image ends, and where the place ends.
+    image: usize,
+    image_end: usize,
+    end: usize,
+    /// Its arc's top: the addresses under it past the image are its heap's, the ones above it its to ask for (`sys_arc`).
+    top: usize,
+}
+
+/// Memory more than one process may hold, at one address for all of them (the device's DMA regions).
+struct Region {
+    name: Vec<u8>,
+    base: usize,
+    bytes: usize,
+}
+
+/// A piece of hardware as a driver sees it: its registers, a word each, holding what was last written.
+/// The page plays the hardware: it sets the words a driver reads at its start (`device_set`) and reads the ones a driver wrote (`device_get`).
+struct Device {
+    name: Vec<u8>,
+    words: Vec<u32>,
+}
+
+/// An interrupt line: raised by the page (`line_raise`), taken by the one thread waiting on it.
+struct Line {
+    name: Vec<u8>,
+    pending: bool,
+    waiter: Option<usize>,
 }
 
 struct Endpoint {
@@ -165,6 +208,14 @@ struct Kernel {
     procs: Vec<Proc>,
     threads: Vec<Thread>,
     endpoints: Vec<Endpoint>,
+    regions: Vec<Region>,
+    devices: Vec<Device>,
+    lines: Vec<Line>,
+    /// The device's facts (crates/sys `facts`), a word each, as the page set them.
+    facts: [u64; FACTS],
+    /// Where the next region goes, and where the regions' part of the memory ends.
+    region_next: usize,
+    region_end: usize,
     /// The next reply token's number.
     serial: u64,
     /// The calls nothing answers yet, said once each: (number, op).
@@ -210,20 +261,18 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
 }
 
+/// A caller's bytes, copied from where they lie: an arc offset is an address in the one memory.
+/// A length or an offset past the memory traps, as the device's kernel ends a process that names memory it does not hold.
 fn uread(off: u64, len: usize) -> Vec<u8> {
-    let mut v = alloc::vec![0u8; len];
-    unsafe { host::user_read(off as u32, v.as_mut_ptr(), len as u32) };
-    v
+    unsafe { core::slice::from_raw_parts(off as usize as *const u8, len) }.to_vec()
 }
 
 fn uwrite(off: u64, bytes: &[u8]) {
-    unsafe { host::user_write(bytes.as_ptr(), off as u32, bytes.len() as u32) };
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), off as usize as *mut u8, bytes.len()) };
 }
 
 fn utoken(off: u64) -> [u8; 32] {
-    let mut t = [0u8; 32];
-    unsafe { host::user_read(off as u32, t.as_mut_ptr(), 32) };
-    t
+    unsafe { (off as usize as *const [u8; 32]).read_unaligned() }
 }
 
 /// Microseconds since boot: the counter every payload reads (`now`, at `freq` a second).
@@ -412,9 +461,7 @@ fn sys_wait(woff: u64, expected: u64, deadline: u64, flags: u64) -> u64 {
         let mut g = K.lock();
         let k = g.as_mut().unwrap();
         // The word is read under the kernel's lock, which a wake takes too: a wake after this read finds the thread waiting.
-        let mut w = [0u8; 8];
-        unsafe { host::user_read(woff as u32, w.as_mut_ptr(), 8) };
-        if u64::from_le_bytes(w) != expected {
+        if unsafe { (*(woff as usize as *const core::sync::atomic::AtomicU64)).load(Ordering::Acquire) } != expected {
             return 1;
         }
         if deadline != 0 && deadline <= clock() {
@@ -497,30 +544,108 @@ fn sys_sleep(deadline: u64) -> u64 {
     }
 }
 
-/// The caller's memory grows, or says its size (process.rs `arc_call`); it never shrinks, a WebAssembly memory having no way to.
+/// The caller's arc grows, or says its size (process.rs `arc_call`): its top moves up inside its place in the memory, whose bytes there are zero and no one's until then.
+/// It never moves down: a top given back and taken again would hand out bytes no longer zero, and the memory under it is the page's either way.
 fn sys_arc(op: u64, n: u64) -> u64 {
-    let top = (unsafe { host::user_pages() } as u64) << 16;
-    match op {
-        0 => {
-            let pages = (n + 0xFFFF) >> 16;
-            let old = unsafe { host::user_grow(pages as u32) };
-            if old < 0 {
-                // Past the ceiling or more than the browser gives (crates/sys `arc::WHY_MEMORY`).
-                X1.set(2);
-                return ERR;
+    let me = CUR.get();
+    with(|k| {
+        let p = &mut k.procs[k.threads[me].proc];
+        match op {
+            0 => {
+                let new = p.top + ((n as usize + 0xFFFF) & !0xFFFF);
+                // WHY the test: the process's place ends where the next one's begins; past it the grow is refused with the ceiling's reason (crates/sys `arc::WHY_CEILING`), as the device refuses one past what it has.
+                if new > p.end {
+                    X1.set(1);
+                    return ERR;
+                }
+                X1.set(p.top as u64);
+                p.top = new;
+                new as u64
             }
-            X1.set((old as u64) << 16);
-            (old as u64 + pages) << 16
+            1 => {
+                X1.set(p.top as u64);
+                p.top as u64
+            }
+            2 => {
+                X1.set(p.end as u64);
+                p.top as u64
+            }
+            _ => ERR,
         }
-        1 => {
-            X1.set(top);
-            top
-        }
-        2 => {
-            X1.set(CEILING as u64);
-            top
-        }
+    })
+}
+
+/// A region's address, or its size (process.rs SYS_DMA, x1 0 and 1): the same for every holder.
+fn sys_dma(cap: u64, op: u64) -> u64 {
+    let Some((T_REGION, _, index)) = parse(&utoken(cap)) else { return ERR };
+    with(|k| match op {
+        0 => k.regions[index as usize].base as u64,
+        1 => k.regions[index as usize].bytes as u64,
         _ => ERR,
+    })
+}
+
+/// A register of a hardware grant read (process.rs SYS_MMIO_READ) or written: the word the page or the driver last put there.
+fn sys_mmio(cap: u64, offset: u64, write: Option<u32>) -> u64 {
+    let Some((T_DEVICE, _, index)) = parse(&utoken(cap)) else { return ERR };
+    with(|k| {
+        let w = &mut k.devices[index as usize].words;
+        let i = (offset / 4) as usize;
+        // WHY the test: the offset is the driver's, and a register past the grant's end is refused as the device's kernel refuses it; without it the kernel would stop on an index out of range for a driver's mistake.
+        if i >= w.len() {
+            return ERR;
+        }
+        match write {
+            Some(v) => {
+                w[i] = v;
+                0
+            }
+            None => w[i] as u64,
+        }
+    })
+}
+
+/// The facts into the caller's buffer (process.rs SYS_FACTS): as many whole bytes of them as it has room for.
+fn sys_facts(boff: u64, blen: u64) -> u64 {
+    let mut b = Vec::with_capacity(FACTS * 8);
+    with(|k| k.facts.iter().for_each(|f| b.extend_from_slice(&f.to_le_bytes())));
+    // WHY the cut: the buffer is the caller's and may be shorter than the facts (a build from before a fact was added); writing past it would overwrite the caller's memory.
+    b.truncate(blen as usize);
+    uwrite(boff, &b);
+    b.len() as u64
+}
+
+/// Wait for a line (process.rs SYS_IRQ_WAIT): 0 when it was raised, 2 at the deadline or for a call waiting on an endpoint this thread polls.
+fn sys_irq_wait(cap: u64, deadline: u64) -> u64 {
+    let Some((T_LINE, _, index)) = parse(&utoken(cap)) else { return ERR };
+    let me = CUR.get();
+    let wake = {
+        let mut g = K.lock();
+        let k = g.as_mut().unwrap();
+        if core::mem::take(&mut k.lines[index as usize].pending) {
+            return 0;
+        }
+        if polled(k, me) || (deadline != 0 && deadline <= clock()) {
+            return 2;
+        }
+        k.lines[index as usize].waiter = Some(me);
+        k.threads[me].state = State::Sleeping;
+        k.threads[me].wake
+    };
+    loop {
+        let rung = park(wake, deadline);
+        let mut g = K.lock();
+        let k = g.as_mut().unwrap();
+        let r = if core::mem::take(&mut k.lines[index as usize].pending) {
+            0
+        } else if polled(k, me) || !rung {
+            2
+        } else {
+            continue;
+        };
+        k.lines[index as usize].waiter = None;
+        k.threads[me].state = State::Running;
+        return r;
     }
 }
 
@@ -593,6 +718,7 @@ pub extern "C" fn syscall(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, _
         nr::WAIT => sys_wait(a0, a1, a2, a3),
         nr::WAKE => sys_wake(a0, a1),
         nr::ARC => sys_arc(a0, a1),
+        nr::DMA if a1 < 2 => sys_dma(a0, a1),
         nr::PANIC => sys_panic(a0, a1, a2, a3, a4),
         nr::THREAD_SPAWN => {
             let me = CUR.get();
@@ -603,7 +729,16 @@ pub extern "C" fn syscall(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, _
             unsafe { host::spawn_thread(p as u32, t as u32, a0 as u32, (a1 & !15) as u32, a2) };
             0
         }
-        nr::THREAD_NAME | nr::PET => 0,
+        nr::MMIO_READ => sys_mmio(a0, a1, None),
+        nr::MMIO_WRITE => sys_mmio(a0, a1, Some(a2 as u32)),
+        nr::FACTS => sys_facts(a0, a1),
+        nr::IRQ_WAIT => sys_irq_wait(a0, a1),
+        // A line is masked from its raise to its holder's wait, which is this kernel's `pending`: the ack has nothing left to do.
+        nr::IRQ_ACK if matches!(parse(&utoken(a0)), Some((T_LINE, _, _))) => 0,
+        // A switch (process.rs SYS_POWER): the page's hardware has no rails, so on and off both succeed.
+        nr::POWER if matches!(parse(&utoken(a0)), Some((T_SWITCH, _, _))) => 0,
+        // Every thread has a worker of its own, so there are no cores to choose among (process.rs SYS_PIN).
+        nr::THREAD_NAME | nr::PET | nr::PIN => 0,
         _ => {
             let me = CUR.get();
             let first = with(|k| {
@@ -645,9 +780,7 @@ pub extern "C" fn arc_load8(at: u64) -> u32 {
         // WHY the test: the offset is the process's own, and only G#FA0 on is kept; under it the page reads zero, as a page no one wrote.
         return if at >= 0xFA0 { with(|k| k.procs[k.threads[me].proc].page[(at - 0xFA0) as usize]) as u32 } else { 0 };
     }
-    let mut b = 0u8;
-    unsafe { host::user_read(at as u32, &mut b, 1) };
-    b as u32
+    unsafe { (at as usize as *const u8).read() as u32 }
 }
 
 #[unsafe(no_mangle)]
@@ -657,10 +790,9 @@ pub extern "C" fn arc_load64(at: u64) -> u64 {
         for (i, b) in w.iter_mut().enumerate() {
             *b = arc_load8(at + i as u64) as u8;
         }
-    } else {
-        unsafe { host::user_read(at as u32, w.as_mut_ptr(), 8) };
+        return u64::from_le_bytes(w);
     }
-    u64::from_le_bytes(w)
+    unsafe { (at as usize as *const u64).read_unaligned() }
 }
 
 #[unsafe(no_mangle)]
@@ -676,16 +808,20 @@ pub extern "C" fn freq() -> u64 {
 
 // What the page calls, on its own instance and on each worker's.
 
-/// Once, by the page, before anything else.
+/// Once, by the page, before anything else: the kernel's place in the memory ends at `end`, and the regions lie from `regions` to `regions_end`.
 #[unsafe(no_mangle)]
-pub extern "C" fn boot() {
+pub extern "C" fn boot(end: u32, regions: u32, regions_end: u32) {
     unsafe extern "C" {
         static __heap_base: u8;
     }
-    let top = core::arch::wasm32::memory_size(0) << 16;
-    unsafe { ALLOC.init((&raw const __heap_base) as usize, top, 0) };
+    // The heap's first piece: from the image's end to the next megabyte past it.
+    let base = (&raw const __heap_base) as usize;
+    let top = (base + (2 << 20)) & !((1 << 20) - 1);
+    KTOP.store(top, Ordering::Release);
+    KEND.store(end as usize, Ordering::Release);
+    unsafe { ALLOC.init(base, top, 0) };
     *T0.lock() = unsafe { host::now_us() };
-    *K.lock() = Some(Kernel { procs: Vec::new(), threads: Vec::new(), endpoints: Vec::new(), serial: 0, unanswered: Vec::new() });
+    *K.lock() = Some(Kernel { procs: Vec::new(), threads: Vec::new(), endpoints: Vec::new(), regions: Vec::new(), devices: Vec::new(), lines: Vec::new(), facts: [0; FACTS], region_next: regions as usize, region_end: regions_end as usize, serial: 0, unanswered: Vec::new() });
 }
 
 /// Kernel memory for the page: a worker's stack, its thread block, a name on its way in.
@@ -716,25 +852,95 @@ pub extern "C" fn endpoint(name: *const u8, len: u32) -> u32 {
     })
 }
 
-/// A process of this name, with its console in slot 0 and no thread yet.
+/// The region of this name, `bytes` of the regions' part of the memory, made at its first asking.
 #[unsafe(no_mangle)]
-pub extern "C" fn proc_new(name: *const u8, len: u32) -> u32 {
+pub extern "C" fn region(name: *const u8, len: u32, bytes: u32) -> u32 {
+    let name = name_of(name, len);
+    with(|k| match k.regions.iter().position(|r| r.name == name) {
+        Some(i) => i as u32,
+        None => {
+            let base = k.region_next;
+            assert!(base + bytes as usize <= k.region_end, "the regions' part of the memory is full");
+            k.region_next = base + bytes as usize;
+            k.regions.push(Region { name, base, bytes: bytes as usize });
+            k.regions.len() as u32 - 1
+        }
+    })
+}
+
+/// The hardware of this name with `bytes` of registers, all zero, made at its first asking.
+#[unsafe(no_mangle)]
+pub extern "C" fn device(name: *const u8, len: u32, bytes: u32) -> u32 {
+    let name = name_of(name, len);
+    with(|k| match k.devices.iter().position(|d| d.name == name) {
+        Some(i) => i as u32,
+        None => {
+            k.devices.push(Device { name, words: alloc::vec![0; bytes as usize / 4] });
+            k.devices.len() as u32 - 1
+        }
+    })
+}
+
+/// The page, as the hardware: device `d`'s register at `offset` set, or read.
+#[unsafe(no_mangle)]
+pub extern "C" fn device_set(d: u32, offset: u32, value: u32) {
+    with(|k| k.devices[d as usize].words[offset as usize / 4] = value)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn device_get(d: u32, offset: u32) -> u32 {
+    with(|k| k.devices[d as usize].words[offset as usize / 4])
+}
+
+/// The interrupt line of this name, made at its first asking.
+#[unsafe(no_mangle)]
+pub extern "C" fn line(name: *const u8, len: u32) -> u32 {
+    let name = name_of(name, len);
+    with(|k| match k.lines.iter().position(|l| l.name == name) {
+        Some(i) => i as u32,
+        None => {
+            k.lines.push(Line { name, pending: false, waiter: None });
+            k.lines.len() as u32 - 1
+        }
+    })
+}
+
+/// The page, as the hardware: line `l` raised, and the thread waiting on it woken.
+#[unsafe(no_mangle)]
+pub extern "C" fn line_raise(l: u32) {
+    with(|k| {
+        k.lines[l as usize].pending = true;
+        if let Some(t) = k.lines[l as usize].waiter {
+            unpark(k.threads[t].wake);
+        }
+    })
+}
+
+/// The page, as the device: fact `i` (crates/sys `facts`), in two halves, a WebAssembly export taking no 64-bit number from a page without one.
+#[unsafe(no_mangle)]
+pub extern "C" fn fact(i: u32, low: u32, high: u32) {
+    with(|k| k.facts[i as usize] = low as u64 | (high as u64) << 32)
+}
+
+/// A process of this name, with its console in slot 0 and no thread yet. Its place in the memory: its image linked at `image` and ending at `image_end`, its first stack under the image, the place's end at `end`.
+#[unsafe(no_mangle)]
+pub extern "C" fn proc_new(name: *const u8, len: u32, image: u32, image_end: u32, end: u32) -> u32 {
     let name = name_of(name, len);
     with(|k| {
-        k.procs.push(Proc { name, grants: alloc::vec![token(T_CONSOLE, RIGHT_SEND, 0)], input: Vec::new(), page: [0; 0x60], alive: true, line: Vec::new(), replies: Vec::new() });
+        k.procs.push(Proc { name, grants: alloc::vec![token(T_CONSOLE, RIGHT_SEND, 0)], input: Vec::new(), page: [0; 0x60], alive: true, line: Vec::new(), replies: Vec::new(), image: image as usize, image_end: image_end as usize, end: end as usize, top: 0 });
         k.procs.len() as u32 - 1
     })
 }
 
-/// Process `pid`'s grant `slot`: an endpoint with these rights.
+/// Process `pid`'s grant `slot`: an object of `kind` (2 an endpoint, 4 a region) by its number, with these rights.
 #[unsafe(no_mangle)]
-pub extern "C" fn proc_grant(pid: u32, slot: u32, endpoint: u32, rights: u32) {
+pub extern "C" fn proc_grant(pid: u32, slot: u32, kind: u32, index: u32, rights: u32) {
     with(|k| {
         let g = &mut k.procs[pid as usize].grants;
         if g.len() <= slot as usize {
             g.resize(slot as usize + 1, [0; 32]);
         }
-        g[slot as usize] = token(T_ENDPOINT, rights as u8, endpoint as u64);
+        g[slot as usize] = token(kind as u8, rights as u8, index as u64);
     })
 }
 
@@ -763,24 +969,25 @@ pub extern "C" fn thread_enter(tid: u32) {
     CUR.set(tid as usize);
 }
 
-/// The heap a process's memory is given past its image before its first instruction, as the device's kernel maps one (process.rs `HEAP_START`): 4 MiB; the rest it asks for (`sys_arc`).
+/// The heap a process is given past its image before its first instruction, as the device's kernel maps one (process.rs `HEAP_START`): 4 MiB; the rest it asks for (`sys_arc`).
 const HEAP_START: usize = 1 << 22;
-/// The top of the memory the payload's heap leaves alone: the device's entry stack and its guard page (crates/rt layout.rs `ENTRY_STACK`, `ENTRY_GUARD`), rounded to pages of 64 KiB. The grants page lies there.
+/// The top of the arc the payload's heap leaves alone: the device's entry stack and its guard page (crates/rt layout.rs `ENTRY_STACK`, `ENTRY_GUARD`), rounded to pages of 64 KiB. The grants page lies there.
 const RESERVED: usize = 2 << 16;
 
-/// A process's first thread, before its entry: the memory past its image laid out as the device's kernel lays an arc out (the heap, the spawn input at its end, the reserved top), the grants written. The grants offset, the entry's first argument.
+/// A process's first thread, before its entry: its place past its image laid out as the device's kernel lays an arc out (the heap, the spawn input at its end, the reserved top), the grants written. The grants offset, the entry's first argument.
 #[unsafe(no_mangle)]
 pub extern "C" fn start_grants() -> u32 {
     let me = CUR.get();
-    let (grants, input) = with(|k| {
+    let (grants, input, at, end) = with(|k| {
         let p = &k.procs[k.threads[me].proc];
-        (p.grants.clone(), p.input.clone())
+        (p.grants.clone(), p.input.clone(), p.image_end + HEAP_START, p.end)
     });
-    let image = (unsafe { host::user_pages() } as usize) << 16;
-    let at = image + HEAP_START;
     let top = ((at + input.len() + 0xFFFF) & !0xFFFF) + RESERVED;
-    let was = unsafe { host::user_grow(((top - image) >> 16) as u32) };
-    assert!(was >= 0, "the browser gave no memory for a process's start");
+    assert!(top <= end, "a process's place in the memory does not hold its start");
+    with(|k| {
+        let p = k.threads[me].proc;
+        k.procs[p].top = top;
+    });
     uwrite(at as u64, &input);
     INPUT.set((at as u32, input.len() as u32));
     let page = top - (1 << 16);
@@ -789,6 +996,13 @@ pub extern "C" fn start_grants() -> u32 {
         uwrite(page as u64 + 0x204 + 32 * i as u64, g);
     }
     page as u32
+}
+
+/// The top of this process's first stack: the megabyte under its image.
+#[unsafe(no_mangle)]
+pub extern "C" fn start_stack() -> u32 {
+    let me = CUR.get();
+    with(|k| k.procs[k.threads[me].proc].image as u32)
 }
 
 /// Where `start_grants` put the input, and its length: the entry's second and third arguments.
