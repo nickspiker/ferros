@@ -66,6 +66,17 @@ fn main() {
     std::fs::write(std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("logo.rs"), table).unwrap();
 }
 
+/// The words the display loads for a kernel: its Valhall words on the device; for a browser's build (docs/TOKA.md, tools/web-kernel) the page's three (valhall::ssa::wgsl `MARK`), the shader's text written under its key into the directory `FERROS_WEB_KERNELS` names, where the page's GPU service finds it.
+fn loaded(k: &valhall::ssa::Compiled) -> &[u64] {
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("wasm32") {
+        return &k.words;
+    }
+    println!("cargo:rerun-if-env-changed=FERROS_WEB_KERNELS");
+    let dir = std::path::PathBuf::from(std::env::var("FERROS_WEB_KERNELS").expect("a browser's build of the display writes its kernels' shaders into the directory FERROS_WEB_KERNELS names (tools/web-os.sh sets it)"));
+    std::fs::write(dir.join(format!("{:016X}.wgsl", k.page[1])), &k.wgsl).expect("a kernel's shader written");
+    &k.page
+}
+
 /// The compose kernel (GPU-COMPOSE.md step 2, src/gpu_kernel.rs) recorded on the host into words for the display to load: `WORDS`, `CONSTS` (its uniforms past the caller's), `REGS64`.
 fn compose_kernel() {
     use std::fmt::Write;
@@ -73,12 +84,12 @@ fn compose_kernel() {
     println!("cargo:rerun-if-changed=src/gpu_layout.rs");
     println!("cargo:rerun-if-env-changed=FERROS_PRESENT_EXACT");
     let k = gpu_kernel::record();
-    assert!(k.words.len() * 8 <= gpu_layout::K_ROOM / 2, "the compose kernel's {} words pass its room", k.words.len());
+    assert!(loaded(&k).len() * 8 <= gpu_layout::K_ROOM / 2, "the compose kernel's {} words pass its room", loaded(&k).len());
     let mut s = String::new();
-    let _ = writeln!(s, "/// {} words, peak {} registers.", k.words.len(), k.peak);
+    let _ = writeln!(s, "/// {} words, peak {} registers.", loaded(&k).len(), k.peak);
     let _ = writeln!(s, "pub const REGS64: bool = {};", k.regs64);
     s.push_str("pub static WORDS: &[u64] = &[");
-    for x in &k.words {
+    for x in loaded(&k) {
         let _ = write!(s, "{x},");
     }
     s.push_str("];\npub static CONSTS: &[u64] = &[");
@@ -90,11 +101,11 @@ fn compose_kernel() {
     println!("cargo:rerun-if-changed=src/gpu_layers.rs");
     println!("cargo:rerun-if-changed=../compbench/src/noise.rs");
     let l = gpu_layers::record();
-    assert!(l.words.len() * 8 <= gpu_layout::K_ROOM, "the layered kernel's {} words pass its room", l.words.len());
-    let _ = writeln!(s, "/// The layered kernel: {} words, peak {} registers, workgroup 2^{}, {} bytes of storage.", l.words.len(), l.peak, l.wg_log2, l.shared_bytes);
+    assert!(loaded(&l).len() * 8 <= gpu_layout::K_ROOM, "the layered kernel's {} words pass its room", loaded(&l).len());
+    let _ = writeln!(s, "/// The layered kernel: {} words, peak {} registers, workgroup 2^{}, {} bytes of storage.", loaded(&l).len(), l.peak, l.wg_log2, l.shared_bytes);
     let _ = writeln!(s, "pub const L_REGS64: bool = {};\npub const L_WG_LOG2: u32 = {};\npub const L_SHARED: u32 = {};", l.regs64, l.wg_log2, l.shared_bytes);
     s.push_str("pub static L_WORDS: &[u64] = &[");
-    for x in &l.words {
+    for x in loaded(&l) {
         let _ = write!(s, "{x},");
     }
     s.push_str("];\npub static L_CONSTS: &[u64] = &[");
@@ -106,11 +117,11 @@ fn compose_kernel() {
     println!("cargo:rerun-if-changed=src/gpu_deck.rs");
     for (name, items, fills, room) in [("D", false, false, gpu_layout::K_ROOM / 2), ("DI", true, false, gpu_layout::K_ROOM / 2), ("DF", true, true, gpu_layout::K_ROOM)] {
         let d = gpu_deck::record(items, fills);
-        assert!(d.words.len() * 8 <= room, "the deck's kernel {name}'s {} words pass its room", d.words.len());
-        let _ = writeln!(s, "/// The deck's kernel {name}: {} words, peak {} registers.", d.words.len(), d.peak);
+        assert!(loaded(&d).len() * 8 <= room, "the deck's kernel {name}'s {} words pass its room", loaded(&d).len());
+        let _ = writeln!(s, "/// The deck's kernel {name}: {} words, peak {} registers.", loaded(&d).len(), d.peak);
         let _ = writeln!(s, "pub const {name}_REGS64: bool = {};", d.regs64);
         let _ = write!(s, "pub static {name}_WORDS: &[u64] = &[");
-        for x in &d.words {
+        for x in loaded(&d) {
             let _ = write!(s, "{x},");
         }
         let _ = write!(s, "];\npub static {name}_CONSTS: &[u64] = &[");
@@ -122,11 +133,11 @@ fn compose_kernel() {
     // The fade view's kernel (src/gpu_fade.rs): `FADE_WORDS`, `FADE_CONSTS`, `FADE_REGS64`, in the third quarter of the compose kernel's room.
     println!("cargo:rerun-if-changed=src/gpu_fade.rs");
     let f = gpu_fade::record();
-    assert!(f.words.len() * 8 <= gpu_layout::K_ROOM / 4, "the fade kernel's {} words pass its room", f.words.len());
-    let _ = writeln!(s, "/// The fade view's kernel: {} words, peak {} registers.", f.words.len(), f.peak);
+    assert!(loaded(&f).len() * 8 <= gpu_layout::K_ROOM / 4, "the fade kernel's {} words pass its room", loaded(&f).len());
+    let _ = writeln!(s, "/// The fade view's kernel: {} words, peak {} registers.", loaded(&f).len(), f.peak);
     let _ = writeln!(s, "pub const FADE_REGS64: bool = {};", f.regs64);
     s.push_str("pub static FADE_WORDS: &[u64] = &[");
-    for x in &f.words {
+    for x in loaded(&f) {
         let _ = write!(s, "{x},");
     }
     s.push_str("];\npub static FADE_CONSTS: &[u64] = &[");
@@ -137,11 +148,11 @@ fn compose_kernel() {
     // The hit map's view's kernel (src/gpu_view.rs): `VIEW_WORDS`, `VIEW_CONSTS`, `VIEW_REGS64`, in the last quarter of the compose kernel's room.
     println!("cargo:rerun-if-changed=src/gpu_view.rs");
     let v = gpu_view::record();
-    assert!(v.words.len() * 8 <= gpu_layout::K_ROOM / 4, "the view kernel's {} words pass its room", v.words.len());
-    let _ = writeln!(s, "/// The hit map's view's kernel: {} words, peak {} registers.", v.words.len(), v.peak);
+    assert!(loaded(&v).len() * 8 <= gpu_layout::K_ROOM / 4, "the view kernel's {} words pass its room", loaded(&v).len());
+    let _ = writeln!(s, "/// The hit map's view's kernel: {} words, peak {} registers.", loaded(&v).len(), v.peak);
     let _ = writeln!(s, "pub const VIEW_REGS64: bool = {};", v.regs64);
     s.push_str("pub static VIEW_WORDS: &[u64] = &[");
-    for x in &v.words {
+    for x in loaded(&v) {
         let _ = write!(s, "{x},");
     }
     s.push_str("];\npub static VIEW_CONSTS: &[u64] = &[");

@@ -26,6 +26,12 @@ use core::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Neg, Not, Shl, Shr, Sub};
 #[cfg(feature = "form")]
 pub mod form;
 
+/// A recording as a WebGPU compute shader, for the page that runs ferros in a browser (tools/web-kernel).
+/// In every build but the bare device's, where nothing asks for it: a host's (a payload's build script records its kernels there, and writes both forms) and a browser's.
+/// By the target and not by a feature: a feature a build script asked for would be the device's crate's too, and move its code about.
+#[cfg(not(target_os = "none"))]
+pub mod wgsl;
+
 /// An f32 per invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
@@ -1036,6 +1042,12 @@ pub struct Compiled {
     /// The workgroup the run must ask for: 2^`wg_log2` invocations along x, and the bytes of workgroup-local storage each needs (0: none; [`workgroup`]).
     pub wg_log2: u32,
     pub shared_bytes: u32,
+    /// The same recording in the page's form (wgsl.rs `MARK`): what a build for the browser loads in place of `words`.
+    #[cfg(not(target_os = "none"))]
+    pub page: Vec<u64>,
+    /// That form's shader, which the page's GPU service finds by the key in `page`.
+    #[cfg(not(target_os = "none"))]
+    pub wgsl: alloc::string::String,
     reserved: u8,
 }
 
@@ -1145,10 +1157,19 @@ impl Recording {
 
     /// As [`Recording::compile`], a recording the back end cannot place refused with the reason and no panic: what compiles a kernel someone else wrote ([`form::from_vsf`]).
     pub fn try_compile(self) -> Result<Compiled, Refused> {
+        #[cfg(not(target_os = "none"))]
+        let (page, text) = (wgsl::page(&self.rec, self.key()), wgsl::shader(&self.rec));
         #[cfg(feature = "form-check")]
-        return form::checked(self.rec);
+        let c = form::checked(self.rec);
         #[cfg(not(feature = "form-check"))]
-        compile_rec(self.rec)
+        let c = compile_rec(self.rec);
+        #[cfg(not(target_os = "none"))]
+        let c = c.map(|mut c| {
+            c.page = page;
+            c.wgsl = text;
+            c
+        });
+        c
     }
 }
 
@@ -2157,7 +2178,7 @@ fn compile_rec(rec: Rec) -> Result<Compiled, Refused> {
         }
     }
     kinds.sort_by(|a, b| b.1.cmp(&a.1));
-    Ok(Compiled { words, regs64, nodes: n, kept, peak, loop_words, loop_consts, consts, kinds, params, wg_log2: rec.wg_log2, shared_bytes: rec.wls, reserved })
+    Ok(Compiled { words, regs64, nodes: n, kept, peak, loop_words, loop_consts, consts, kinds, params, wg_log2: rec.wg_log2, shared_bytes: rec.wls, #[cfg(not(target_os = "none"))] page: Vec::new(), #[cfg(not(target_os = "none"))] wgsl: alloc::string::String::new(), reserved })
 }
 
 /// Registers taking new values all at once (a parallel copy): each (destination, source) pair, then each (destination, constant, the param it is if one). A copy waits until no other pending copy still reads its destination, and a ring of them goes through the scratch register; constants last, as nothing reads them from a register. Used where a loop's phis take their values: a value can be another field's phi (a fold handing back a node already recorded).

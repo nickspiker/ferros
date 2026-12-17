@@ -16,7 +16,9 @@ pages=$((3328 * 16))
 # Shared memory, imported, so every module is over the one memory; the stack pointer and the table exported, so a thread starts on its own stack at its own entry.
 flags="-C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=4294967296 -C link-arg=--export=__stack_pointer -C link-arg=--export-table"
 std="-Z build-std=core,alloc,compiler_builtins"
-mkdir -p "$out"
+mkdir -p "$out/kernels"
+# Where a payload's build writes its GPU kernels' shaders, each under its recording's key (payloads/display build.rs `loaded`): the page's GPU service reads them from there.
+export FERROS_WEB_KERNELS="$out/kernels"
 RUSTFLAGS="$flags" cargo +nightly rustc $std --manifest-path "$here/tools/web-kernel/Cargo.toml" --target wasm32-unknown-unknown --release -- -C link-arg=--global-base=$((kernel[0] << 20)) -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align
 cp "$here/tools/web-kernel/target/wasm32-unknown-unknown/release/ferros_web_kernel.wasm" "$out/kernel.wasm"
 {
