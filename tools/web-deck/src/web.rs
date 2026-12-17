@@ -735,7 +735,9 @@ fn failed() {
 fn worker() -> Option<web_sys::Worker> {
     let options = web_sys::WorkerOptions::new();
     options.set_type(web_sys::WorkerType::Module);
-    let worker = web_sys::Worker::new_with_options("./worker.js", &options).ok()?;
+    // Under the page's mark for this load (index.html `ferrosFresh`), so the worker's script and the JavaScript it loads are this build's and not a copy the browser kept.
+    let fresh = js_sys::Reflect::get(&js_sys::global(), &"ferrosFresh".into()).ok().and_then(|v| v.as_string()).unwrap_or_default();
+    let worker = web_sys::Worker::new_with_options(&format!("./worker.js{fresh}"), &options).ok()?;
     listen(&worker, "message", move |e: web_sys::MessageEvent| {
         let msg: js_sys::Array = e.data().unchecked_into();
         // The worker is this crate too (work.rs): its answers have the shape written there.

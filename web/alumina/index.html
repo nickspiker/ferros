@@ -9,9 +9,9 @@
                               and composes the canvas on your GPU thru WebGPU.
     ferros_web_deck.js        Written by wasm-bindgen, not by hand: the calls the WebAssembly makes
                               into the browser (the canvas, WebGPU, the pointer, the clock).
-    worker.js                 Six lines, written by hand: start the same WebAssembly again on a second thread,
+    worker.js                 A few lines, written by hand: start the same WebAssembly again on a second thread,
                               which draws the attest mark's fine pass and holds the vault.
-    the six lines below       Load the first two files above and start them.
+    the lines at the bottom   Load the first two files above and start them.
 
   It fetches nothing from anyone else's computer, sets no cookie and sends nothing anywhere.
   It reads your clock and your clock's offset from UTC, and nothing else about you.
@@ -150,10 +150,12 @@
    </main>
 
    <script type="module">
-      import init from "./ferros_web_deck.js";
+      // The site hands a .js file out with a four hour lifetime in your browser, and checks the WebAssembly beside it every time: after a new build the two would not fit. So the JavaScript is asked for under a name no browser has kept, here and in the worker (worker.js reads the same mark).
+      const fresh = "?" + crypto.randomUUID();
+      globalThis.ferrosFresh = fresh;
       const says = document.getElementById("deck-says");
       if (!navigator.gpu) says.textContent = "This browser has no WebGPU, which the deck is composed on. Chrome, Edge and Safari have it; Firefox has it on some systems.";
-      else init().catch(e => { says.textContent = String(e); });
+      else import("./ferros_web_deck.js" + fresh).then(m => m.default()).catch(e => { says.textContent = String(e); });
       // Safari's own two finger zoom of the page, which it starts whatever touch-action says: the glass's two fingers are the deck's.
       for (const n of ["gesturestart", "gesturechange", "gestureend"]) document.getElementById("deck").addEventListener(n, e => e.preventDefault());
    </script>
