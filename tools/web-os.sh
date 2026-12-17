@@ -11,8 +11,8 @@ out="$here/target/web/os"
 # The places are the address space's partition, which a link needs fixed; a program that outgrows its place is refused more, said on the console.
 kernel=(16 128)
 regions=(128 1024)
-declare -A place=([display]="2560 3072" [map]="3072 3328")
-pages=$((3328 * 16))
+declare -A place=([display]="2560 3072" [map]="3072 3328" [touch]="3328 3360")
+pages=$((3360 * 16))
 # Shared memory, imported, so every module is over the one memory; the stack pointer and the table exported, so a thread starts on its own stack at its own entry.
 flags="-C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=4294967296 -C link-arg=--export=__stack_pointer -C link-arg=--export-table"
 std="-Z build-std=core,alloc,compiler_builtins"

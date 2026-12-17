@@ -90,8 +90,15 @@ const INFO_WAITS: u8 = 1;
 const HEAP_CEILING: usize = ferros_sys::HEAP_DEVICE;
 const HEAP_START_LOG2: usize = 12;
 
+#[cfg(target_arch = "aarch64")]
 unsafe extern "C" {
     /// The end of .bss (payload.ld): the heap starts there, in the zeroed tail the kernel maps after it.
+    static __bss_end: u8;
+}
+/// A WebAssembly build (docs/TOKA.md): the module's own heap base, as the map's and the display's builds take it.
+#[cfg(target_arch = "wasm32")]
+unsafe extern "C" {
+    #[link_name = "__heap_base"]
     static __bss_end: u8;
 }
 

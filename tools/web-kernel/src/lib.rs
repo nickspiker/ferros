@@ -33,7 +33,7 @@ mod host {
         pub fn exit(pid: u32, code: u64) -> !;
         /// This worker's thread ended and its process lives on; does not come back.
         pub fn end_thread() -> !;
-        /// A word for the page's own services (the GPU's, on the page's thread, which never sleeps in the kernel): kind 0, a call waits on the endpoint `value` it serves; kind 1, the word at address `value`, which it watches, was woken.
+        /// A word for the page's own services (the GPU's, on the page's thread, which never sleeps in the kernel): kind 0, a call waits on the endpoint `value` it serves; kind 1, the word at address `value`, which it watches, was woken; kind 2, the call the page made as its thread `value` is answered.
         pub fn ring(kind: u32, value: u32);
     }
 }
@@ -66,6 +66,7 @@ mod nr {
     pub const DMA: u64 = 7;
     pub const PET: u64 = 28;
     pub const ARC: u64 = 40;
+    pub const CALLER: u64 = 42;
     pub const THREAD_NAME: u64 = 44;
     pub const PANIC: u64 = 46;
 }
@@ -153,6 +154,8 @@ struct Thread {
     woken: bool,
     /// It has not ended.
     alive: bool,
+    /// The page's own (`host_thread`): it never sleeps here, so an answer to its call rings the page.
+    host: bool,
 }
 
 struct Proc {
@@ -171,6 +174,8 @@ struct Proc {
     image: usize,
     image_end: usize,
     end: usize,
+    /// What a server is told this process holds when it asks who called (crates/sys `caller`: `CALLER_SETTINGS`, `CALLER_KIST`), as the page set it.
+    holds: u64,
     /// Its arc's top: the addresses under it past the image are its heap's, the ones above it its to ask for (`sys_arc`).
     top: usize,
 }
@@ -456,14 +461,39 @@ fn sys_reply(toff: u64, moff: u64, mlen: u64) -> u64 {
     let me = CUR.get();
     let Some((T_REPLY, _, serial)) = parse(&utoken(toff)) else { return ERR };
     let msg = uread(moff, mlen as usize);
-    with(|k| {
+    let rung = with(|k| {
         let p = k.threads[me].proc;
         // Single use: the token's number leaves the process's list as it is answered.
         let Some(i) = k.procs[p].replies.iter().position(|r| r.0 == serial) else { return ERR };
         let (_, caller) = k.procs[p].replies.swap_remove(i);
         k.threads[caller].reply = Some(Ok(msg));
         unpark(k.threads[caller].wake);
-        0
+        if k.threads[caller].host { caller as u64 } else { NOTHING }
+    });
+    // The page's own call: the page is rung once the kernel's lock is let go.
+    match rung {
+        ERR => ERR,
+        NOTHING => 0,
+        t => {
+            unsafe { host::ring(2, t as u32) };
+            0
+        }
+    }
+}
+
+/// Who is behind a call this process holds, by its reply token (process.rs SYS_CALLER): what it holds (`what` 0), or which process it is (`what` 1: a number no other process gets, marked with bit 63, crates/sys `CALLER_PROCESS`). NOTHING for a call already answered or a caller that ended.
+fn sys_caller(toff: u64, what: u64) -> u64 {
+    let me = CUR.get();
+    let Some((T_REPLY, _, serial)) = parse(&utoken(toff)) else { return ERR };
+    with(|k| {
+        let p = k.threads[me].proc;
+        let Some(&(_, caller)) = k.procs[p].replies.iter().find(|r| r.0 == serial) else { return NOTHING };
+        let cp = k.threads[caller].proc;
+        match what {
+            0 => k.procs[cp].holds,
+            1 => 1 << 63 | (cp as u64 + 1),
+            _ => ERR,
+        }
     })
 }
 
@@ -768,6 +798,7 @@ pub extern "C" fn syscall(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, _
         nr::MMIO_READ => sys_mmio(a0, a1, None),
         nr::MMIO_WRITE => sys_mmio(a0, a1, Some(a2 as u32)),
         nr::FACTS => sys_facts(a0, a1),
+        nr::CALLER if a2 < 2 => sys_caller(a0, a2),
         nr::IRQ_WAIT => sys_irq_wait(a0, a1),
         // A line is masked from its raise to its holder's wait, which is this kernel's `pending`: the ack has nothing left to do.
         nr::IRQ_ACK if matches!(parse(&utoken(a0)), Some((T_LINE, _, _))) => 0,
@@ -927,6 +958,54 @@ pub extern "C" fn host_reply(tid: u32, msg: *const u8, len: u32) {
     })
 }
 
+/// A thread for the page's own calls (`host_call`), of a process of its own with no memory and nothing held.
+#[unsafe(no_mangle)]
+pub extern "C" fn host_thread() -> u32 {
+    with(|k| {
+        k.procs.push(Proc { name: Vec::from(&b"page"[..]), grants: Vec::new(), input: Vec::new(), page: [0; 0x60], alive: true, line: Vec::new(), replies: Vec::new(), image: 0, image_end: 0, end: 0, holds: 0, top: 0 });
+        let t = thread(k, k.procs.len() - 1);
+        k.threads[t].host = true;
+        t as u32
+    })
+}
+
+/// The page calls endpoint `e` as its thread `tid` (one call at a time a thread): the message queued and a server woken. The answer rings the page (`host::ring` kind 2), which takes it with `host_answer`.
+#[unsafe(no_mangle)]
+pub extern "C" fn host_call(tid: u32, e: u32, msg: *const u8, len: u32) {
+    let msg = name_of(msg, len);
+    with(|k| {
+        let ep = &mut k.endpoints[e as usize];
+        ep.queue.push_back((tid as usize, msg));
+        let server = ep.receivers.pop_front().or(ep.poller);
+        k.threads[tid as usize].state = State::Calling;
+        k.threads[tid as usize].reply = None;
+        if let Some(s) = server {
+            unpark(k.threads[s].wake);
+        }
+    })
+}
+
+/// The answer to the page's call as thread `tid`, into `buf` (as much as `cap` holds): its length, or all ones when the call was refused or is not answered yet.
+#[unsafe(no_mangle)]
+pub extern "C" fn host_answer(tid: u32, buf: *mut u8, cap: u32) -> u32 {
+    with(|k| {
+        let t = &mut k.threads[tid as usize];
+        let Some(r) = t.reply.take() else { return u32::MAX };
+        t.state = State::Running;
+        let Ok(b) = r else { return u32::MAX };
+        // WHY the min: the buffer is the page's and the reply a process's; what does not fit is left out.
+        let n = b.len().min(cap as usize);
+        unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, n) };
+        n as u32
+    })
+}
+
+/// What process `pid` is said to hold to a server that asks who called (`Proc::holds`), in two halves.
+#[unsafe(no_mangle)]
+pub extern "C" fn proc_holds(pid: u32, low: u32, high: u32) {
+    with(|k| k.procs[pid as usize].holds = low as u64 | (high as u64) << 32)
+}
+
 /// The page watches the word at `addr`: a process's wake on it rings the page (`host::ring` kind 1).
 #[unsafe(no_mangle)]
 pub extern "C" fn watch(addr: u32) {
@@ -1029,7 +1108,7 @@ pub extern "C" fn fact(i: u32, low: u32, high: u32) {
 pub extern "C" fn proc_new(name: *const u8, len: u32, image: u32, image_end: u32, end: u32) -> u32 {
     let name = name_of(name, len);
     with(|k| {
-        k.procs.push(Proc { name, grants: alloc::vec![token(T_CONSOLE, RIGHT_SEND, 0)], input: Vec::new(), page: [0; 0x60], alive: true, line: Vec::new(), replies: Vec::new(), image: image as usize, image_end: image_end as usize, end: end as usize, top: 0 });
+        k.procs.push(Proc { name, grants: alloc::vec![token(T_CONSOLE, RIGHT_SEND, 0)], input: Vec::new(), page: [0; 0x60], alive: true, line: Vec::new(), replies: Vec::new(), image: image as usize, image_end: image_end as usize, end: end as usize, holds: 0, top: 0 });
         k.procs.len() as u32 - 1
     })
 }
@@ -1055,7 +1134,7 @@ pub extern "C" fn proc_input(pid: u32, bytes: *const u8, len: u32) {
 
 fn thread(k: &mut Kernel, proc: usize) -> usize {
     let wake: &'static AtomicU32 = alloc::boxed::Box::leak(alloc::boxed::Box::new(AtomicU32::new(0)));
-    k.threads.push(Thread { proc, wake, state: State::Running, reply: None, woken: false, alive: true });
+    k.threads.push(Thread { proc, wake, state: State::Running, reply: None, woken: false, alive: true, host: false });
     k.threads.len() - 1
 }
 

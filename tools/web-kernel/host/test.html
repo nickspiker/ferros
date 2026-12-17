@@ -18,6 +18,8 @@
     // The device as its facts say it (crates/sys `facts`): husky, its display unit powered, a cold start.
     os.fact(30, 2);
     os.fact(84, 1);
+    // A person is present and no approve waits over them (crates/sys `glass_is_the_persons`): the deck takes touches.
+    os.fact(83, 2);
     // The display unit as the display server finds it after the bootloader and the kernel's modeset: every block's registers by the slot its source names (payloads/display main.rs `S_DECON`, ...), 64 KiB each.
     const dpu = {};
     for (const [slot, name] of [[2, "decon"], [3, "win"], [4, "wincon"], [5, "dma0"], [6, "dpp0"], [7, "gpp0"], [10, "dsim"], [11, "dphy"], [12, "sramc0"], [13, "hdrcomm0"], [19, "decon-sub"], [20, "dqe"], [21, "dqe-cgc"], [22, "dpu-sysreg"]]) dpu[name] = [slot, os.device(name, 1 << 16)];
@@ -48,5 +50,38 @@
         requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
-    await os.spawn("map", [[1, ENDPOINT, display, SEND], [2, ENDPOINT, touch, SEND]]);
+    // The device's touch server, with no controller behind its port (its bring-up finds none and it serves all the same): the page's pointers reach it as an injector's contacts do (payloads/touch op 3), so every reader gets them as it gets a finger's.
+    await os.spawn("touch", [[1, ENDPOINT, touch, RECV], [2, DEVICE, os.device("usi2-spi", 1 << 16), 3], [3, DEVICE, os.device("gpio-gpn0", 1 << 16), 3], [4, LINE, os.line("touch-int"), 3], [5, SWITCH, 3, 3]]);
+    // The map holds the Settings right (crates/sys `CALLER_SETTINGS`), as init grants it on the device.
+    os.holds(await os.spawn("map", [[1, ENDPOINT, display, SEND], [2, ENDPOINT, touch, SEND]]), 1 << 8);
+    const glass = document.getElementById("glass");
+    glass.style.touchAction = "none";
+    // A pointer is a finger: its number the lowest free one (an injector holds at most eight), its place in panel pixels.
+    const fingers = new Map();
+    const contact = (e, phase) => {
+        if (phase === 0) {
+            let f = 0;
+            while ([...fingers.values()].includes(f)) f++;
+            if (f >= 8) return;
+            fingers.set(e.pointerId, f);
+            glass.setPointerCapture(e.pointerId);
+        }
+        const f = fingers.get(e.pointerId);
+        if (f === undefined) return;
+        if (phase === 2) fingers.delete(e.pointerId);
+        const r = glass.getBoundingClientRect();
+        const m = new Uint8Array(14);
+        const v = new DataView(m.buffer);
+        // Kind 1: a finger (the controller's touch type, as the map takes one).
+        m.set([3, 1, f, phase, 1, 128]);
+        v.setUint16(6, Math.max(0, Math.min(1343, Math.floor((e.clientX - r.left) / r.width * 1344))), true);
+        v.setUint16(8, Math.max(0, Math.min(2991, Math.floor((e.clientY - r.top) / r.height * 2992))), true);
+        v.setUint16(10, 64, true);
+        v.setUint16(12, 64, true);
+        os.call(touch, m);
+    };
+    glass.addEventListener("pointerdown", (e) => contact(e, 0));
+    glass.addEventListener("pointermove", (e) => contact(e, 1));
+    glass.addEventListener("pointerup", (e) => contact(e, 2));
+    glass.addEventListener("pointercancel", (e) => contact(e, 2));
 </script>

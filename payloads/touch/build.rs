@@ -1,4 +1,8 @@
 fn main() {
+    // The native image's link: its script, position independence and the relocations left for `relocate`. A WebAssembly build (docs/TOKA.md) links as a module and takes none of them.
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") {
+        return;
+    }
     let ld = std::path::Path::new("payloads/touch/payload.ld");
     println!("cargo:rustc-link-arg=-T{}", ld.display());
     // Position-independent, as the display server links: the console's `core::fmt` vtables are absolute words in data, left as .rela.dyn entries that ferros_sys::relocate() applies at entry (the first build faulted at an unrelocated one, 2026-10-26).

@@ -73,8 +73,15 @@ export async function boot(base, say) {
     const served = new Map(), watched = new Map();
     const TAKE = 1 << 12;
     const taken = k.kalloc(TAKE, 8), out = k.kalloc(12, 4);
+    // The page's own calls: a thread of the kernel's for them, one call at a time, each answered thru its promise.
+    const self = k.host_thread();
+    let answered = null, calls = Promise.resolve();
     const rung = (kind, value) => {
         if (kind === 1) return watched.get(value)?.();
+        if (kind === 2) {
+            const n = k.host_answer(self, taken, TAKE);
+            return answered?.(n === 0xFFFFFFFF ? null : new Uint8Array(memory.buffer, taken, n).slice());
+        }
         while (k.host_take(value, taken, TAKE, out)) {
             const [len, pid, tid] = new Uint32Array(memory.buffer, out, 3);
             const reply = (bytes) => lend(bytes, (p, n) => k.host_reply(tid, p, n));
@@ -111,6 +118,16 @@ export async function boot(base, say) {
             served.set(e, handler);
             return e;
         },
+        // The page calls an endpoint as a client: the reply's bytes, or null when refused.
+        call(endpoint, bytes) {
+            const made = calls.then(() => new Promise((done) => {
+                answered = done;
+                lend(bytes, (p, n) => k.host_call(self, endpoint, p, n));
+            }));
+            calls = made;
+            return made;
+        },
+        holds: (pid, bits) => k.proc_holds(pid, bits >>> 0, Math.floor(bits / 2 ** 32)),
         watch: (addr, f) => { watched.set(addr, f); k.watch(addr); },
         wake: (addr) => k.wake_word(addr, 0xFFFF),
         now: () => k.now(),
