@@ -142,7 +142,6 @@ pub fn text(m: Msg) -> &'static str {
         // ---- bases ----
         Msg::BaseArabic => "kiarabu",
         Msg::BaseHex => "heksadesimali",
-        Msg::BaseDls => "kumi na mbili kwa mstari (DLS)",
         Msg::BaseDms => "kumi na mbili kwa ukubwa (DMS)",
         // ---- Appearance ----
         Msg::Brightness => "mwangaza",

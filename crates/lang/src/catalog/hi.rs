@@ -142,7 +142,6 @@ pub fn text(m: Msg) -> &'static str {
         // ---- bases ----
         Msg::BaseArabic => "अरबी",
         Msg::BaseHex => "हेक्साडेसिमल",
-        Msg::BaseDls => "दर्जनी रैखिक (DLS)",
         Msg::BaseDms => "दर्जनी परिमाण (DMS)",
         // ---- Appearance ----
         Msg::Brightness => "चमक",

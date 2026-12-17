@@ -2183,14 +2183,13 @@ fn system_name(s: u8) -> &'static str {
     }
 }
 
-/// The four bases in the order the chooser shows them: the house base first.
-const BASES: [u8; 4] = [12, 0x8C, 10, 16];
+/// The three bases in the order the chooser shows them: the house base first (DLS, the dozenal linear base, went 2026-12-16; owner: "that should go so we then have DMS, Arabic and hex").
+const BASES: [u8; 3] = [12, 10, 16];
 
 fn base_name(code: u8) -> &'static str {
     tr(match code {
         10 => Msg::BaseArabic,
         16 => Msg::BaseHex,
-        0x8C => Msg::BaseDls,
         _ => Msg::BaseDms,
     })
 }
@@ -2429,12 +2428,12 @@ struct GpsFix {
     lon: i32,
 }
 
-/// The radix of the device's base as the coordinates write it (`degrees_linear`, `degrees_dms`): ten, sixteen, or twelve for both dozenal scales (a coordinate is a place, so DMS writes it linear too, as DLS does).
+/// The radix of the device's base as the coordinates write it (`degrees_linear`, `degrees_dms`): ten, sixteen or twelve (a coordinate is a place, so DMS writes it linear too).
 fn coord_radix(f: tatau::Fmt) -> u64 {
     match f.base {
         tatau::Base::Arabic => 10,
         tatau::Base::Hex => 1 << 4,
-        tatau::Base::Dms | tatau::Base::Dls => 12,
+        tatau::Base::Dms => 12,
     }
 }
 
@@ -2447,7 +2446,7 @@ fn coord_digits(l: &mut Line, f: tatau::Fmt, v: u64, width: usize) {
         tatau::Base::Hex => {
             let _ = write!(l, "{v:0width$X}");
         }
-        tatau::Base::Dms | tatau::Base::Dls => {
+        tatau::Base::Dms => {
             // Least significant first. Twenty-four places hold any u64 in base twelve (eighteen digits) and every width asked here (two at most).
             let mut d = [0u8; 24];
             let (mut n, mut x) = (0, v);

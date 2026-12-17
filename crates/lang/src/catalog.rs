@@ -237,8 +237,6 @@ messages! {
     // ---- the number bases (Units, the clock's "units" fact) ----
     BaseArabic,
     BaseHex,
-    /// "dozenal linear (DLS)".
-    BaseDls,
     /// "dozenal magnitude (DMS)".
     BaseDms,
 

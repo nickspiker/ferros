@@ -1,7 +1,7 @@
 //! Which number base the device draws in, and whose choice it is (SETTINGS.md "The number base"; 2026-11-22, as the language, lang.rs): the identity's, written here by its identity service (payloads/fgtw, from the person's space: settings flow identity to device only), or this device's own.
 //!
 //! - **Two choices.** The device follows the identity's while "follow my identity" is on (the default) and the identity has one; else its own.
-//! - **A base is tatau's code** (10 arabic, 12 DMS, 16 hex, G#8C DLS); 0 is the identity having none.
+//! - **A base is tatau's code** (10 arabic, 12 DMS, 16 hex); 0 is the identity having none.
 //! - **Published** as preference 0 (`PREF_BASE`), the base in effect, which tatau's process-wide base follows (process.rs `set_pref`) and every process reads at draw time. The block has no room for the rest, so this device's, the identity's and the switch are read thru SYS_BASE op 3 (the settings page alone needs them).
 //! - **Kept** in the device settings document (settings.rs) as `base` (this device's own), `base_follow` and `base_identity`.
 

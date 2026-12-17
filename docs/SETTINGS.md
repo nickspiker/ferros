@@ -57,7 +57,7 @@ One spec VSF document in the vault under the key `device` (ferros_kernel `settin
 
 | Field | Type | Values | Absent |
 |---|---|---|---|
-| `base` | unsigned | tatau's code: 10 arabic, 12 DMS, 16 hex, G#8C DLS | DMS |
+| `base` | unsigned | tatau's code: 10 arabic, 12 DMS, 16 hex | DMS |
 | `labels` | unsigned | 0 off, 1 on | 0 |
 | `brightness` | unsigned | 32nds of a stop below the brightest white, 0-255 (whole stops 0-8 until 2026-11-08) | 2 |
 | `dither` | unsigned | 0 spatial and temporal, 1 spatial only | 0 |
@@ -147,10 +147,10 @@ Sound, vibrate or silent, preference 39, set from the quick row thru the Setting
 
 ## The number base (`device.base`)
 
-Every number a person reads is drawn in one of four bases (`Code/tatau`): arabic (decimal, with unit words), hexadecimal (linear, for coders), DMS (dozenal magnitude: doublings) and DLS (dozenal linear: the value with its sign arrow and SI unit, `↑Zil·Lun Zil Zil s`). Time of day and dates read the same in DMS and DLS.
+Every number a person reads is drawn in one of three bases (`Code/tatau`): arabic (decimal, with unit words), hexadecimal (linear, for coders) and DMS (dozenal magnitude: doublings). A fourth, DLS (dozenal linear: the value itself in dozenal with its SI unit, code G#8C), was removed 2026-12-16 (owner: "that should go so we then have DMS, Arabic and hex"): its code is no base now, so a device or an identity that had chosen it reads as having none and shows DMS until a base is chosen again.
 
 - **Whose** (owner, 2026-11-22: "That's an identity preference, not Photon. Same with language."): the person's, kept in their identity space (fgtw::prefs `BASE`, ferros_space kind 14: tatau's code as a VSF `u`), the one store, as the language is. The device follows it while "follow my identity" is on (the default) and the identity has one, else it keeps its own (kernel `base.rs`); nothing ever writes the device's base back into the identity. Apps follow the device: Photon on ferros takes the device's base and language (std/photon, photon `set_host_numerals`), over its own fleet setting.
-- **Kept** in the settings document as `base` (this device's own, tatau's code: 10 arabic, 12 DMS, 16 hex, G#8C DLS; absent means DMS, the house base), `base_follow` (1 the default) and `base_identity` (the identity's as its service last wrote it). A document from before 2026-11-22 carries `base` alone, which reads as this device's own, followed by default.
+- **Kept** in the settings document as `base` (this device's own, tatau's code: 10 arabic, 12 DMS, 16 hex; absent means DMS, the house base), `base_follow` (1 the default) and `base_identity` (the identity's as its service last wrote it). A document from before 2026-11-22 carries `base` alone, which reads as this device's own, followed by default.
 - **Loaded** by the kernel right after the vault opens; the base in effect is preference 0 and tatau's process-wide base, so everything drawn from then on reads in it (`kernel/src/main.rs`). This device's own, the identity's and the switch are read with SYS_BASE op 3 (`ferros_sys::base::state`).
 - **Set** on the units page of the settings (SHELL.md), where each base is a row showing two seconds and a mebibyte written in it, and a tap chooses: while the device follows the identity, the choice goes into the person's identity space (payloads/fgtw op 35) and from there to every device of theirs that follows it, this one first; otherwise it is this device's own (SYS_BASE op 0). The identity service writes the person's base to the kernel at attest and whenever the space changes (SYS_BASE op 2). From the host: `ferros-bridge diag "pref base <code>"` (this device's own) and `diag "pref base_follow 0|1"`.
 - **Drawn** as glyphs only where the font is ours and as words everywhere else. Ours: fluor with the Oxanium `+glyphs` face (the shell and the apps), and the glass console (the kernel's panic screen and notices, `ferros_glass`), whose 8x16 font carries the twelve digits, the radix point and the sign arrows rasterised from the same face at build time, a digit two cells wide; the glass writes its lines' typed numbers (`ferros_glass::Num`) in the base each time it draws. Terminals, bash and anything else without font control are not a supported surface for glyphs.
@@ -188,7 +188,7 @@ A unit is a row of those powers (`Unit`), and its size against the SI unit a dri
 - **Signed.** Every scale but size and duration can lie below its unit, and always shows its arrow: `↑` at the unit or above, `↓` below.
 - **Below one** the whole part is the floor and the fraction counts up from it ("A it is"): 50 Ω is 9.01 halvings and reads `↓Stela·Stelor`. The arrow belongs to the whole part; a fraction digit always adds, as a clock's minutes do.
 - **Fraction digits** by what a person notices on the scale (`Unit::frac`): one for durations, sizes, counts and a radio's power; two by default (0.48 %); three for temperature, air pressure and mass (0.04 %). A twelfth of a doubling of a frequency is a semitone.
-- **The linear bases** keep SI: arabic with its prefixes (`350 mA`; a temperature in degrees Celsius), hexadecimal the value in the SI unit, DLS the value in dozenal with the SI unit. Customary units are not built (owner: "I'll ship it without until someone asks").
+- **The linear bases** keep SI: arabic with its prefixes (`350 mA`; a temperature in degrees Celsius), hexadecimal the value in the SI unit. Customary units are not built (owner: "I'll ship it without until someone asks").
 - **Not defined:** light as the eye weighs it (the candela) and angle; coordinates stay degrees, minutes and seconds.
 - **On the units page**, under the bases: this device's own readings, one row a scale (the time since power on, its memory, the cell's voltage, current and power, the WiFi carrier, the battery's temperature), each in the base in effect with the scale's name and what one of it is beneath. Drawn again at the facts' bell. The battery's and the links' own pages still write whole milli-units with their SI names in every base; they have not been moved to these readings.
 

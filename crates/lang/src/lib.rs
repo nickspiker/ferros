@@ -2,7 +2,7 @@
 //!
 //! - **One language list, fgtw's** (`fgtw::text::Lang`, re-exported here): Photon's sixteen, its storage order, autonyms and picker order. The fleet's and the identity's words are fgtw's too (`fgtw::text::Msg`, `fleet` here), written once for Photon and ferros (owner, 2026-11-10).
 //! - **Whole messages with holes**, never fragments glued together; multi-line passages are one message joined with '\n', the call site drawing each line.
-//! - **Never translated:** handles, pairing words, names (a kist's, a device's, a network's, a zone's), console lines, brand and technology names (ferros, Photon, WiFi, Bluetooth, NFC, GPS, USB, LTE, NR, DNS, APN, MCS, MCC, VSWR, PMIC, UTC, DLS, DMS, IR, WPA2, WPA3, WEP, Dvorak, QWERTY), unit symbols (dBm, dB, dB-Hz, MHz, GHz, m, °C), the dozenal digit names (Zil, Zila, …).
+//! - **Never translated:** handles, pairing words, names (a kist's, a device's, a network's, a zone's), console lines, brand and technology names (ferros, Photon, WiFi, Bluetooth, NFC, GPS, USB, LTE, NR, DNS, APN, MCS, MCC, VSWR, PMIC, UTC, DMS, IR, WPA2, WPA3, WEP, Dvorak, QWERTY), unit symbols (dBm, dB, dB-Hz, MHz, GHz, m, °C), the dozenal digit names (Zil, Zila, …).
 //! - **Numbers are in the person's base:** a `Say` carries a count and its language writes it with `num` (tatau), or carries a value already written in that base as a `&str` when the caller formats it (an offset, a signal, a share).
 //! - **Script coverage** (`renders`): the display draws every text with one face, Oxanium +glyphs (payloads/display), by its character map with no shaping. A language the face cannot draw is carried in full but not offered, and reads as English while it is the setting, rather than drawing missing-glyph boxes.
 #![no_std]

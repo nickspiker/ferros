@@ -374,7 +374,7 @@ fn numerals_now() -> (u8, Option<[u8; 3]>) {
     (ferros_sys::device_base(), ferros_sys::lang::effective())
 }
 
-/// The device's base and language handed to Photon, where they win over Photon's own fleet settings (photon c7935249 `set_host_numerals`; owner, 2026-11-22: "That's an identity preference, not Photon. Same with language."): the person's identity preference reaches the device, and Photon follows the device. Photon has one dozenal form, so DMS (12) and DLS (G#8C) are both its dozenal; a language Photon's list lacks, or none, is English, as the shell's.
+/// The device's base and language handed to Photon, where they win over Photon's own fleet settings (photon c7935249 `set_host_numerals`; owner, 2026-11-22: "That's an identity preference, not Photon. Same with language."): the person's identity preference reaches the device, and Photon follows the device. a language Photon's list lacks, or none, is English, as the shell's.
 fn numerals_to_photon((base, lang): (u8, Option<[u8; 3]>)) {
     let b = match base {
         10 => photon_messenger::NumBase::Arabic,

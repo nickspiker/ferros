@@ -14,7 +14,7 @@ pub enum Num {
     Count(u64),
     /// A size in bytes: tatau's size, counted in bits wherever the base is not arabic.
     Bytes(u64),
-    /// A duration in nanoseconds: tatau's duration (DLS in seconds, DMS the hydrogen line's doublings).
+    /// A duration in nanoseconds: tatau's duration (DMS the hydrogen line's doublings).
     Ns(u64),
     /// A position or a name, not an amount (a core, a slot): its digits in the base, never doublings.
     /// The developer's form is `A#` decimal.
@@ -52,7 +52,7 @@ impl Num {
                 return match f.base {
                     tatau::Base::Arabic => write!(w, "{n}"),
                     tatau::Base::Hex => write!(w, "{n:X}"),
-                    tatau::Base::Dms | tatau::Base::Dls => tatau::dozenal_whole(w, f.style, n),
+                    tatau::Base::Dms => tatau::dozenal_whole(w, f.style, n),
                 };
             }
         };

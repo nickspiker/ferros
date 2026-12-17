@@ -142,7 +142,6 @@ pub fn text(m: Msg) -> &'static str {
         // ---- bases ----
         Msg::BaseArabic => "arapi",
         Msg::BaseHex => "tekau mā ono",
-        Msg::BaseDls => "tekau mā rua ā-raina (DLS)",
         Msg::BaseDms => "tekau mā rua ā-rahinga (DMS)",
         // ---- Appearance ----
         Msg::Brightness => "pīataata",

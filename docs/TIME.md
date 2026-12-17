@@ -214,7 +214,7 @@ The kernel hands both to every process in the one wall slot (preferences bytes 2
 | Base | Offset | Why |
 |---|---|---|
 | Arabic | legal | it matches the wall clocks, daylight time and all |
-| Dozenal (DMS, DLS) | standard, all year | the date rolls with the clock, not the law (owner: "dozenal stays") |
+| Dozenal (DMS) | standard, all year | the date rolls with the clock, not the law (owner: "dozenal stays") |
 | Hex | standard, all year | a linear count never jumps (the owner left hex to Claude) |
 
 So in daylight season an arabic date and a dozenal one can differ for an hour a day; that is intended.

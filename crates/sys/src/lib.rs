@@ -1528,7 +1528,7 @@ pub mod follow {
     }
 }
 
-/// The device's number base right now (tatau's code: 10 arabic, 12 DMS, 16 hex, G#8C DLS). Read it at draw time, not once: the person can change it while the app runs.
+/// The device's number base right now (tatau's code: 10 arabic, 12 DMS, 16 hex). Read it at draw time, not once: the person can change it while the app runs.
 pub fn device_base() -> u8 {
     arc_u8(PREFS + PREF_BASE)
 }

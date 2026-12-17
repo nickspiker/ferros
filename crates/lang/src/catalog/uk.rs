@@ -142,7 +142,6 @@ pub fn text(m: Msg) -> &'static str {
         // ---- bases ----
         Msg::BaseArabic => "арабська",
         Msg::BaseHex => "шістнадцяткова",
-        Msg::BaseDls => "дюжинна лінійна (DLS)",
         Msg::BaseDms => "дюжинна за величиною (DMS)",
         // ---- Appearance ----
         Msg::Brightness => "яскравість",

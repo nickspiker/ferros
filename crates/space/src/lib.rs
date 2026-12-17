@@ -15,7 +15,7 @@
 //! | time zone | the fleet's scope `ke` | automatic `u` (1 or 0), then the IANA id by hand `a` when there is one | none: the identity service writes it to the kernel (SYS_ZONE op 4) on each device, which follows it unless its settings say otherwise |
 //! | language | the fleet's scope `ke` | the language `wl` (its ISO 639-3 code) | none: the identity service writes it to the kernel (SYS_LANG op 2) on each device, which follows it unless its settings say otherwise |
 //! | do not disturb | the fleet's scope `ke` | on `u` (1 or 0) | none: the identity service writes it to the kernel (preference 40) on each device |
-//! | number base | the fleet's scope `ke` | the number base `u` (tatau's code: 10 arabic, 12 DMS, 16 hex, G#8C DLS) | none: the identity service writes it to the kernel (SYS_BASE op 2) on each device, which follows it unless its settings say otherwise |
+//! | number base | the fleet's scope `ke` | the number base `u` (tatau's code: 10 arabic, 12 DMS, 16 hex) | none: the identity service writes it to the kernel (SYS_BASE op 2) on each device, which follows it unless its settings say otherwise |
 //! | developer pin | developer `ke` | the bundle's commitment `hp`, then the developer's name `a` when their first kist gave one; the entry's stamp is when it was pinned | a `pin` section of `kists.list` (trust on first stow) |
 //! | person | the handle proof `hP` | the person (fgtw::people::Person) wrapped `v'W'`: the pinned identity key, the genesis, the fleet it folded to, the name the person gave them | none: the identity service's own (payloads/fgtw), written by the system's add-a-person sheet, served to a kist granted `people` (docs/FACETS.md "People") |
 //! | kist people | developer `ke`, option `hp` | all `u` (1) or chosen (0); all while unset | none: the kist's card |
@@ -258,7 +258,7 @@ pub fn base(space: &Space, key: &KindKey) -> Option<u8> {
     fgtw::prefs::base(space, key)
 }
 
-/// The person chose their number base on one of their devices (its settings page, following them): fgtw::prefs's writer, a vsf `u` stamped past its last write. `code` is tatau's (10, 12, 16, G#8C); anything else is refused (false). True when the space changed.
+/// The person chose their number base on one of their devices (its settings page, following them): fgtw::prefs's writer, a vsf `u` stamped past its last write. `code` is tatau's (10, 12, 16); anything else is refused (false). True when the space changed.
 pub fn set_base(space: &mut Space, key: &KindKey, by: &[u8; 32], code: u8, now: i64) -> bool {
     fgtw::prefs::set_base(space, key, by, code, now)
 }
@@ -2156,11 +2156,11 @@ mod tests {
     fn the_persons_base_follows_them() {
         let mut sa = Space::new();
         assert_eq!(base(&sa, &kk()), None);
-        assert!(set_base(&mut sa, &kk(), &PRO, 0x8C, 2000));
-        assert!(!set_base(&mut sa, &kk(), &PRO, 0x8C, 2001), "the same choice changes nothing");
+        assert!(set_base(&mut sa, &kk(), &PRO, 10, 2000));
+        assert!(!set_base(&mut sa, &kk(), &PRO, 10, 2001), "the same choice changes nothing");
         assert!(!set_base(&mut sa, &kk(), &PRO, 8, 2002), "not a base");
         let mut sb = hand_over(&sa);
-        assert_eq!(base(&sb, &kk()), Some(0x8C));
+        assert_eq!(base(&sb, &kk()), Some(10));
         assert!(set_base(&mut sb, &kk(), &OTHER, 16, 1500));
         sa.merge(hand_over(&sb));
         assert_eq!(base(&sa, &kk()), Some(16));

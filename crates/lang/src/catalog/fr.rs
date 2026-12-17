@@ -142,7 +142,6 @@ pub fn text(m: Msg) -> &'static str {
         // ---- bases ----
         Msg::BaseArabic => "arabe",
         Msg::BaseHex => "hexadécimal",
-        Msg::BaseDls => "duodécimal linéaire (DLS)",
         Msg::BaseDms => "duodécimal en magnitude (DMS)",
         // ---- Appearance ----
         Msg::Brightness => "luminosité",

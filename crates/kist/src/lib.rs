@@ -546,7 +546,7 @@ pub fn write_version(w: &mut impl core::fmt::Write, f: tatau::Fmt, parts: &[u64]
         match f.base {
             tatau::Base::Arabic => write!(w, "{p}")?,
             tatau::Base::Hex => write!(w, "{p:X}")?,
-            tatau::Base::Dms | tatau::Base::Dls => tatau::dozenal_whole(w, f.style, p)?,
+            tatau::Base::Dms => tatau::dozenal_whole(w, f.style, p)?,
         }
     }
     Ok(())
@@ -1958,7 +1958,7 @@ mod tests {
         assert_eq!(shown(w, &[0, 1, 0]), "Zila.Zil");
         assert_eq!(shown(w, &[0, 0, 12]), "Zila Zil");
         assert_eq!(shown(w, &[0, 0, 0]), "Zil");
-        assert_eq!(shown(tatau::Fmt::new(tatau::Base::Dls, tatau::Style::Words), &[1, 23]), "Zila.Zila Stelor");
+        assert_eq!(shown(tatau::Fmt::new(tatau::Base::Dms, tatau::Style::Words), &[1, 23]), "Zila.Zila Stelor");
         // Glyphs: the face's digit characters, packed.
         assert_eq!(shown(tatau::Fmt::new(tatau::Base::Dms, tatau::Style::Glyphs), &[0, 1, 13]), "\u{11}.\u{11}\u{11}");
     }

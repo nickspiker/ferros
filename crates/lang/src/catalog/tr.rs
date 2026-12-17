@@ -142,7 +142,6 @@ pub fn text(m: Msg) -> &'static str {
         // ---- bases ----
         Msg::BaseArabic => "onluk",
         Msg::BaseHex => "onaltılık",
-        Msg::BaseDls => "onikilik doğrusal (DLS)",
         Msg::BaseDms => "onikilik büyüklük (DMS)",
         // ---- Appearance ----
         Msg::Brightness => "parlaklık",

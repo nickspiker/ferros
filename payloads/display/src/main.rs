@@ -6014,7 +6014,7 @@ fn calendar() -> Cal {
     Cal { date, rings: [(monthf, 12), (weekf, 7), (hours, 12)] }
 }
 
-/// A line of a corner's text, on the stack (the chrome draws without the heap's growth). 64 bytes hold the longest line `measure_text` makes in any base (a DLS value is an arrow, up to a dozen digits, the point and the unit), so a write past it is a bug there and panics.
+/// A line of a corner's text, on the stack (the chrome draws without the heap's growth). 64 bytes hold the longest line `measure_text` makes in any base (a DMS value is an arrow, a few digits, the point and the unit), so a write past it is a bug there and panics.
 #[derive(Clone, Copy)]
 struct Txt {
     b: [u8; 64],
@@ -6037,7 +6037,7 @@ impl Txt {
         }
         self
     }
-    /// `v / unit` in the device's base (tatau, owner 2026-11-10: "the console seems to not respect my base choice"): Arabic with `places` digits after the point, rounded half away from zero; hex the whole value; DLS the exact value at the base's significant digits; DMS its doublings, signed. Zero in DMS has no doublings and is written 0.
+    /// `v / unit` in the device's base (tatau, owner 2026-11-10: "the console seems to not respect my base choice"): Arabic with `places` digits after the point, rounded half away from zero; hex the whole value; DMS its doublings, signed. Zero in DMS has no doublings and is written 0.
     fn num(&mut self, v: i64, unit: i64, places: u32) -> &mut Txt {
         use core::fmt::Write as _;
         let f = ferros_sys::numbers(tatau::Style::Glyphs);
@@ -6049,10 +6049,6 @@ impl Txt {
                     self.s("-");
                 }
                 let _ = write!(self, "{whole:X}");
-                return self;
-            }
-            tatau::Base::Dls => {
-                let _ = tatau::dls_value(self, f.style, v < 0, v.unsigned_abs() as u128, unit.unsigned_abs() as u128, f.sig);
                 return self;
             }
             tatau::Base::Dms => {

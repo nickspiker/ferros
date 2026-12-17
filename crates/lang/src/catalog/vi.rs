@@ -142,7 +142,6 @@ pub fn text(m: Msg) -> &'static str {
         // ---- bases ----
         Msg::BaseArabic => "thập phân",
         Msg::BaseHex => "thập lục phân",
-        Msg::BaseDls => "thập nhị phân tuyến tính (DLS)",
         Msg::BaseDms => "thập nhị phân độ lớn (DMS)",
         // ---- Appearance ----
         Msg::Brightness => "độ sáng",
