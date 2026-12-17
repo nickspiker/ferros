@@ -21,6 +21,8 @@ use photon_core::wire::{self, Frame};
 
 mod add;
 mod addview;
+/// This device's addresses published to fgtw.org's phonebook (docs/FLEET-SESSION.md "What ferros lacks", item 0).
+mod announce;
 /// The fleet's capsule source's bookkeeping (ops 38, 39, 40; `capsule_want`).
 mod capsule;
 mod depart;
@@ -413,6 +415,12 @@ impl Udp {
         let mut r = [0u8; 16];
         let _ = self.call(&m, &mut r);
     }
+    /// INFO's reply as far as the flags byte (op 3: the addresses traffic of each family leaves with, announce.rs `entries`), or None when the stack did not answer.
+    fn info(&self) -> Option<[u8; announce::INFO_BYTES]> {
+        let mut out = [0u8; announce::INFO_BYTES];
+        let n = self.call(&[3], &mut out);
+        (n >= 51 && n != ERR).then_some(out)
+    }
     /// INFO's flags byte (bit 0 an IPv4 route, bit 1 an IPv6 one) and whether the stack answered at all.
     fn flags(&self) -> Option<u8> {
         let mut out = [0u8; 64];
@@ -770,6 +778,8 @@ struct Client {
     capsules: capsule::Capsules,
     /// The fleet sessions open with this device as their far end (session.rs): dropped at the lock.
     sessions: session::Sessions,
+    /// This device's address set at fgtw.org's phonebook (announce.rs, `announce_step`).
+    announce: announce::Announce,
 }
 
 impl Client {
@@ -1774,6 +1784,8 @@ impl Client {
         self.owner_due_us = 0;
         self.registry_asked = false;
         self.verdict = V_NONE;
+        // The set published was under this identity's handle proof: the next identity's is its own.
+        self.announce = announce::Announce::new();
         // A forget held for the map (op 47) is answered before its state goes: the map's requests wait on it.
         self.space_ahead_end(1);
         self.space = space::SpaceSync::new();
@@ -1950,6 +1962,103 @@ impl Client {
             self.join_confirmed = false;
             self.radios(None);
             self.verdict = V_OWNED;
+        }
+    }
+
+    /// This device's addresses published to fgtw.org's phonebook as one signed set (fgtw::phonebook `DeviceAddressSet`; docs/FLEET-SESSION.md "What ferros lacks", item 0), so a device of the fleet that is not on this network can find where this one is.
+    /// The rule: only a device bound to its identity's fleet, with that identity's roots in hand, publishes. An unbound device, or one with no identity in hand (locked, or no handle typed), publishes nothing, and that is no error: the record names the handle proof, which a locked device does not hold, and the worker holds a member's record to its fleet's floor.
+    /// When: at an edge alone, never on a clock. The edges are the device becoming bound with roots, Eagle time becoming known, the fleet's chain coming to hand, and a change of INFO's flags as `ip`'s watch says them (`net_watch`: a route of either family coming or going, the cellular call, the person). A set the same as the one last published is not sent again.
+    /// What the watch does not ring for: an address that changes while the flags stay as they were (see the doc). That change is not published until the next edge.
+    /// Signed by this device's own keys and no other (`self.keys`, rooted in the ira: Ed25519, with Falcon-512 and SLH-DSA beside it when the fleet's chain says this device declared them, `declared_mask`). The identity's seed and the fleet key sign nothing here.
+    /// No timer (owner, 2026-12-16: "drop"): a try that fails, fgtw.org not answering say, is made again at the next edge and not before.
+    fn announce_step(&mut self, fl: u8) {
+        let ready = self.bound && self.hp.is_some();
+        let stamp = eagle();
+        let chain = self.hp.and_then(|hp| self.held.borrow().get(&hp).cloned().filter(|c| c.is_member(&self.me)));
+        self.announce.follow((ready, fl & announce::FLAGS, stamp != 0, chain.is_some()));
+        // Nothing owed, no fleet to publish under, or no route to fgtw.org: the edge that changes any of them comes back here.
+        if !ready || fl & 3 == 0 || !self.announce.due {
+            return;
+        }
+        let Some(hp) = self.hp else { return };
+        // Whatever this try comes to, the next is at the next edge.
+        self.announce.due = false;
+        // A set stamped zero would be refused as stale by every later one's guard, and a reader could not order it.
+        if stamp == 0 {
+                self.log.put(b"fgtw: phonebook: no Eagle time yet: this device's address set waits");
+                self.log.line();
+            return;
+        }
+        let Some(info) = self.udp.info() else {
+                self.log.put(b"fgtw: phonebook: ip gave no addresses: this device's address set waits");
+                self.log.line();
+            return;
+        };
+        let entries = announce::entries(&info, join::PORT, stamp);
+        if self.announce.published.as_ref().is_some_and(|p| announce::same_set(p, &entries)) {
+            self.announce.due = false;
+            return;
+        }
+        // Nothing another device could reach (a CLAT address alone, say): no set is sent, and the one fgtw.org holds stands until the next edge.
+        if entries.is_empty() {
+            self.announce.due = false;
+            self.log.put(b"fgtw: phonebook: this device has no address another device could reach: nothing published");
+            self.log.line();
+            return;
+        }
+        // The schemes the fleet's chain knows this device signs with: the worker refuses a member's record signed below its fleet's floor.
+        // The chain held for this identity, with this device a member in it (as facets.rs `member_chain` reads it).
+        let Some(chain) = chain else {
+                self.log.put(b"fgtw: phonebook: the fleet's chain is not held: this device's address set waits");
+                self.log.line();
+            return;
+        };
+        let mask = chain.declared_mask(&self.me);
+        fgtw::set_clock(stamp);
+        // On the X3, as every signature with this device's member key is made (`binding_make`): SLH-DSA-128s takes seconds on a worker.
+        ferros_sys::pin(ferros_sys::CORES_BIG);
+        let (rec, eggs, set) = fgtw::phonebook::Record::sign_device_address_set(&self.keys, mask, &hp, &entries, stamp);
+        ferros_sys::pin(0);
+        // The request Photon sends (fgtw::client `pb_put_doc`): a complete VSF document, one section `pb_put`, fields `rec`, `eggs`, `set`.
+        use fgtw::client::FgtwTransport as _;
+        let (r, ip) = {
+            let s = self.seed();
+            let r = fgtw::client::pb_put_doc(&rec, &eggs, Some(&set)).and_then(|doc| s.post(doc));
+            (r, s.ip.get())
+        };
+        self.seed_ip = ip;
+        // The answer as fgtw reads it (`pb_answer`): the worker's `error` section with its reason and its detail, else stored (the worker's `pb_ok`) when the transport says the exchange went well.
+        // WHY the range: the status is the far end's word, and one outside it with no document of the worker's is some other server's answer.
+        let r = r.and_then(|a| match fgtw::client::error_frame(&a.body) {
+            Some(refusal) => Ok(Some(refusal)),
+            None if (200..300).contains(&a.status) => Ok(None),
+            None => Err(alloc::format!("fgtw.org answered A#{} with no document of the worker's", a.status)),
+        });
+        match r {
+            Ok(None) => {
+                self.log.put(b"fgtw: phonebook: this device's address set published (A#");
+                self.log.dec(entries.len() as u64);
+                self.log.put(b" addresses)");
+                self.log.line();
+                self.announce.published = Some(entries);
+            }
+            // No answer, or one that was not the worker's: tried again at the next edge.
+            Err(e) => {
+                self.log.put(b"fgtw: phonebook: this device's address set not published: ");
+                self.log.put(e.as_bytes());
+                self.log.line();
+            }
+            // The worker's refusal by its reason (`stale`, `bad_signature`, `bad_record`): the same bytes would be refused again, so nothing is tried before the next edge.
+            // `stale` says fgtw.org holds a set of this device stamped at or after this one: this device's clock stood behind the one it published by.
+            Ok(Some((reason, detail))) => {
+                self.log.put(if reason == "stale" { b"fgtw: phonebook: fgtw.org holds a set of this device stamped later than this one: not published: ".as_slice() } else { b"fgtw: phonebook: fgtw.org refused this device's address set: " });
+                self.log.put(reason.as_bytes());
+                self.log.put(b": ");
+                self.log.put(detail.as_bytes());
+                self.log.line();
+                self.announce.published = None;
+                self.announce.due = false;
+            }
         }
     }
 
@@ -2986,6 +3095,9 @@ impl Client {
                 self.depart_event(fgtw::flow::Event::LinkUp);
                 self.add_event(fgtw::flow::Event::LinkUp);
             }
+            // This device's addresses to fgtw.org's phonebook, when being bound or the network's flags changed (`announce_step`).
+            self.announce_step(fl);
+            lap.mark(b"announce");
             // Also the moment FGTW's answer window closes (`lookup`), so fgtw.org follows a silent network a quarter second later, not at the next 2 s.
             let window_closed = self.fgtw_asked_us != 0 && t.wrapping_sub(self.fgtw_asked_us) >= 1 << 18;
             if self.hp.is_some() && !self.bound && matches!(self.verdict, V_LOOKING | V_UNREACHABLE | V_FRESH) && (window_closed || t.saturating_sub(self.last_lookup_us) >= if self.verdict == V_LOOKING { 2_000_000 } else { 30_000_000 }) {
@@ -3322,7 +3434,7 @@ extern "C" fn work(_: u64) -> ! {
     // What peers' transfers may hold here (photon_core `bound_inbound`): a SPEC asks up to 4 MiB and its buffer is made whole at once, a sender has 26 letters, and this heap is 8 MiB. The largest frame this service takes is a fleet chain (A#225840 bytes at 30 ops on the Pro, 2026-11-22, about 7.5 KB an op), so 2 MiB for one leaves room for about 270 ops, and half the heap for all in flight together.
     pt.bound_inbound(IN_MOST, IN_BUDGET);
     let given = unsafe { GIVEN };
-    let mut c = Client { log, udp, keys, me, identity_seed: None, hp: None, bound: false, fleet_key: None, fleet_rev: 0, unhandled_said: Vec::new(), lock_epoch: 0, members: Vec::new(), chain_seen: 0, pt, sponsors: Vec::new(), request_t: 0, request_frame: Vec::new(), join_confirmed: false, owner_asked: false, owner_due_us: 0, holder: 0, holder_asked: false, request: None, request_posted: 0, registry_asked: false, registry_due_us: 0, radios_on: false, radios_last: None, radios_missed: false, radios_at: 0, dep: depart::Departing::new(), removing: None, sec: None, sec_check: false, net_up: false, offline_looks: 0, last_beacon_us: 0, last_ping_us: 0, last_words_us: 0, persist: false, chain_held: Vec::new(), verdict: V_NONE, last_lookup_us: 0, seed_heard_us: 0, join_checked_us: 0, seed_ip: None, given, given_asked_t: 0, held: core::cell::RefCell::new(fgtw::held::HeldChains::new()), held_fan: core::cell::RefCell::new(fgtw::held::HeldFanouts::new()), add: add::Sponsoring::new(), listening: (false, false), depart_shown: false, listen_pass: 0, listen_said: (255, 255), offered: Vec::new(), select_waiting: None, selected_by: None, entry: 0, space: space::SpaceSync::new(), watchers: Vec::new(), watch_gen: 0, watch_seen: Vec::new(), fgtw_asked_us: 0, facets: facets::Facets::new(), capsules: capsule::Capsules::default(), sessions: session::Sessions::new(me) };
+    let mut c = Client { log, udp, keys, me, identity_seed: None, hp: None, bound: false, fleet_key: None, fleet_rev: 0, unhandled_said: Vec::new(), lock_epoch: 0, members: Vec::new(), chain_seen: 0, pt, sponsors: Vec::new(), request_t: 0, request_frame: Vec::new(), join_confirmed: false, owner_asked: false, owner_due_us: 0, holder: 0, holder_asked: false, request: None, request_posted: 0, registry_asked: false, registry_due_us: 0, radios_on: false, radios_last: None, radios_missed: false, radios_at: 0, dep: depart::Departing::new(), removing: None, sec: None, sec_check: false, net_up: false, offline_looks: 0, last_beacon_us: 0, last_ping_us: 0, last_words_us: 0, persist: false, chain_held: Vec::new(), verdict: V_NONE, last_lookup_us: 0, seed_heard_us: 0, join_checked_us: 0, seed_ip: None, given, given_asked_t: 0, held: core::cell::RefCell::new(fgtw::held::HeldChains::new()), held_fan: core::cell::RefCell::new(fgtw::held::HeldFanouts::new()), add: add::Sponsoring::new(), listening: (false, false), depart_shown: false, listen_pass: 0, listen_said: (255, 255), offered: Vec::new(), select_waiting: None, selected_by: None, entry: 0, space: space::SpaceSync::new(), watchers: Vec::new(), watch_gen: 0, watch_seen: Vec::new(), fgtw_asked_us: 0, facets: facets::Facets::new(), capsules: capsule::Capsules::default(), sessions: session::Sessions::new(me), announce: announce::Announce::new() };
     c.run()
 }
 
