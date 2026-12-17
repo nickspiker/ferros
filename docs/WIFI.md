@@ -195,6 +195,26 @@ Ring sends (udplat spawned with input, every echo thru its ring, voice class; th
 - **The chip's own hold** (1.1 ms with L1 off) is the next thing to find: AMPDU aggregation for the voice TID (`ampdu_tid` 6 off), the firmware's completion coalescing, or the air. Not yet measured apart.
 - **ip's tables** (NO-CEILINGS N1: the datagram queue, ports, held receives, watches, readers, the resolver's, and now the rings' table of 64) are still fixed: they become `Vec`s when ip carries a heap, which needs the TCP blocks moved into it (NO-CEILINGS 7). The rings themselves have no fixed size: each is the size its socket asks, from a pool that grows.
 
+## The BCM4390 (komodo, 2026-12-16)
+
+komodo's chip is a BCM4390 revision 5 where husky's is a BCM4398, on the same controller.
+Its shared area reads the same as the BCM4398's (flags G#7025_0109, IPC 9, 40 flow rings, 43 submit rings, 4 completion rings), and the driver's steps up to the firmware's boot are husky's.
+
+**Its firmware (27.10.1121.57.10) wants the ring indices in host memory.**
+With the indices left in the TCM, as the BCM4398 takes them, it booted, printed `EL: 30 de5c 300` at hostready and never read the control ring; a second doorbell trapped it (a data abort at address 0 in its main thread, pc G#2F677C).
+Read in the firmware's own code (the image from komodo's factory vendor partition, disassembled on the host):
+- Its doorbell handler (G#2F75A4) runs the ring set-up (G#2F67CC) while the bus is not yet up, and logs `de5c` with the interrupt word when that fails. G#300 is both doorbells pending.
+- The set-up calls its index set-up (G#2F5E50), which takes ring_info's four host addresses (+20 submit write, +28 submit read, +36 completion write, +44 completion read) and marks each array it was given. The set-up then fails if any of the four is unmarked.
+- Before failing it has run the host capability step once, which frees its debug ring when the host does not ask for one. Run a second time, by the next doorbell, that step reads thru the pointer it freed: the trap.
+- Seen in its memory after the failure: its bus structure with the interrupt word G#300, not up, the four marks zero, the debug ring's pointer zero.
+
+So for this chip pcie1 keeps an index page in its DMA region (`HIDX`): its submit write indices at +0 and its completion read indices at +G#300, written there instead of to the TCM; the firmware's own at +G#100 and +G#200, which the driver does not read (it finds completions by their epoch and XOR, as before).
+Nothing else differs: the doorbell, hostready, the host capability word and the ring sizes are husky's.
+
+Ruled out on the way, each measured: the SysMMU in front of the controller (off: `SYSMMU_HSI2_CTRL` 0 in `diag status`), the S2MPU (no fault latched), either end's PCIe error words (unchanged across hostready), the chip's DMA engines (idle, no error, nothing posted), the backplane power request (already granted), and the delay before hostready.
+
+When a firmware does not answer its first ioctl, the driver now prints what it did with the request: the ring indices, its flags, the PCIe core's DMA engines and interrupt words, both ends' status and error words, and its console since hostready.
+
 ## 0. Address map (ch1 = HSI2 "GEN3A_1", not HSI1)
 
 Source: ZDT/zuma-pcie.dtsi:75-122, ZDT/zuma-board-pcie.dtsi:31-43.

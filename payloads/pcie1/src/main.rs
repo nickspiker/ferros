@@ -1224,6 +1224,7 @@ fn run(d: &mut Drv, stage: u8, files: &mut [u8]) {
     // DMA region layout: the five common rings, the 8-byte scratch, the ioctl request buffer, 8 ioctl response buffers (8 KiB), 8 event buffers (2 KiB).
     const RINGS: [(u32, u16, u16); 5] = [(0x0_0000, 64, 40), (0x0_1000, 512, 32), (0x0_5000, 64, 24), (0x0_6000, 1024, 24), (0x0_C000, 512, 40)];
     const SCRATCH: u32 = 0x1_1000;
+    const HIDX: u32 = 0x1_2000;
     const IOCTL_REQ: u32 = 0x1_3000;
     const IOCTL_RESP: u32 = 0x2_0000;
     const EVENT_BUF: u32 = 0x3_0000;
@@ -1265,6 +1266,16 @@ fn run(d: &mut Drv, stage: u8, files: &mut [u8]) {
         d.tcm_wr(d2h_w + 4 * i, 0);
         d.tcm_wr(d2h_r + 4 * i, 0);
     }
+    // The BCM4390's firmware (27.10.1121.57.10) does not start its rings unless the host gives it all four index arrays in host memory (ring_info's host addresses at +20, +28, +36 and +44): its set-up fails on a zero one (read in its code: the four are checked after its index set-up, and the failure is its console's `EL: 30 de5c`), the doorbell after that finds nothing set up, and a second one traps it.
+    // So for that chip the indices live in the DMA region's index page: this side writes its submit write indices at +0 and its completion read indices at +G#300, the firmware writes its submit read indices at +G#100 and its completion write indices at +G#200 (4 bytes an index, 43 submit rings and 4 completion rings at most as it reports).
+    // The BCM4398 and BCM4383 run with the indices in the TCM, as before.
+    let hidx = if chip & 0xFFFF == 0x4390 { dma + HIDX } else { 0 };
+    if hidx != 0 {
+        for (k, off) in [0u32, 0x100, 0x200, 0x300].iter().enumerate() {
+            d.tcm_wr(ri + 20 + 8 * k as u32, hidx + off);
+            d.tcm_wr(ri + 24 + 8 * k as u32, 0);
+        }
+    }
     d.tcm_wr(sh + 56, dma + SCRATCH);
     d.tcm_wr(sh + 60, 0);
     d.tcm_wr(sh + 52, 8);
@@ -1275,7 +1286,7 @@ fn run(d: &mut Drv, stage: u8, files: &mut [u8]) {
     let cons_before = d.tcm_rd(cons + 16);
     let t0 = d.now();
     let rx_off = d.tcm_rd(sh + 36);
-    let mut m = Msgbuf { dma, h2d_w, d2h_r, w: 0, seq: 254, rd: 0, dseq: 254, trans: 0, silent: 0, verbose: stage < 11, t0, rx_off, scan_done: false, seen: [[0; 6]; 96], nseen: 0, want: [0; 32], want_len: 0, target: None, band: 0, linked: false, keyed: false, join_failed: false, rxp_w: 0, rxp_seq: 254, rx_rd: 0, rx_dseq: 254, rx_frames: 0, flow_status: None, tx_w: 0, tx_rd: 0, tx_dseq: 254, tx_done: 0, tx_status: 0, sfh: false, tx_ooo: 0, tx_bad: 0, tx_busy: 0, tx_seq: [0; TX_BUFS as usize], tx_at: [0; TX_BUFS as usize], vo: false, vo_w: 0, vo_dirty: false, be_dirty: false, vo_n: 0, chip_n: 0, chip_t: 0, chip_most: 0, out_most: 0, mac: [0; 6], xid: 0, offer: None, acked: false, nak: false, lease: [[0; 4]; 3], lease_s: 0, serving: false, rxq: [(0, 0, 0); RX_BUFS as usize], rxq_t: [0; RX_BUFS as usize], rxq_head: 0, rxq_len: 0, nets: [Net::EMPTY; 32], nnets: 0, scan_gen: 0, scan_ver: 1, quiet: false, outcome: 0, rx_up: false, retry_s: 1 << 6, kept: Vec::new(), kept_gen: 0, gone: false, fresh_link: false, served: false, irq: false, want_open: false, once: false };
+    let mut m = Msgbuf { dma, h2d_w, d2h_r, hidx, w: 0, seq: 254, rd: 0, dseq: 254, trans: 0, silent: 0, verbose: stage < 11, t0, rx_off, scan_done: false, seen: [[0; 6]; 96], nseen: 0, want: [0; 32], want_len: 0, target: None, band: 0, linked: false, keyed: false, join_failed: false, rxp_w: 0, rxp_seq: 254, rx_rd: 0, rx_dseq: 254, rx_frames: 0, flow_status: None, tx_w: 0, tx_rd: 0, tx_dseq: 254, tx_done: 0, tx_status: 0, sfh: false, tx_ooo: 0, tx_bad: 0, tx_busy: 0, tx_seq: [0; TX_BUFS as usize], tx_at: [0; TX_BUFS as usize], vo: false, vo_w: 0, vo_dirty: false, be_dirty: false, vo_n: 0, chip_n: 0, chip_t: 0, chip_most: 0, out_most: 0, mac: [0; 6], xid: 0, offer: None, acked: false, nak: false, lease: [[0; 4]; 3], lease_s: 0, serving: false, rxq: [(0, 0, 0); RX_BUFS as usize], rxq_t: [0; RX_BUFS as usize], rxq_head: 0, rxq_len: 0, nets: [Net::EMPTY; 32], nnets: 0, scan_gen: 0, scan_ver: 1, quiet: false, outcome: 0, rx_up: false, retry_s: 1 << 6, kept: Vec::new(), kept_gen: 0, gone: false, fresh_link: false, served: false, irq: false, want_open: false, once: false };
     // Control submit ring: 8 ioctl response buffers and 8 event buffers first (the firmware DMAs ioctl results into a posted response buffer, named by its request id in the completion).
     for b in 0..8u32 {
         m.post(d, 0x0B, 1 + b, [8192, 0, dma + IOCTL_RESP + 0x2000 * b, 0, 0, 0, 0, 0]);
@@ -1289,7 +1300,27 @@ fn run(d: &mut Drv, stage: u8, files: &mut [u8]) {
             d.put(b"ver: ");
             d.text(dma + IOCTL_RESP + 0x2000 * b, len);
         }
-        r => d.kv(b"ver failed, status", r.map(|r| r.0).unwrap_or(u32::MAX)),
+        r => {
+            d.kv(b"ver failed, status", r.map(|r| r.0).unwrap_or(u32::MAX));
+            // What the firmware did with the request: the control submit ring's indices as it keeps them, the three completion rings' write indices, its flags (a trap sets G#400), the mailbox interrupt status and what its console said since hostready.
+            let v = d.tcm_rd(h2d_w);
+            d.kv(b"h2d_w[0]", v);
+            let v = d.tcm_rd(h2d_r);
+            d.kv(b"h2d_r[0]", v);
+            for i in 0..3u32 {
+                let v = d.tcm_rd(d2h_w + 4 * i);
+                d.kv(b"d2h_w", v);
+            }
+            let v = d.tcm_rd(sh);
+            d.kv(b"sh.flags", v);
+            link_words(d);
+            let now = d.tcm_rd(cons + 16);
+            d.kv(b"cons.idx before", cons_before);
+            d.kv(b"cons.idx now", now);
+            if now > cons_before {
+                console_dump(d, buf, size, cons_before, now - cons_before);
+            }
+        }
     }
     d.flush();
     if stage >= 10 {
@@ -1358,6 +1389,8 @@ struct Msgbuf {
     dma: u32,
     h2d_w: u32,
     d2h_r: u32,
+    /// The host's index page in the DMA region where the firmware keeps the ring indices there (`HIDX`), else 0: the indices are the TCM's.
+    hidx: u32,
     /// H2D control submit write index and sequence (epoch = seq % 253, seq from 254; flags = phase G#80 on the first lap).
     w: u32,
     seq: u32,
@@ -1522,6 +1555,22 @@ struct Target {
 }
 
 impl Msgbuf {
+    /// This side's write index of the submit ring at byte offset `off` of the index array: to the host's index page where the firmware reads the indices from host memory (the BCM4390), else to the TCM.
+    fn h2d_wr(&self, d: &mut Drv, off: u32, v: u32) {
+        if self.hidx != 0 {
+            dw(self.hidx + off, v);
+        } else {
+            d.tcm_wr(self.h2d_w + off, v);
+        }
+    }
+    /// This side's read index of the completion ring at byte offset `off`, as `h2d_wr`.
+    fn d2h_rd(&self, d: &mut Drv, off: u32, v: u32) {
+        if self.hidx != 0 {
+            dw(self.hidx + 0x300 + off, v);
+        } else {
+            d.tcm_wr(self.d2h_r + off, v);
+        }
+    }
     /// Write one control submit item (cmn_msg_hdr + 32 bytes of body); `ring` publishes.
     fn post(&mut self, _d: &mut Drv, ty: u32, req: u32, body: [u32; 8]) {
         let phase = if (self.w / 64) % 2 == 0 { 0x80 } else { 0 };
@@ -1537,7 +1586,7 @@ impl Msgbuf {
     /// Publish posted items: the TCM write index, then doorbell 0 (BAR0 + G#2140).
     fn ring(&mut self, d: &mut Drv) {
         ferros_sys::dma_barrier();
-        d.tcm_wr(self.h2d_w, self.w % 64);
+        self.h2d_wr(d, 0, self.w % 64);
         d.wr(MEM, 0x2140, 0xFF00_0000 | (self.w % 64));
     }
     /// Post receive buffer `i` (2 KiB at RX_BASE + i × G#800) on the rxpost ring: host_rxbuf_post_t — header (type G#11, request id = G#1000 + i), u16 metadata length 0, u16 data length, rsvd, metadata address 0, data address.
@@ -1555,7 +1604,7 @@ impl Msgbuf {
     /// Publish posted rx buffers: rxpost write index (H2D slot 1), doorbell 0 for ring 1.
     fn ring_rx(&mut self, d: &mut Drv) {
         ferros_sys::dma_barrier();
-        d.tcm_wr(self.h2d_w + 4, self.rxp_w % 512);
+        self.h2d_wr(d, 4, self.rxp_w % 512);
         d.wr(MEM, 0x2140, 0xFF00_0000 | 1 << 16 | (self.rxp_w % 512));
     }
     /// Consume rx completions (host_rxbuf_cmpl_t, type G#12: request id = buffer, data_len +14, data_offset +16): log length and EtherType, re-post the buffer. The read index goes back to the chip once for the whole run of completions, not once each (each is a register write thru a syscall).
@@ -1572,7 +1621,7 @@ impl Msgbuf {
             self.rx_one(d, words);
         }
         if self.rx_rd != rd0 {
-            d.tcm_wr(self.d2h_r + 8, self.rx_rd);
+            self.d2h_rd(d, 8, self.rx_rd);
         }
     }
     /// One rx completion (its ten words), taken.
@@ -1722,7 +1771,7 @@ impl Msgbuf {
         }
         // The read index back once for the run, as `pump_rx` does.
         if self.tx_rd != rd0 {
-            d.tcm_wr(self.d2h_r + 4, self.tx_rd);
+            self.d2h_rd(d, 4, self.tx_rd);
         }
     }
     /// One line of the transmit path's totals since serving began: `tx: A#<posted> posted, A#<done> completed, A#<n> out of order, A#<n> not sent (last status G#<s>), 802.3+LLC <0|1>`.
@@ -1787,12 +1836,12 @@ impl Msgbuf {
         ferros_sys::dma_barrier();
         // The voice ring first: its frames are the ones waited for.
         if self.vo_dirty {
-            d.tcm_wr(self.h2d_w + 12, self.vo_w % 512);
+            self.h2d_wr(d, 12, self.vo_w % 512);
             d.wr(MEM, 0x2140, 0xFF00_0000 | 6 << 16 | (self.vo_w % 512));
             self.vo_dirty = false;
         }
         if self.be_dirty || !self.vo {
-            d.tcm_wr(self.h2d_w + 8, self.tx_w % 512);
+            self.h2d_wr(d, 8, self.tx_w % 512);
             d.wr(MEM, 0x2140, 0xFF00_0000 | 5 << 16 | (self.tx_w % 512));
             self.be_dirty = false;
         }
@@ -1879,7 +1928,7 @@ impl Msgbuf {
             }
             self.dseq += 1;
             self.rd = (self.rd + 1) % 64;
-            d.tcm_wr(self.d2h_r, self.rd);
+            self.d2h_rd(d, 0, self.rd);
             if self.verbose {
                 d.hex(((d.now().wrapping_sub(self.t0) * 1_000_000) / d.freq) as u32);
                 d.put(b"us d2h ctrl:");
@@ -2448,6 +2497,66 @@ fn dma_put(a: u32, data: &[u8]) {
         let mut b = [0u8; 8];
         b[..c.len()].copy_from_slice(c);
         DmaH::write64(doff(a + 8 * k as u32), u64::from_le_bytes(b));
+    }
+}
+
+/// Both ends of the link as they stand, for a firmware that does not answer: the chip's PCIe core words and each end's status and error words.
+fn link_words(d: &mut Drv) {
+    // The PCIe core's four DMA engines (sbpcieregs: host to device at G#200 transmit and G#220 receive, device to host at G#240 and G#260; each control, pointer, address low and high, status 0 and 1, where status 1's top four bits name an error).
+    for base in [0x2200u64, 0x2220, 0x2240, 0x2260] {
+        d.put(b"core.dma");
+        for k in 0..6u64 {
+            let v = d.rd(MEM, base + 4 * k);
+            d.put(b" ");
+            d.hex(v);
+        }
+        d.put(b"\n");
+    }
+    d.show(b"core.pwr_ctl", MEM, 0x21E8);
+    // The PCIe core's own interrupt, mailbox and error words (pcie_core.h, core revisions from 64: intstatus G#C10, mailboxint G#C30, the DAR error log G#A60 and its address G#A64).
+    d.show(b"core.intstatus", MEM, 0x2C10);
+    d.show(b"core.mailboxint", MEM, 0x2C30);
+    d.show(b"core.dar_errlog", MEM, 0x2A60);
+    d.show(b"core.dar_errlog_addr", MEM, 0x2A64);
+    // Both ends' command and status words, and each end's advanced error words where it has them (extended capability 1): an unsupported request or a completer abort on the chip's read of host memory is latched here.
+    d.show(b"rc.cmd_status", DBI, 0x04);
+    d.show(b"rc.sec_status", DBI, 0x1C);
+    d.show(b"rc.bridge_ctl", DBI, 0x3C);
+    d.show(b"ep.cmd_status", CFG, 0x04);
+    // Each list is the device's own chain of pointers, walked for at most 16 entries: a chain that points back into itself (a chip in a bad state, which is when this runs) would otherwise never end.
+    for (who, g) in [(&b"rc"[..], DBI), (b"ep", CFG)] {
+        let mut p = d.rd(g, 0x34) & 0xFC;
+        let mut n = 0;
+        while p != 0 && n < 16 {
+            let h = d.rd(g, p as u64);
+            if h & 0xFF == 0x10 {
+                d.put(who);
+                d.show(b".devctl_sta", g, p as u64 + 8);
+            }
+            p = (h >> 8) & 0xFC;
+            n += 1;
+        }
+        let mut p = 0x100u32;
+        let mut n = 0;
+        while p != 0 && n < 16 {
+            let h = d.rd(g, p as u64);
+            if h & 0xFFFF == 1 {
+                d.put(who);
+                d.show(b".aer_uncorr", g, p as u64 + 4);
+                d.put(who);
+                d.show(b".aer_corr", g, p as u64 + 0x10);
+                d.put(who);
+                d.show(b".aer_hdr0", g, p as u64 + 0x1C);
+                d.put(who);
+                d.show(b".aer_hdr1", g, p as u64 + 0x20);
+                d.put(who);
+                d.show(b".aer_hdr2", g, p as u64 + 0x24);
+                d.put(who);
+                d.show(b".aer_hdr3", g, p as u64 + 0x28);
+            }
+            p = h >> 20;
+            n += 1;
+        }
     }
 }
 
@@ -3364,7 +3473,7 @@ fn flowring(d: &mut Drv, m: &mut Msgbuf) -> bool {
     if let Some((0, b, _)) = m.get_var(d, b"cur_etheraddr", req) {
         m.mac = core::array::from_fn(|k| dbr(m.resp(b) + k as u32));
     }
-    d.tcm_wr(m.h2d_w + 8, 0);
+    m.h2d_wr(d, 8, 0);
     let mut c = [0u8; 32];
     c[0..6].copy_from_slice(&[0xFF; 6]);
     c[6..12].copy_from_slice(&m.mac);
@@ -3390,7 +3499,7 @@ fn flowring(d: &mut Drv, m: &mut Msgbuf) -> bool {
     for off in (0x7_0000u32..0x7_0000 + 512 * 48).step_by(4) {
         dw(m.dma + off, 0);
     }
-    d.tcm_wr(m.h2d_w + 12, 0);
+    m.h2d_wr(d, 12, 0);
     c[12] = 6;
     c[14..16].copy_from_slice(&3u16.to_le_bytes());
     c[24..28].copy_from_slice(&(m.dma + 0x7_0000).to_le_bytes());
@@ -3568,8 +3677,10 @@ struct Set {
 /// The sets this driver knows, each read off a factory image's vendor.img and a device (2026-12-07): husky's cp1a.260505.005 and akita's cp2a.260805.005.
 /// husky's BCM4398 is revision 3, `d0` (chipid G#6003_4398), its module USI G5SN V17 (CIS vendor tuple 80 03 81 57 99, docs/WIFI.md), the same files data/firmware/husky/MANIFEST.md pins; the other modules' NVRAMs on husky's vendor (V10 to V15) go with the b0 and c0 chips, never seen on a device.
 /// akita's BCM4383 is revision 2, which Android serves the `a3` files (chipid G#1022_4383, docs/BOARDS.md); its NVRAM by the same suffix, `bcmdhd.cal_4383_a3` (byte for byte the 8a's vault copy is yet to be compared).
-const SETS: [Set; 2] = [
+/// komodo's BCM4390 is revision 5, `b1` (chipid G#6005_4390, read on the device 2026-12-16), its module USI G6BB V27 (its CIS vendor tuple reads 81 27 63 in the same OTP words as the BCM4398's; Google's bcm4390 `vid_naming_table_4390` and its Android's own log name the same four files).
+const SETS: [Set; 3] = [
     Set { chip: 0x4398, rev: 3, module: Some([0x57, 0x99]), fw: b"/firmware/fw_bcmdhd.bin_4398_d0", nvram: b"/firmware/bcmdhd.cal_USI_G5SN_9957_V17", clm: b"/firmware/bcmdhd_clm.blob_4398_d0", txcap: b"/firmware/bcmdhd_txcap.blob_4398_d0" },
+    Set { chip: 0x4390, rev: 5, module: Some([0x27, 0x63]), fw: b"/firmware/fw_bcmdhd.bin_4390_b1", nvram: b"/firmware/bcmdhd.cal_USI_G6BB_6327_V27", clm: b"/firmware/bcmdhd_clm.blob_4390_b1", txcap: b"/firmware/bcmdhd_txcap.blob_4390_b1" },
     Set { chip: 0x4383, rev: 2, module: None, fw: b"/firmware/fw_bcmdhd.bin_4383_a3", nvram: b"/firmware/bcmdhd.cal_4383_a3", clm: b"/firmware/bcmdhd_clm.blob_4383_a3", txcap: b"/firmware/bcmdhd_txcap.blob_4383_a3" },
 ];
 

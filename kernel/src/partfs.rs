@@ -113,8 +113,8 @@ pub fn firmware_slot() -> u8 {
         _ => {}
     }
     // A slot's vendor counts when super lists it with blocks of its own: `fastboot update` names the other slot's partitions too and leaves them empty, and an empty one read as ext4 is "Corrupt" (the Pro after its factory flash onto slot b, 2026-12-10: the board's default a was taken, and the GPU and WiFi found no firmware).
-    // komodo: its storage is not brought up yet (main.rs), and a read of super with no link did not come back (probe 173 reached, probe 174 not, 2026-12-15): neither slot is read there.
-    let (a, b) = if crate::board::komodo() { (false, false) } else { (logical_extents("vendor_a").is_ok_and(|e| !e.is_empty()), logical_extents("vendor_b").is_ok_and(|e| !e.is_empty())) };
+    // komodo's are read as the others' since its storage link came up (2026-12-16); with no link `find` answers none (`NO_LINK`) and neither slot counts.
+    let (a, b) = (logical_extents("vendor_a").is_ok_and(|e| !e.is_empty()), logical_extents("vendor_b").is_ok_and(|e| !e.is_empty()));
     let s = match (a, b) {
         (true, false) => b'a',
         (false, true) => b'b',

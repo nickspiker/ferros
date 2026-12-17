@@ -509,6 +509,10 @@ pub fn report(out: &mut alloc::vec::Vec<u8>) {
     append_hex(out, b"S2MPU_FENCE=", result());
     crate::platform::crumb(0xDA | (BASE as u64) << 8);
     faults(out, BASE);
+    // The SysMMU in front of PCIe ch1 (sysmmu_hsi2, G#131C_0000; samsung-iommu-v9.h): its control, status and version words, how many contexts it has and the first context's control word. Enabled with no tables it would hold the WiFi chip's reads of host memory, with nothing latched at the S2MPU behind it.
+    for (name, off) in [(&b"SYSMMU_HSI2_CTRL="[..], 0x0usize), (b"SYSMMU_HSI2_STATUS=", 0x8), (b"SYSMMU_HSI2_VERSION=", 0x34), (b"SYSMMU_HSI2_NUM_CONTEXT=", 0x100), (b"SYSMMU_HSI2_CTRL_VM0=", 0x8000), (b"SYSMMU_HSI2_STREAM_CFG0=", 0x2000), (b"SYSMMU_HSI2_PMMU_INFO=", 0x3000)] {
+        append_hex(out, name, rd(0x131C_0000, off));
+    }
     // After a jump (or ferros's own restart) the S2MPUs in front of bus masters the last system left running (HSI1's PCIe, BLK_MISC's DMA, the GPU) are not read here: the jump's sessions keep those blocks in whatever clock state Android left, and a plain `diag` on the jumped Pro (b1119, 2026-11-22) froze the kernel's core inside this report (its last crumb G#D5, the DIAG read) until the watchdog reset it. The fences' results above and below still say what was set at boot. Each read that remains says itself as a crumb first (G#DA plus its base above bit 8), so a stall here names its block.
     let jumped = crate::platform::jumped();
     append_hex(out, b"S2MPU_MODEM_FENCE=", MODEM_RESULT.load(core::sync::atomic::Ordering::Relaxed));
