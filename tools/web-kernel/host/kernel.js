@@ -102,7 +102,7 @@ export async function boot(base, say) {
             }
         };
         w.onerror = (e) => say(p.name + ": worker error: " + e.message);
-        w.postMessage({ kmod: kernel.module, memory, pmod: p.module, pid, kstack: k.kalloc(STACK, 16) + STACK, ktls: k.kalloc(k.__tls_size.value, k.__tls_align.value), trace: location.hash === "#trace", ...init });
+        w.postMessage({ kmod: kernel.module, memory, pmod: p.module, pid, kstack: k.kalloc(STACK, 16) + STACK, ktls: k.kalloc(k.__tls_size.value, k.__tls_align.value), trace: location.hash.includes("trace"), ...init });
     };
 
     return {
@@ -128,6 +128,13 @@ export async function boot(base, say) {
             return made;
         },
         holds: (pid, bits) => k.proc_holds(pid, bits >>> 0, Math.floor(bits / 2 ** 32)),
+        // The GPU memory processes said they wrote since the last asking (src/lib.rs `wrote_take`): [address, bytes] pairs, oldest first.
+        // `apart` 1: the ranges named apart instead (crates/sys gpu `apart`).
+        wrote(apart = 0) {
+            const all = [];
+            for (let n; (n = k.wrote_take(taken, TAKE >> 3, apart)) > 0;) all.push(...new Uint32Array(memory.buffer, taken, 2 * n));
+            return all;
+        },
         watch: (addr, f) => { watched.set(addr, f); k.watch(addr); },
         wake: (addr) => k.wake_word(addr, 0xFFFF),
         now: () => k.now(),

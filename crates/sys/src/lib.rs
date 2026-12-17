@@ -781,6 +781,30 @@ pub mod gpu {
     const _: () = assert!(2 * 2047 * 2047 * 8 + 64 <= super::PUCK_BYTES && PUCKS_VA + (super::PUCK_SLOTS * super::PUCK_BYTES) as u64 <= CALL_VA_FLOOR, "two squares of the largest side fit a slot, and the slots' GPU addresses stay under the service's own");
     /// The lowest GPU address the service keeps for itself (payloads/gpu serve.rs `CALL_VA`, 2^39): the client's view lies under it.
     const CALL_VA_FLOOR: u64 = 1 << 39;
+    /// This process wrote `bytes` of GPU memory it holds (its GPU block, a square it hands over) from `at`, which a job submitted after this call may read.
+    /// On a device this is nothing, and compiles to nothing: the GPU reads the same RAM the process wrote.
+    /// In a browser (docs/TOKA.md, tools/web-kernel) the GPU reads none of the page's memory, so the page's GPU service keeps a copy on the GPU and sends it what this names before the next job; a write no call names is a stale pixel there, and the page's check (`#check`) says where one was missed.
+    /// Owner, 2026-12-17, of the page comparing the whole block a job to learn what changed: "build it with the checker".
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    pub fn wrote(_at: *const u8, _bytes: usize) {}
+    /// `bytes` of this process's GPU memory from `at` are named when a job is about to read them and not as they are written (the display's hit map, which the development view alone reads): the page's check leaves them out.
+    /// On a device this is nothing, as `wrote` is.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    pub fn apart(_at: *const u8, _bytes: usize) {}
+    /// The page's kernel's call for it: a number outside the device's (`super::nr`), which no device's kernel is ever asked.
+    #[cfg(target_arch = "wasm32")]
+    pub const PAGE_WROTE: u64 = 1 << 16;
+    #[cfg(target_arch = "wasm32")]
+    pub fn wrote(at: *const u8, bytes: usize) {
+        super::svc(PAGE_WROTE, super::off(at), bytes as u64, 0, 0, 0);
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub fn apart(at: *const u8, bytes: usize) {
+        super::svc(PAGE_WROTE, super::off(at), bytes as u64, 1, 0, 0);
+    }
+
     /// The reply's status bytes past [status][µs u32] when the job reached outside the client's memory (status `OUTSIDE`): [the GPU address u64][the GPU MMU's fault status u32].
     pub const OUTSIDE: u8 = 4;
     /// Status 5: a kist's job on a production build with no warrant of the ferros key (its GPU code is unchecked; a warranted kist's runs, as its native code does, since 2026-12-08).

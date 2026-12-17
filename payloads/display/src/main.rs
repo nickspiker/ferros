@@ -6284,6 +6284,8 @@ fn wall_field(width: usize, height: usize) {
 /// The wallpaper is finished: publishing puts it under the canvas from now, and every phase owes the whole screen so the next frames show it.
 fn wall_ready(width: usize, height: usize) {
     unsafe {
+        // The buffer shown from here is whole, by a fill or a load that ended: all of it is said (ferros_sys::gpu `wrote`, nothing on a device).
+        ferros_sys::gpu::wrote(WALL_BUF as *const u8, width * height * 8);
         WALL_ON = true;
         PHASE_DIRTY = [draw::Rect::full(width, height); PHASES];
         clean_reset_all();

@@ -67,6 +67,8 @@ mod nr {
     pub const PET: u64 = 28;
     pub const ARC: u64 = 40;
     pub const CALLER: u64 = 42;
+    /// The page's own: GPU memory a process wrote (crates/sys gpu `PAGE_WROTE`).
+    pub const WROTE: u64 = 1 << 16;
     pub const THREAD_NAME: u64 = 44;
     pub const PANIC: u64 = 46;
 }
@@ -222,6 +224,10 @@ struct Kernel {
     regions: Vec<Region>,
     devices: Vec<Device>,
     lines: Vec<Line>,
+    /// The GPU memory processes said they wrote since the page's GPU service last took the list (crates/sys gpu `wrote`): (address, bytes).
+    wrote: Vec<(u32, u32)>,
+    /// The GPU memory processes named apart (crates/sys gpu `apart`), not yet taken by the page: (address, bytes).
+    apart: Vec<(u32, u32)>,
     /// The words the page's services watch (`watch`): a wake on one rings the page.
     watched: Vec<u32>,
     /// The device's facts (crates/sys `facts`), a word each, as the page set them.
@@ -799,6 +805,11 @@ pub extern "C" fn syscall(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, _
         nr::MMIO_WRITE => sys_mmio(a0, a1, Some(a2 as u32)),
         nr::FACTS => sys_facts(a0, a1),
         nr::CALLER if a2 < 2 => sys_caller(a0, a2),
+        nr::WROTE => with(|k| {
+            // The third word: 0 written, 1 named apart.
+            if a2 == 1 { k.apart.push((a0 as u32, a1 as u32)) } else { k.wrote.push((a0 as u32, a1 as u32)) }
+            0
+        }),
         nr::IRQ_WAIT => sys_irq_wait(a0, a1),
         // A line is masked from its raise to its holder's wait, which is this kernel's `pending`: the ack has nothing left to do.
         nr::IRQ_ACK if matches!(parse(&utoken(a0)), Some((T_LINE, _, _))) => 0,
@@ -888,7 +899,7 @@ pub extern "C" fn boot(end: u32, regions: u32, regions_end: u32) {
     KEND.store(end as usize, Ordering::Release);
     unsafe { ALLOC.init(base, top, 0) };
     *T0.lock() = unsafe { host::now_us() };
-    *K.lock() = Some(Kernel { procs: Vec::new(), threads: Vec::new(), endpoints: Vec::new(), regions: Vec::new(), devices: Vec::new(), lines: Vec::new(), watched: Vec::new(), facts: [0; FACTS], region_next: regions as usize, region_end: regions_end as usize, serial: 0, unanswered: Vec::new() });
+    *K.lock() = Some(Kernel { procs: Vec::new(), threads: Vec::new(), endpoints: Vec::new(), regions: Vec::new(), devices: Vec::new(), lines: Vec::new(), wrote: Vec::new(), apart: Vec::new(), watched: Vec::new(), facts: [0; FACTS], region_next: regions as usize, region_end: regions_end as usize, serial: 0, unanswered: Vec::new() });
 }
 
 /// Kernel memory for the page: a worker's stack, its thread block, a name on its way in.
@@ -1004,6 +1015,23 @@ pub extern "C" fn host_answer(tid: u32, buf: *mut u8, cap: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn proc_holds(pid: u32, low: u32, high: u32) {
     with(|k| k.procs[pid as usize].holds = low as u64 | (high as u64) << 32)
+}
+
+/// The page's GPU service takes the ranges processes said they wrote (`apart` 0) or named apart (1), oldest first, into `out` as (address, bytes) pairs, at most `pairs` of them: how many it was given. It asks again until it is given none.
+#[unsafe(no_mangle)]
+pub extern "C" fn wrote_take(out: *mut u32, pairs: u32, apart: u32) -> u32 {
+    with(|k| {
+        let list = if apart == 1 { &mut k.apart } else { &mut k.wrote };
+        // WHY the min: the buffer is the page's; what it does not hold stays in the list for the next asking.
+        let n = list.len().min(pairs as usize);
+        for (i, (at, bytes)) in list.drain(..n).enumerate() {
+            unsafe {
+                *out.add(2 * i) = at;
+                *out.add(2 * i + 1) = bytes;
+            }
+        }
+        n as u32
+    })
 }
 
 /// The page watches the word at `addr`: a process's wake on it rings the page (`host::ring` kind 1).

@@ -350,6 +350,7 @@ fn setup(grants: u64) -> bool {
         for y in 0..16 {
             blue[16 * y..16 * y + 16].copy_from_slice(&crate::neon::BLUE[y]);
         }
+        ferros_sys::gpu::wrote(blue.as_ptr(), blue.len());
     }
     let q = match Queue::open(gcap, bcap, Q_AT, Q_DEPTH_LOG2) {
         Ok(q) => q,
@@ -463,6 +464,8 @@ pub fn view(k: usize, map: usize, seed: u32, mask: u32, width: usize, height: us
     if map < c.block || map + n * 4 > c.block + (1 << d.log2) {
         return None;
     }
+    // The map is said here, where a job is about to read it, and nowhere it is written (hit.rs `alloc` names it apart).
+    ferros_sys::gpu::wrote(map as *const u8, n * 4);
     use crate::gpu_layout::view as vs;
     let mut u = [0u64; 64];
     u[vs::PHASE as usize] = ferros_sys::gpu::PHASES_VA + (k << 24) as u64;
@@ -529,6 +532,8 @@ fn present_update(c: &mut Ctx) {
         core::slice::from_raw_parts_mut((c.block + P_LIGHT_AT) as *mut u16, crate::present::LIN_LEN).copy_from_slice(crate::present::lin());
         core::slice::from_raw_parts_mut((c.block + P_CODE_AT) as *mut u16, 1 << 16).copy_from_slice(crate::present::code16());
         core::slice::from_raw_parts_mut((c.block + P_SETS_AT) as *mut u64, SET_SLOTS as usize).copy_from_slice(&c.sets[0]);
+        // The three tables lie one after another from `P_LIGHT_AT` to the sets' end.
+        ferros_sys::gpu::wrote((c.block + P_LIGHT_AT) as *const u8, P_SETS_AT + 8 * SET_SLOTS as usize - P_LIGHT_AT);
     }
     c.present = g;
 }
@@ -782,6 +787,33 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     if !inside(canvas) || (text != 0 && !inside(text)) || (wall != 0 && !inside(wall)) || ring.is_some_and(|g| !inside(g.0)) || input.is_some_and(|g| !inside(g.0)) {
         return deck_held(Held::Outside, || alloc::format!("{} at G#{:X} of 2^A#{} bytes (canvas G#{canvas:X}, text G#{text:X}, wallpaper G#{wall:X}, ring G#{:X}, input G#{:X})", Held::Outside.words(), c.block, d.log2, ring.map_or(0, |g| g.0), input.map_or(0, |g| g.0)));
     }
+    // The layers' rows this job reads, said as written (ferros_sys::gpu `wrote`, nothing on a device).
+    // Every write of a layer lies in a rect some publish after it owes (main.rs `PHASE_DIRTY`), so the rows the jobs read hold every write since the job before.
+    #[cfg(target_arch = "wasm32")]
+    {
+        // WHY the max and min: a layer is said where the job's rect and the layer's own band meet, and either may reach past the other.
+        let said = |a: usize, b: (i32, i32)| {
+            let (y0, y1) = (b.0.max(r.y0), b.1.min(r.y1));
+            if y0 < y1 {
+                ferros_sys::gpu::wrote((a + y0 as usize * width * 8) as *const u8, (y1 - y0) as usize * width * 8);
+            }
+        };
+        // A canvas that is a ring (`canvas_off`) holds the rect's rows turned: all of it then.
+        said(canvas, if canvas_off == (0, 0) { (r.y0, r.y1) } else { (0, height as i32) });
+        if text != 0 {
+            said(text, text_rows[0]);
+            said(text, text_rows[1]);
+        }
+        if let Some((a, y0, y1)) = input {
+            said(a, (y0, y1));
+        }
+        // A page's ring holds its band's rows turned by the scroll: the whole band when the rect reaches any of it.
+        if let Some((a, y0, y1, _)) = ring {
+            if y0 < r.y1 && r.y0 < y1 {
+                ferros_sys::gpu::wrote((a + y0 as usize * width * 8) as *const u8, (y1 - y0) as usize * width * 8);
+            }
+        }
+    }
     let t0 = ferros_sys::now();
     front_update(width, height);
     let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return false };
@@ -813,6 +845,9 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
             g[glow::DARK as usize] = (f32::from_bits(g[glow::DARK as usize]) * k).to_bits();
         }
     }
+    // The circles' table, its fills and the glows after it: written whole above, each job.
+    ferros_sys::gpu::wrote(table.as_ptr() as *const u8, table.len() * 4);
+    ferros_sys::gpu::wrote(glow_table.as_ptr() as *const u8, ng * GLOW_WORDS as usize * 4);
     let lit = glows.iter().any(|g| {
         let (x0, y0, d) = (g[glow::X0 as usize] as i32, g[glow::Y0 as usize] as i32, g[glow::SIDE as usize] as i32);
         x0 < r.x1 && y0 < r.y1 && x0 + d > r.x0 && y0 + d > r.y0
@@ -831,6 +866,8 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         let (words, lists) = unsafe { (core::slice::from_raw_parts_mut(tiles_at as *mut u32, 2 * tw * th), core::slice::from_raw_parts_mut((tiles_at + 8 * tw * th) as *mut u16, tw * th * 2 * ITEMS_MAX as usize)) };
         let t_lists = ferros_sys::now();
         let entries = tile_lists(width, tile_log2, (r.x0, r.y0, r.x1, r.y1), &table[..ni * ITEM_WORDS as usize], glows, words, lists);
+        // The tiles' words and the lists after them, one run of the block.
+        ferros_sys::gpu::wrote(tiles_at as *const u8, 8 * tw * th + lists.len() * 2);
         if whole {
             WHOLE_LISTS.fetch_add(entries as u64, Ordering::Relaxed);
             WHOLE_LISTS_US.fetch_add(crate::us_since(t_lists), Ordering::Relaxed);
@@ -887,6 +924,8 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
             put(TEX_PLANES_AT + tex::DESC * n, &tex::Plane { format: tex::Format::Rgba16, width: tw, height: th, row_bytes: row, texels: base + e[item::SQUARE as usize] as u64 * 8 }.words());
             put(TEX_DESCS_AT + tex::DESC * (TEX_FIRST as usize + n), &tex::Texture { format: tex::Format::Rgba16, width: tw, height: th, plane }.words());
         }
+        // The resource table, the descriptors and the planes: from the table's start to the last plane's end.
+        ferros_sys::gpu::wrote((c.block + TEX_TABLE_AT) as *const u8, TEX_PLANES_AT + tex::DESC * ni - TEX_TABLE_AT);
         Some(tex::srt(va + TEX_TABLE_AT as u64, 1))
     } else {
         None
@@ -1242,6 +1281,15 @@ fn front_update(width: usize, height: usize) {
         for y in a..b.min(height) {
             front_row(y, width, height, &mut front[y * width..(y + 1) * width]);
         }
+        // Gated whole, so the device's closure takes in nothing more than it did.
+        #[cfg(target_arch = "wasm32")]
+        {
+            // WHY the min: as the loop's, `b` being the caller's row past the last and the layer ending at `height`.
+            let b = b.min(height);
+            if a < b {
+                ferros_sys::gpu::wrote((c.block + FRONT_AT + a * width * 8) as *const u8, (b - a) * width * 8);
+            }
+        }
     };
     if all {
         make(0, height);
@@ -1473,6 +1521,8 @@ fn tables_update(c: &mut Ctx) {
     unsafe {
         core::slice::from_raw_parts_mut((c.block + LIGHT_AT) as *mut u16, light.len()).copy_from_slice(light);
         core::slice::from_raw_parts_mut((c.block + CODE_AT) as *mut f32, code.len()).copy_from_slice(code);
+        ferros_sys::gpu::wrote((c.block + LIGHT_AT) as *const u8, 2 * light.len());
+        ferros_sys::gpu::wrote((c.block + CODE_AT) as *const u8, 4 * code.len());
     }
     c.tables = g;
 }

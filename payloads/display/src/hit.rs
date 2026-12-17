@@ -64,7 +64,11 @@ pub fn alloc(width: usize, height: usize, block: Option<usize>) -> (usize, usize
     let bars = unsafe { BAR_TOP + CHROME_BOT } * width;
     unsafe {
         MAP = match block {
-            Some(at) => at,
+            Some(at) => {
+                // The GPU reads the map for the development view alone, so it is said when that job is made (gpu.rs `view`) and not at every write of it.
+                ferros_sys::gpu::apart(at as *const u8, width * height * 4);
+                at
+            }
             None => alloc::vec![0u32; width * height].leak().as_mut_ptr() as usize,
         };
         BARS = alloc::vec![NOBODY; bars].leak().as_mut_ptr() as usize;

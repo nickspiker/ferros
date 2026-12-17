@@ -1,7 +1,8 @@
 // The page's GPU service: what payloads/gpu is on the device, over the browser's WebGPU in place of the Mali.
 // It answers the same endpoint with the same requests (crates/sys `gpu`, crates/gpuq): a queue opened in the client's block, kernels loaded, jobs taken from the queue's ring at the client's doorbell and their results written back.
 // A kernel is the page's form of one (crates/valhall ssa/wgsl.rs): three words in the client's block naming a shader the build wrote under its key.
-// A browser's GPU reads no memory of the page's, so each window of GPU addresses a kernel may name is kept as a GPU buffer and brought up to date before a job from what the processes wrote since (`Mirror`).
+// A browser's GPU reads no memory of the page's, so each window of GPU addresses a kernel may name is kept as a GPU buffer (`Mirror`) and sent, before a job, what the processes said they wrote since (crates/sys gpu `wrote`).
+// With `check` in the page's address the whole of a client's block is compared a job as well (`Comparers`), and every byte that changed with no word of it is said, by its place in the block, and sent all the same: how a write site that names nothing is found.
 
 // The ring (crates/gpuq lib.rs): the header's words and a record's, by u64 index; a record's bytes; the header's.
 const SUBMIT = 0, DONE = 8, ENDED = 9;
@@ -17,8 +18,8 @@ const ARENA = [0x80000000, 0], PHASES = [0, 2];
 const J_WORDS = 32 + 128;
 // The most workgroups a dispatch row holds: a browser's limit is 65535 a dimension.
 const ROW = 1 << 15;
-// What a mirror compares at a time, in 32-bit words.
-const CHUNK = 1 << 14;
+// What one comparer is dealt at a time, in 32-bit words.
+const PIECE = 1 << 18;
 
 // The comparers (diff.js): as many as the machine's cores less two, at most eight and at least one.
 class Comparers {
@@ -29,13 +30,18 @@ class Comparers {
         this.next = 0;
         for (const w of this.workers) w.onmessage = ({ data }) => { this.waiting.get(data.id)(data.ranges); this.waiting.delete(data.id); };
     }
-    // `words` words of the memory at `base` against `sent`, a slice a comparer: every range that differed, as [first word, words] pairs, `sent` brought up to date.
-    async diff(memory, sent, base, words) {
-        const n = this.workers.length, step = Math.ceil(words / n / CHUNK) * CHUNK;
-        const parts = await Promise.all(this.workers.map((w, k) => new Promise((done) => {
+    // The words of the memory at `base` in `spans` ([first word, word past the last] pairs, none overlapping another) against `sent`: every range that differed, as [first word, words] pairs, `sent` brought up to date.
+    // The spans are cut to pieces of `PIECE` words and dealt round the comparers, so each has about the same to read wherever the spans lie.
+    async diff(memory, sent, base, spans) {
+        const dealt = this.workers.map(() => []);
+        let k = 0;
+        for (let s = 0; s < spans.length; s += 2) {
+            for (let from = spans[s]; from < spans[s + 1]; from += PIECE) dealt[k++ % dealt.length].push(from, Math.min(from + PIECE, spans[s + 1]));
+        }
+        const parts = await Promise.all(this.workers.map((w, i) => dealt[i].length === 0 ? [] : new Promise((done) => {
             const id = this.next++;
             this.waiting.set(id, done);
-            w.postMessage({ id, memory, sent, base, from: Math.min(k * step, words), to: Math.min((k + 1) * step, words) });
+            w.postMessage({ id, memory, sent, base, spans: dealt[i] });
         })));
         return parts.flat();
     }
@@ -59,19 +65,44 @@ class Mirror {
         this.buffer = this.device.createBuffer({ size: Math.max(bytes, 4), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
         this.base = base;
         this.bytes = bytes;
-        this.sent = new SharedArrayBuffer(bytes);
+        // The copy a compare is made against, made at the first compare (`sync`); and the new buffer holds nothing yet, so the next job sends the range whole (`fresh`).
+        this.sent = null;
+        this.fresh = true;
     }
-    // Every word the processes changed since the last call, sent: the bytes sent.
-    async sync() {
-        const sent = this.sent, buffer = this.buffer;
-        const ranges = await this.comparers.diff(this.memory, sent, this.base, this.bytes >>> 2);
+    // The words at these [address, bytes] pairs compared against what was last sent and the ones that differ sent, each pair cut to this mirror's range and widened to whole words: the bytes sent.
+    // A process names what a job may read, which is often far more than it changed (a whole layer's rows for a few circles moved), and a browser's write of 32 MiB costs more than every comparer reading it.
+    async named(pairs) {
+        const cut = [];
+        for (let i = 0; i < pairs.length; i += 2) {
+            const from = Math.max(pairs[i], this.base) - this.base >>> 2, to = Math.min(pairs[i] + pairs[i + 1], this.base + this.bytes) - this.base + 3 >>> 2;
+            if (from < to) cut.push([from, to]);
+        }
+        // Joined where they meet, so no word is two comparers' at once.
+        cut.sort((a, b) => a[0] - b[0]);
+        const spans = [];
+        for (const [from, to] of cut) {
+            if (spans.length && from <= spans.at(-1)) spans[spans.length - 1] = Math.max(spans.at(-1), to);
+            else spans.push(from, to);
+        }
+        return this.send(await this.comparers.diff(this.memory, this.sent, this.base, spans));
+    }
+    // These ranges of the copy, as the comparers answer them, sent to the GPU: the bytes sent.
+    send(ranges) {
         let total = 0;
         for (let r = 0; r < ranges.length; r += 2) {
             // A copy out of the shared bytes: a browser's write takes none everywhere.
-            this.device.queue.writeBuffer(buffer, ranges[r] * 4, new Uint32Array(sent, ranges[r] * 4, ranges[r + 1]).slice());
+            this.device.queue.writeBuffer(this.buffer, ranges[r] * 4, new Uint32Array(this.sent, ranges[r] * 4, ranges[r + 1]).slice());
             total += ranges[r + 1] * 4;
         }
         return total;
+    }
+    // Every word the processes changed since the last call, sent: the ranges sent, as [first word, words] pairs.
+    async sync() {
+        this.fresh = false;
+        this.sent ??= new SharedArrayBuffer(this.bytes);
+        const ranges = await this.comparers.diff(this.memory, this.sent, this.base, [0, this.bytes >>> 2]);
+        this.last = this.send(ranges);
+        return ranges;
     }
 }
 
@@ -102,6 +133,35 @@ export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }
     const others = layers.map((region) => ({ region, mirror: new Mirror(device, memory, comparers) }));
     // The display said its phases are the GPU's to write and no process's (crates/sys gpu `OP_CACHED`, `CACHED_PHASES`): then nothing of them is compared, the GPU's copy being the only one written.
     let phasesCached = false;
+    const check = location.hash.includes("check");
+    // What processes named apart (crates/sys gpu `apart`): sent when a job is about to read it, so the check leaves it out.
+    const apart = [];
+    // The check's findings: bytes that changed unnamed, by the 64 KiB of the block they lie in, each place said once.
+    const missed = new Set();
+    const unnamed = (block, pairs, ranges) => {
+        // The named ranges as word spans of the block, in order.
+        const spans = [];
+        for (let i = 0; i < pairs.length; i += 2) spans.push([(pairs[i] - block.base) >> 2, (pairs[i] + pairs[i + 1] - block.base + 3) >> 2]);
+        spans.sort((a, b) => a[0] - b[0]);
+        for (let r = 0; r < ranges.length; r += 2) {
+            let at = ranges[r];
+            const end = at + ranges[r + 1];
+            for (const [a, b] of spans) {
+                if (b <= at) continue;
+                if (a >= end) break;
+                if (a > at) miss(at, a);
+                at = Math.max(at, b);
+            }
+            if (at < end) miss(at, end);
+        }
+    };
+    const miss = (from, to) => {
+        for (let place = from >>> 14; place <= (to - 1) >>> 14; place++) {
+            if (missed.has(place)) continue;
+            missed.add(place);
+            say("gpu: check: the block changed at G#" + (place << 16 >>> 0).toString(16).toUpperCase() + " (" + (place / 16).toFixed(2) + " MiB in; words " + from + " to " + to + ") and no process said it wrote there");
+        }
+    };
     const none = [0, 1].map(() => device.createBuffer({ size: 4, usage: GPUBufferUsage.STORAGE }));
     const layout = device.createBindGroupLayout({
         entries: [0, 1, 2, 3, 4].map((binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: binding === 0 ? "read-only-storage" : "storage" } })),
@@ -143,7 +203,21 @@ export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }
         arena.fit(block.base, block.bytes);
         glass.fit(p.base, p.bytes);
         const t0 = performance.now();
-        const sent = await arena.sync() + (phasesCached ? 0 : await glass.sync());
+        const pairs = os.wrote();
+        let sent;
+        if (arena.fresh) {
+            // The GPU's copy is new (the block's first job, or the block grew): everything in it sent, whatever was named.
+            await arena.sync();
+            sent = arena.last;
+        } else if (check) {
+            // The whole block compared, which sends everything that changed, named or not; what was not named is said.
+            // The queue is the page's to read where it lies and no kernel's, so its words count as named.
+            apart.push(...os.wrote(1));
+            unnamed(block, [...pairs, ...apart, c.ring, HEADER + RECORD * c.depth], await arena.sync());
+            sent = arena.last;
+        } else sent = await arena.named(pairs);
+        // The phases are the GPU's alone once the display has said so; before that they are compared whole.
+        if (!phasesCached) await glass.sync();
         c.sync = [performance.now() - t0, sent];
         const record = device.createBuffer({ size: j.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
         device.queue.writeBuffer(record, 0, j);
@@ -184,7 +258,7 @@ export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }
             rec[STATUS] = status;
             c.done = n + 1n;
             // The first jobs' times said, a browser's GPU being whatever the machine has.
-            if (c.jobs++ < 4) say("gpu: job " + n + " ended with status " + status + " after " + Number(t1 - t0) / 1000 + " ms, " + c.sync[0].toFixed(1) + " of them comparing the block and the phases with what the GPU holds (" + (c.sync[1] >> 10) + " KiB sent)");
+            if (c.jobs++ < 4) say("gpu: job " + n + " ended with status " + status + " after " + Number(t1 - t0) / 1000 + " ms, " + c.sync[0].toFixed(1) + " of them bringing the GPU's copy of the block up to date (" + (c.sync[1] >> 10) + " KiB sent" + (check ? ", the whole block compared" : "") + ")");
             Atomics.store(head, DONE, c.done);
             os.wake(c.ring + DONE * 8);
         }
