@@ -498,6 +498,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Approve => "onayla",
         Msg::AttestUnbound => "Bu cihaz bağlı değil. Bağlamak için bir kimlik sun.",
         Msg::AttestBound => "Bu cihaz bağlı. Kilidini açmak için kimliğini sun.",
+        Msg::AttestPresent => "Bu cihazın kimliğini sun.",
         Msg::DeniedNotThisIdentity => "Reddedildi. Bu handle bu cihazın kilidini açmıyor.",
         Msg::UnbindPill => "bu cihazın bağını çöz",
         Msg::Done => "tamam",

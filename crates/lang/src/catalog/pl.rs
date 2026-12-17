@@ -498,6 +498,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Approve => "zatwierdź",
         Msg::AttestUnbound => "To urządzenie nie jest powiązane. Przedstaw tożsamość, z którą je powiązać.",
         Msg::AttestBound => "To urządzenie jest powiązane. Przedstaw jego tożsamość, aby je odblokować.",
+        Msg::AttestPresent => "Przedstaw tożsamość tego urządzenia.",
         Msg::DeniedNotThisIdentity => "Odmowa. Ten handle nie odblokowuje tego urządzenia.",
         Msg::UnbindPill => "odwiąż to urządzenie",
         Msg::Done => "gotowe",

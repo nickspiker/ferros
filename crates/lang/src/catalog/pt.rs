@@ -498,6 +498,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Approve => "aprovar",
         Msg::AttestUnbound => "Este dispositivo não está vinculado. Apresente uma identidade para vinculá-lo a ela.",
         Msg::AttestBound => "Este dispositivo está vinculado. Apresente a identidade dele para desbloqueá-lo.",
+        Msg::AttestPresent => "Apresente a identidade deste dispositivo.",
         Msg::DeniedNotThisIdentity => "Negado. Este handle não desbloqueia este dispositivo.",
         Msg::UnbindPill => "desvincular este dispositivo",
         Msg::Done => "pronto",

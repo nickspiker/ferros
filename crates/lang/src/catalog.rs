@@ -832,6 +832,8 @@ messages! {
     /// The attest screen's state line above the handle box (owner, 2026-11-24: "1 device, 1 identity"), never whose: the device not bound yet, and bound. An approve keeps it and puts what is approved under it.
     AttestUnbound,
     AttestBound,
+    /// The attest screen's first line on a device that keeps no identity and has not yet heard from the network whether one holds it (owner, 2026-12-16: "unbound" is not true of a wiped device an identity still holds).
+    AttestPresent,
     /// Any handle that does not open a bound device, the device's own mistyped or another identity's alike (the kernel cannot tell them apart, and says nothing of whether one exists).
     DeniedNotThisIdentity,
     /// The Fleet page's button that unbinds this device (owner, 2026-11-24: "I need to unbind first, then she needs to bind it to her fleet"; docs/AUTH.md "Remove this device"), an approve on the attest screen.

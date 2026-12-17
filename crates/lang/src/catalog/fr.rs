@@ -498,6 +498,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Approve => "approuver",
         Msg::AttestUnbound => "Cet appareil n’est lié à aucune identité. Présente une identité pour l’y lier.",
         Msg::AttestBound => "Cet appareil est lié. Présente son identité pour le déverrouiller.",
+        Msg::AttestPresent => "Présente l’identité de cet appareil.",
         Msg::DeniedNotThisIdentity => "Refusé. Ce handle ne déverrouille pas cet appareil.",
         Msg::UnbindPill => "délier cet appareil",
         Msg::Done => "terminé",

@@ -498,6 +498,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Approve => "idhinisha",
         Msg::AttestUnbound => "Kifaa hiki hakijaunganishwa. Wasilisha utambulisho ili kukiunganisha nao.",
         Msg::AttestBound => "Kifaa hiki kimeunganishwa. Wasilisha utambulisho wake ili kukifungua.",
+        Msg::AttestPresent => "Wasilisha utambulisho wa kifaa hiki.",
         Msg::DeniedNotThisIdentity => "Imekataliwa. Handle hii haifungui kifaa hiki.",
         Msg::UnbindPill => "tenganisha kifaa hiki",
         Msg::Done => "imekamilika",

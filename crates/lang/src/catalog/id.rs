@@ -498,6 +498,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Approve => "setujui",
         Msg::AttestUnbound => "Perangkat ini belum terikat. Tunjukkan identitas untuk mengikatnya.",
         Msg::AttestBound => "Perangkat ini terikat. Tunjukkan identitasnya untuk membukanya.",
+        Msg::AttestPresent => "Tunjukkan identitas perangkat ini.",
         Msg::DeniedNotThisIdentity => "Ditolak. Handle ini tidak membuka perangkat ini.",
         Msg::UnbindPill => "lepaskan ikatan perangkat ini",
         Msg::Done => "selesai",

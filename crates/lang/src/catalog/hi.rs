@@ -498,6 +498,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Approve => "मंज़ूर",
         Msg::AttestUnbound => "यह डिवाइस किसी से जुड़ा नहीं है। इसे जोड़ने के लिए कोई पहचान पेश करो।",
         Msg::AttestBound => "यह डिवाइस जुड़ा हुआ है। इसे खोलने के लिए इसकी पहचान पेश करो।",
+        Msg::AttestPresent => "इस डिवाइस की पहचान पेश करो।",
         Msg::DeniedNotThisIdentity => "अस्वीकृत। यह हैंडल इस डिवाइस को नहीं खोलता।",
         Msg::UnbindPill => "यह डिवाइस अलग करो",
         Msg::Done => "हो गया",

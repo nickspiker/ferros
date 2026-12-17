@@ -498,6 +498,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Approve => "whakaae",
         Msg::AttestUnbound => "Kāore tēnei pūrere i herea. Whakaaturia he tuakiri hei herenga mōna.",
         Msg::AttestBound => "Kua herea tēnei pūrere. Whakaaturia tōna tuakiri hei whakatuwhera.",
+        Msg::AttestPresent => "Whakaaturia te tuakiri o tēnei pūrere.",
         Msg::DeniedNotThisIdentity => "Kua whakakāhoretia. Kāore tēnei handle e whakatuwhera i tēnei pūrere.",
         Msg::UnbindPill => "wetekina tēnei pūrere",
         Msg::Done => "kua oti",

@@ -498,6 +498,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Approve => "aprubahan",
         Msg::AttestUnbound => "Hindi naka-bind ang device na ito. Magpakita ng pagkakakilanlan para i-bind ito roon.",
         Msg::AttestBound => "Naka-bind ang device na ito. Ipakita ang pagkakakilanlan nito para i-unlock ito.",
+        Msg::AttestPresent => "Ipakita ang pagkakakilanlan ng device na ito.",
         Msg::DeniedNotThisIdentity => "Tinanggihan. Hindi binubuksan ng handle na ito ang device na ito.",
         Msg::UnbindPill => "i-unbind ang device na ito",
         Msg::Done => "tapos",

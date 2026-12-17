@@ -692,6 +692,15 @@ struct Client {
     /// The person on this device pressed the join's confirmation (op 32 [1]; the attest screen's "Yes, I really would like to add this device and this is my identity and not a typo"; owner, 2026-11-22, after a fleet notification reached his devices before he had confirmed on the new one).
     /// Until it is set nothing of the join leaves this device: no binding request is minted, so none is handed to a fleet device on the network, none is posted to fgtw.org's registry, no tap secret is served on the NFC tag and no beacon id is advertised over BLE; no LAN beacon goes out under the handle; the pairing words are neither said on the console nor in op 1's reply; and a select is not taken. What runs before it is the look-up alone (a signed question to the person's devices, then fgtw.org), which announces nothing: a handle typed alone rings no device. Forgotten with the roots (`forget_identity`), so a handle typed again (the same or another) asks again.
     join_confirmed: bool,
+    /// fgtw.org has been asked, for these roots, whether another identity holds this device (`owner_ask`), or the lookup asked it.
+    /// A join reached by a fleet device's beacon alone never passed the lookup's question: komodo, 2026-12-16, bound at fgtw.org to one identity, offered to join a second whose devices were on its network.
+    owner_asked: bool,
+    /// When a join not yet asked about was first seen by the service loop (0: none), for `owner_ask`'s quarter second.
+    owner_due_us: u64,
+    /// Whether any identity holds this device, as fgtw.org's registry answered before a handle was typed (`holder_ask`): 0 not known, 1 none, 2 one does. The attest screen's first line reads it (op 48).
+    holder: u8,
+    /// `holder_ask` has been tried since the network last came up.
+    holder_asked: bool,
     /// The binding request as minted (`request_frame` is its framed copy), kept for fgtw.org's registry, which is the last rung only (owner's HARD rule, 2026-11-18, restated 2026-11-22: peers first, fgtw.org only when no LAN broadcast is heard and no WAN peer answers). Posted (`registry_step`) when no fleet device has been heard on this network for `REGISTRY_WAIT_US` after the mint (ferros has no WAN peer path yet, so that is the whole test), or at once when the person asked for the words ("Not in range?", op 32 [2]: a fleet device not in range finds the request there by them). `request_posted` is the stamp of the request last posted, 0 none.
     request: Option<fgtw::fleet::BindRequest>,
     request_posted: i64,
@@ -1761,6 +1770,8 @@ impl Client {
         self.join_confirmed = false;
         self.request = None;
         self.request_posted = 0;
+        self.owner_asked = false;
+        self.owner_due_us = 0;
         self.registry_asked = false;
         self.verdict = V_NONE;
         // A forget held for the map (op 47) is answered before its state goes: the map's requests wait on it.
@@ -1854,6 +1865,7 @@ impl Client {
         };
         // A device that is no member here: is it another identity's? fgtw.org's registry answers (`device_owner_get`, never whose) before the screen offers to mint or shows join words. Unanswered, the verdict stands: the genesis and the binding request meet the same gate at the seed.
         let owned = if !member && matches!(v, V_FRESH | V_JOIN) {
+            self.owner_asked = true;
             let t2 = self.seed();
             let r = fgtw::client::device_owned_elsewhere(&t2, &self.me, &hp);
             self.log.put(match &r {
@@ -1870,6 +1882,10 @@ impl Client {
             false
         };
         let v = if owned { V_OWNED } else { v };
+        // A member is this identity's own: nothing to ask.
+        if member {
+            self.owner_asked = true;
+        }
         if v != self.verdict {
             self.log.put(match v {
                 V_JOIN if self.bound => b"fgtw: this device is a member of the identity's fleet".as_slice(),
@@ -1882,6 +1898,59 @@ impl Client {
             self.log.line();
         }
         self.verdict = v;
+    }
+
+    /// Whether any identity holds this device, asked of fgtw.org's registry before a handle is typed, so the attest screen does not call a wiped device unbound while an identity still holds it (owner, 2026-12-16).
+    /// WHY a handle proof of zeros: the registry's question is "held by an identity other than this one" (`device_owner_get`), and a proof is a BLAKE3 output, so zeros are no identity's; the answer is then "held by any".
+    /// fgtw.org, not a peer: no device here keeps a copy of the phonebook yet, and only a member of the holding fleet could answer otherwise.
+    fn holder_ask(&mut self) {
+        self.holder_asked = true;
+        fgtw::set_clock(eagle());
+        let t = self.seed();
+        let r = fgtw::client::device_owned_elsewhere(&t, &self.me, &[0u8; 32]);
+        self.log.put(match &r {
+            Ok(true) => b"fgtw: held: fgtw.org says an identity holds this device".as_slice(),
+            Ok(false) => b"fgtw: held: fgtw.org says no identity holds this device",
+            Err(_) => b"fgtw: held: fgtw.org gave no answer: ",
+        });
+        if let Err(e) = &r {
+            self.log.put(e.as_bytes());
+        }
+        self.log.line();
+        self.holder = match r {
+            Ok(true) => 2,
+            Ok(false) => 1,
+            Err(_) => 0,
+        };
+        self.watch_ring();
+    }
+
+    /// Whether another identity holds this device, asked of fgtw.org's registry for a join the lookup did not make (a fleet device of the typed identity beaconed on this network, `on_beacon`, so fgtw.org was never asked).
+    /// Owned elsewhere: the verdict is `V_OWNED`, as the lookup's own question makes it, and nothing of a join is offered.
+    /// Unanswered: the join stands, and the fleet's own add and fgtw.org's registry refuse it later (`registry_step`).
+    fn owner_ask(&mut self) {
+        let Some(hp) = self.hp else { return };
+        self.owner_asked = true;
+        fgtw::set_clock(eagle());
+        let t = self.seed();
+        let r = fgtw::client::device_owned_elsewhere(&t, &self.me, &hp);
+        self.log.put(match &r {
+            Ok(true) => b"fgtw: owner: a fleet device of this identity is heard, and fgtw.org says another identity holds this device: no join".as_slice(),
+            Ok(false) => b"fgtw: owner: a fleet device of this identity is heard, and fgtw.org says no other identity holds this device",
+            Err(_) => b"fgtw: owner: a fleet device of this identity is heard; fgtw.org gave no answer: ",
+        });
+        if let Err(e) = &r {
+            self.log.put(e.as_bytes());
+        }
+        self.log.line();
+        if r == Ok(true) && !self.bound {
+            self.request_frame.clear();
+            self.request_t = 0;
+            self.request = None;
+            self.join_confirmed = false;
+            self.radios(None);
+            self.verdict = V_OWNED;
+        }
     }
 
     /// Mint this identity (the attest screen asks, after the permanence warning and the retype), only on a fresh verdict: fgtw's `ensure_member` (genesis signed by this device and the identity, published, fetched back: the seed's slot settles on one genesis, and only a chain naming this device counts), then the fleet key, founded by this device as the only member (`mint_fleet_key`, from the kernel's entropy). Returns 0 minted, 2 not fresh, 4 another genesis won the handle (it has a fleet now), 5 the seed refused or did not answer.
@@ -2523,6 +2592,12 @@ impl Client {
                     svc(ferros_sys::nr::REPLY, tok.as_ptr() as u64 - self.udp.base, r.as_ptr() as u64 - self.udp.base, r.len() as u64, 0, 0);
                     continue;
                 }
+                // 48: whether any identity holds this device, as the network answered before a handle was typed (`holder`) → [0 not known, 1 none, 2 one does]. The attest screen's first line.
+                if n >= 1 && req[0] == 48 {
+                    let r = [self.holder];
+                    svc(ferros_sys::nr::REPLY, tok.as_ptr() as u64 - self.udp.base, r.as_ptr() as u64 - self.udp.base, r.len() as u64, 0, 0);
+                    continue;
+                }
                 // 21 [count u32 LE]: the doorbell. Answered [count u32 LE] at once when what the Fleet page and the map read (`watch_digest`) has changed since the caller's count, else held and answered the moment it does (`watch_ring`), so no client asks on a timer. At most 8 held: a ninth caller is answered at once with the count it has.
                 if n >= 5 && req[0] == 21 {
                     self.watch_count();
@@ -2832,7 +2907,9 @@ impl Client {
                 let state = if leaving { V_LEAVING } else { state };
                 // Selected by a member and not bound yet: the green screen, the selecting device's name after the state.
                 let state = if !self.bound && !leaving && self.selected_by.is_some() { V_SELECTED } else { state };
-                // Joining and not yet confirmed by this device's person: the attest screen asks first (op 32), and nothing of the join has gone out.
+                // Joining with fgtw.org not yet asked whose this device is (`owner_ask`): still looking, so the screen offers no join before the answer.
+                let state = if state == V_JOIN && !self.bound && !self.owner_asked { V_LOOKING } else { state };
+                // Joining and not yet confirmed by this device's person: the attest screen tells this service to go on (op 32), and nothing of the join has gone out.
                 let state = if state == V_JOIN && !self.join_confirmed { V_CONFIRM } else { state };
                 reply.push(state);
                 reply.push(self.sponsors.len().min(255) as u8);
@@ -2900,6 +2977,10 @@ impl Client {
                 self.log.line();
                 // A departure frame or a fan-out given up on is handed again on the new network, and a space pull waiting asks again.
                 self.space_wake(b"the network is up");
+                // And the question the attest screen's first line waits on, asked again where it went unanswered.
+                if self.holder == 0 {
+                    self.holder_asked = false;
+                }
                 // And a join of this device's copy: a WiFi network that just keyed has its time in the person's list now, and is theirs from here (space.rs `space_wifi`).
                 self.space.copy_rang = true;
                 self.depart_event(fgtw::flow::Event::LinkUp);
@@ -2922,6 +3003,20 @@ impl Client {
                         self.log.line();
                     }
                 }
+            }
+            // A join the lookup did not make (a fleet device's beacon did): the same question before anything of it is offered.
+            // WHY the quarter second: a member of this fleet is bound by the chain its own device answers with (`on_frame`), within the window the lookup gives FGTW (`lookup`, 2^18 us), and is never asked about at fgtw.org; only a device still unbound after it is.
+            if !self.bound && self.hp.is_some() && self.verdict == V_JOIN && !self.owner_asked {
+                if self.owner_due_us == 0 {
+                    self.owner_due_us = t;
+                } else if t.wrapping_sub(self.owner_due_us) >= 1 << 18 {
+                    self.owner_due_us = 0;
+                    self.owner_ask();
+                }
+            }
+            // No handle typed yet on a device that keeps no identity: whether one holds it, once, for the attest screen's first line.
+            if up && !self.bound && self.hp.is_none() && !self.holder_asked {
+                self.holder_ask();
             }
             lap.mark(b"lookup");
             busy |= self.facets_now(&mut lap);
@@ -3060,7 +3155,7 @@ impl Client {
 
     /// What the Fleet page and the map read, in one piece: the state (op 1's), the members (op 6), a departure waiting (op 13), the add flow (op 9), this device's own departure denied, and the space (op 17).
     fn watch_state(&mut self) -> Vec<u8> {
-        let mut v = alloc::vec![self.hp.is_some() as u8, self.join_confirmed as u8, self.bound as u8, self.fleet_key.is_some() as u8, self.depart_asking() as u8, self.verdict, self.sponsors.len() as u8];
+        let mut v = alloc::vec![self.hp.is_some() as u8, self.join_confirmed as u8, self.bound as u8, self.fleet_key.is_some() as u8, self.depart_asking() as u8, self.verdict, self.sponsors.len() as u8, self.holder];
         // The select too: the attest screen turns green on it.
         v.extend_from_slice(self.selected_by.as_ref().map_or(&[0u8; 32][..], |s| &s[..]));
         v.extend_from_slice(&self.members_reply());
@@ -3227,7 +3322,7 @@ extern "C" fn work(_: u64) -> ! {
     // What peers' transfers may hold here (photon_core `bound_inbound`): a SPEC asks up to 4 MiB and its buffer is made whole at once, a sender has 26 letters, and this heap is 8 MiB. The largest frame this service takes is a fleet chain (A#225840 bytes at 30 ops on the Pro, 2026-11-22, about 7.5 KB an op), so 2 MiB for one leaves room for about 270 ops, and half the heap for all in flight together.
     pt.bound_inbound(IN_MOST, IN_BUDGET);
     let given = unsafe { GIVEN };
-    let mut c = Client { log, udp, keys, me, identity_seed: None, hp: None, bound: false, fleet_key: None, fleet_rev: 0, unhandled_said: Vec::new(), lock_epoch: 0, members: Vec::new(), chain_seen: 0, pt, sponsors: Vec::new(), request_t: 0, request_frame: Vec::new(), join_confirmed: false, request: None, request_posted: 0, registry_asked: false, registry_due_us: 0, radios_on: false, radios_last: None, radios_missed: false, radios_at: 0, dep: depart::Departing::new(), removing: None, sec: None, sec_check: false, net_up: false, offline_looks: 0, last_beacon_us: 0, last_ping_us: 0, last_words_us: 0, persist: false, chain_held: Vec::new(), verdict: V_NONE, last_lookup_us: 0, seed_heard_us: 0, join_checked_us: 0, seed_ip: None, given, given_asked_t: 0, held: core::cell::RefCell::new(fgtw::held::HeldChains::new()), held_fan: core::cell::RefCell::new(fgtw::held::HeldFanouts::new()), add: add::Sponsoring::new(), listening: (false, false), depart_shown: false, listen_pass: 0, listen_said: (255, 255), offered: Vec::new(), select_waiting: None, selected_by: None, entry: 0, space: space::SpaceSync::new(), watchers: Vec::new(), watch_gen: 0, watch_seen: Vec::new(), fgtw_asked_us: 0, facets: facets::Facets::new(), capsules: capsule::Capsules::default(), sessions: session::Sessions::new(me) };
+    let mut c = Client { log, udp, keys, me, identity_seed: None, hp: None, bound: false, fleet_key: None, fleet_rev: 0, unhandled_said: Vec::new(), lock_epoch: 0, members: Vec::new(), chain_seen: 0, pt, sponsors: Vec::new(), request_t: 0, request_frame: Vec::new(), join_confirmed: false, owner_asked: false, owner_due_us: 0, holder: 0, holder_asked: false, request: None, request_posted: 0, registry_asked: false, registry_due_us: 0, radios_on: false, radios_last: None, radios_missed: false, radios_at: 0, dep: depart::Departing::new(), removing: None, sec: None, sec_check: false, net_up: false, offline_looks: 0, last_beacon_us: 0, last_ping_us: 0, last_words_us: 0, persist: false, chain_held: Vec::new(), verdict: V_NONE, last_lookup_us: 0, seed_heard_us: 0, join_checked_us: 0, seed_ip: None, given, given_asked_t: 0, held: core::cell::RefCell::new(fgtw::held::HeldChains::new()), held_fan: core::cell::RefCell::new(fgtw::held::HeldFanouts::new()), add: add::Sponsoring::new(), listening: (false, false), depart_shown: false, listen_pass: 0, listen_said: (255, 255), offered: Vec::new(), select_waiting: None, selected_by: None, entry: 0, space: space::SpaceSync::new(), watchers: Vec::new(), watch_gen: 0, watch_seen: Vec::new(), fgtw_asked_us: 0, facets: facets::Facets::new(), capsules: capsule::Capsules::default(), sessions: session::Sessions::new(me) };
     c.run()
 }
 

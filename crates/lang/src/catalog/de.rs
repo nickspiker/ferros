@@ -498,6 +498,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Approve => "bestätigen",
         Msg::AttestUnbound => "Dieses Gerät ist ungebunden. Zeige eine Identität, um es an sie zu binden.",
         Msg::AttestBound => "Dieses Gerät ist gebunden. Zeige seine Identität, um es zu entsperren.",
+        Msg::AttestPresent => "Zeige die Identität dieses Geräts.",
         Msg::DeniedNotThisIdentity => "Abgelehnt. Dieses Handle entsperrt dieses Gerät nicht.",
         Msg::UnbindPill => "dieses Gerät lösen",
         Msg::Done => "fertig",

@@ -498,6 +498,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::Approve => "chấp thuận",
         Msg::AttestUnbound => "Thiết bị này chưa được liên kết. Hãy trình một danh tính để liên kết nó.",
         Msg::AttestBound => "Thiết bị này đã được liên kết. Hãy trình danh tính của nó để mở khóa.",
+        Msg::AttestPresent => "Hãy trình danh tính của thiết bị này.",
         Msg::DeniedNotThisIdentity => "Bị từ chối. Handle này không mở khóa thiết bị này.",
         Msg::UnbindPill => "hủy liên kết thiết bị này",
         Msg::Done => "xong",

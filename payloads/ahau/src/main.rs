@@ -156,6 +156,8 @@ static mut CLIENT_STACK: [u8; 1 << 15] = [0; 1 << 15];
 struct ClientCopy {
     roots: u64,
     state: u8,
+    /// Whether any identity holds this device, as the service heard from the network before a handle was typed (fgtw op 48): 0 not known, 1 none, 2 one does.
+    holder: u8,
     words: [u8; 512],
     words_len: usize,
     name: [u8; 48],
@@ -163,7 +165,7 @@ struct ClientCopy {
 }
 /// The copy under a sequence count (odd while it is written; it moves only when the service rang).
 static CLIENT_SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-static mut CLIENT_COPY: ClientCopy = ClientCopy { roots: 0, state: 0, words: [0; 512], words_len: 0, name: [0; 48], name_len: 0 };
+static mut CLIENT_COPY: ClientCopy = ClientCopy { roots: 0, state: 0, holder: 0, words: [0; 512], words_len: 0, name: [0; 48], name_len: 0 };
 
 /// Waits for fgtw to answer: it starts once the space is open and may restart, and no doorbell exists for a server coming up, so a refused call is made again after a wait that doubles from a sixty-fourth of a second to a second (the one timer on these threads, and why).
 fn absent_wait(absent: &mut u64) {
@@ -241,11 +243,8 @@ extern "C" fn roots_thread(grants: u64) -> ! {
 extern "C" fn client_thread(grants: u64) -> ! {
     use core::sync::atomic::Ordering;
     let svc = cap(grants, S_FGTW_EP);
-    // Nothing to follow before a person typed a handle.
-    while ROOTS_GEN.load(Ordering::Acquire) == 0 {
-        ferros_sys::wait_world(&ROOTS_GEN, 0, 0);
-    }
-    let mut c = ClientCopy { roots: 0, state: 0, words: [0; 512], words_len: 0, name: [0; 48], name_len: 0 };
+    // Followed from the start: before a handle is typed the service says whether an identity holds this device (`holder`), which the first line reads.
+    let mut c = ClientCopy { roots: 0, state: 0, holder: 0, words: [0; 512], words_len: 0, name: [0; 48], name_len: 0 };
     // u32::MAX is never a count fgtw has given, so the first call is answered at once.
     let mut count = u32::MAX;
     let mut absent = freq() >> 6;
@@ -270,6 +269,11 @@ extern "C" fn client_thread(grants: u64) -> ! {
         let n = (n as usize).min(out.len());
         let k = (n - 2).min(c.words.len());
         c.state = out[0];
+        // An identity service from before op 48 answers it as its state, two bytes or more: only the one byte is taken.
+        let mut h = [0u8; 4];
+        if ferros_sys::call_live(svc, &[48], &mut h) == 1 {
+            c.holder = h[0];
+        }
         c.words[..k].copy_from_slice(&out[2..2 + k]);
         c.words_len = k;
         c.name_len = 0;
@@ -792,8 +796,6 @@ enum Mode {
     /// The roots are with the identity service (fgtw), which is looking the identity up.
     /// No mode holds the seed (2026-11-17): it is the identity service's alone once handed over.
     Looking,
-    /// The identity has a fleet, and nothing of the join has left this device yet (identity service state 11): the screen asks its person to confirm, "Yes, I really would like to add this device and this is my identity and not a typo" (owner, 2026-11-22: nothing reaches their devices on a typed handle alone). The press tells the identity service (fgtw op 32), which only then sends the binding request.
-    Confirm,
     /// The join confirmed (identity service state 1): the screen says how to finish it, the two devices held together (NFC) with the other's Fleet page open, or this device touched on that page and then its green Add (BLE). The pairing words stay hidden behind "Not in range? Show words to copy/paste or dictate" (`words_open`; owner, 2026-11-22: shoulder surfing). The screen closes when the fleet binds the device.
     Join,
     /// A member selected this device (identity service state 10: its Fleet page's button or an NFC tap, `bind_select`), or the fleet bound it (state 2), and the fleet key has not come yet: the whole screen VSF RGB primary green, the selecting device's name when it is a select, nothing to type. The member's person presses Add once they see it green.
@@ -846,6 +848,9 @@ struct Ahau {
     roots_gen: u64,
     /// `client_thread`'s copy last taken (its sequence count).
     client_seen: u32,
+    /// `client_thread`'s copy as `follow_holder` last read it, and what it said of a holder.
+    holder_seen: u32,
+    holder: u8,
     /// This device bound to the identity in the vault (`mark_member`), once: at the fleet's bind, never at a select.
     marked: bool,
     handle: [u8; TEXT_BYTES],
@@ -1109,12 +1114,12 @@ impl Ahau {
     /// At the entry itself Back is the approve's cancel while a request waits (owner, 2026-12-08: "just back should cancel"; ahau_core::approve `back_cancels`); on the plain attest screen there is nothing behind the entry and Back does nothing.
     fn can_go_back(&self) -> bool {
         ahau_core::approve::back_cancels(self.approve, self.mode == Mode::Fresh)
-            || matches!(self.mode, Mode::Looking | Mode::Confirm | Mode::Join | Mode::Mint | Mode::Grey | Mode::Wrong | Mode::Owned | Mode::Networks | Mode::Pass) || (self.mode == Mode::Removing && self.remove_keys.is_some())
+            || matches!(self.mode, Mode::Looking | Mode::Join | Mode::Mint | Mode::Grey | Mode::Wrong | Mode::Owned | Mode::Networks | Mode::Pass) || (self.mode == Mode::Removing && self.remove_keys.is_some())
     }
 
     /// Whether the button is the join's wide one: a sentence wrapped over as many lines as it takes (the confirmation, "Not in range?"), not a word.
     fn wide_button(&self) -> bool {
-        matches!(self.mode, Mode::Confirm) || (matches!(self.mode, Mode::Join) && !self.words_open)
+        matches!(self.mode, Mode::Join) && !self.words_open
     }
 
     /// The button's label broken into its lines (`wrap`), at the label's size: one line for a word, as many as a wide button's sentence takes. Their count.
@@ -1187,7 +1192,7 @@ impl Ahau {
             }
             _ => {}
         }
-        let whole = matches!(self.mode, Mode::Confirm | Mode::Join);
+        let whole = matches!(self.mode, Mode::Join);
         if matches!(self.mode, Mode::Join) {
             let mut o = [0u8; 4];
             let _ = ferros_sys::call_live(cap(self.grants, S_FGTW_EP), &[32, 0], &mut o);
@@ -1222,8 +1227,6 @@ impl Ahau {
             Mode::Mint => Some(t(Msg::Mint)),
             Mode::Wrong | Mode::Owned => Some(t(Msg::StartOver)),
             Mode::Words(_) => Some(t(Msg::Cancel)),
-            // The join's confirmation, in the owner's words (2026-11-22): nothing of the join leaves the device before it.
-            Mode::Confirm => Some(t(Msg::JoinConfirmYes)),
             // The words only when asked for (owner, 2026-11-22: shoulder surfing); once shown, no button, and the words' band runs on under the keyboard.
             Mode::Join if !self.words_open => Some(t(Msg::JoinShowWords)),
             Mode::Networks if self.joining => Some(t(Msg::JoiningButton)),
@@ -1561,9 +1564,34 @@ impl Ahau {
         self.words_fling.get() != 0.
     }
 
+    /// The entry's first line on a device that keeps no identity (owner, 2026-12-16): the plain "Present this device's identity." until the network has said whether an identity holds it, then unbound or bound.
+    fn first_line(&self) -> ferros_lang::Msg {
+        use ferros_lang::Msg;
+        match (self.bound, self.holder) {
+            (true, _) | (false, 2) => Msg::AttestBound,
+            (false, 1) => Msg::AttestUnbound,
+            _ => Msg::AttestPresent,
+        }
+    }
+
+    /// What the identity service heard of a holder, from `client_thread`'s copy (nothing here calls fgtw). Returns whether the screen changed.
+    fn follow_holder(&mut self) -> bool {
+        let Some((seq, c)) = client_take(self.holder_seen) else { return false };
+        self.holder_seen = seq;
+        if c.holder == self.holder {
+            return false;
+        }
+        self.holder = c.holder;
+        if self.mode != Mode::Fresh {
+            return false;
+        }
+        self.all();
+        true
+    }
+
     /// While the identity is being looked up or joined: follow the client, from `client_thread`'s copy (nothing here calls fgtw). Returns whether the screen changed.
     fn follow_client(&mut self) -> bool {
-        if !matches!(self.mode, Mode::Looking | Mode::Confirm | Mode::Join | Mode::Grey | Mode::Bound) {
+        if !matches!(self.mode, Mode::Looking | Mode::Join | Mode::Grey | Mode::Bound) {
             return false;
         }
         if self.roots_pending {
@@ -1589,8 +1617,21 @@ impl Ahau {
         let next = match c.state {
             // A copy from before the press: the confirmation not seen yet.
             11 if self.confirm_echo => return false,
-            // Joining, not yet confirmed here (fgtw V_CONFIRM): nothing of the join has left the device; the screen asks.
-            11 => Mode::Confirm,
+            // Joining, the identity service not yet told to send the binding request (fgtw V_CONFIRM): it is told here, with no screen asking first (owner, 2026-12-16: "I don't see why we cannot just drop that second screen. it's not like my fleet is looking for joins unless I tap add device").
+            // The service says 11 only once fgtw.org has been asked whether another identity holds this device, so a device that is someone else's is refused before this.
+            // A person who went back from a join is at the entry, where no copy is read (the modes above), so this does not undo their Back.
+            11 => {
+                let mut o = [0u8; 4];
+                let n = ferros_sys::call_live(cap(self.grants, S_FGTW_EP), &[32, 1], &mut o);
+                if n == ferros_sys::ERR || n == ferros_sys::NOTHING || n < 1 || o[0] != 0 {
+                    console(self.grants, b"ahau: the join was not taken (the identity service no longer has a fleet to join)\n");
+                    return false;
+                }
+                console(self.grants, b"ahau: joining; the binding request goes out\n");
+                self.words_open = false;
+                self.confirm_echo = true;
+                Mode::Join
+            }
             1 => Mode::Join,
             // Bound, the fleet key not here yet: green until it comes (until 2026-11-10 this was taken as attested, and a device picked from the nearby list went on without the key, past the person's confirm).
             2 => {
@@ -1622,17 +1663,17 @@ impl Ahau {
         }
         let changed = next != self.mode;
         // The screens drawn whole: the bound one on its own background, the join's two with their tall button.
-        let was_whole = matches!(self.mode, Mode::Bound | Mode::Confirm | Mode::Join);
+        let was_whole = matches!(self.mode, Mode::Bound | Mode::Join);
         self.mode = next;
         if !matches!(next, Mode::Join) {
             self.words_open = false;
         }
         // This device's name in the fleet, for the join step (fgtw op 19: empty until the roots are in).
-        if matches!(next, Mode::Confirm | Mode::Join) && self.dev_name.1 == 0 && c.name_len > 0 {
+        if matches!(next, Mode::Join) && self.dev_name.1 == 0 && c.name_len > 0 {
             self.dev_name = (c.name, c.name_len);
         }
         // Into the bound screen or one of the join's, or out of one: the whole screen again (a new background, or a button of another height).
-        if changed && (matches!(next, Mode::Bound | Mode::Confirm | Mode::Join) || was_whole) {
+        if changed && (matches!(next, Mode::Bound | Mode::Join) || was_whole) {
             self.all();
             return true;
         }
@@ -2565,7 +2606,7 @@ impl Ahau {
             _ => tx(Msg::ApproveDeveloper),
         };
         // The state line first, as on the plain screen (owner, 2026-11-24), then what is approved under it.
-        let mut out = tx(if self.bound { Msg::AttestBound } else { Msg::AttestUnbound });
+        let mut out = tx(self.first_line());
         let _ = core::fmt::Write::write_str(&mut out, "\n");
         let _ = core::fmt::Write::write_str(&mut out, l.as_str());
         out
@@ -2578,13 +2619,11 @@ impl Ahau {
             // An approve: what is approved, in the person's words from the request's kind alone, then what to do.
             Mode::Fresh if self.approve.is_some() => self.approve_words(),
             // The state line (owner, 2026-11-24: "1 device, 1 identity"), never whose.
-            Mode::Fresh if self.bound => tx(Msg::AttestBound),
-            Mode::Fresh => tx(Msg::AttestUnbound),
+            Mode::Fresh => tx(self.first_line()),
             // No data link, nothing can be found: said so rather than looking (owner, 2026-11-09). The loop redraws it when a link comes or goes.
             Mode::Looking if !ferros_sys::data_link_up(&ferros_sys::facts()) => tx(Msg::WaitingConnectivity),
             Mode::Looking => tx(Msg::FindingIdentity),
             // The join (owner, 2026-11-22): asked first, then how to finish it, NFC first and the touch to add second; the words only behind the button.
-            Mode::Confirm => tx(Msg::JoinConfirmPrompt),
             Mode::Join => tx(Msg::JoinTogether),
             Mode::Bound => fl(Fleet::BoundWaitingKeys),
             Mode::Mint => tx(Msg::MintPrompt),
@@ -2637,7 +2676,7 @@ impl Ahau {
         publish_fresh_text(&[], true);
     }
 
-    /// The attest button (or a mint's second enter): a first entry derives the proof and hands the roots to the client; a mint confirms; wrong starts over; a join is confirmed (Confirm), then its words shown on asking (Join). No answer has no button, and a confirmed join closes only when the fleet binds the device.
+    /// The attest button (or a mint's second enter): a first entry derives the proof and hands the roots to the client; a mint confirms; wrong starts over; a join's words are shown on asking (Join). No answer has no button, and a confirmed join closes only when the fleet binds the device.
     fn attest(&mut self) {
         match self.mode {
             Mode::Words(_) => {
@@ -2647,21 +2686,6 @@ impl Ahau {
             Mode::Hosting | Mode::Keys | Mode::Removing => return,
             // Done, after an approve's removal that did not start: the device is unlocked (the approve's attest), so the screen goes.
             Mode::Told => self.host_words(),
-            // The join confirmed (owner, 2026-11-22): only now does the identity service send the binding request (fgtw op 32 [1]); the screen goes on to how to finish it at once, the service's doorbell following.
-            Mode::Confirm => {
-                let mut o = [0u8; 4];
-                let n = ferros_sys::call_live(cap(self.grants, S_FGTW_EP), &[32, 1], &mut o);
-                if n == ferros_sys::ERR || n == ferros_sys::NOTHING || n < 1 || o[0] != 0 {
-                    console(self.grants, b"ahau: the join's confirmation was not taken (the identity service no longer has a fleet to join)\n");
-                    return;
-                }
-                console(self.grants, b"ahau: the join confirmed; the binding request goes out\n");
-                self.mode = Mode::Join;
-                self.words_open = false;
-                self.confirm_echo = true;
-                self.all();
-                return;
-            }
             // "Not in range? Show words to copy/paste or dictate": the words shown, the button gone.
             Mode::Join if !self.words_open => {
                 // The explicit edge on which the identity service also puts the request in fgtw.org's registry, the last rung (fgtw op 32 [2]): a fleet device not in range finds it there by the words.
@@ -2800,8 +2824,8 @@ impl Ahau {
                         self.attested();
                     }
                     4 => {
-                        // Another device's genesis won the handle first: it has a fleet now, and joining it asks this device's person first (fgtw state 11), as any join does.
-                        self.mode = Mode::Confirm;
+                        // Another device's genesis won the handle first: it has a fleet now, and this device joins it as any does: the identity service's next word (state 11) carries it on.
+                        self.mode = Mode::Looking;
                         self.all();
                     }
                     _ => {
@@ -4173,7 +4197,7 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         b if b == 0 || b == u64::MAX || b == base => 0,
         b => b,
     };
-    let mut a = Ahau { grants, display, base, w, h, kb, mode, bound, wall: None, roots_pending: false, roots_gen: 0, client_seen: 0, marked: false, handle: [0; TEXT_BYTES], len: 0, chars: 0, caret: 0, scale: core::cell::Cell::new(ferros_sys::ui_scale() as f32), text_to: core::cell::Cell::new(base), status_text: core::cell::Cell::new(([0; 256], 0)), denied: core::cell::Cell::new(false), shredding: false, word_buf: [0; 512], word_len: 0, nets_seen: 0, back, boards: core::cell::Cell::new([None; 2]), shown_board: core::cell::Cell::new(0), wave_top: core::cell::Cell::new(true), blink_next: core::cell::Cell::new(0), blink_rng: core::cell::Cell::new(0xDEAD_BEEF), pan: core::cell::Cell::new(0), grab: core::cell::Cell::new(None), under: Mode::Fresh, stash: ([0; TEXT_BYTES], 0, 0, 0), nets: [0; 1 << 11], nets_len: 0, pick: ([0; 32], 0), filter: ([0; 128], 0, 0), joining: false, pressed: core::cell::Cell::new(None), status_lines: core::cell::Cell::new(0), words_shown: core::cell::Cell::new(false), words_scroll: core::cell::Cell::new(0), words_grab: core::cell::Cell::new(None), words_dys: core::cell::Cell::new([0; 3]), words_fling: core::cell::Cell::new(0.), words_fling_res: core::cell::Cell::new(0.), words_max: core::cell::Cell::new(0), words_frame: core::cell::Cell::new(None), dev_name: ([0; 48], 0), words_open: false, confirm_echo: false, approve, remove_keys: None, told: ferros_lang::Msg::RemoveNotStarted };
+    let mut a = Ahau { grants, display, base, w, h, kb, mode, bound, wall: None, roots_pending: false, roots_gen: 0, client_seen: 0, holder_seen: 0, holder: 0, marked: false, handle: [0; TEXT_BYTES], len: 0, chars: 0, caret: 0, scale: core::cell::Cell::new(ferros_sys::ui_scale() as f32), text_to: core::cell::Cell::new(base), status_text: core::cell::Cell::new(([0; 256], 0)), denied: core::cell::Cell::new(false), shredding: false, word_buf: [0; 512], word_len: 0, nets_seen: 0, back, boards: core::cell::Cell::new([None; 2]), shown_board: core::cell::Cell::new(0), wave_top: core::cell::Cell::new(true), blink_next: core::cell::Cell::new(0), blink_rng: core::cell::Cell::new(0xDEAD_BEEF), pan: core::cell::Cell::new(0), grab: core::cell::Cell::new(None), under: Mode::Fresh, stash: ([0; TEXT_BYTES], 0, 0, 0), nets: [0; 1 << 11], nets_len: 0, pick: ([0; 32], 0), filter: ([0; 128], 0, 0), joining: false, pressed: core::cell::Cell::new(None), status_lines: core::cell::Cell::new(0), words_shown: core::cell::Cell::new(false), words_scroll: core::cell::Cell::new(0), words_grab: core::cell::Cell::new(None), words_dys: core::cell::Cell::new([0; 3]), words_fling: core::cell::Cell::new(0.), words_fling_res: core::cell::Cell::new(0.), words_max: core::cell::Cell::new(0), words_frame: core::cell::Cell::new(None), dev_name: ([0; 48], 0), words_open: false, confirm_echo: false, approve, remove_keys: None, told: ferros_lang::Msg::RemoveNotStarted };
     console(grants, if back != 0 { b"ahau: the keyboard's back buffer is a second surface\n" } else { b"ahau: no second surface: the keyboard redraws in place\n" });
     // Unlocked at boot (above): straight to the keyboard, the attest screen never shown.
     if at_boot {
@@ -4514,7 +4538,8 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         }
         // Following the identity service's verdict while the identity is looked up or joined: `client_thread`'s copy, read when it moved (no call here).
         polls += 1;
-        let followed = !a.net_open() && (a.follow_client() || a.follow_removal());
+        let held = !a.net_open() && a.follow_holder();
+        let followed = held || (!a.net_open() && (a.follow_client() || a.follow_removal()));
         // The network page: the list each pass (a copy, no call); a join's outcome from the facts about four times a second.
         if a.net_open() && (!a.joining || polls % 64 == 0) && a.net_poll() {
             a.show();
