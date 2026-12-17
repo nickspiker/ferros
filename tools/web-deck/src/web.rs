@@ -93,6 +93,8 @@ enum Power {
     Off,
     /// Off, and being wiped: the control waits for that.
     Wiping,
+    /// The power just cut by start over, and being wiped by the worker that held the vault: the control waits, and the device is then dead.
+    Ending,
     /// The boot is under way, its ring on the glass.
     Booting,
     On,
@@ -263,8 +265,8 @@ impl App {
         // A frame after stillness starts the ease from no time passed, not from however long the deck sat.
         let dt = if self.moving { (at - self.last) * (1. / 1000.) } else { 0. };
         self.last = at;
-        // Killed: the body, and a glass that gives no light.
-        if POWER.get() == Power::Dead {
+        // No power: the body, and a glass that gives no light.
+        if POWER.get() != Power::On {
             if let Err(e) = self.gpu.frame(None, BLACK, 0.) {
                 say(&e);
             }
@@ -579,11 +581,24 @@ fn dim(sys: &Sys) -> f32 {
 /// The killswitch (docs/GLYPH.md "Killswitch": the device's one physical control, a power cut with no firmware in the loop; docs/KILLSWITCH.md: the keys are gone with the power, the sealed blocks stay).
 /// The worker is ended where it stands, and with it the vault's open keys, the only copy this page has of them; the device's seed and its wallpaper are dropped; a boot under way stops where it is; the glass is dark and takes no touch. Nothing is asked and nothing is tidied, as a power cut asks nothing.
 fn cut() {
-    POWER.set(Power::Dead);
     shell(|s| {
         if let Some(worker) = s.worker.take() {
             worker.terminate();
         }
+    });
+    with(|app| {
+        if let Some(worker) = app.worker.take() {
+            worker.terminate();
+        }
+    });
+    dark();
+    say("The killswitch cut the power. The keys were only in memory and are gone; what the device kept stays sealed on the disk. Power on starts it cold.");
+}
+
+/// The power gone from everything but the worker: a boot under way stops where it is, the device's seed and its wallpaper are dropped, the glass is dark and takes no touch.
+fn dark() {
+    POWER.set(Power::Dead);
+    shell(|s| {
         s.boot = None;
         s.gpu.clear_ground();
         s.show();
@@ -593,14 +608,10 @@ fn cut() {
         }
     });
     with(|app| {
-        if let Some(worker) = app.worker.take() {
-            worker.terminate();
-        }
         (app.wall, app.unlocking, app.fining, app.keeps) = (None, None, None, false);
         app.ask();
     });
     label("Power on");
-    say("The killswitch cut the power. The keys were only in memory and are gone; what the device kept stays sealed on the disk. Power on starts it cold.");
 }
 
 /// The page's power control: on a device that is off, the power on; on one that has power, the killswitch.
@@ -622,30 +633,65 @@ fn power() {
             let _ = window().location().set_hash(POWER_ON);
             window().location().reload().expect("a page reloads");
         }
-        Power::Wiping => {}
+        Power::Wiping | Power::Ending => {}
         Power::Booting | Power::On => cut(),
     }
 }
 
 /// Start over: the killswitch, then the vault's two files removed, and the device left off, one no one has used (owner, 2026-12-16: "start over should trigger a killswitch and requiring the user to power it on").
-/// The page loads again marked to wipe (`run`), since a worker this page ended still holds the files.
+/// Who wipes is whoever can: a file held open cannot be removed, and a worker that was ended keeps its hold for a while after.
+/// - A device with power: the glass goes dark at once, and the worker that holds the vault closes it and removes the files itself, then is ended. Until 2026-12-16 the worker was ended first and the page loaded again to wipe, and the wipe could meet the files still held.
+/// - A killed device: its worker is ended already, so the page loads again marked to wipe (`run`), and the next page's worker does it.
+/// - A device that is off and never had power in this page: a worker of its own, here.
 fn start_over() {
-    if matches!(POWER.get(), Power::Booting | Power::On) {
-        cut();
+    let wipe = js_sys::Array::of1(&JsValue::from(crate::work::JOB_WIPE));
+    match POWER.get() {
+        Power::Wiping | Power::Ending => {}
+        Power::Dead => {
+            let _ = window().location().set_hash(WIPE_FIRST);
+            window().location().reload().expect("a page reloads");
+        }
+        Power::Booting | Power::On => {
+            let mut asked = shell(|s| s.worker.as_ref().is_some_and(|k| k.post_message(&wipe).is_ok())) == Some(true);
+            with(|app| asked |= app.worker.as_ref().is_some_and(|k| k.post_message(&wipe).is_ok()));
+            dark();
+            if asked {
+                POWER.set(Power::Ending);
+                say("");
+            } else {
+                // No worker to ask: nothing was ever kept by this page, and whatever an earlier one kept is the next page's to remove.
+                let _ = window().location().set_hash(WIPE_FIRST);
+                window().location().reload().expect("a page reloads");
+            }
+        }
+        Power::Off => {
+            POWER.set(Power::Wiping);
+            let asked = shell(|s| {
+                s.worker = worker().filter(|k| k.post_message(&wipe).is_ok());
+                s.worker.is_some()
+            });
+            if asked != Some(true) {
+                wiped(false, "this browser gave the page no worker");
+            }
+        }
     }
-    let _ = window().location().set_hash(WIPE_FIRST);
-    window().location().reload().expect("a page reloads");
 }
 
-/// The worker's answer to the wipe (work.rs job 3): that worker ended, so the device's name and files are free, and the device off, to be powered on.
+/// The worker's answer to the wipe (work.rs job 3): that worker is ended, and the device is off, to be powered on.
+/// A device that had power in this page is dead, and its power on is the page again: its ended worker held the device's name, which the browser frees in its own time.
 fn wiped(done: bool, words: &str) {
     shell(|s| {
         if let Some(worker) = s.worker.take() {
             worker.terminate();
         }
     });
+    with(|app| {
+        if let Some(worker) = app.worker.take() {
+            worker.terminate();
+        }
+    });
     let _ = window().location().set_hash("");
-    POWER.set(Power::Off);
+    POWER.set(if POWER.get() == Power::Ending { Power::Dead } else { Power::Off });
     if done {
         say("Started over: this device keeps nothing and is bound to no one. Power on starts it.");
     } else {
@@ -674,7 +720,7 @@ fn probed(state: u32, words: &str, span_us: f64) {
 /// The worker did not start, or stopped on an error: the device goes on with nothing kept, and says so.
 fn failed() {
     let words = "the page's worker did not start";
-    if POWER.get() == Power::Wiping {
+    if matches!(POWER.get(), Power::Wiping | Power::Ending) {
         return wiped(false, words);
     }
     shell(|s| s.worker = None);
