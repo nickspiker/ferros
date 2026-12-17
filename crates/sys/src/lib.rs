@@ -2915,6 +2915,14 @@ pub fn arc_base() -> u64 {
     b
 }
 
+/// The WebAssembly build's arc base as an address in memory 0: what added to an arc offset gives the place memory 0 has it at (memory 0 lies somewhere in the arc, `arc_offset`), so the heap's arithmetic over offsets is the native build's.
+#[cfg(target_arch = "wasm32")]
+#[inline(always)]
+pub fn arc_base() -> u64 {
+    // WHY wrapping (rule 0): this is the negative of an offset, in the registers' own arithmetic modulo 2^64, and every use adds an arc offset at or past it back on. PROOF: a plain subtraction from 0 panics in a debug build for any memory 0 not at the arc's start, where the answer is exactly as meant.
+    0u64.wrapping_sub(unsafe { toka::arc_offset(0) })
+}
+
 /// The generic timer count (EL0 may read it: CNTHCTL_EL2.EL0VCTEN).
 #[inline(always)]
 pub fn now() -> u64 {
@@ -4733,6 +4741,7 @@ impl<const SLOT: u64> Handle<SLOT> {
 
 impl<const SLOT: u64> Handle<SLOT> {
     /// `words` into the region from `off`: a frame's rows from a buffer in the arc to a surface. The pair is selected once for the run (it lives in its registers until the next select, SANDBOX.md "The forms"), then a q register a step, two words an `and` and a store, where both sides are 16-byte aligned; else a word a step with the select still hoisted. The owner, 2026-11-28, of a select a word: "the ldp base mask step in the present sucks. Yeah, that needs to go".
+    #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     pub fn write_words(off: u64, words: &[u64]) {
         let n = words.len() as u64;
@@ -4777,6 +4786,16 @@ impl<const SLOT: u64> Handle<SLOT> {
                     o = inout(reg) off => _, s = inout(reg) src => _, n = inout(reg) n => _, t = const 16 * SLOT, out("x9") _, out("x21") _, out("x22") _, out("x23") _, options(nostack, readonly)
                 )
             };
+        }
+    }
+    /// `words` into the region from `off`, a word a step thru toka's store (the WebAssembly build's twin of the native runs above it).
+    #[cfg(target_arch = "wasm32")]
+    #[inline(always)]
+    pub fn write_words(off: u64, words: &[u64]) {
+        let mut o = off;
+        for w in words {
+            Self::write64(o, *w);
+            o += 8;
         }
     }
     /// `words` out of the region from `off`.

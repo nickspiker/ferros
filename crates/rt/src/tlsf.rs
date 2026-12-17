@@ -27,7 +27,11 @@ const SL: usize = 1 << SL_LOG2;
 /// Blocks under 1 << FL_SHIFT bytes (512) share first level 0, its 32 classes one grain apart; above, level f + 1 − FL_SHIFT holds [2^f, 2^(f+1)).
 const FL_SHIFT: u32 = SL_LOG2 + GRAIN_LOG2;
 /// Blocks are under 1 << FL_MAX_LOG2 bytes: 2^47, the largest block of the arcs' 48-bit space (docs/NO-CEILINGS.md steps 2 and 3; 2^36, the 64 GiB window space, until then), so no allocation the device could hold is refused for want of a class. Each class more costs a bitmap word and 32 list heads.
+#[cfg(target_pointer_width = "64")]
 const FL_MAX_LOG2: u32 = 47;
+/// A WebAssembly build's memory is 2^32 bytes at most, so its largest block is under 2^31: the classes its address space can hold, and no more.
+#[cfg(target_pointer_width = "32")]
+const FL_MAX_LOG2: u32 = 31;
 const FL: usize = (FL_MAX_LOG2 - FL_SHIFT) as usize + 1;
 pub const MAX_BLOCK: usize = 1 << FL_MAX_LOG2;
 /// The free bit, in the size word's low bits (sizes are whole grains).

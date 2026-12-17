@@ -503,10 +503,18 @@ struct Travel {
 
 /// The whole number at or under `v`, in one instruction (`fcvtms`: convert, rounding toward minus infinity). `libm::floor` is a call into a software routine, found in the map's machine code on 2026-12-14 (owner: "you don't know how the ASM got affected"), on the path every circle takes every frame of a travel.
 /// A value past an i64 comes back as the nearest end, as the instruction gives it; the places, offsets and zooms floored here are far inside.
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn floor_i64(v: f64) -> i64 {
     // SAFETY: the intrinsic is one scalar instruction of the base floating point set, which this target has (aarch64-unknown-none, hard float, as every payload); it reads `v` and nothing else, no memory.
     unsafe { core::arch::aarch64::vcvtmd_s64_f64(v) }
+}
+
+/// The WebAssembly build's twin: `f64.floor` then the saturating convert, two instructions and the same answers (past an i64 the nearest end).
+#[cfg(target_arch = "wasm32")]
+#[inline(always)]
+fn floor_i64(v: f64) -> i64 {
+    libm::floor(v) as i64
 }
 
 /// A circle's radius in world units: area = share x the map's total, so r = 110 x sqrt(4 x share). Integer square root, no floats.
@@ -8768,7 +8776,14 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     // The circles' labels are `&'static str`, absolute addresses fixed at link time; linked position-independent, they are relocations this applies before anything reads them. Without it the first label read faulted at its link-time address, G#D9B (2026-10-21).
     unsafe { ferros_sys::relocate() };
     // The heap: the zeroed tail the kernel maps past .bss (`entry!(…, grows HEAP_CEILING)`) and the arc's slack, then what the arc grows by.
+    #[cfg(target_arch = "aarch64")]
     unsafe extern "C" {
+        static __image_end: u8;
+    }
+    // A WebAssembly module's data ends at the linker's `__heap_base`: the same place by its own name.
+    #[cfg(target_arch = "wasm32")]
+    unsafe extern "C" {
+        #[link_name = "__heap_base"]
         static __image_end: u8;
     }
     unsafe { ALLOC.init((&raw const __image_end) as usize, input as usize, input_len as usize) };
