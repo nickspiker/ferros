@@ -95,6 +95,10 @@ struct App {
     fronted: Option<Screen>,
     /// The killswitch is thrown: the power is cut, the glass is dark and takes nothing, until the power is back and the device starts cold.
     dead: bool,
+    /// The pointers down on the glass, the first down first: each one's number and where it is, pixels of the glass.
+    fingers: Vec<(i32, f64, f64)>,
+    /// A second finger landed on the deck: the first two move and size the plane together, and nothing else is touched, until every finger is off.
+    pinching: bool,
     /// The chrome took the pointer that is down: its moves and its lift are the chrome's.
     system: bool,
     /// What was asked of the vault with the seed now presented.
@@ -370,6 +374,16 @@ impl App {
         }
     }
 
+    /// A finger of two came off: once both are, the plane rests where they left it, and that is kept.
+    fn rested(&mut self) {
+        if self.fingers.is_empty() {
+            self.pinching = false;
+            self.deck.rest();
+            self.keep();
+        }
+        self.ask();
+    }
+
     /// What the helm asked of the deck (payloads/map `helm_tap` and its swipes, on the deck): Deck's tap fits every circle to the screen and its swipe packs them into it; Back's tap goes back a gesture and its swipe forward again.
     fn act(&mut self, act: Act) {
         match act {
@@ -571,7 +585,7 @@ async fn run() -> Result<(), String> {
     let frame_fn: js_sys::Function = frame.as_ref().unchecked_ref::<js_sys::Function>().clone();
     frame.forget();
     let attest = Attest::new(w as usize, h as usize, blake3::derive_key(MARK_CONTEXT, &[]));
-    APP.with(|a| *a.borrow_mut() = Some(App { gpu, deck, chrome, fronted: None, dead: false, system: false, asked_of: Vec::new(), attest, screen: Screen::Attest, codes: Codes::new(), stale: true, probing: false, keeps: false, unlocking: None, worker: None, mark_gen: 0, fining: None, shown: String::new(), wall: None, glyphs, canvas: canvas.clone(), theme: 0, base: 10, last: 0., moving: false, asked: false, timeout: None, frame: frame_fn }));
+    APP.with(|a| *a.borrow_mut() = Some(App { gpu, deck, chrome, fronted: None, dead: false, fingers: Vec::new(), pinching: false, system: false, asked_of: Vec::new(), attest, screen: Screen::Attest, codes: Codes::new(), stale: true, probing: false, keeps: false, unlocking: None, worker: None, mark_gen: 0, fining: None, shown: String::new(), wall: None, glyphs, canvas: canvas.clone(), theme: 0, base: 10, last: 0., moving: false, asked: false, timeout: None, frame: frame_fn }));
 
     // The pointer, in device pixels of the glass: the canvas's, less the rim.
     fn at(e: &web_sys::PointerEvent, canvas: &web_sys::HtmlCanvasElement) -> (f64, f64) {
@@ -581,29 +595,65 @@ async fn run() -> Result<(), String> {
     listen(&canvas, "pointerdown", move |e: web_sys::PointerEvent| {
         live(|app| {
             let (x, y) = at(&e, &app.canvas);
-            if app.screen == Screen::Attest {
-                let did = app.attest.press(x as i64, y as i64);
-                let _ = app.canvas.set_pointer_capture(e.pointer_id());
-                e.prevent_default();
-                return app.did(did);
-            }
-            // The system's layer first, as the display's hit map has it in front; what it leaves is the deck's.
-            app.system = app.chrome.press(x, y);
-            if !app.system {
-                app.deck.press(x, y);
-            }
             // The canvas keeps the pointer until it lifts, wherever it goes.
             let _ = app.canvas.set_pointer_capture(e.pointer_id());
             e.prevent_default();
+            app.fingers.push((e.pointer_id(), x, y));
+            if app.screen == Screen::Attest {
+                // The attest screen's keys take one finger at a time: the first down.
+                if app.fingers.len() == 1 {
+                    let did = app.attest.press(x as i64, y as i64);
+                    app.did(did);
+                }
+                return;
+            }
+            match app.fingers.len() {
+                // The system's layer first, as the display's hit map has it in front; what it leaves is the deck's.
+                1 => {
+                    app.system = app.chrome.press(x, y);
+                    if !app.system {
+                        app.deck.press(x, y);
+                    }
+                }
+                // A second finger: what the first was doing is let go with no tap made, and the two hold the plane (the device's two fingers on the plane; its two on one circle size and turn that circle alone, which the demo does not have).
+                2 => {
+                    if core::mem::take(&mut app.system) {
+                        app.chrome.cancel();
+                    } else {
+                        app.deck.cancel();
+                    }
+                    app.pinching = true;
+                }
+                _ => {}
+            }
             app.ask();
         })
     });
     listen(&canvas, "pointermove", move |e: web_sys::PointerEvent| {
         live(|app| {
+            let (x, y) = at(&e, &app.canvas);
+            let was = app.fingers.clone();
+            let Some(k) = app.fingers.iter().position(|f| f.0 == e.pointer_id()) else { return };
+            app.fingers[k] = (e.pointer_id(), x, y);
             if app.screen == Screen::Attest {
                 return;
             }
-            let (x, y) = at(&e, &app.canvas);
+            if app.pinching {
+                // The first two fingers' middle and how far apart they are, before this move and after it.
+                if k < 2 && was.len() >= 2 {
+                    let span = |f: &[(i32, f64, f64)]| (((f[0].1 + f[1].1) * 0.5, (f[0].2 + f[1].2) * 0.5), libm::hypot(f[1].1 - f[0].1, f[1].2 - f[0].2));
+                    let ((old, far), (now, apart)) = (span(&was), span(&app.fingers));
+                    // WHY the test: two fingers the browser reports at one point are no distance apart, and their ratio a divide by zero; that move sizes nothing.
+                    let f = if far > 0. && apart > 0. { apart / far } else { 1. };
+                    app.deck.pinch(now.0, now.1, (now.0 - old.0, now.1 - old.1), f);
+                    app.ask();
+                }
+                return;
+            }
+            // One finger, and the first: any other does nothing.
+            if k != 0 {
+                return;
+            }
             if app.system {
                 if app.chrome.moved(x, y) {
                     app.ask();
@@ -619,9 +669,20 @@ async fn run() -> Result<(), String> {
     listen(&canvas, "pointerup", move |e: web_sys::PointerEvent| {
         live(|app| {
             let (x, y) = at(&e, &app.canvas);
+            let Some(k) = app.fingers.iter().position(|f| f.0 == e.pointer_id()) else { return };
+            app.fingers.remove(k);
             if app.screen == Screen::Attest {
-                let did = app.attest.release(x as i64, y as i64);
-                return app.did(did);
+                if k == 0 {
+                    let did = app.attest.release(x as i64, y as i64);
+                    app.did(did);
+                }
+                return;
+            }
+            if app.pinching {
+                return app.rested();
+            }
+            if k != 0 {
+                return;
             }
             if core::mem::take(&mut app.system) {
                 if let Some(act) = app.chrome.release(x, y) {
@@ -635,11 +696,22 @@ async fn run() -> Result<(), String> {
             app.ask();
         })
     });
-    listen(&canvas, "pointercancel", move |_: web_sys::PointerEvent| {
+    listen(&canvas, "pointercancel", move |e: web_sys::PointerEvent| {
         live(|app| {
+            let Some(k) = app.fingers.iter().position(|f| f.0 == e.pointer_id()) else { return };
+            app.fingers.remove(k);
             if app.screen == Screen::Attest {
-                let did = app.attest.cancel();
-                return app.did(did);
+                if k == 0 {
+                    let did = app.attest.cancel();
+                    app.did(did);
+                }
+                return;
+            }
+            if app.pinching {
+                return app.rested();
+            }
+            if k != 0 {
+                return;
             }
             if core::mem::take(&mut app.system) {
                 app.chrome.cancel();

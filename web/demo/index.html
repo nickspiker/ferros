@@ -89,6 +89,8 @@
          margin: 0 auto;
          touch-action: none;
          user-select: none;
+         -webkit-user-select: none;
+         -webkit-touch-callout: none;
       }
 
       /* The two controls beside the device: the Glyph's one physical control, and the page's way back to a device no one has used. */
@@ -170,8 +172,8 @@
       <p id="kept" hidden>This device is kept in your browser, sealed under the handle you presented, and goes nowhere else.</p>
 
       <p>This is ferros on a Glyph, the device it is made for. It opens where a device no one has used opens: the attest screen. Type a handle, any handle, on its keys or yours, and present it. The mark follows every letter, and what you typed becomes this device's seed: its wallpaper is that handle's and no other's.</p>
-      <p>Then the deck. Each circle is a puck: a small program with a round face. Drag one and it pushes the others aside and stays where you leave it; drag the plane between them, or turn the wheel, to move or size all of it. Tap or turn a face and the puck answers: set the timer, flip the calendar, do a sum.</p>
-      <p>Round the deck is the system. The ring at the bottom right is Deck: tap it to fit every circle to the glass, swipe it inward to pack them tight. The arrow at the bottom left is Back: tap it to undo, swipe it to do again. The circles along the top are the console: the clock and the radios. Pull down from the camera for the drawer, and drag a circle of it down to use it: sound, brightness, the torch, do not disturb. Everything you arrange is kept; reload, present the same handle, and it is as you left it.</p>
+      <p>Then the deck. Each circle is a puck: a small program with a round face. Drag one and it pushes the others aside and stays where you leave it; drag the plane between them to move all of it, and turn the wheel or use two fingers to size it. Tap a puck and it comes to the middle of the glass; there its face answers a tap or a turn: set the timer, flip the calendar, do a sum. A puck that is not in the middle takes no taps of its own.</p>
+      <p>Round the deck is the system. The ring at the bottom right is Deck: tap it to go back from a puck in the middle to the deck as it was, or to fit every circle to the glass, and swipe it inward to pack them tight. The arrow at the bottom left is Back: tap it to undo, swipe it to do again. The circles along the top are the console: the clock and the radios. Pull down from the camera for the drawer, and drag a circle of it down to use it: sound, brightness, the torch, do not disturb. Everything you arrange is kept; reload, present the same handle, and it is as you left it.</p>
       <p>Under the device are two controls. The killswitch is the Glyph's one physical control: it cuts the power, at once and without asking, and the keys go with it; power on, and the device starts cold and asks for its handle. Start over wipes the device and gives you one no one has used, for when it is bound to a handle you no longer have.</p>
 
       <h2>What is real here</h2>
@@ -216,6 +218,8 @@
       const says = document.getElementById("deck-says");
       if (!navigator.gpu) says.textContent = "This browser has no WebGPU, which the deck is composed on. Chrome, Edge and Safari have it; Firefox has it on some systems.";
       else init().catch(e => { says.textContent = String(e); });
+      // Safari's own two finger zoom of the page, which it starts whatever touch-action says: the glass's two fingers are the deck's.
+      for (const n of ["gesturestart", "gesturechange", "gestureend"]) document.getElementById("deck").addEventListener(n, e => e.preventDefault());
    </script>
 </body>
 </html>

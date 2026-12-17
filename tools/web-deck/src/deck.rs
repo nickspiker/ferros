@@ -1,5 +1,7 @@
 //! The deck: the pucks as circles packed into the canvas by the device's own pack (payloads/map/src/jam.rs, the same file), with the press, drag and tap the device's display would sort between the deck and a puck's face.
 //! As on the device (payloads/map main.rs): a carried circle pushes the others as it goes and stays where it is dropped; a drag on the plane moves all of it; Deck's swipe packs the deck into the screen and its tap fits every circle to it; Back's tap goes back a gesture and its swipe forward again.
+//! A tap on a puck the glass does not show centred centres it, as wide as the glass, and goes no further; only the centred puck's face takes a tap or a drag, and Deck's tap goes back to the view before (payloads/map `centred`, `shows_centred`, `drags_puck`; owner, 2026-12-15: "if not focused, we should probably not accept taps since it then focuses after the tap").
+//! Two fingers move and size the plane together.
 //! The device's plane has a camera over world places; here the canvas is the camera, so a pan, a zoom, a fit and a pack move the circles themselves, and the places kept are those.
 //! No browser here: places are pixels of the canvas, x across and y down, and the host's tests drive it.
 
@@ -95,6 +97,8 @@ pub struct Deck {
     ahead: Vec<Shot>,
     /// The last gesture was a zoom: the next step of the same one is not a rest of its own.
     zooming: bool,
+    /// The deck as it stood before the first puck was centred: what Deck's tap goes back to (the map's `puck_view`).
+    before: Option<Shot>,
     /// The places changed by hand and are to be kept; the page keeps them and clears this.
     pub arranged: bool,
     /// The faces a lift left changed, to be kept likewise.
@@ -115,7 +119,7 @@ impl Deck {
             })
             .collect();
         let order = (0..pucks.len()).collect();
-        let mut deck = Deck { pucks, order, w, h, mid, radius, k: 0., atlas: (0, 0), relaid: false, hold: None, past: Vec::new(), ahead: Vec::new(), zooming: false, arranged: false, touched: Vec::new() };
+        let mut deck = Deck { pucks, order, w, h, mid, radius, k: 0., atlas: (0, 0), relaid: false, hold: None, past: Vec::new(), ahead: Vec::new(), zooming: false, before: None, arranged: false, touched: Vec::new() };
         // The spiral in pixels at a zoom that stands every circle inside both walls: the farthest reach, a centre's distance and its radius, at a quarter of the narrower wall.
         let reach = deck.pucks.iter().fold(0f64, |m, p| m.max(libm::sqrt(p.pos.0 * p.pos.0 + p.pos.1 * p.pos.1) + p.size));
         let room = deck.room();
@@ -257,6 +261,8 @@ impl Deck {
     /// Deck's swipe on the deck: the circles packed into the screen from where they stand (payloads/map `pack_deck`).
     pub fn packed(&mut self) {
         self.gesture();
+        // The deck goes to the pack: Deck's tap no longer goes back to a view before a centred puck (the map's `pack_deck`).
+        self.before = None;
         for p in &mut self.pucks {
             p.pos = p.goal;
         }
@@ -264,9 +270,35 @@ impl Deck {
         self.arranged = true;
     }
 
-    /// Deck's tap on the deck: every circle fitted to the screen, the deck's shape kept (the device's camera flies to `deck_fit`; here the circles go).
+    /// Where a centred circle's middle stands, from the room's: the glass's own middle.
+    fn centre(&self) -> (f64, f64) {
+        (self.w * 0.5 - self.mid.0, self.h * 0.5 - self.mid.1)
+    }
+
+    /// Whether the glass shows (or is on its way to showing) circle `i` centred: its middle within a pixel of the glass's, its radius within a pixel of half the glass's width (the map's `shows_centred`, judged by where the camera is going).
+    fn shows_centred(&self, i: usize) -> bool {
+        let (p, c) = (&self.pucks[i], self.centre());
+        let (dx, dy, dr) = (p.goal.0 - c.0, p.goal.1 - c.1, p.goal_r - self.w * 0.5);
+        dx * dx <= 1. && dy * dy <= 1. && dr * dr <= 1.
+    }
+
+    /// Circle `i` centred on the glass, tangent to its left and right edges (the map's `centred`; owner, 2026-11-28: "tap to center and rotate in frame so it's tangent left/right"): the whole deck travels, as under the device's camera.
+    fn centred(&mut self, i: usize) {
+        if self.before.is_none() {
+            self.before = Some(self.shot());
+        }
+        self.gesture();
+        let (c, at, f) = (self.centre(), self.pucks[i].goal, self.w * 0.5 / self.pucks[i].goal_r);
+        let to = (self.k * f, self.pucks.iter().map(|p| (c.0 + (p.goal.0 - at.0) * f, c.1 + (p.goal.1 - at.1) * f)).collect());
+        self.travel(to);
+    }
+
+    /// Deck's tap on the deck: back to the view before a puck was centred when one was, else every circle fitted to the screen, the deck's shape kept (the map's `helm_tap`; the device's camera flies, here the circles go).
     pub fn fit(&mut self) {
         self.gesture();
+        if let Some(shot) = self.before.take() {
+            return self.travel(shot);
+        }
         let discs: Vec<camera::Disc> = self.pucks.iter().map(|p| (p.goal.0, p.goal.1, p.size * self.k)).collect();
         let (wx, wy, z) = camera::fit_at(&discs, 1., 0., self.room());
         // The fit's zoom is Q24 (camera.rs), a ratio here: the discs are in pixels already.
@@ -297,6 +329,34 @@ impl Deck {
         self.sized();
         self.arranged = true;
         true
+    }
+
+    /// Two fingers on the deck, their middle now at (x, y) having moved by `by`, and `f` times as far apart as they were: the plane moves with the middle and grows or shrinks about it, one gesture from the second finger's landing to `rest`.
+    /// The squares keep their size until then (the compose scales them meanwhile), so a pinch paints no face.
+    /// A size the kept form could not hold is not taken (`zoom`'s test); the move still is.
+    pub fn pinch(&mut self, x: f64, y: f64, by: (f64, f64), f: f64) {
+        if !self.zooming {
+            self.gesture();
+            self.zooming = true;
+        }
+        let world = WORLD_ROWS / self.h;
+        let f = if self.pucks.iter().any(|p| !ferros_kept::deck::radius_ok(libm::floor(p.size * self.k * f * world) as i64)) { 1. } else { f };
+        let c = (x - self.mid.0, y - self.mid.1);
+        self.k *= f;
+        for p in &mut self.pucks {
+            let at = (p.goal.0 + by.0, p.goal.1 + by.1);
+            p.goal = (c.0 + (at.0 - c.0) * f, c.1 + (at.1 - c.1) * f);
+            p.pos = p.goal;
+            p.goal_r = p.size * self.k;
+            p.r = p.goal_r;
+        }
+        self.arranged = true;
+    }
+
+    /// The fingers are off: the squares take the size the deck came to rest at, and the next zoom is a gesture of its own.
+    pub fn rest(&mut self) {
+        self.zooming = false;
+        self.sized();
     }
 
     /// The name face `i`'s puck keeps `key` under: its scope, the face's name, then the key, as the device's vault names a puck's value.
@@ -382,10 +442,10 @@ impl Deck {
                 if dx * dx + dy * dy < slop * slop {
                     return false;
                 }
-                // Past the slop: the face is asked first, and what it refuses moves the circle.
-                let (a, b, d) = (self.within(i, from), self.within(i, (x, y)), self.pucks[i].d);
-                if self.pucks[i].face.drag(a, b, d, env) {
-                    self.pucks[i].stale = true;
+                // Past the slop: the centred puck's drag is its face's own, whatever the face makes of it; any other circle's is the deck's move of it (the map's `drags_puck`).
+                if self.shows_centred(i) {
+                    let (a, b, d) = (self.within(i, from), self.within(i, (x, y)), self.pucks[i].d);
+                    self.pucks[i].stale |= self.pucks[i].face.drag(a, b, d, env);
                     self.hold = Some(Hold::Face { i, last: (x, y) });
                 } else {
                     let p = &self.pucks[i];
@@ -470,6 +530,11 @@ impl Deck {
         match self.hold.take() {
             None => false,
             Some(Hold::Pressed { i, .. }) => {
+                // A puck the glass does not show centred takes no tap: the tap centres it.
+                if !self.shows_centred(i) {
+                    self.centred(i);
+                    return true;
+                }
                 let (at, d) = (self.within(i, (x, y)), self.pucks[i].d);
                 let took = self.pucks[i].face.tap(at.0, at.1, d, env);
                 self.pucks[i].stale |= took;
@@ -640,6 +705,24 @@ mod tests {
         let r: Vec<f64> = d.pucks.iter().map(|p| p.size).collect();
         let p: Vec<(f64, f64)> = d.pucks.iter().map(|p| p.pos).collect();
         assert!(jam::overlap(&r, &p, d.k, d.room()) < 1.);
+        // A tap on a puck centres it and does not reach its face; Deck's tap goes back to the view before.
+        let stood = d.shot();
+        let at = (d.pucks[2].goal.0 + d.mid.0, d.pucks[2].goal.1 + d.mid.1);
+        d.press(at.0, at.1);
+        assert!(d.release(at.0, at.1, &mut env));
+        assert!(d.shows_centred(2) && d.touched.is_empty());
+        assert!((d.pucks[2].goal_r - 540.).abs() < 1e-6 && d.pucks[2].goal == d.centre());
+        d.fit();
+        assert!(d.shot().1.iter().zip(&stood.1).all(|(a, b)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6));
+        // Two fingers spread to twice as far apart while their middle moves: every circle twice the size about it, moved with it, and no square painted until the rest.
+        while d.step(1. / 120.) {}
+        let (was, side) = (d.pucks[0].goal, d.pucks[0].d);
+        d.pinch(540., 1200., (10., 0.), 2.);
+        assert!((d.pucks[0].goal.0 - (was.0 + 10.) * 2.).abs() < 1e-6 && d.pucks[0].d == side);
+        d.rest();
+        assert!(d.pucks[0].d > side);
+        d.undo();
+        while d.step(1. / 120.) {}
         // Zoomed out by the wheel and then fitted by Deck's tap: every circle inside the walls again, larger than the zoom left them.
         assert!(d.zoom(540., 1200., 0.5));
         let small = d.k;
