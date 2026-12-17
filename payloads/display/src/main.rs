@@ -57,6 +57,11 @@
 
 extern crate alloc;
 
+/// The vector unit's types and operations: the cores' own, and where there is no NEON (a WebAssembly build, docs/TOKA.md) the same names in plain Rust (crates/neon).
+#[cfg(target_arch = "aarch64")]
+use core::arch::aarch64 as simd;
+#[cfg(target_arch = "wasm32")]
+use ferros_neon as simd;
 mod absolute;
 mod bake;
 /// The screenshot's degauss (owner, 2026-11-22): its factors and its end.
@@ -992,7 +997,14 @@ impl Bump {
 /// - A kernel from before ARCS (no SYS_ARC) maps the whole declared heap after .bss instead: the render thread's heap is then the rest of it, fixed.
 /// Returns the arc's top and ceiling as the kernel answered them (the top G#FFFF… on a kernel without SYS_ARC).
 fn heap_init() -> (usize, usize) {
+    #[cfg(target_arch = "aarch64")]
     unsafe extern "C" {
+        static __image_end: u8;
+    }
+    // A WebAssembly module's data ends at the linker's `__heap_base`: the same place by its own name.
+    #[cfg(target_arch = "wasm32")]
+    unsafe extern "C" {
+        #[link_name = "__heap_base"]
         static __image_end: u8;
     }
     // WHY the rounding: the kernel's zeroed tail runs to .bss's end plus 16 (payload.ld `__ferros_tail`), and the arenas start on a cache line past it.
@@ -4297,7 +4309,7 @@ fn raw_present_ramps(width: usize, height: usize) -> alloc::string::String {
     const ON: [u64; 7] = [1, 2, 4, 3, 5, 6, 7];
     let pr = present::now();
     let col = width / 7;
-    let zero = unsafe { core::arch::aarch64::vdupq_n_u16(0) };
+    let zero = unsafe { crate::simd::vdupq_n_u16(0) };
     let cm = neon::Chans::new(7);
     let mut row = alloc::vec![0u32; width];
     // Per column: the previous row's codes, the first row at the top, rows at the top, falls per channel, the codes at the four rows said.
@@ -6893,7 +6905,7 @@ fn present_bench(width: usize, log: &mut Log) {
     let before = best(&mut || unsafe {
         for y in 0..rows {
             let th = neon::thresholds(y, 0, &BAYER, &TEMPORAL_RANK);
-            let thv = core::arch::aarch64::vld1q_u8(th.as_ptr());
+            let thv = crate::simd::vld1q_u8(th.as_ptr());
             for x in (0..w).step_by(16) {
                 neon::sixteen_canvas(&pr.room.odt, src.as_ptr().add(y * width + x), out.as_mut_ptr().add(x), thv);
             }
@@ -9385,7 +9397,13 @@ pub extern "C" fn display_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     // The stack is the kernel's, above the image now that the image carries its .bss (payload.ld): it had been landing on the last statics (2026-11-08). A server thread on its own static stack was tried that night and broke the capture op (op 30 faulted in its NEON compose); back to the one thread.
     // The gap between the image's end and this stack: the entry's header gives the kernel the .bss (payload.ld `__ferros_tail`), so the arc holds both; should that ever fail, the overlap is caught here, loud, not met later as corrupt statics.
     {
+        #[cfg(target_arch = "aarch64")]
         unsafe extern "C" {
+            static __image_end: u8;
+        }
+        #[cfg(target_arch = "wasm32")]
+        unsafe extern "C" {
+            #[link_name = "__heap_base"]
             static __image_end: u8;
         }
         let sp = ferros_sys::stack_pointer();

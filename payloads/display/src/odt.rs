@@ -29,9 +29,14 @@ pub const F16_SCALE: f64 = 16384.0;
 
 /// An f32 to f16 bits, by the cores' own convert (Rust's f16 is unstable).
 pub fn f32_to_f16(x: f32) -> u16 {
-    let h: u32;
-    unsafe { core::arch::asm!("fcvt {h:h}, {x:s}", "umov {o:w}, {h:v}.h[0]", h = out(vreg) _, x = in(vreg) x, o = out(reg) h, options(pure, nomem, nostack)) };
-    h as u16
+    #[cfg(target_arch = "aarch64")]
+    {
+        let h: u32;
+        unsafe { core::arch::asm!("fcvt {h:h}, {x:s}", "umov {o:w}, {h:v}.h[0]", h = out(vreg) _, x = in(vreg) x, o = out(reg) h, options(pure, nomem, nostack)) };
+        h as u16
+    }
+    #[cfg(target_arch = "wasm32")]
+    ferros_neon::half::from_f32(x)
 }
 
 /// The ODT's constants and tables (`neon::Odt`) for a white and the E peak it rolls off into (`build_lut`'s k = atanh(√(white/peak))):
@@ -56,7 +61,7 @@ pub fn roll_off(white: f32, peak_e: f32) -> f32 {
 
 /// `odt_tables_m` with the roll-off's gain `k`, the matrix `o` and the code's power `gm` (one over the panel's gamma, or 1/2 for the display's own identity bake, bake.rs) given.
 pub fn odt_tables_kmg(k: f32, o: [[f32; 3]; 3], gm: f32) -> neon::Odt {
-    use core::arch::aarch64::*;
+    use crate::simd::*;
     let k = k as f64;
     let h = |x: f64| f32_to_f16(x as f32);
     let nudge = |i: usize| (pow(1.0 + i as f32 / 64.0, gm) * 32768.0 + 0.5) as u32;

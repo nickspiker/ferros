@@ -193,7 +193,7 @@ impl Bake {
 
     /// This bake's NEON tables with the roll-off's gain on a working value times `s` (the screenshot's degauss, degauss.rs): only `light16`'s and `light16h`'s k lanes change, so `neon::bake16` with them gives each pixel the light of its working value times s², rolled off as every light is (tanh in root space: light past white lands in the panel's headroom, the peak only approached).
     pub fn gained(&self, s: f32) -> neon::Odt {
-        use core::arch::aarch64::*;
+        use crate::simd::*;
         let mut o = self.odt;
         // The same lanes `odt::odt_tables` fills: k/2^14 (f32, `light16`) and k/2^11 (f16, `light16h`).
         unsafe {
@@ -292,7 +292,7 @@ impl Bake {
             }
             let mut out = [0u64; 16];
             unsafe {
-                use core::arch::aarch64::*;
+                use crate::simd::*;
                 let v = |i: usize| vld1q_u16(l.as_ptr().add(8 * i));
                 neon::bake16_lights(&self.odt, [v(0), v(1), v(2), v(3), v(4), v(5)], vld1q_u16(a.as_ptr()), vld1q_u16(a.as_ptr().add(8)), out.as_mut_ptr());
                 core::ptr::copy_nonoverlapping(out.as_ptr(), dst.add(x), m);
@@ -321,7 +321,7 @@ impl Bake {
             }
             let mut out = [0u64; 16];
             unsafe {
-                use core::arch::aarch64::*;
+                use crate::simd::*;
                 let v = |i: usize| vld1q_u16(l.as_ptr().add(8 * i));
                 let a = vdupq_n_u16(0xFFFF);
                 neon::bake16_lights(&self.odt, [v(0), v(1), v(2), v(3), v(4), v(5)], a, a, out.as_mut_ptr());
@@ -367,7 +367,7 @@ impl Bake {
 /// fluor's G2t16 pixels (α in bits 48-63, each channel's premultiplied darkness, R in bits 32-47) into g2t codes, `n` from `src` into `dst` (which may be `src`): each channel α − darkness (its light over black, the code itself), red to bits 0-15, the fourth lane the transparency (16384 − α/4, Q14, in bits 49-62: the see-through bit where α is 0), eight at a time.
 /// WHY the saturating subtract: the pixels may be another process's (a window's surface), and darkness ≤ α is fluor's invariant there, not one the display can prove; a pixel breaking it is black on that channel, never a wrapped code.
 unsafe fn g2t_identity(src: *const u64, dst: *mut u64, n: usize) {
-    use core::arch::aarch64::*;
+    use crate::simd::*;
     let one = |p: u64| -> u64 {
         let a = p >> 48;
         let c = |sh: u32| a.saturating_sub(p >> sh & 0xFFFF);

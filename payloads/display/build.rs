@@ -19,16 +19,19 @@ mod noise;
 fn main() {
     compose_kernel();
     let ld = std::path::Path::new("payloads/display/payload.ld");
-    println!("cargo:rustc-link-arg=-T{}", ld.display());
-    // Position-independent link: absolute addresses in data become .rela.dyn entries that ferros_sys::relocate() applies at entry (the vtables of `dyn` traits, for one — fontdue's outline builder faulted at an unrelocated one on 2026-10-16).
-    println!("cargo:rustc-link-arg=-pie");
-    println!("cargo:rustc-link-arg=--no-dynamic-linker");
-    println!("cargo:rustc-link-arg=-z");
-    println!("cargo:rustc-link-arg=norelro");
-    // The absolute words live in .rodata; lld only leaves relocations in a read-only section with `-z notext`.
-    println!("cargo:rustc-link-arg=-z");
-    println!("cargo:rustc-link-arg=notext");
-    println!("cargo:rerun-if-changed={}", ld.display());
+    // The native image's link: its script, position independence and the relocations left for `relocate`. A WebAssembly build (docs/TOKA.md) links as a module and takes none of them.
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+        println!("cargo:rustc-link-arg=-T{}", ld.display());
+        // Position-independent link: absolute addresses in data become .rela.dyn entries that ferros_sys::relocate() applies at entry (the vtables of `dyn` traits, for one — fontdue's outline builder faulted at an unrelocated one on 2026-10-16).
+        println!("cargo:rustc-link-arg=-pie");
+        println!("cargo:rustc-link-arg=--no-dynamic-linker");
+        println!("cargo:rustc-link-arg=-z");
+        println!("cargo:rustc-link-arg=norelro");
+        // The absolute words live in .rodata; lld only leaves relocations in a read-only section with `-z notext`.
+        println!("cargo:rustc-link-arg=-z");
+        println!("cargo:rustc-link-arg=notext");
+        println!("cargo:rerun-if-changed={}", ld.display());
+    }
     // No kist's icon is built in (owner, 2026-11-20): the map hands each over by its `hp` and the display keeps them in its cache (main.rs `ICON_SLOT`). Until then the bundle (tools/app-icons `bundle`, target/icons/icons.bin) went in here, numbered, and two builds with different numbering swapped the settings and Kūaha icons on the Pro.
     let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     // The ferros mark (logo.vsf, tools/logo-vsf's analytic pieces) as a table the display draws at any size (draw::logo), in place of the bundle's raster (owner, 2026-11-07). Each piece: its inner and outer radius as fractions of the mark's outer radius, where it starts and how far it sweeps (turns, from +x toward +y, the sweep made positive), and its colour as working values (gamma 2, white at Q14), lit and at rest (the grey: photopic luminance, VSF RGB's weights R 0.2584, G 0.6346, B 0.1070, as tools/app-icons makes the map's greys).

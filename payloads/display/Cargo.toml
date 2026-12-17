@@ -36,6 +36,10 @@ libm = "0.2"
 # The texture descriptors the deck's kernel samples the pucks' squares thru (gpu.rs `deck`; valhall::tex), no feature of it: the kernels are recorded on the host (build.rs).
 valhall = { path = "../../crates/valhall" }
 
+# Where there is no NEON (a WebAssembly build): the same types and operations in plain Rust.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ferros_neon = { path = "../../crates/neon" }
+
 [build-dependencies]
 # The ferros mark read from logo.vsf on the host into a table (build.rs, draw::logo).
 vsf = { path = "../../../vsf" }

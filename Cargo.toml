@@ -80,6 +80,7 @@ members = [
     "crates/wallpaper",
     "crates/orb",
     "crates/glow",
+    "crates/neon",
     "crates/ahau_core",
     "payloads/threads",
     "payloads/mbtest",

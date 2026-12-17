@@ -3,7 +3,7 @@
 //! - **The bake** (`bake16`, `bake16_lights`): working values (VSF RGB, gamma 2, white at Q14) thru the roll-off, the ODT and the panel's 1/2.19 to those codes, the ODT's tables (`Odt`) as before. What every frame paid until 2026-11-12 is now paid once per image (the wallpaper as it loads, the icons, the console's decoded rows) and per frame only for a surface that is not baked (a format 0 or 1 window).
 //! - The old present (`sixteen_canvas`, `codes_app`, `dither_codes`, `thresholds`) is kept for the start-up bench that measures one against the other and for the GPU driver's check of its present kernel (payloads/gpu).
 
-use core::arch::aarch64::*;
+use crate::simd::*;
 
 /// The present's dither (owner, 2026-11-12: "if I remember right, there's some tricks to get a nice dither for our four panes"): a 16 × 16 blue-noise threshold field, every rank 0-255 once (void and cluster on the torus, Ulichney's σ 1.5), so each phase alone carries the eight fraction bits a baked code has below the 8-bit code the link takes; and phase k turns each threshold's two low bits by `TURN[k]` (an XOR), so over the four phases a pixel visits four thresholds within 3/256 of a code of each other.
 /// Measured on the host against the dithers it could have been (each phase's error and the change from one phase to the next thru an eye-like blur of 0.75, 1 and 1.5 px, every fraction of a code; COMPOSITOR.md "The dither"): at rest, where each phase is held a tenth of a second, as quiet as the old 4×4 Bayer with its temporal rank and the same as a 16 × 16 Bayer; the shimmer from phase to phase 2.5 times smaller than the old one's and the smallest of every candidate (a 2 × 2 pattern turned thru the phases shimmers twice as much at arm's length, a fresh noise each phase four times).
@@ -65,12 +65,16 @@ pub unsafe fn present_pack(q: [uint16x8_t; 6], t0: uint16x8_t, t1: uint16x8_t, c
         let p0 = vsliq_n_u8::<4>(vdupq_n_u8(3), r);
         let p1 = vsliq_n_u8::<6>(vshrq_n_u8::<4>(r), g);
         let p2 = vshrq_n_u8::<2>(g);
+        #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
             "st4 {{v28.16b, v29.16b, v30.16b, v31.16b}}, [{p}]",
             p = in(reg) dst,
             in("v28") p0, in("v29") p1, in("v30") p2, in("v31") b,
             options(nostack, preserves_flags),
         );
+        // The WebAssembly build's twin of the store: the four planes interleaved.
+        #[cfg(target_arch = "wasm32")]
+        vst4q_u8(dst as *mut u8, uint8x16x4_t(p0, p1, p2, b));
     }
 }
 
@@ -104,26 +108,42 @@ pub unsafe fn present_sqrt16(src: *const u64, dst: *mut u32, t0: uint16x8_t, t1:
         let p1 = vld4q_u16((src as *const u16).add(32));
         let root = |v: uint16x8_t| -> uint16x8_t {
             let out: uint16x8_t;
-            if newton {
-                core::arch::asm!(
-                    "ucvtf {x:v}.8h, {v:v}.8h, #16",
-                    "frsqrte {e:v}.8h, {x:v}.8h",
-                    "fmul {t:v}.8h, {x:v}.8h, {e:v}.8h",
-                    "frsqrts {t:v}.8h, {t:v}.8h, {e:v}.8h",
-                    "fmul {e:v}.8h, {e:v}.8h, {t:v}.8h",
-                    "fmul {x:v}.8h, {x:v}.8h, {e:v}.8h",
-                    "fcvtzu {o:v}.8h, {x:v}.8h, #16",
-                    v = in(vreg) v, x = out(vreg) _, e = out(vreg) _, t = out(vreg) _, o = out(vreg) out,
-                    options(pure, nomem, nostack),
-                );
-            } else {
-                core::arch::asm!(
-                    "ucvtf {x:v}.8h, {v:v}.8h, #16",
-                    "fsqrt {x:v}.8h, {x:v}.8h",
-                    "fcvtzu {o:v}.8h, {x:v}.8h, #16",
-                    v = in(vreg) v, x = out(vreg) _, o = out(vreg) out,
-                    options(pure, nomem, nostack),
-                );
+            #[cfg(target_arch = "wasm32")]
+            {
+                // The WebAssembly build's twin, a step an instruction (crates/neon half.rs).
+                use ferros_neon::half as h;
+                let x = h::from_fixed(v, 16);
+                out = if newton {
+                    let e = h::rsqrte(x);
+                    let e = h::mul(e, h::rsqrts(h::mul(x, e), e));
+                    h::to_fixed(h::mul(x, e), 16)
+                } else {
+                    h::to_fixed(h::sqrt(x), 16)
+                };
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                if newton {
+                    core::arch::asm!(
+                        "ucvtf {x:v}.8h, {v:v}.8h, #16",
+                        "frsqrte {e:v}.8h, {x:v}.8h",
+                        "fmul {t:v}.8h, {x:v}.8h, {e:v}.8h",
+                        "frsqrts {t:v}.8h, {t:v}.8h, {e:v}.8h",
+                        "fmul {e:v}.8h, {e:v}.8h, {t:v}.8h",
+                        "fmul {x:v}.8h, {x:v}.8h, {e:v}.8h",
+                        "fcvtzu {o:v}.8h, {x:v}.8h, #16",
+                        v = in(vreg) v, x = out(vreg) _, e = out(vreg) _, t = out(vreg) _, o = out(vreg) out,
+                        options(pure, nomem, nostack),
+                    );
+                } else {
+                    core::arch::asm!(
+                        "ucvtf {x:v}.8h, {v:v}.8h, #16",
+                        "fsqrt {x:v}.8h, {x:v}.8h",
+                        "fcvtzu {o:v}.8h, {x:v}.8h, #16",
+                        v = in(vreg) v, x = out(vreg) _, o = out(vreg) out,
+                        options(pure, nomem, nostack),
+                    );
+                }
             }
             out
         };
@@ -179,9 +199,14 @@ pub struct Roll {
 #[inline(always)]
 unsafe fn widen_f16(h: uint16x8_t) -> (float32x4_t, float32x4_t) {
     unsafe {
-        let (lo, hi): (float32x4_t, float32x4_t);
-        core::arch::asm!("fcvtl {lo:v}.4s, {h:v}.4h", "fcvtl2 {hi:v}.4s, {h:v}.8h", h = in(vreg) h, lo = out(vreg) lo, hi = out(vreg) hi, options(pure, nomem, nostack));
-        (lo, hi)
+        #[cfg(target_arch = "aarch64")]
+        {
+            let (lo, hi): (float32x4_t, float32x4_t);
+            core::arch::asm!("fcvtl {lo:v}.4s, {h:v}.4h", "fcvtl2 {hi:v}.4s, {h:v}.8h", h = in(vreg) h, lo = out(vreg) lo, hi = out(vreg) hi, options(pure, nomem, nostack));
+            (lo, hi)
+        }
+        #[cfg(target_arch = "wasm32")]
+        ferros_neon::half::widen(h)
     }
 }
 
@@ -189,9 +214,14 @@ unsafe fn widen_f16(h: uint16x8_t) -> (float32x4_t, float32x4_t) {
 #[inline(always)]
 unsafe fn narrow_f16(lo: float32x4_t, hi: float32x4_t) -> uint16x8_t {
     unsafe {
-        let out: uint16x8_t;
-        core::arch::asm!("fcvtn {o:v}.4h, {lo:v}.4s", "fcvtn2 {o:v}.8h, {hi:v}.4s", lo = in(vreg) lo, hi = in(vreg) hi, o = out(vreg) out, options(pure, nomem, nostack));
-        out
+        #[cfg(target_arch = "aarch64")]
+        {
+            let out: uint16x8_t;
+            core::arch::asm!("fcvtn {o:v}.4h, {lo:v}.4s", "fcvtn2 {o:v}.8h, {hi:v}.4s", lo = in(vreg) lo, hi = in(vreg) hi, o = out(vreg) out, options(pure, nomem, nostack));
+            out
+        }
+        #[cfg(target_arch = "wasm32")]
+        ferros_neon::half::narrow(lo, hi)
     }
 }
 
@@ -314,9 +344,14 @@ pub unsafe fn light16(o: &Odt, v: uint16x8_t) -> uint16x8_t {
             vmulq_laneq_f32::<1>(vmulq_f32(t, t), o.k)
         };
         let (lo, hi) = (half(vmovl_u16(vget_low_u16(v))), half(vmovl_high_u16(v)));
-        let out: uint16x8_t;
-        core::arch::asm!("fcvtn {o:v}.4h, {lo:v}.4s", "fcvtn2 {o:v}.8h, {hi:v}.4s", lo = in(vreg) lo, hi = in(vreg) hi, o = out(vreg) out, options(pure, nomem, nostack));
-        out
+        #[cfg(target_arch = "aarch64")]
+        {
+            let out: uint16x8_t;
+            core::arch::asm!("fcvtn {o:v}.4h, {lo:v}.4s", "fcvtn2 {o:v}.8h, {hi:v}.4s", lo = in(vreg) lo, hi = in(vreg) hi, o = out(vreg) out, options(pure, nomem, nostack));
+            out
+        }
+        #[cfg(target_arch = "wasm32")]
+        ferros_neon::half::narrow(lo, hi)
     }
 }
 
@@ -325,6 +360,25 @@ pub unsafe fn light16(o: &Odt, v: uint16x8_t) -> uint16x8_t {
 pub unsafe fn light16h(o: &Odt, v: uint16x8_t) -> uint16x8_t {
     unsafe {
         let out: uint16x8_t;
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The WebAssembly build's twin, a step an instruction (crates/neon half.rs).
+            use ferros_neon::half as h;
+            let (cn, ck) = (o.hn, o.hk);
+            let u = h::mul(h::from_fixed(v, 4), h::dup(ck, 0));
+            let y = h::mul(u, u);
+            let n = h::mla(h::dup(cn, 2), y, h::dup(cn, 3));
+            let t = h::mla(h::dup(cn, 1), y, n);
+            let n = h::mla(h::dup(cn, 0), y, t);
+            let d = h::mla(h::dup(cn, 6), y, h::dup(cn, 7));
+            let t = h::mla(h::dup(cn, 5), y, d);
+            let d = h::mla(h::dup(cn, 4), y, t);
+            let t = h::recpe(d);
+            let t = h::mul(t, h::recps(d, t));
+            let n = h::mul(h::mul(h::mul(n, u), t), h::dup(ck, 1));
+            out = h::mul(n, n);
+        }
+        #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
             "ucvtf {u:v}.8h, {v:v}.8h, #4",
             "fmul {u:v}.8h, {u:v}.8h, {ck:v}.h[0]",
@@ -361,9 +415,14 @@ pub unsafe fn light16h(o: &Odt, v: uint16x8_t) -> uint16x8_t {
 pub fn light_check(o: &Odt) -> (u32, u32, u32) {
     let (mut worst, mut at, mut steps) = (0u32, 0u32, 0u32);
     let f = |h: u16| -> f32 {
-        let r: f32;
-        unsafe { core::arch::asm!("fmov {t:h}, {h:w}", "fcvt {r:s}, {t:h}", h = in(reg) h as u32, t = out(vreg) _, r = out(vreg) r, options(pure, nomem, nostack)) };
-        r
+        #[cfg(target_arch = "aarch64")]
+        {
+            let r: f32;
+            unsafe { core::arch::asm!("fmov {t:h}, {h:w}", "fcvt {r:s}, {t:h}", h = in(reg) h as u32, t = out(vreg) _, r = out(vreg) r, options(pure, nomem, nostack)) };
+            r
+        }
+        #[cfg(target_arch = "wasm32")]
+        ferros_neon::half::to_f32(h)
     };
     for base in (0..1u32 << 16).step_by(8) {
         let mut vs = [0u16; 8];
@@ -396,6 +455,20 @@ pub fn light_check(o: &Odt) -> (u32, u32, u32) {
 unsafe fn matrix8(o: &Odt, lr: uint16x8_t, lg: uint16x8_t, lb: uint16x8_t) -> (uint16x8_t, uint16x8_t, uint16x8_t) {
     unsafe {
         let (pr, pg, pb): (uint16x8_t, uint16x8_t, uint16x8_t);
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The WebAssembly build's twin, a step an instruction (crates/neon half.rs).
+            use ferros_neon::half as h;
+            let (c0, c1) = (o.c0, o.c1);
+            let (dr, db) = (h::sub(lr, lg), h::sub(lb, lg));
+            let r = h::mla(h::mul(lr, h::dup(c0, 0)), dr, h::dup(c0, 3));
+            let g = h::mla(h::mul(lg, h::dup(c0, 1)), dr, h::dup(c0, 5));
+            let b = h::mla(h::mul(lb, h::dup(c0, 2)), dr, h::dup(c0, 7));
+            pr = h::mla(r, db, h::dup(c0, 4));
+            pg = h::mla(g, db, h::dup(c0, 6));
+            pb = h::mla(b, db, h::dup(c1, 0));
+        }
+        #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
             "fsub {dr:v}.8h, {lr:v}.8h, {lg:v}.8h",
             "fsub {db:v}.8h, {lb:v}.8h, {lg:v}.8h",
@@ -450,12 +523,16 @@ pub unsafe fn dither_pack(q: [uint16x8_t; 6], th: uint8x16_t, dst: *mut u32) {
         let p0 = vsliq_n_u8::<4>(vdupq_n_u8(3), r);
         let p1 = vsliq_n_u8::<6>(vshrq_n_u8::<4>(r), g);
         let p2 = vshrq_n_u8::<2>(g);
+        #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
             "st4 {{v28.16b, v29.16b, v30.16b, v31.16b}}, [{p}]",
             p = in(reg) dst,
             in("v28") p0, in("v29") p1, in("v30") p2, in("v31") b,
             options(nostack, preserves_flags),
         );
+        // The WebAssembly build's twin of the store: the four planes interleaved.
+        #[cfg(target_arch = "wasm32")]
+        vst4q_u8(dst as *mut u8, uint8x16x4_t(p0, p1, p2, b));
     }
 }
 
@@ -468,7 +545,13 @@ pub unsafe fn sixteen_canvas(o: &Odt, src: *const u64, dst: *mut u32, th: uint8x
         let any = vorrq_u16(vorrq_u16(vorrq_u16(p0.0, p0.1), p0.2), vorrq_u16(vorrq_u16(p1.0, p1.1), p1.2));
         if vmaxvq_u16(any) == 0 {
             let k = vdupq_n_u32(3);
+            #[cfg(target_arch = "aarch64")]
             core::arch::asm!("stp {k:q}, {k:q}, [{p}]", "stp {k:q}, {k:q}, [{p}, #32]", p = in(reg) dst, k = in(vreg) k, options(nostack, preserves_flags));
+            // The WebAssembly build's twin: the sixteen words, four lanes a store.
+            #[cfg(target_arch = "wasm32")]
+            for i in 0..4 {
+                (dst.add(4 * i) as *mut uint32x4_t).write_unaligned(k);
+            }
             return;
         }
         let (r0, g0, b0) = matrix8(o, light16h(o, p0.0), light16h(o, p0.1), light16h(o, p0.2));

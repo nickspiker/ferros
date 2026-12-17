@@ -115,9 +115,14 @@ pub fn init() {
 
 /// An f16's bits to an f32, by the cores' own convert.
 fn f16_to_f32(h: u16) -> f32 {
-    let r: f32;
-    unsafe { core::arch::asm!("fmov {t:h}, {h:w}", "fcvt {r:s}, {t:h}", h = in(reg) h as u32, t = out(vreg) _, r = out(vreg) r, options(pure, nomem, nostack)) };
-    r
+    #[cfg(target_arch = "aarch64")]
+    {
+        let r: f32;
+        unsafe { core::arch::asm!("fmov {t:h}, {h:w}", "fcvt {r:s}, {t:h}", h = in(reg) h as u32, t = out(vreg) _, r = out(vreg) r, options(pure, nomem, nostack)) };
+        r
+    }
+    #[cfg(target_arch = "wasm32")]
+    ferros_neon::half::to_f32(h)
 }
 
 /// The light of the canvas's top code, v² (34.7): the most any channel of the canvas carries.
@@ -218,7 +223,7 @@ pub fn code16() -> &'static [u16] {
 /// 16 canvas pixels at `src` into the panel's codes at `dst` (which may be `src`), each pixel's fourth lane kept: each channel's light by the code's table, then the room's matrix, roll-off and code (the absolute windows' where bit j of `abs` is set for pixel j; neon.rs `present16_lights`). Sixteen black pixels are black codes without the tables (the deck's black, most of a dark screen).
 #[inline(always)]
 pub unsafe fn panel16(p: &Pair, src: *const u64, dst: *mut u64, abs: u32) {
-    use core::arch::aarch64::*;
+    use crate::simd::*;
     unsafe {
         let v0 = vld4q_u16(src as *const u16);
         let v1 = vld4q_u16((src as *const u16).add(32));
@@ -256,7 +261,7 @@ pub unsafe fn panel16(p: &Pair, src: *const u64, dst: *mut u64, abs: u32) {
 
 /// 16 canvas pixels presented into 16 words with thresholds (t0, t1) and the channels' masks: the panel's codes (`panel16`, the room's set alone), then the dither and the pack, bit 48 of a pixel = no dither (neon.rs `present_app16`).
 #[inline(always)]
-pub unsafe fn app16(p: &Pair, src: *const u64, dst: *mut u32, t0: core::arch::aarch64::uint16x8_t, t1: core::arch::aarch64::uint16x8_t, cm: neon::Chans) {
+pub unsafe fn app16(p: &Pair, src: *const u64, dst: *mut u32, t0: crate::simd::uint16x8_t, t1: crate::simd::uint16x8_t, cm: neon::Chans) {
     unsafe {
         let mut c = [0u64; 16];
         panel16(p, src, c.as_mut_ptr(), 0);
@@ -266,7 +271,7 @@ pub unsafe fn app16(p: &Pair, src: *const u64, dst: *mut u32, t0: core::arch::aa
 
 /// As `app16` for 16 canvas pixels whose fourth lane is their α, not flags (the deck's canvas, the wallpaper): every pixel dithered (neon.rs `present16`).
 #[inline(always)]
-pub unsafe fn canvas16(p: &Pair, src: *const u64, dst: *mut u32, t0: core::arch::aarch64::uint16x8_t, t1: core::arch::aarch64::uint16x8_t, cm: neon::Chans) {
+pub unsafe fn canvas16(p: &Pair, src: *const u64, dst: *mut u32, t0: crate::simd::uint16x8_t, t1: crate::simd::uint16x8_t, cm: neon::Chans) {
     unsafe {
         let mut c = [0u64; 16];
         panel16(p, src, c.as_mut_ptr(), 0);
