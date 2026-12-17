@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ferros in a page</title>
+<pre id="console"></pre>
+<script type="module">
+    // The page that tries the kernel: the console's lines as they come, the processes started as init starts them on the device.
+    import { boot } from "./kernel.js";
+    const out = document.getElementById("console");
+    const os = await boot("./", (line) => { out.textContent += line + "\n"; console.log(line); });
+    const display = os.endpoint("display"), touch = os.endpoint("touch");
+    await os.spawn("map", [[1, display, 1], [2, touch, 1]]);
+</script>

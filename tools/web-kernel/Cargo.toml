@@ -1,0 +1,19 @@
+# The kernel a browser page is to ferros's own programs (docs/TOKA.md "Intrinsics"): the functions a payload built for wasm32 imports from "ferros", answered over shared memory, each process a module in its own worker.
+# Its own workspace: it builds on nightly with shared memory and atomics (tools/web-os.sh), which no other crate here does.
+[package]
+name = "ferros-web-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ferros_heap = { path = "../../crates/heap" }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+panic = "abort"
