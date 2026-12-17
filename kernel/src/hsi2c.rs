@@ -318,8 +318,27 @@ pub mod charger {
     }
 }
 
-/// The MAX77759 fuel gauge (PMIC.md): one sample of what matters for power profiling.
+/// The fuel gauge (PMIC.md): one sample of what matters for power profiling. husky's and akita's is the MAX77759's on hsi2c 11; komodo's is the MAX77779's on its hsi2c 6, the same target and the same units (its device tree's sense resistor is the same 5 mOhm), six of its words at other numbers (`reg`).
 pub mod gauge {
+    /// The gauge's bus by board.
+    fn bus() -> usize {
+        if crate::board::komodo() { super::KOMODO_HSI2C_6 } else { super::HSI2C_11 }
+    }
+    /// A word's number on this board's gauge: the MAX77779's from Google's register list (bms max77779_v20240115_regs.h: RepCap G#06, RepSOC G#07, VCell G#1A, Temp G#1B, Current G#1C, AvgCurrent G#1D; AvgVCell and QH where the MAX77759 has them).
+    fn reg(r: u8) -> u8 {
+        if !crate::board::komodo() {
+            return r;
+        }
+        match r {
+            REP_SOC => 0x07,
+            REP_CAP => 0x06,
+            VCELL => 0x1A,
+            TEMP => 0x1B,
+            CURRENT => 0x1C,
+            AVG_CURRENT => 0x1D,
+            r => r,
+        }
+    }
     pub const TARGET: u8 = 0x36;
     pub const REP_SOC: u8 = 0x06;
     pub const TEMP: u8 = 0x08;
@@ -351,12 +370,12 @@ pub mod gauge {
     /// The gauge's own integrals, for a power window's start and end (service.rs `power_poll`): RepSOC as its whole word (1/256 % a count), RepCap and QH raw.
     /// Read twice, an hour apart, they measure the drain with no sampling in between: the counter integrates every microsecond the window lasts, so nothing in ferros has to wake to take samples.
     pub fn charge() -> Result<(u16, u16, u16), u32> {
-        let r = |reg| super::read_word(super::HSI2C_11, TARGET, reg);
+        let r = |r| super::read_word(bus(), TARGET, reg(r));
         Ok((r(REP_SOC)?, r(REP_CAP)?, r(QH)?))
     }
 
     pub fn sample() -> Result<Sample, u32> {
-        let r = |reg| super::read_word(super::HSI2C_11, TARGET, reg);
+        let r = |r| super::read_word(bus(), TARGET, reg(r));
         let uv = |raw: u16| ((raw as u64) * 78125 / 1000) as u32;
         let ua = |raw: u16| (raw as i16 as i32) * 3125 / 10;
         // The same six reads in the same order as before the raw words were kept (2026-12-08).

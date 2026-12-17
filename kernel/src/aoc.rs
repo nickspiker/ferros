@@ -136,7 +136,7 @@ fn parameters(ipc: usize) {
     let revision = (((rev >> 20) & 0xF) << 4) | ((rev >> 16) & 0xF);
     let seed = crate::platform::cntpct() as u32;
     let fw: [(u32, u32); 22] = [
-        (0x1001, 0x40202),             // board id
+        (0x1001, if crate::board::komodo() { 0x40802 } else { 0x40202 }), // board id: husky's, and komodo's from its own device tree (`aoc-board-id`)
         (0x1002, 0x10000),             // board revision
         (0x1003, 0),                   // SRAM repaired (Linux: always false)
         (0x1005, CARVEOUT as u32),     // carve-out address (AP physical)

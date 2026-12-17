@@ -6941,12 +6941,16 @@ pub fn run(mut b: Boot) -> ! {
                     let total = u64::from_le_bytes(cmd.params[96..104].try_into().unwrap()) as usize;
                     let mut flat: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
                     // WHY `try_reserve_exact`: the length is the host's and the heap is what it is; a length the heap cannot hold is refused in words, where a plain reserve would end the kernel.
+                    // The heap's window grown for it first (kheap.rs `room`): komodo's fixed regions are 18 MiB, and a 7 MiB image with the vault's own copy of it does not fit them (komodo, 2026-12-16: the install ended the kernel twice, "memory allocation of 7058880 bytes failed").
+                    crate::kheap::room(total);
                     if flat.try_reserve_exact(total).is_err() {
                         (2, alloc::format!("kernel: no room on the kernel's heap for a flat image of A#{total} bytes"))
                     } else {
                         // SAFETY: RELOAD's Write copied `reload_size` bytes to the slot and read them back against the source's hash; nothing has written the slot since (a later Write of either kind clears `reload_ok`).
                         flat.extend_from_slice(unsafe { core::slice::from_raw_parts(b.stage as *const u8, reload_size) });
                         flat.resize(total, 0);
+                        // And for the copy the vault's install makes of it (ferros_onevault `install`), which asks for nothing itself.
+                        crate::kheap::room(total);
                         let (ok, words) = crate::onevault::install(&mut store, &flat, cmd.params[..64].try_into().unwrap(), cmd.params[64..96].try_into().unwrap());
                         (if ok { 0 } else { 2 }, words)
                     }
