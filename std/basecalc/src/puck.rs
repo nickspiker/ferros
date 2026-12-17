@@ -2,11 +2,11 @@
 //! Built with `--features puck` (tools/basecalc-kist.sh), its capsule declaring `puck`: its square is in its surface's slot (3), its link to the display the first asked slot (7).
 
 use crate::sys;
-use crate::dial::{digits, label_in, negative, paint, Act, Dial, Drawn, Kept, Screen, QUICK};
+use crate::dial::{label_in, negative, paint, Act, Dial, Drawn, Kept, Screen, QUICK};
 use crate::window::{open_vault, restore, writer, Pad};
 use basecalc::{Role, Span};
 use basecalc_kist::calc::Shown;
-use basecalc_kist::keys::{self, Key};
+use basecalc_kist::keys::{self, digits, state, Key};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// The square's slot (its surface's) and the `puck` endpoint (the first asked want).
@@ -417,8 +417,8 @@ fn value_of(spans: &[Span], base: u8) -> String {
             // The only minus signs the engine writes: a value's own and its exponent's.
             Role::Exponent => s.push_str(&negative(&digits(&p.text, base), base)),
             Role::Sign => s.push_str(&negative(&p.text, base)),
-            // A complex value past the largest or under the smallest, which Spirix writes with the direction it still holds: that direction's digits in ferros's glyphs. Every other state (infinity, a real escaped value, an undefined one with its cause) holds no digit and is written as it is.
-            Role::State if p.text.starts_with('\u{2987}') => s.push_str(&digits(&p.text, base)),
+            // A result that is no number: Spirix's own marks, with the dial's signs in base twelve.
+            Role::State => s.push_str(&state(&p.text, base)),
             _ => s.push_str(&p.text),
         }
     }

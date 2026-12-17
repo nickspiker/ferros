@@ -474,3 +474,24 @@ fn faces_hold_every_point() {
         assert!(oh < ol * 1.5, "the outer keys run from {ol} to {oh} of the disc");
     }
 }
+
+/// A state in base twelve carries no sign that is a digit and no arrow down but its class's; in the other bases it is as Spirix writes it.
+#[test]
+fn a_state_in_base_twelve_has_the_dials_signs() {
+    use crate::keys::state;
+    for (expr, ten, twelve) in [
+        ("1/0", "\u{221E}", "\u{221E}"),
+        ("0/0", "\u{2118}\u{2B07}/\u{2B07}", "\u{2118}\u{2B07}/\u{2B07}"),
+    ] {
+        assert_eq!(state(shown(10, expr).trim(), 10), ten, "{expr}");
+        assert_eq!(state(shown(12, expr).trim(), 12), twelve, "{expr}");
+    }
+    assert_eq!(state("+\u{2191}", 12), "\u{2192}\u{2191}");
+    assert_eq!(state("-\u{2191}", 12), "\u{2190}\u{2191}");
+    assert_eq!(state("+\u{2193}", 12), "\u{2192}\u{2193}");
+    assert_eq!(state("-\u{2193}", 12), "\u{2190}\u{2193}");
+    assert_eq!(state("\u{2118}\u{2B06}-\u{2B06}", 12), "\u{2118}\u{2B06}\u{2190}\u{2B06}");
+    assert_eq!(state("\u{2118}\u{2B06}\u{D7}\u{2B07}", 12), "\u{2118}\u{2B06}*\u{2B07}");
+    assert_eq!(state("\u{2987}\u{2191}+0.86,\u{2191}-0.86\u{2988}", 12), "\u{2987}\u{2191}\u{2192}\u{10}.\u{18}\u{16},\u{2191}\u{2190}\u{10}.\u{18}\u{16}\u{2988}");
+    assert_eq!(state("-\u{2193}", 10), "-\u{2193}");
+}

@@ -249,3 +249,38 @@ pub fn closed(expr: &str) -> String {
     }
     out
 }
+
+/// Digits as ferros's face draws them: in base 12, tatau's twelve glyphs at G#10-G#1B (owner: "use the lower control set of ascii, not 0-B"); every other base as basecalc writes them. For digit runs only (a function's name keeps its letters).
+pub fn digits(s: &str, base: u8) -> String {
+    if base != 12 {
+        return s.to_string();
+    }
+    s.chars()
+        .map(|c| match c {
+            '0'..='9' => char::from(c as u8 - b'0' + 0x10),
+            'A' => '\u{1A}',
+            'B' => '\u{1B}',
+            _ => c,
+        })
+        .collect()
+}
+
+/// A state (a result that is no number, as Spirix writes it) in a base.
+/// Spirix writes a state's sign and its cause's operator with + and − and ×, which in base twelve are digits, and the arrow down there is a value's minus.
+/// So in base twelve they are the dial's own signs (owner, 2026-12-16, of the arrows to the right and left for a state's sign: "Yup. Good. Build it!"): `+↑` is `→↑`, `-↓` is `←↓`, `℘⬆-⬆` is `℘⬆←⬆`, `℘⬆×⬇` is `℘⬆*⬇`.
+/// The arrows up and down are then only the state's class: past the largest, under the smallest.
+/// A digit a state holds (a complex one's direction, the 1 of a logarithm to the base 1) is in ferros's glyphs.
+pub fn state(s: &str, base: u8) -> String {
+    if base != 12 {
+        return s.to_string();
+    }
+    digits(s, base)
+        .chars()
+        .map(|c| match c {
+            '+' => '\u{2192}',
+            '-' => '\u{2190}',
+            '\u{D7}' => '*',
+            c => c,
+        })
+        .collect()
+}

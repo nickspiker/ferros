@@ -11,7 +11,7 @@
 //! - **Base twelve is its own dial** (owner, 2026-12-14, from his drawing; hex.rs has the geometry): hexagons, the seven middle cells the readout, the ring of twelve the digits at a clock's places, the ring of eighteen the operators, squished smoothly so the outer ring runs to the rim. Its right side is the same on every layer (del, AC, the four of arithmetic, the point, =), Shift is left of twelve o'clock, and the nine keys down the left and along the bottom are the layer's: the brackets and powers, the functions, their inverses and the cuts, the complex numbers, the settings. Every other base keeps the two rows above.
 
 use basecalc_kist::hex::{Face, Place};
-use basecalc_kist::keys::{self, Key, Unit};
+use basecalc_kist::keys::{self, digits, Key, Unit};
 use ferros_glyphs::Glyphs;
 use fluor::pixel::{Blend, BlendMode, G2t16, Pixel};
 use fluor::theme::{dark, fmt, vsf};
@@ -350,21 +350,6 @@ impl Dial {
 fn turn_of(x: f32, y: f32) -> f32 {
     let t = f32::atan2(x, -y) * (1. / core::f32::consts::TAU);
     if t < 0. { t + 1. } else { t }
-}
-
-/// Digits as ferros's face draws them: in base 12, tatau's twelve glyphs at G#10-G#1B (owner: "use the lower control set of ascii, not 0-B"); every other base as basecalc writes them. For digit runs only (a function's name keeps its letters).
-pub fn digits(s: &str, base: u8) -> String {
-    if base != 12 {
-        return s.to_string();
-    }
-    s.chars()
-        .map(|c| match c {
-            '0'..='9' => char::from(c as u8 - b'0' + 0x10),
-            'A' => '\u{1A}',
-            'B' => '\u{1B}',
-            _ => c,
-        })
-        .collect()
 }
 
 /// A unit's label in the characters ferros's face has (Oxanium has no superscript n, subscript n, phi or gamma).
