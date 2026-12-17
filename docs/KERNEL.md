@@ -1273,6 +1273,15 @@ mod hardware {
 
 ---
 
+## A stalled register access (measured on husky, 2026-12-16)
+
+Owner, 2026-12-16, to a kernel change so that a driver's stalled bus access cannot freeze the device: "kernel change, yes", then "Go for husky freeze". Measured before anything was built; the test code (inputs to the modem driver, never committed) and the console of each run are in the keys folder under husky, logs-2026-12-16.
+
+- **The freeze ffcb0966 names was not reproduced.** That commit says the restarted modem driver's read of ELBI G#2C8 with the PHY powered down never came back. Read on husky with the PHY powered down: isolated (PMU G#4C0, UDBG C700 G#2) from a worker's thread, the same in a process's first slice on the kernel's core, DBI in that state, ELBI with the isolation released (G#4C1), and ELBI 65536 times in a row from a worker (121 ms). Every read came back, ELBI with a word that differed each time (G#7F00, G#CC00, G#C000, G#A700), DBI with the controller's id.
+- **The driver as it was before that commit did not freeze either:** four rounds of up to a data call, the driver killed, `off`, then a restart after 5, 1, 0 and 10 s. Each restart read "elbi.ltssm" and went on. So the one round that passed with the fix proves nothing about the fix, and what froze husky on 2026-12-16 is not known. The kernel core's last noted access being ELBI G#2C8 says only that it was that core's last access, not that it was held in it.
+- **A read of a block whose bus clock is gated stops the whole device at once.** With UDBG's bus clock closed (CMU_HSI1 G#2090 under manual control, off) a worker's thread read UDBG G#C700. The cable went quiet within the same second and husky was back in ferros 50 s after. The next boot's record: core 7's last access the read of G#1213_C700, the kernel core's last access the gate's read-back before it (which had ended), and the last crumbs of cores 4 to 8 within 83 us of each other. Every core stopped together; nothing ran after the read to catch it, open the gate again or say so.
+- **What this means for the change.** For this kind of stall there is no core left to recover with, so keeping register access off the kernel's core, or fencing a stalled worker, would not have kept husky up. The other kind is on record from the WiFi work (docs/WIFI.md: a PCIe access held with the other cores running, ended by PERST); that one was not made again here. Nothing is built: which kind the modem's freeze was is the open question, and it needs the freeze caught again with every core's record read.
+
 ## Boot Sequence
 
 See **SEED.md** (trust anchor) and **BOOT.md** (kernel boot) for full specifications.

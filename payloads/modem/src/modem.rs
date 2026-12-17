@@ -246,6 +246,7 @@ fn survey(rep: &mut Vec<u8>) -> bool {
     kv(rep, "sysmmu_hsi1.ctrl", rd(SYSMMU_HSI1));
     // ELBI and DBI only where they answer: the PHY powered (UDBG G#C700 bit 1 clear, `phy`'s ch0 enable), whatever its isolation.
     // Isolated and powered down they do not: the cellular switch off then on (husky, 2026-12-16) left the PHY so (`off`: `phy_pwrdn`, then the isolation), and the next start's read of ELBI G#2C8 stalled the kernel's core until the watchdog (the boot after named it: the core's last register access G#1210_02C8, platform.rs `note_mmio`).
+    // Measured later that day (docs/KERNEL.md "A stalled register access"): with the PHY powered down ELBI and DBI answered every time, isolated or not, and the driver as it was did not freeze in four rounds, so that reading of the freeze is not proven. ELBI answered with a different word each read there, which is reason enough not to read it.
     // Android's suspended link leaves the PHY powered down with its isolation released (the jump of 2026-11-15: PMU G#4C1, C700 G#2), where an ELBI read stalled the bus (the first jump the modem ran on, 2026-11-01, the APM watchdog).
     let pll = rd(UDBG + 0xC700);
     kv(rep, "udbg.c700", pll);
