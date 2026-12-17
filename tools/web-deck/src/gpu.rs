@@ -22,7 +22,8 @@ struct Uniform {
     field: [f32; 4],
     count: u32,
     dim: f32,
-    pad: [u32; 2],
+    inset: f32,
+    pad: u32,
 }
 
 pub struct Gpu {
@@ -41,12 +42,16 @@ pub struct Gpu {
     ground: wgpu::Texture,
     /// The front, the canvas's size.
     front: wgpu::Texture,
+    /// The body, the canvas's size, and the glass in it: its size and how far in it starts.
+    body: wgpu::Texture,
+    glass: (u32, u32),
+    inset: u32,
     bind: wgpu::BindGroup,
 }
 
 impl Gpu {
-    /// WebGPU on `canvas`, or why not, in words for the page.
-    pub async fn new(canvas: web_sys::HtmlCanvasElement, w: u32, h: u32) -> Result<Gpu, String> {
+    /// WebGPU on `canvas`, `w` by `h` pixels with the glass `inset` pixels in from each edge, or why not, in words for the page.
+    pub async fn new(canvas: web_sys::HtmlCanvasElement, w: u32, h: u32, inset: u32) -> Result<Gpu, String> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::BROWSER_WEBGPU, ..Default::default() });
         let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas)).map_err(|e| format!("no surface on the canvas: {e}"))?;
         let adapter = instance
@@ -66,7 +71,8 @@ impl Gpu {
             height: h,
             present_mode: wgpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            // Outside the body's curve the canvas is empty and the page shows.
+            alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
             view_formats: vec![],
         };
         surface.configure(&device, &config);
@@ -80,6 +86,7 @@ impl Gpu {
                 entry(2, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
                 entry(3, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
                 entry(4, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
+                entry(5, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("deck"), bind_group_layouts: &[&layout], immediate_size: 0 });
@@ -97,10 +104,12 @@ impl Gpu {
         let uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("deck"), size: core::mem::size_of::<Uniform>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let circles = Self::circle_buffer(&device, 1);
         let atlas = Self::atlas_texture(&device, (1, 1));
-        let ground = Self::atlas_texture(&device, (w, h));
-        let front = Self::atlas_texture(&device, (w, h));
-        let bind = Self::bind(&device, &layout, &uniform, &circles, &atlas, &ground, &front);
-        Ok(Gpu { device, queue, surface, config, pipeline, layout, uniform, circles, room: 1, atlas, ground, front, bind })
+        let glass = (w - 2 * inset, h - 2 * inset);
+        let ground = Self::atlas_texture(&device, glass);
+        let front = Self::atlas_texture(&device, glass);
+        let body = Self::atlas_texture(&device, (w, h));
+        let bind = Self::bind(&device, &layout, &uniform, &circles, &atlas, &ground, &front, &body);
+        Ok(Gpu { device, queue, surface, config, pipeline, layout, uniform, circles, room: 1, atlas, ground, front, body, glass, inset, bind })
     }
 
     fn circle_buffer(device: &wgpu::Device, room: usize) -> wgpu::Buffer {
@@ -121,10 +130,11 @@ impl Gpu {
         })
     }
 
-    fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, circles: &wgpu::Buffer, atlas: &wgpu::Texture, ground: &wgpu::Texture, front: &wgpu::Texture) -> wgpu::BindGroup {
+    fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, circles: &wgpu::Buffer, atlas: &wgpu::Texture, ground: &wgpu::Texture, front: &wgpu::Texture, body: &wgpu::Texture) -> wgpu::BindGroup {
         let view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
         let under = ground.create_view(&wgpu::TextureViewDescriptor::default());
         let over = front.create_view(&wgpu::TextureViewDescriptor::default());
+        let round = body.create_view(&wgpu::TextureViewDescriptor::default());
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("deck"),
             layout,
@@ -134,6 +144,7 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&under) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&over) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&round) },
             ],
         })
     }
@@ -143,33 +154,39 @@ impl Gpu {
         self.device.limits().max_texture_dimension_2d
     }
 
-    /// The canvas is now `w` by `h` pixels: its ground and its front are new ones, empty, to be drawn again at that size.
-    pub fn resize(&mut self, w: u32, h: u32) {
+    /// The canvas is now `w` by `h` pixels, the glass `inset` in: its ground, its front and its body are new ones, empty, to be drawn again at that size.
+    pub fn resize(&mut self, w: u32, h: u32, inset: u32) {
         self.config.width = w;
         self.config.height = h;
         self.surface.configure(&self.device, &self.config);
-        self.front = Self::atlas_texture(&self.device, (w, h));
+        (self.glass, self.inset) = ((w - 2 * inset, h - 2 * inset), inset);
+        self.front = Self::atlas_texture(&self.device, self.glass);
+        self.body = Self::atlas_texture(&self.device, (w, h));
         self.clear_ground();
+    }
+
+    /// The body whole: `px` holds every row of the canvas, G2t16.
+    pub fn body(&self, px: &[u64]) {
+        self.rows(&self.body, self.config.width, 0, px);
     }
 
     /// The ground emptied: a new texture the canvas's size, every texel α 0, so the field shows until rows land.
     pub fn clear_ground(&mut self) {
-        self.ground = Self::atlas_texture(&self.device, (self.config.width, self.config.height));
-        self.bind = Self::bind(&self.device, &self.layout, &self.uniform, &self.circles, &self.atlas, &self.ground, &self.front);
+        self.ground = Self::atlas_texture(&self.device, self.glass);
+        self.bind = Self::bind(&self.device, &self.layout, &self.uniform, &self.circles, &self.atlas, &self.ground, &self.front, &self.body);
     }
 
-    /// Rows of the ground from row `y0`: `px` holds whole rows of the canvas's width, G2t16 as they are.
+    /// Rows of the ground from row `y0`: `px` holds whole rows of the glass's width, G2t16 as they are.
     pub fn ground_rows(&self, y0: u32, px: &[u64]) {
-        self.rows(&self.ground, y0, px);
+        self.rows(&self.ground, self.glass.0, y0, px);
     }
 
     /// Rows of the front from row `y0`, likewise.
     pub fn front_rows(&self, y0: u32, px: &[u64]) {
-        self.rows(&self.front, y0, px);
+        self.rows(&self.front, self.glass.0, y0, px);
     }
 
-    fn rows(&self, texture: &wgpu::Texture, y0: u32, px: &[u64]) {
-        let w = self.config.width;
+    fn rows(&self, texture: &wgpu::Texture, w: u32, y0: u32, px: &[u64]) {
         let rows = px.len() as u32 / w;
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
@@ -182,7 +199,7 @@ impl Gpu {
     /// A new atlas for a deck whose squares changed size or place: empty, every square to be uploaded again.
     pub fn relay(&mut self, size: (u32, u32)) {
         self.atlas = Self::atlas_texture(&self.device, size);
-        self.bind = Self::bind(&self.device, &self.layout, &self.uniform, &self.circles, &self.atlas, &self.ground, &self.front);
+        self.bind = Self::bind(&self.device, &self.layout, &self.uniform, &self.circles, &self.atlas, &self.ground, &self.front, &self.body);
     }
 
     /// A puck's square into its place in the atlas: the u64 pixels as they are, blue's darkness in the first lane and α in the last.
@@ -217,11 +234,11 @@ impl Gpu {
         if list.len() > self.room {
             self.room = list.len();
             self.circles = Self::circle_buffer(&self.device, self.room);
-            self.bind = Self::bind(&self.device, &self.layout, &self.uniform, &self.circles, &self.atlas, &self.ground, &self.front);
+            self.bind = Self::bind(&self.device, &self.layout, &self.uniform, &self.circles, &self.atlas, &self.ground, &self.front, &self.body);
         }
         self.queue.write_buffer(&self.circles, 0, bytemuck::cast_slice(&list));
         let lane = |sh: u32| (field >> sh & 0xFFFF) as f32;
-        let uniform = Uniform { field: [lane(0), lane(16), lane(32), lane(48)], count: list.len() as u32, dim, pad: [0; 2] };
+        let uniform = Uniform { field: [lane(0), lane(16), lane(32), lane(48)], count: list.len() as u32, dim, inset: self.inset as f32, pad: 0 };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
@@ -232,7 +249,7 @@ impl Gpu {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("deck"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
                 ..Default::default()
             });
             pass.set_pipeline(&self.pipeline);

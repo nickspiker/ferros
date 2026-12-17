@@ -9,8 +9,8 @@
 use crate::puck::{Env, Face};
 use basecalc::{Role, Span};
 use basecalc_kist::calc::{Calc, Shown};
-use basecalc_kist::keys::{self, Key};
-use dial::{digits, label_in, negative, Act, Dial, Kept, Screen, QUICK};
+use basecalc_kist::keys::{self, digits, state, Key};
+use dial::{label_in, negative, Act, Dial, Kept, Screen, QUICK};
 use ferros_faces::timer::{Hit, Timer};
 use ferros_faces::{calendar, sky, tide, timer};
 use ferros_puck::draw::{next_change, Ctx};
@@ -611,7 +611,8 @@ fn value_of(spans: &[Span], base: u8) -> String {
             Role::LoneInteger | Role::LoneFraction | Role::RealInteger | Role::RealFraction | Role::ImaginaryInteger | Role::ImaginaryFraction => s.push_str(&digits(&p.text, base)),
             Role::Exponent => s.push_str(&negative(&digits(&p.text, base), base)),
             Role::Sign => s.push_str(&negative(&p.text, base)),
-            Role::State if p.text.starts_with('\u{2987}') => s.push_str(&digits(&p.text, base)),
+            // A result that is no number: Spirix's own marks, with the dial's signs in base twelve (puck.rs, 2026-12-16).
+            Role::State => s.push_str(&state(&p.text, base)),
             _ => s.push_str(&p.text),
         }
     }

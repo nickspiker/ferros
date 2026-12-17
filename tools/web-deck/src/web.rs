@@ -43,6 +43,40 @@ enum Asked {
     Face(usize),
 }
 
+/// The body's rim along the glass's straight edges: 32 of the body's 1408 columns, 1.5 mm on a 6 inch face (docs/GLYPH.md), so its width over 44.
+const RIM_PART: u32 = 44;
+/// The body's rubber and its hairline, working greys (white 2^14): near black, and the page's own line.
+const BODY_GREY: u16 = 1 << 10;
+const BODY_LINE: u16 = 3 << 10;
+
+/// The canvas is the device from the front, its rim a 44th of its width along the straight edges (the glass 1344 of the body's 1408): the rim, and the glass's width and height inside it, for a canvas `w` by `h` pixels.
+fn glass(w: u32, h: u32) -> (u32, u32, u32) {
+    let rim = w / RIM_PART;
+    (rim, w - 2 * rim, h - 2 * rim)
+}
+
+/// The body layer's mark for a pixel that is the glass's (shader.wgsl): no opacity under whole darkness, which no drawn pixel has.
+const GLASS_HERE: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+/// The device's body round the glass (chrome.rs `body`: the trim's corners carried out by the rim, fluor's walk), sent to the compose whole, once a size.
+/// The glass's own pixels are marked in it: every pixel of the glass's box that the trim does not mask whole, and the camera's knockout, which the trim masks but which is the glass's.
+/// What is left of the box is its corners outside the glass's curve, where the body's rubber and its edge show.
+fn body(gpu: &Gpu, chrome: &Chrome, codes: &Codes, rim: u32) {
+    let rim = rim as usize;
+    let (across, _, mut px) = chrome.body(rim, codes.grey(BODY_GREY), codes.grey(BODY_LINE));
+    let ((w, h), trim, (hx, hy, hr)) = (chrome.size(), chrome.trim(), chrome.hole());
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = (x as f32 + 0.5 - hx, y as f32 + 0.5 - hy);
+            // A pixel within a pixel of the knockout's disc is the glass's whatever the mask says.
+            if trim[y * w + x] >> 48 != 0xFFFF || dx * dx + dy * dy < (hr + 1.) * (hr + 1.) {
+                px[(y + rim) * across + x + rim] = GLASS_HERE;
+            }
+        }
+    }
+    gpu.body(&px);
+}
+
 /// Which screen has the glass.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -291,7 +325,7 @@ impl App {
     /// The device opened by its seed: the deck comes up over the seed's wallpaper.
     fn open(&mut self, device: &[u8; 32]) {
         let seed = ahau_core::wallpaper_seed(device);
-        let (w, h) = (self.canvas.width() as usize, self.canvas.height() as usize);
+        let (w, h) = self.chrome.size();
         self.wall = Some((Wall::new(&seed, w, h), seed));
         self.gpu.clear_ground();
         self.screen = Screen::Deck;
@@ -465,15 +499,17 @@ pub fn start() {
 
 async fn run() -> Result<(), String> {
     let canvas: web_sys::HtmlCanvasElement = window().document().and_then(|d| d.get_element_by_id("deck")).ok_or("the page has no canvas named deck")?.dyn_into().map_err(|_| "deck is not a canvas")?;
-    let (w, h) = pixels(&canvas);
-    canvas.set_width(w);
-    canvas.set_height(h);
-    let gpu = Gpu::new(canvas.clone(), w, h).await?;
+    let (across, down) = pixels(&canvas);
+    canvas.set_width(across);
+    canvas.set_height(down);
+    let (rim, w, h) = glass(across, down);
+    let gpu = Gpu::new(canvas.clone(), across, down, rim).await?;
     let glyphs = Glyphs::with_arena(ferros_glyphs::FONT, 1 << 15).ok_or("the typeface does not load")?;
     let faces = crate::faces::all();
     // The clock and the calculator a quarter larger than the rest: they hold the most to read.
     let sizes: Vec<f64> = faces.iter().map(|f| if matches!(f.name(), "clock" | "basecalc") { 1.25 } else { 1. }).collect();
     let chrome = Chrome::new(w as usize, h as usize, Sys::default());
+    body(&gpu, &chrome, &Codes::new(), rim);
     let (cx, cy, cr) = chrome.circle();
     let deck = Deck::new(faces, &sizes, w as f64, h as f64, (cx, cy), cr);
     let frame = Closure::<dyn FnMut()>::new(|| with(App::draw));
@@ -482,14 +518,14 @@ async fn run() -> Result<(), String> {
     let attest = Attest::new(w as usize, h as usize, blake3::derive_key(MARK_CONTEXT, &[]));
     APP.with(|a| *a.borrow_mut() = Some(App { gpu, deck, chrome, fronted: None, system: false, asked_of: Vec::new(), attest, screen: Screen::Attest, codes: Codes::new(), stale: true, probing: false, keeps: false, unlocking: None, worker: None, mark_gen: 0, fining: None, shown: String::new(), wall: None, glyphs, canvas: canvas.clone(), theme: 0, base: 10, last: 0., moving: false, asked: false, timeout: None, frame: frame_fn }));
 
-    // The pointer, in device pixels of the canvas.
-    let at = |e: &web_sys::PointerEvent| {
-        let k = window().device_pixel_ratio();
-        (e.offset_x() as f64 * k, e.offset_y() as f64 * k)
-    };
+    // The pointer, in device pixels of the glass: the canvas's, less the rim.
+    fn at(e: &web_sys::PointerEvent, canvas: &web_sys::HtmlCanvasElement) -> (f64, f64) {
+        let (k, rim) = (window().device_pixel_ratio(), (canvas.width() / RIM_PART) as f64);
+        (e.offset_x() as f64 * k - rim, e.offset_y() as f64 * k - rim)
+    }
     listen(&canvas, "pointerdown", move |e: web_sys::PointerEvent| {
         with(|app| {
-            let (x, y) = at(&e);
+            let (x, y) = at(&e, &app.canvas);
             if app.screen == Screen::Attest {
                 let did = app.attest.press(x as i64, y as i64);
                 let _ = app.canvas.set_pointer_capture(e.pointer_id());
@@ -512,7 +548,7 @@ async fn run() -> Result<(), String> {
             if app.screen == Screen::Attest {
                 return;
             }
-            let (x, y) = at(&e);
+            let (x, y) = at(&e, &app.canvas);
             if app.system {
                 if app.chrome.moved(x, y) {
                     app.ask();
@@ -527,7 +563,7 @@ async fn run() -> Result<(), String> {
     });
     listen(&canvas, "pointerup", move |e: web_sys::PointerEvent| {
         with(|app| {
-            let (x, y) = at(&e);
+            let (x, y) = at(&e, &app.canvas);
             if app.screen == Screen::Attest {
                 let did = app.attest.release(x as i64, y as i64);
                 return app.did(did);
@@ -567,9 +603,9 @@ async fn run() -> Result<(), String> {
             }
             e.prevent_default();
             let num = |name: &str| js_sys::Reflect::get(&e, &name.into()).ok().and_then(|v| v.as_f64()).unwrap_or(0.);
-            let k = window().device_pixel_ratio();
+            let (k, rim) = (window().device_pixel_ratio(), (app.canvas.width() / RIM_PART) as f64);
             let counts = num("deltaY") * if num("deltaMode") == 1. { (1 << WHEEL_LINE_SHIFT) as f64 } else { 1. };
-            if app.deck.zoom(num("offsetX") * k, num("offsetY") * k, libm::exp2(-counts / (1u32 << WHEEL_SHIFT) as f64)) {
+            if app.deck.zoom(num("offsetX") * k - rim, num("offsetY") * k - rim, libm::exp2(-counts / (1u32 << WHEEL_SHIFT) as f64)) {
                 app.keep();
                 app.ask();
             }
@@ -596,14 +632,16 @@ async fn run() -> Result<(), String> {
     });
     listen(&window(), "resize", move |_: web_sys::Event| {
         with(|app| {
-            let (w, h) = pixels(&app.canvas);
-            if (w, h) != (app.canvas.width(), app.canvas.height()) && w > 0 && h > 0 {
-                app.canvas.set_width(w);
-                app.canvas.set_height(h);
-                app.gpu.resize(w, h);
+            let (across, down) = pixels(&app.canvas);
+            if (across, down) != (app.canvas.width(), app.canvas.height()) && across > 0 && down > 0 {
+                app.canvas.set_width(across);
+                app.canvas.set_height(down);
+                let (rim, w, h) = glass(across, down);
+                app.gpu.resize(across, down, rim);
                 app.chrome = Chrome::new(w as usize, h as usize, app.chrome.sys);
                 app.fronted = None;
                 app.system = false;
+                body(&app.gpu, &app.chrome, &app.codes, rim);
                 let (cx, cy, cr) = app.chrome.circle();
                 app.deck.resize(w as f64, h as f64, (cx, cy), cr);
                 app.attest.resize(w as usize, h as usize);

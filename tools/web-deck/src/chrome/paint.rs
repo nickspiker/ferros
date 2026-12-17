@@ -106,6 +106,31 @@ pub fn trim(p: &Panel) -> Vec<u16> {
     out
 }
 
+/// The device's body round the glass, as a layer `rim` pixels wider than the canvas on every side: its width, its height and its pixels (G2t16).
+/// The glass's own corners carried out by the rim (owner, 2026-12-16, of the 2:1 corners: "Body too, yes, ideally with our own curve drawing code since I want the device to have a continuous derivitive so just like the inset trim").
+/// Each corner is the trim's superellipse with the rim added to its radius, at the trim's exponent, so the big corners are still top left and bottom right; it is walked by the same fluor walk the trim is, which gives the edge's coverage and a hairline on the outermost pixel.
+/// The rubber between the two curves is the rim along the straights and wider at the corners, where a superellipse a rim larger cuts less deep than a rim's offset would (docs/GLYPH.md: the rubber widest where a drop lands).
+/// Front to back: the hairline in `line`, `fill` under it, the two held to the edge's coverage; outside the body nothing.
+pub fn body(p: &Panel, rim: usize, fill: u64, line: u64) -> (usize, usize, Vec<u64>) {
+    use fluor::paint::edge::{compute_squircle_crossings, glass_corner_params, walk_window_edges, EdgeSide};
+    use ferros_puck::square::{cover, under};
+    let (w, h) = (p.w + 2 * rim, p.h + 2 * rim);
+    let (rs, rb, n) = glass_corner_params(p.glass_radius, p.w as f32, p.h as f32);
+    let (ss, cs) = compute_squircle_crossings(rs + rim as f32, n);
+    let (sb, cb) = compute_squircle_crossings(rb + rim as f32, n);
+    let mut clip = vec![0xFFFFu16; w * h];
+    let mut hair = vec![0u16; w * h];
+    let mut on_clip = |i: usize, cov: u32| clip[i] = cov as u16;
+    // A pixel the walk reports twice carries both hairline alphas, one under the other, as the trim's does.
+    let mut on_hair = |i: usize, _side: EdgeSide, a: u32| {
+        let u = hair[i] as u32;
+        hair[i] = (u + a - ((u * a + 0xFFFF) >> 16)) as u16;
+    };
+    walk_window_edges(w as u32, h as u32, sb, &cb, ss, &cs, &mut on_clip, &mut on_hair);
+    let px = clip.iter().zip(&hair).map(|(&c, &a)| cover(under(cover(line, a as u32), fill), c as u32)).collect();
+    (w, h, px)
+}
+
 /// The moment as the clock's circle shows it (display main.rs `time_text` cut to its first two places as `console_draw` cuts it, and `calendar`): the time, the date line, each ring's (sweep, divisions), and the Eagle second the words next change.
 pub struct Clock {
     pub time: String,

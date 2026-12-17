@@ -1,4 +1,5 @@
-// The glass's compose: one pass over the canvas, front to back: the front (the glass's trim, the helm, the console and the drawer), every circle under what is already there, then the ground (the person's wallpaper behind the deck, or the attest screen whole), the field last, then the one step back to light for the browser's sRGB canvas.
+// The canvas is the device from the front: the glass, and the body's rim round it (`inset` pixels along the straight edges), with nothing outside the body's curve, where the page shows.
+// The glass's compose: one pass over its pixels, front to back: the front (the glass's trim, the helm, the console and the drawer), every circle under what is already there, then the ground (the person's wallpaper behind the deck, or the attest screen whole), the field last, then the one step back to light for the browser's sRGB canvas.
 // A pixel is ferros's α + darkness (G2t16): four counts of 65536ths, α and each channel's premultiplied darkness of a VSF RGB gamma2tanh code.
 
 struct Circle {
@@ -19,6 +20,8 @@ struct Deck {
     count: u32,
     // The share of its light the panel gives: 1 at its brightest, less as the person turns the brightness down.
     dim: f32,
+    // The glass's first pixel on the canvas, across and down: the rim's width.
+    inset: f32,
 }
 
 @group(0) @binding(0) var<uniform> deck: Deck;
@@ -28,6 +31,8 @@ struct Deck {
 @group(0) @binding(3) var ground: texture_2d<u32>;
 // The front: the canvas's own size too, empty where the system draws nothing in front of the deck.
 @group(0) @binding(4) var front: texture_2d<u32>;
+// The body: the canvas's own size, its rubber and hairline inside its curve and empty outside.
+@group(0) @binding(5) var body: texture_2d<u32>;
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -74,7 +79,19 @@ fn oetf(v: f32) -> f32 {
 
 @fragment
 fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
-    let p = at.xy;
+    // The body's layer says which pixels are the glass's (its mark there: no opacity under darkness, which no pixel has) and is the body's own everywhere else: along the rim, and in the canvas's corners outside the glass's curve.
+    // A body pixel is its colour by itself (each lane's light over the pixel's own opacity), back to light and to sRGB as the glass's is below, then held to its opacity, which the canvas takes multiplied in; outside the body's curve it is nothing, and the page shows.
+    let p = at.xy - vec2f(deck.inset);
+    let b = vec4f(textureLoad(body, vec2i(at.xy), 0));
+    if b.w > 0. || b.x == 0. {
+        if b.w == 0. {
+            return vec4f(0.);
+        }
+        let own = atanh((vec3f(b.w) - b.zyx) / b.w * (65535. / 65536.));
+        let lit = mat3x3f(2.0357785, -0.22416154, -0.013291905, -0.82268447, 1.2170213, -0.07314528, -0.008118144, -0.044580925, 0.9950618) * (own * own);
+        let a = b.w * (1. / 65535.);
+        return vec4f(oetf(lit.x) * a, oetf(lit.y) * a, oetf(lit.z) * a, a);
+    }
     // Front to back: each layer lands in the room the α so far leaves (`under`: d + s · (65536 − α) / 65536, every lane alike), and an opaque pixel ends the walk.
     // The front goes into the empty accumulator first: what is in front of everything is composed before everything.
     var acc = vec4f(textureLoad(front, vec2i(p), 0));

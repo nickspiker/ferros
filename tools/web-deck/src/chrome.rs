@@ -2,7 +2,7 @@
 //! - **What is the device's**: where everything stands (chrome/layout.rs, the display's solves over fluor's corners) and how it looks (chrome/paint.rs, the display's drawing over orb's vessel, fluor's `under`, the device's typeface and words); the gestures here are the map's (payloads/map/src/main.rs, its corner sessions; quick.rs `Quick`, `Flick`, `ease`, `level_at`).
 //! - **What is this file's**: one layer the canvas's size, `out`, composed front to back as docs/PUCK-LAYERS.md orders the stack (the trim, then the console and the helm, then the quick row behind the console and clipped to the app's circle), for the compose to put in front of the pucks; on the device the display's render pass folds the same layers a row at a time.
 //! - **What a browser changes**: nothing is switched but a number. The torch lights nothing, no radio stops, no sound plays; `sys` holds what the person set, and the page keeps it.
-//!   A tap opens a settings page on the device and the demo has none, so here a tap on a switch switches it (as it did until the device's trial of 2026-12-12 gave the tap to the page and the switch to a drag down, which also works here), a tap on the torch turns it on or off, and a tap on a console circle, the brightness ring or the permissions circle does nothing.
+//!   As on the device since its trial of 2026-12-12, a switch is switched by a drag down on its circle and a ring is set by a drag down from it; a tap opens that thing's page on the device, and the demo has no pages, so a tap does nothing (owner, 2026-12-16, of the taps: "Whatever ferros normally does").
 //! No timer: the drawer's settle and the helm's light move a step each shown frame (`step`).
 
 pub mod layout;
@@ -29,9 +29,10 @@ pub struct Sys {
 }
 
 impl Default for Sys {
-    /// A device no one has set: the brightest, sound on, the torch off, every radio on.
+    /// A device no one has set: sound on, the torch off, every radio on, and the brightness a third of the way down its range.
+    /// The page spreads the range over three stops of the picture's light (web.rs `dim`), so that is one stop under white with one above it and two below (owner, 2026-12-16: "start it out at one stop under 1:1=white brightness and let them go minus two stops and plus one from there").
     fn default() -> Sys {
-        Sys { brightness: 0, sound: 0, torch: 0, dnd: false, radios_off: 0 }
+        Sys { brightness: ((1u32 << 8) / 3) as u8, sound: 0, torch: 0, dnd: false, radios_off: 0 }
     }
 }
 
@@ -147,7 +148,6 @@ pub struct Chrome {
     torch_arc: Option<f32>,
     /// The radios that were off before every radio was switched off (the device's preference 41), and the level the torch last had on.
     before: u8,
-    torch_on: u8,
     /// The helm's light, deck then back: where it is and where it is headed.
     level: [f32; 2],
     goal: [f32; 2],
@@ -164,6 +164,11 @@ pub struct Chrome {
 }
 
 impl Chrome {
+    /// The device's body round this glass (paint.rs `body`), `rim` pixels wide along the straights: its width, height and pixels.
+    pub fn body(&self, rim: usize, fill: u64, line: u64) -> (usize, usize, Vec<u64>) {
+        paint::body(&self.panel, rim, fill, line)
+    }
+
     /// The chrome for a canvas `w` by `h`: everything solved once for the size, the trim and the middle rows composed.
     pub fn new(w: usize, h: usize, sys: Sys) -> Chrome {
         let panel = Panel::new(w, h);
@@ -203,7 +208,6 @@ impl Chrome {
             bright_arc: None,
             torch_arc: None,
             before: 0,
-            torch_on: 0xFF,
             level: [0.; 2],
             goal: [0.; 2],
             hold: None,
@@ -468,20 +472,14 @@ impl Chrome {
             Hold::Item { k, moved, flick, .. } => {
                 // A ring's drag ends: its level kept now, once (map quick.rs `let_go`).
                 if self.pull.take().is_some_and(|p| p.below) {
-                    if self.sys.torch > 0 {
-                        self.torch_on = self.sys.torch;
-                    }
                     self.changed = true;
                 }
                 self.held = None;
                 let pulled = self.bright_arc.take().is_some() | self.torch_arc.take().is_some();
                 let switch = k == paint::RADIOS_OFF || k == paint::SOUND || k == paint::DND;
-                if !pulled && switch && (!moved || flick.out) {
+                // A switch dragged down is switched at the lift; a still tap is the page's on the device, and nothing here.
+                if !pulled && switch && flick.out {
                     self.switch(k);
-                } else if !pulled && !moved && k == paint::TORCH {
-                    // The demo's own: the device's tap opens the torch's page; here it is the torch on at the level it last had, or off.
-                    self.sys.torch = if self.sys.torch == 0 { self.torch_on } else { 0 };
-                    self.changed = true;
                 } else if !pulled && !moved && k == paint::SCREENCAP {
                     // The row shuts, as it does before the device takes its picture; no picture is taken here.
                     self.settle_to(0);
@@ -731,7 +729,7 @@ mod tests {
         c
     }
 
-    /// The rings: a drag down from brightness sets it live from the circle's bottom edge to the screen's middle and is kept at the lift; the torch likewise, and its tap turns it off and on.
+    /// The rings: a drag down from brightness sets it live from the circle's bottom edge to the screen's middle and is kept at the lift; the torch likewise.
     #[test]
     fn a_ring_dragged_down_is_its_level() {
         let mut c = opened();
@@ -740,7 +738,7 @@ mod tests {
         assert!(c.press(x, y));
         // Still above the circle's bottom edge: nothing changes.
         c.moved(x, bottom - 2.);
-        assert_eq!(c.sys.brightness, 0);
+        assert_eq!(c.sys.brightness, Sys::default().brightness);
         // At the bottom edge the dimmest, at the screen's middle the brightest, between them between.
         c.moved(x, bottom + 1.);
         assert_eq!(c.sys.brightness, 255);
@@ -758,33 +756,37 @@ mod tests {
         c.release(x, H as f64 * 0.5);
         assert_eq!((c.sys.torch, c.changed), (255, true));
         let _ = r;
-        c.press(x, y);
-        c.release(x, y);
-        assert_eq!(c.sys.torch, 0);
+        // A tap is its page's on the device: here it leaves the torch as it is.
         c.press(x, y);
         c.release(x, y);
         assert_eq!(c.sys.torch, 255);
     }
 
-    /// The switches: sound goes round its three modes by a tap or a drag down, do not disturb and radios off switch, and a console radio dragged down flips its own bit.
+    /// The switches: sound goes round its three modes by a drag down and a tap leaves it, do not disturb and radios off switch, and a console radio dragged down flips its own bit.
     #[test]
     fn the_switches_switch() {
         let mut c = opened();
         let at = |c: &Chrome, k: usize| (c.quick_row()[k].0 as f64, c.quick_row()[k].1 as f64);
         let (x, y) = at(&c, paint::SOUND);
-        for want in [1, 2, 0] {
+        let down = |c: &mut Chrome, x: f64, y: f64| {
             c.press(x, y);
-            c.release(x, y);
-            assert_eq!(c.sys.sound, want);
-        }
+            c.moved(x, y + 40.);
+            c.release(x, y + 40.);
+        };
+        c.press(x, y);
+        c.release(x, y);
+        assert_eq!(c.sys.sound, 0, "a tap is the page's, and switches nothing");
         c.press(x, y);
         c.moved(x, y + 40.);
         assert_eq!(c.sys.sound, 0, "nothing is switched before the lift");
         c.release(x, y + 40.);
         assert_eq!(c.sys.sound, 1);
+        for want in [2, 0] {
+            down(&mut c, x, y);
+            assert_eq!(c.sys.sound, want);
+        }
         let (x, y) = at(&c, paint::DND);
-        c.press(x, y);
-        c.release(x, y);
+        down(&mut c, x, y);
         assert!(c.sys.dnd);
         // A console radio dragged down: WiFi's bit, 1.
         let &(wx, wy, _, _) = c.corners().iter().find(|k| k.3 == Corner::Wifi).unwrap();
@@ -795,11 +797,9 @@ mod tests {
         assert_eq!(c.sys.radios_off, 2);
         // Radios off: every radio, and back to the set that was off.
         let (x, y) = at(&c, paint::RADIOS_OFF);
-        c.press(x, y);
-        c.release(x, y);
+        down(&mut c, x, y);
         assert_eq!(c.sys.radios_off, 0x1F);
-        c.press(x, y);
-        c.release(x, y);
+        down(&mut c, x, y);
         assert_eq!(c.sys.radios_off, 2);
         assert!(c.changed);
     }
