@@ -12,6 +12,9 @@ use ferros_kept::deck::{At, CircleId, Kept, Place, Turn};
 #[path = "../../../payloads/map/src/camera.rs"]
 mod camera;
 #[allow(dead_code)]
+#[path = "../../../payloads/map/src/gesture.rs"]
+#[allow(dead_code)]
+mod gesture;
 #[path = "../../../payloads/map/src/jam.rs"]
 mod jam;
 
@@ -31,6 +34,12 @@ const SLOP_SHIFT: u32 = 6;
 
 /// The air a push leaves between two circles: the canvas's height over this (the device's 4 world units at a deck that fills its glass).
 const AIR_SHIFT: u32 = 10;
+
+/// Sixteenths of a pixel, the fineness the fingers' places are handed to the map's fit at; and how far up and left of the glass its corner is put, pixels, so every place is positive.
+const FINE: f64 = (1 << 4) as f64;
+const FAR: f64 = (1 << 20) as f64;
+/// The least spread, pixels, at which fingers size and turn the plane (the map's eight).
+const APART: f64 = (1 << 3) as f64;
 
 /// The rounds a push gets to settle, the device's eight.
 const PUSH_ROUNDS: u32 = 1 << 3;
@@ -75,8 +84,8 @@ enum Hold {
     Plane { last: (f64, f64), moved: bool },
 }
 
-/// The deck at a rest: the zoom and every circle's place, what Back's tap goes back to.
-type Shot = (f64, Vec<(f64, f64)>);
+/// The deck at a rest: the zoom, the plane's turn and every circle's place, what Back's tap goes back to.
+type Shot = (f64, (f64, f64), Vec<(f64, f64)>);
 
 pub struct Deck {
     pub pucks: Vec<Puck>,
@@ -89,6 +98,10 @@ pub struct Deck {
     pub radius: f64,
     /// The pack's zoom: pixels a unit of `size`.
     pub k: f64,
+    /// The plane's turn on the glass as (cos, sin), clockwise as the glass is seen, and the turn it is easing to: every face is turned by it, as under the device's camera (payloads/map `Cam`).
+    /// The device keeps a turn a circle; here the circles have none of their own, so the one turn is every circle's.
+    pub turn: (f64, f64),
+    pub goal_turn: (f64, f64),
     /// The atlas the squares stand in, and whether its layout changed since the last `painted`.
     pub atlas: (u32, u32),
     pub relaid: bool,
@@ -120,7 +133,7 @@ impl Deck {
             })
             .collect();
         let order = (0..pucks.len()).collect();
-        let mut deck = Deck { pucks, order, w, h, mid, radius, k: 0., atlas: (0, 0), relaid: false, hold: None, past: Vec::new(), ahead: Vec::new(), zooming: false, before: None, arranged: false, touched: Vec::new() };
+        let mut deck = Deck { pucks, order, w, h, mid, radius, k: 0., turn: (1., 0.), goal_turn: (1., 0.), atlas: (0, 0), relaid: false, hold: None, past: Vec::new(), ahead: Vec::new(), zooming: false, before: None, arranged: false, touched: Vec::new() };
         // The spiral in pixels at a zoom that stands every circle inside both walls: the farthest reach, a centre's distance and its radius, at a quarter of the narrower wall.
         let reach = deck.pucks.iter().fold(0f64, |m, p| m.max(libm::sqrt(p.pos.0 * p.pos.0 + p.pos.1 * p.pos.1) + p.size));
         let room = deck.room();
@@ -209,7 +222,7 @@ impl Deck {
         }
         for shot in self.past.iter_mut().chain(&mut self.ahead) {
             shot.0 *= f;
-            for at in &mut shot.1 {
+            for at in &mut shot.2 {
                 *at = (at.0 * f, at.1 * f);
             }
         }
@@ -221,7 +234,7 @@ impl Deck {
 
     /// The deck as it rests now (every circle where it is going).
     fn shot(&self) -> Shot {
-        (self.k, self.pucks.iter().map(|p| p.goal).collect())
+        (self.k, self.goal_turn, self.pucks.iter().map(|p| p.goal).collect())
     }
 
     /// A gesture begins: the deck as it rests is what Back's tap goes back to, and nothing is ahead of it any more (payloads/map undo.rs).
@@ -233,8 +246,8 @@ impl Deck {
 
     /// The deck travels to a rest: every circle eases to its place and size there.
     fn travel(&mut self, shot: Shot) {
-        self.k = shot.0;
-        for (p, at) in self.pucks.iter_mut().zip(shot.1) {
+        (self.k, self.goal_turn) = (shot.0, shot.1);
+        for (p, at) in self.pucks.iter_mut().zip(shot.2) {
             p.goal = at;
         }
         self.sized();
@@ -276,11 +289,12 @@ impl Deck {
         (self.w * 0.5 - self.mid.0, self.h * 0.5 - self.mid.1)
     }
 
-    /// Whether the glass shows (or is on its way to showing) circle `i` centred: its middle within a pixel of the glass's, its radius within a pixel of half the glass's width (the map's `shows_centred`, judged by where the camera is going).
+    /// Whether the glass shows (or is on its way to showing) circle `i` centred: its middle within a pixel of the glass's, its radius within a pixel of half the glass's width, its face within a pixel of level at the rim and not upside down (the map's `shows_centred`, judged by where the camera is going).
     fn shows_centred(&self, i: usize) -> bool {
         let (p, c) = (&self.pucks[i], self.centre());
         let (dx, dy, dr) = (p.goal.0 - c.0, p.goal.1 - c.1, p.goal_r - self.w * 0.5);
-        dx * dx <= 1. && dy * dy <= 1. && dr * dr <= 1.
+        let off = self.goal_turn.1 * self.w * 0.5;
+        dx * dx <= 1. && dy * dy <= 1. && dr * dr <= 1. && self.goal_turn.0 > 0. && off * off <= 1.
     }
 
     /// Circle `i` centred on the glass, tangent to its left and right edges (the map's `centred`; owner, 2026-11-28: "tap to center and rotate in frame so it's tangent left/right"): the whole deck travels, as under the device's camera.
@@ -290,7 +304,13 @@ impl Deck {
         }
         self.gesture();
         let (c, at, f) = (self.centre(), self.pucks[i].goal, self.w * 0.5 / self.pucks[i].goal_r);
-        let to = (self.k * f, self.pucks.iter().map(|p| (c.0 + (p.goal.0 - at.0) * f, c.1 + (p.goal.1 - at.1) * f)).collect());
+        // Upright: the plane turned back by its own turn about the circle, so its face is level.
+        let (tc, ts) = self.goal_turn;
+        let place = |p: &Puck| {
+            let (x, y) = (p.goal.0 - at.0, p.goal.1 - at.1);
+            (c.0 + (tc * x + ts * y) * f, c.1 + (tc * y - ts * x) * f)
+        };
+        let to = (self.k * f, (1., 0.), self.pucks.iter().map(place).collect());
         self.travel(to);
     }
 
@@ -304,7 +324,8 @@ impl Deck {
         let (wx, wy, z) = camera::fit_at(&discs, 1., 0., self.room());
         // The fit's zoom is Q24 (camera.rs), a ratio here: the discs are in pixels already.
         let k = z / (1u64 << 24) as f64;
-        let to = (self.k * k, discs.iter().map(|d| ((d.0 - wx) * k, (d.1 - wy) * k)).collect());
+        // The places here are the glass's own, the turn already in them, so the fit is at no turn and the plane's is kept.
+        let to = (self.k * k, self.goal_turn, discs.iter().map(|d| ((d.0 - wx) * k, (d.1 - wy) * k)).collect());
         self.travel(to);
     }
 
@@ -332,25 +353,49 @@ impl Deck {
         true
     }
 
-    /// Two fingers on the deck, their middle now at (x, y) having moved by `by`, and `f` times as far apart as they were: the plane moves with the middle and grows or shrinks about it, one gesture from the second finger's landing to `rest`.
-    /// The squares keep their size until then (the compose scales them meanwhile), so a pinch paints no face.
-    /// A size the kept form could not hold is not taken (`zoom`'s test); the move still is.
-    pub fn pinch(&mut self, x: f64, y: f64, by: (f64, f64), f: f64) {
+    /// The fingers on the deck moved, `before` and `after` the same fingers at two moments (canvas pixels): the plane follows them, moved with their middle, sized by their spread and turned by their twist about it, so what is under the fingers stays under them.
+    /// The fit is the map's own (payloads/map gesture.rs `fit`, and its use in the map's loop): the best fit of every finger down, two of them the point between, the distance between and the turn of the line thru them; one finger alone moves the plane and nothing else.
+    /// One gesture from the second finger's landing to `rest`; the squares keep their size until then (the compose scales and turns them meanwhile), so it paints no face.
+    pub fn follow(&mut self, before: &[(f64, f64)], after: &[(f64, f64)]) {
         if !self.zooming {
             self.gesture();
             self.zooming = true;
         }
-        let world = WORLD_COLUMNS / self.w;
-        let f = if self.pucks.iter().any(|p| !ferros_kept::deck::radius_ok(libm::floor(p.size * self.k * f * world) as i64)) { 1. } else { f };
-        let c = (x - self.mid.0, y - self.mid.1);
-        self.k *= f;
+        // The plane is taken elsewhere: Deck's tap no longer goes back to a view before a centred puck (the map's `puck_view`).
+        self.before = None;
+        // The fit's whole numbers, here sixteenths of a pixel from a corner far up and left of the glass, so no place is negative (a captured pointer may be anywhere, and the fit's middle is floored for places that are not).
+        let whole = |ps: &[(f64, f64)]| -> Vec<(i64, i64)> { ps.iter().map(|p| (libm::floor((p.0 + FAR) * FINE) as i64, libm::floor((p.1 + FAR) * FINE) as i64)).collect() };
+        let f = gesture::fit(&whole(before), &whole(after));
+        let back = |m: (i64, i64)| (m.0 as f64 / FINE - FAR - self.mid.0, m.1 as f64 / FINE - FAR - self.mid.1);
+        let (m0, m1) = (back(f.from), back(f.to));
+        let (mut ratio, mut c, mut s) = (1., 1., 0.);
+        // Fingers at least eight pixels apart size and turn the plane, as the map has it; nearer than that their spread and their line say nothing.
+        let apart = (APART * FINE * 16.) as i64;
+        if f.d0 > apart && f.d1 > apart {
+            let world = WORLD_COLUMNS / self.w;
+            let by = f.d1 as f64 / f.d0 as f64;
+            // A size the kept form could not hold is not taken (`zoom`'s test); the move and the turn still are.
+            if self.pucks.iter().all(|p| ferros_kept::deck::radius_ok(libm::floor(p.size * self.k * by * world) as i64)) {
+                ratio = by;
+            }
+            // WHY the test: the turn's length divides, and offsets that cancel in the sums (three fingers turned against each other) leave it 0. PROOF: without it that pass makes a turn of no length and every circle's place is not a number.
+            if f.len > 0 {
+                (c, s) = (f.dot as f64 / f.len as f64, f.cross as f64 / f.len as f64);
+            }
+        }
+        self.k *= ratio;
         for p in &mut self.pucks {
-            let at = (p.goal.0 + by.0, p.goal.1 + by.1);
-            p.goal = (c.0 + (at.0 - c.0) * f, c.1 + (at.1 - c.1) * f);
+            let (x, y) = (p.goal.0 - m0.0, p.goal.1 - m0.1);
+            p.goal = (m1.0 + (c * x - s * y) * ratio, m1.1 + (s * x + c * y) * ratio);
             p.pos = p.goal;
             p.goal_r = p.size * self.k;
             p.r = p.goal_r;
         }
+        // The twist composed onto the plane's own turn and brought back to unit length, as the map's camera's.
+        let t = (self.turn.0 * c - self.turn.1 * s, self.turn.1 * c + self.turn.0 * s);
+        let len = libm::sqrt(t.0 * t.0 + t.1 * t.1);
+        self.turn = (t.0 / len, t.1 / len);
+        self.goal_turn = self.turn;
         self.arranged = true;
     }
 
@@ -376,7 +421,9 @@ impl Deck {
         let mut kept = Kept::default();
         for p in &self.pucks {
             let at = At { x: libm::floor(p.goal.0 * world * 256.) as i64, y: libm::floor(p.goal.1 * world * 256.) as i64 };
-            kept.set(Self::thing(p.face.name()), Place { at, r: libm::floor(p.goal_r * world) as i64, turn: Turn::UP });
+            // The plane's turn, as each circle's own (Q14, floored: the reader takes any turn near the unit circle and this deck brings it back to length).
+            let turn = Turn { c: libm::floor(self.goal_turn.0 * ferros_kept::map::ONE as f64) as i64, s: libm::floor(self.goal_turn.1 * ferros_kept::map::ONE as f64) as i64 };
+            kept.set(Self::thing(p.face.name()), Place { at, r: libm::floor(p.goal_r * world) as i64, turn });
         }
         kept
     }
@@ -391,6 +438,12 @@ impl Deck {
             let Some(place) = kept.get(&Self::thing(p.face.name())) else { continue };
             p.goal = (place.at.x as f64 / (256. * world), place.at.y as f64 / (256. * world));
             p.pos = p.goal;
+            // Every circle was kept with the plane's one turn: any of them says it.
+            let len = libm::sqrt((place.turn.c * place.turn.c + place.turn.s * place.turn.s) as f64);
+            if place.turn.ok() {
+                self.goal_turn = (place.turn.c as f64 / len, place.turn.s as f64 / len);
+                self.turn = self.goal_turn;
+            }
             let own = place.r as f64 / (world * p.size);
             // Not a limit on anything: which of the circles' own readings of the one zoom is taken.
             if own > k {
@@ -420,11 +473,12 @@ impl Deck {
         })
     }
 
-    /// A canvas point in puck `i`'s square: pixels from its centre, y down, at the size it was painted.
+    /// A canvas point in puck `i`'s square: pixels from its centre, y down, at the size it was painted, in the face's own frame (the plane's turn taken back out).
     fn within(&self, i: usize, at: (f64, f64)) -> (f32, f32) {
         let p = &self.pucks[i];
         let s = p.d as f64 / (p.r * 2.);
-        (((at.0 - self.mid.0 - p.pos.0) * s) as f32, ((at.1 - self.mid.1 - p.pos.1) * s) as f32)
+        let (x, y) = (at.0 - self.mid.0 - p.pos.0, at.1 - self.mid.1 - p.pos.1);
+        (((self.turn.0 * x + self.turn.1 * y) * s) as f32, ((self.turn.0 * y - self.turn.1 * x) * s) as f32)
     }
 
     /// The pointer went down at (x, y): on a puck, or on the plane.
@@ -577,6 +631,16 @@ impl Deck {
             _ => None,
         };
         let mut moving = false;
+        // The turn eases as the places do, and is brought back to unit length; a half turn's straight line passes thru no length at all, and there the turn is simply the one it was going to.
+        let (tx, ty) = (self.goal_turn.0 - self.turn.0, self.goal_turn.1 - self.turn.1);
+        let t = (self.turn.0 + tx * part, self.turn.1 + ty * part);
+        let len = libm::sqrt(t.0 * t.0 + t.1 * t.1);
+        if (tx * tx + ty * ty) * self.w * self.w < SETTLED * SETTLED || len == 0. {
+            self.turn = self.goal_turn;
+        } else {
+            self.turn = (t.0 / len, t.1 / len);
+            moving = true;
+        }
         for (i, p) in self.pucks.iter_mut().enumerate() {
             if held == Some(i) {
                 continue;
@@ -635,6 +699,40 @@ mod tests {
         let faces: Vec<Box<dyn Face>> = (0..n).map(|i| Box::new(Blank(i)) as Box<dyn Face>).collect();
         let sizes: Vec<f64> = (0..n).map(|i| 1. + (i % 3) as f64 * 0.25).collect();
         Deck::new(faces, &sizes, w, h, (w * 0.5, h * 0.5), h * 0.5)
+    }
+
+    /// Two fingers turned a quarter about the glass's middle and spread to twice as far apart: every circle goes a quarter round the point between them and twice as far from it, twice as large, and the faces turn with the plane; a tap then centres a circle upright.
+    #[test]
+    fn the_plane_follows_two_fingers() {
+        let mut d = deck(7, 1080., 2400.);
+        let mut glyphs = ferros_glyphs::Glyphs::with_arena(ferros_glyphs::FONT, 1 << 15).unwrap();
+        let mut env = Env { now: 0., zone: 0, base: 10, place: ferros_sky::Place::deg(0., 0.), theme: 0, glyphs: &mut glyphs };
+        let was: Vec<((f64, f64), f64)> = d.pucks.iter().map(|p| (p.goal, p.goal_r)).collect();
+        // The fingers left and right of the middle, then above and below it, twice as far: a quarter turn clockwise on the glass.
+        d.follow(&[(440., 1200.), (640., 1200.)], &[(540., 1000.), (540., 1400.)]);
+        assert!(d.turn.0.abs() < 1e-9 && (d.turn.1 - 1.).abs() < 1e-9, "the turn is {:?}", d.turn);
+        for (p, (at, r)) in d.pucks.iter().zip(&was) {
+            assert!((p.goal.0 + 2. * at.1).abs() < 0.5 && (p.goal.1 - 2. * at.0).abs() < 0.5, "{at:?} went to {:?}", p.goal);
+            assert!((p.goal_r - 2. * r).abs() < 1e-6);
+        }
+        // One finger left of two carries the plane and neither sizes nor turns it.
+        let at = d.pucks[0].goal;
+        d.follow(&[(540., 1000.)], &[(560., 1010.)]);
+        assert!((d.pucks[0].goal.0 - at.0 - 20.).abs() < 0.1 && (d.pucks[0].goal.1 - at.1 - 10.).abs() < 0.1 && d.turn.1 > 0.99);
+        d.rest();
+        // Kept and read back, the turn with the places.
+        let kept = d.places();
+        let mut e = deck(7, 1080., 2400.);
+        e.restore(&kept);
+        assert!(e.turn.0.abs() < 1e-3 && e.turn.1 > 0.999);
+        // A tap on a circle centres it level: the plane's turn goes back to none.
+        let p = (d.pucks[2].pos.0 + 540., d.pucks[2].pos.1 + 1200.);
+        d.press(p.0, p.1);
+        assert!(d.release(p.0, p.1, &mut env));
+        assert_eq!(d.goal_turn, (1., 0.));
+        assert!(d.shows_centred(2));
+        while d.step(1. / 60.) {}
+        assert_eq!(d.turn, (1., 0.));
     }
 
     /// Seven circles packed into a tall canvas and a wide one: none over another or past a wall by a pixel, every square in the atlas clear of the others, and the deck larger than a loose fit.
@@ -714,12 +812,12 @@ mod tests {
         assert!(d.shows_centred(2) && d.touched.is_empty());
         assert!((d.pucks[2].goal_r - 540.).abs() < 1e-6 && d.pucks[2].goal == d.centre());
         d.fit();
-        assert!(d.shot().1.iter().zip(&stood.1).all(|(a, b)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6));
+        assert!(d.shot().2.iter().zip(&stood.2).all(|(a, b)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6));
         // Two fingers spread to twice as far apart while their middle moves: every circle twice the size about it, moved with it, and no square painted until the rest.
         while d.step(1. / 120.) {}
         let (was, side) = (d.pucks[0].goal, d.pucks[0].d);
-        d.pinch(540., 1200., (10., 0.), 2.);
-        assert!((d.pucks[0].goal.0 - (was.0 + 10.) * 2.).abs() < 1e-6 && d.pucks[0].d == side);
+        d.follow(&[(440., 1200.), (640., 1200.)], &[(350., 1200.), (750., 1200.)]);
+        assert!((d.pucks[0].goal.0 - (was.0 * 2. + 10.)).abs() < 0.1 && d.pucks[0].d == side && d.turn == (1., 0.));
         d.rest();
         assert!(d.pucks[0].d > side);
         d.undo();

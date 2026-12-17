@@ -300,7 +300,7 @@ impl App {
             }
             more = !wall.done();
         }
-        self.moving = self.deck.step(dt) || dt == 0. && self.deck.pucks.iter().any(|p| p.pos != p.goal || p.r != p.goal_r);
+        self.moving = self.deck.step(dt) || dt == 0. && self.deck.pucks.iter().any(|p| p.pos != p.goal || p.r != p.goal_r) || dt == 0. && self.deck.turn != self.deck.goal_turn;
         // The chrome's own motion, a step a shown frame: the drawer settling, the helm's light going down.
         self.moving |= self.chrome.step();
         if self.deck.relaid {
@@ -966,15 +966,10 @@ async fn run() -> Result<(), String> {
                 return;
             }
             if app.pinching {
-                // The first two fingers' middle and how far apart they are, before this move and after it.
-                if k < 2 && was.len() >= 2 {
-                    let span = |f: &[(i32, f64, f64)]| (((f[0].1 + f[1].1) * 0.5, (f[0].2 + f[1].2) * 0.5), libm::hypot(f[1].1 - f[0].1, f[1].2 - f[0].2));
-                    let ((old, far), (now, apart)) = (span(&was), span(&app.fingers));
-                    // WHY the test: two fingers the browser reports at one point are no distance apart, and their ratio a divide by zero; that move sizes nothing.
-                    let f = if far > 0. && apart > 0. { apart / far } else { 1. };
-                    app.deck.pinch(now.0, now.1, (now.0 - old.0, now.1 - old.1), f);
-                    app.ask();
-                }
+                // Every finger down, before this move and after it: the plane follows them all (deck.rs `follow`).
+                let places = |f: &[(i32, f64, f64)]| -> Vec<(f64, f64)> { f.iter().map(|f| (f.1, f.2)).collect() };
+                app.deck.follow(&places(&was), &places(&app.fingers));
+                app.ask();
                 return;
             }
             // One finger, and the first: any other does nothing.

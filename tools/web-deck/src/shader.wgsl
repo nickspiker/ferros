@@ -22,6 +22,8 @@ struct Deck {
     dim: f32,
     // The glass's first pixel on the canvas, across and down: the rim's width.
     inset: f32,
+    // The plane's turn, (cos, sin): every face is turned by it about its circle's centre.
+    turn: vec2f,
 }
 
 @group(0) @binding(0) var<uniform> deck: Deck;
@@ -60,7 +62,10 @@ fn texel(at: vec2f) -> vec4f {
 // The circle's square at canvas pixel `p`, between its four nearest texels.
 // A read past the square's side lands in its gutter (deck.rs GUTTER), which is empty: no address is limited here.
 fn square(k: Circle, p: vec2f) -> vec4f {
-    let s = (p - k.centre) * k.scale + k.side * 0.5 - 0.5;
+    // The pixel in the face's own frame: the plane's turn taken back out.
+    let d = p - k.centre;
+    let e = vec2f(deck.turn.x * d.x + deck.turn.y * d.y, deck.turn.x * d.y - deck.turn.y * d.x);
+    let s = e * k.scale + k.side * 0.5 - 0.5;
     let f = floor(s);
     let t = s - f;
     let q = k.origin + f;

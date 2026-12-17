@@ -24,6 +24,9 @@ struct Uniform {
     dim: f32,
     inset: f32,
     pad: u32,
+    /// The plane's turn, (cos, sin), and the struct's length made a multiple of 16 bytes.
+    turn: [f32; 2],
+    pad2: [f32; 2],
 }
 
 pub struct Gpu {
@@ -237,7 +240,7 @@ impl Gpu {
         }
         self.queue.write_buffer(&self.circles, 0, bytemuck::cast_slice(&list));
         let lane = |sh: u32| (field >> sh & 0xFFFF) as f32;
-        let uniform = Uniform { field: [lane(0), lane(16), lane(32), lane(48)], count: list.len() as u32, dim, inset: self.inset as f32, pad: 0 };
+        let uniform = Uniform { field: [lane(0), lane(16), lane(32), lane(48)], count: list.len() as u32, dim, inset: self.inset as f32, pad: 0, turn: deck.map_or([1., 0.], |d| [d.turn.0 as f32, d.turn.1 as f32]), pad2: [0.; 2] };
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
