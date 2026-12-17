@@ -164,7 +164,8 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     let mut screen_off = ferros_sys::pref(ferros_sys::PREF_SCREEN_OFF) == 1;
     let mut dbv_told = panel_dbv(None);
     usf::display_info(dbv_told, !screen_off, DISPLAY_HZ, &mut out);
-    if let Some(h) = usf::find("TMD3719 Proximity") {
+    // komodo's part is a TMD3733, left to the AoC's own driver (its registry lines are not stripped), listed under its own name.
+    if let Some(h) = usf::find("TMD3719 Proximity").or_else(|| usf::find("TMD3733 Proximity")) {
         usf::subscribe(h, 25, 2, false, &mut out);
     }
     if let Some(h) = usf::find("VD6282 Spectral") {
@@ -197,7 +198,7 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     }
     // The front light sensor for the light mailbox (2026-12-03), its three reports, continuous (on change where the AoC refuses continuous), batched up to `THERMO_MS`: no unsubscribe is known in USF, so they stream from here on (docs/SENSORS.md "The light mailbox").
     // Found by their names in the AoC's firmware; another board has no such part, and those blocks stay empty. Proximity and spectral are subscribed above and fill their blocks too.
-    for name in ["TMD3719 Ambient Light Raw", "TMD3719 Ambient Light", "ALSP Fusion Info"] {
+    for name in ["TMD3719 Ambient Light Raw", "TMD3719 Ambient Light", "TMD3733 Ambient Light", "ALSP Fusion Info"] {
         match usf::find_exact(name) {
             Some(h) => {
                 if usf::subscribe_batched(h, LIGHT_MS, THERMO_MS, 1, false, &mut out) == 0 {
