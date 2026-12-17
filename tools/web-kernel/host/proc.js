@@ -14,14 +14,18 @@ onmessage = ({ data }) => {
             spawn_thread: (pid, tid, entry, sp, arg) => postMessage({ thread: { pid, tid, entry, sp, arg } }),
             exit: (pid) => { postMessage({ exit: pid }); throw new Ended(); },
             end_thread: () => { throw new Ended(); },
+            ring: (kind, value) => postMessage({ ring: [kind, value >>> 0] }),
         },
     }).exports;
     k.__stack_pointer.value = kstack;
     k.__wasm_init_tls(ktls);
     k.thread_enter(tid);
-    // With the page's address ending in #trace, every call is said before it is made (thru the page, so a call that never comes back is still seen).
+    // With the page's address ending in #trace, a call is said before it is made (thru the page, so a call that never comes back is still seen): each number's first sixteen from this thread, then every 2^12th with the count, so a thread that spins on one call is seen and does not bury the page.
+    const counts = new Map();
     const syscall = !data.trace ? k.syscall : (n, ...a) => {
-        postMessage({ log: "trace " + pid + "." + tid + ": call " + n + " " + a.slice(0, 5).map((v) => BigInt.asUintN(64, v).toString(16)).join(" ") });
+        const c = (counts.get(n) ?? 0) + 1;
+        counts.set(n, c);
+        if (c <= 16 || c % 4096 === 0) postMessage({ log: "trace " + pid + "." + tid + ": call " + n + " " + a.slice(0, 5).map((v) => BigInt.asUintN(64, v).toString(16)).join(" ") + (c > 16 ? " (its " + c + "th)" : "") });
         return k.syscall(n, ...a);
     };
     const p = new WebAssembly.Instance(pmod, {

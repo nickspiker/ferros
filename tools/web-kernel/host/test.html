@@ -1,12 +1,18 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>ferros in a page</title>
+<canvas id="glass" style="height: 90vh; float: right"></canvas>
 <pre id="console"></pre>
 <script type="module">
     // The page that tries the kernel: the console's lines as they come, the processes started as init starts them on the device.
     import { boot, ENDPOINT, REGION, DEVICE, LINE, SWITCH, SEND, RECV } from "./kernel.js";
+    import { gpu } from "./gpu.js";
     const out = document.getElementById("console");
-    const os = await boot("./", (line) => { out.textContent += line + "\n"; console.log(line); });
+    const say = (line) => { out.textContent += line + "\n"; console.log(line); };
+    // Anything the page itself stops on is said where the processes' lines are.
+    addEventListener("error", (e) => say("page: " + e.message));
+    addEventListener("unhandledrejection", (e) => say("page: " + (e.reason?.stack ?? e.reason)));
+    const os = await boot("./", say);
     const display = os.endpoint("display"), touch = os.endpoint("touch");
     const MiB = 1 << 20;
     // The device as its facts say it (crates/sys `facts`): husky, its display unit powered, a cold start.
@@ -20,12 +26,27 @@
     os.set(dpu.gpp0[1], 0, 2 << 12);
     os.set(dpu.wincon[1], 5 * 0x1000, 1);
     os.set(dpu.dma0[1], 0x1C, 2992 * 65536 + 1344);
-    // The link up with its four data lanes and its clock lane, and its command FIFOs empty (crates/dsi `alive`, `wait_fifo`): what the display sends the panel goes nowhere, there being no panel but the page.
+    // The link up with its four data lanes and its clock lane, its command FIFOs empty and nothing in its receive FIFO (crates/dsi `alive`, `wait_fifo`, `read`): what the display sends the panel goes nowhere, there being no panel but the page, and what it asks the panel is never answered.
     os.set(dpu.dsim[1], 0x4C, 0x1F);
-    os.set(dpu.dsim[1], 0x68, 1 << 10 | 1 << 8);
+    os.set(dpu.dsim[1], 0x68, 1 << 12 | 1 << 10 | 1 << 8);
     const frame = os.line("frame-start");
-    const grants = [[1, ENDPOINT, display, RECV], [8, REGION, os.region("display-fb", 32 * MiB), 3], [14, REGION, os.region("display-phases", 64 * MiB), 3], [17, REGION, os.region("display-sprites", 64 * MiB), 3], [18, REGION, os.region("display-canvas", 32 * MiB), 3], [16, LINE, frame, 3], [23, SWITCH, 0, 3], [24, SWITCH, 1, 3], [25, SWITCH, 2, 3]];
+    // The GPU service is the page's (gpu.js), over the browser's GPU; the display's block of it starts at one frame and grows in place as the display asks (its slots 27 and 28, payloads/display gpu.rs).
+    const fb = os.region("display-fb", 32 * MiB), phases = os.region("display-phases", 64 * MiB), block = os.region("display-block", 2 * MiB, 512 * MiB);
+    const blocks = new Map();
+    const service = await gpu(os, { base: "./", canvas: document.getElementById("glass"), say, blocks, phases, layers: [fb] });
+    const grants = [[1, ENDPOINT, display, RECV], [8, REGION, fb, 3], [14, REGION, phases, 3], [17, REGION, os.region("display-sprites", 64 * MiB), 3], [18, REGION, os.region("display-canvas", 32 * MiB), 3], [16, LINE, frame, 3], [23, SWITCH, 0, 3], [24, SWITCH, 1, 3], [25, SWITCH, 2, 3], [27, ENDPOINT, os.endpoint("gpu"), SEND], [28, REGION, block, 3]];
     for (const [slot, device] of Object.values(dpu)) grants.push([slot, DEVICE, device, 3]);
-    await os.spawn("display", grants);
+    blocks.set(await os.spawn("display", grants), block);
+    // The panel: at each of the page's frames, when the display has armed one (DECON's trigger on and not masked, main.rs `arm`), the frame starts: the layer's reader's address is what the glass shows, the frame-start bit is pending and its line raised.
+    const tick = () => {
+        const trigger = os.get(dpu.decon[1], 0x30);
+        if ((trigger & 1) === 1 && (trigger & 16) === 0) {
+            service.show(os.get(dpu.dma0[1], 0x40), 1344, 2992);
+            os.set(dpu.decon[1], 0x70, os.get(dpu.decon[1], 0x70) | 1 << 12);
+            os.raise(frame);
+        }
+        requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
     await os.spawn("map", [[1, ENDPOINT, display, SEND], [2, ENDPOINT, touch, SEND]]);
 </script>

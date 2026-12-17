@@ -53,7 +53,7 @@ export async function boot(base, say) {
     const text = (k, n) => new TextDecoder().decode(new Uint8Array(memory.buffer, k, n).slice());
     const k = new WebAssembly.Instance(kernel.module, {
         env: { memory },
-        host: { exit: none, end_thread: none, spawn_thread: none, now_us: () => (performance.timeOrigin + performance.now()) * 1000, log: (p, n) => say(text(p, n)) },
+        host: { exit: none, end_thread: none, spawn_thread: none, ring: () => {}, now_us: () => (performance.timeOrigin + performance.now()) * 1000, log: (p, n) => say(text(p, n)) },
     }).exports;
     k.boot(plan.kernel.end, plan.regions.base, plan.regions.end);
     k.__wasm_init_tls(k.kalloc(k.__tls_size.value, k.__tls_align.value));
@@ -69,12 +69,25 @@ export async function boot(base, say) {
     const named = (name, f) => lend(new TextEncoder().encode(name), f);
 
     const procs = new Map();
+    // What the page itself serves: an endpoint's calls by the endpoint's number, a watched word's wakes by its address (src/lib.rs `host::ring`).
+    const served = new Map(), watched = new Map();
+    const TAKE = 1 << 12;
+    const taken = k.kalloc(TAKE, 8), out = k.kalloc(12, 4);
+    const rung = (kind, value) => {
+        if (kind === 1) return watched.get(value)?.();
+        while (k.host_take(value, taken, TAKE, out)) {
+            const [len, pid, tid] = new Uint32Array(memory.buffer, out, 3);
+            const reply = (bytes) => lend(bytes, (p, n) => k.host_reply(tid, p, n));
+            served.get(value)(new Uint8Array(memory.buffer, taken, Math.min(len, TAKE)).slice(), pid, reply);
+        }
+    };
     const worker = (pid, init) => {
         const w = new Worker(base + "proc.js", { type: "module" });
         const p = procs.get(pid);
         p.workers.push(w);
         w.onmessage = ({ data }) => {
             if (data.log !== undefined) say(data.log);
+            else if (data.ring) rung(...data.ring);
             else if (data.thread) worker(data.thread.pid, { ...data.thread, first: false });
             else if (data.exit !== undefined) {
                 for (const x of procs.get(data.exit).workers) x.terminate();
@@ -88,7 +101,19 @@ export async function boot(base, say) {
     return {
         memory,
         endpoint: (name) => named(name, k.endpoint),
-        region: (name, bytes) => named(name, (p, n) => k.region(p, n, bytes)),
+        // A region of `bytes`, with `reserve` bytes of addresses kept for it when it may grow in place (a GPU block).
+        region: (name, bytes, reserve = bytes) => named(name, (p, n) => k.region(p, n, bytes, reserve)),
+        regionAt: (region) => ({ base: k.region_base(region) >>> 0, bytes: k.region_bytes(region) >>> 0 }),
+        // The page as a server: `handler(message, pid, reply)` for each call on the endpoint; `watch` a word a client wakes, `wake` the threads waiting on one; the counter as the processes read it.
+        serve(name, handler) {
+            const e = named(name, k.endpoint);
+            k.endpoint_host(e);
+            served.set(e, handler);
+            return e;
+        },
+        watch: (addr, f) => { watched.set(addr, f); k.watch(addr); },
+        wake: (addr) => k.wake_word(addr, 0xFFFF),
+        now: () => k.now(),
         // Hardware the page plays: a device's registers (set and read by offset), an interrupt line (raised), a fact of the device.
         device: (name, bytes) => named(name, (p, n) => k.device(p, n, bytes)),
         set: (device, offset, value) => k.device_set(device, offset, value),

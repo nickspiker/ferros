@@ -1,0 +1,273 @@
+// The page's GPU service: what payloads/gpu is on the device, over the browser's WebGPU in place of the Mali.
+// It answers the same endpoint with the same requests (crates/sys `gpu`, crates/gpuq): a queue opened in the client's block, kernels loaded, jobs taken from the queue's ring at the client's doorbell and their results written back.
+// A kernel is the page's form of one (crates/valhall ssa/wgsl.rs): three words in the client's block naming a shader the build wrote under its key.
+// A browser's GPU reads no memory of the page's, so each window of GPU addresses a kernel may name is kept as a GPU buffer and brought up to date before a job from what the processes wrote since (`Mirror`).
+
+// The ring (crates/gpuq lib.rs): the header's words and a record's, by u64 index; a record's bytes; the header's.
+const SUBMIT = 0, DONE = 8, ENDED = 9;
+const KERNEL = 0, GRID = 1, RESOURCES = 2, UNIFORMS = 8, STATUS = 72, STARTED = 73, ENDED_AT = 74, SUBMITTED = 75, SEEN = 76;
+const HEADER = 1 << 12, RECORD = 1 << 10;
+const TOP = 1n << 63n;
+const S_DONE = 0n, S_FAILED = 2n, S_REFUSED = 7n;
+// "fwgs", the mark of the page's form of a kernel.
+const MARK = 0x73677766n;
+// Where a client's block and the display's phases lie in GPU addresses (crates/sys gpu `ARENA_VA`, `PHASES_VA`): the low word and the high.
+const ARENA = [0x80000000, 0], PHASES = [0, 2];
+// The job's record as a shader reads it (ssa/wgsl.rs): the windows from word 4, the uniforms from word 32.
+const J_WORDS = 32 + 128;
+// The most workgroups a dispatch row holds: a browser's limit is 65535 a dimension.
+const ROW = 1 << 15;
+// What a mirror compares at a time, in 32-bit words.
+const CHUNK = 1 << 14;
+
+// A range of the page's memory kept on the GPU: a buffer of the same bytes and a copy of what was last sent, so only the words written since are sent again.
+class Mirror {
+    constructor(device, memory) {
+        this.device = device;
+        this.memory = memory;
+        this.buffer = device.createBuffer({ size: 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+        this.base = 0;
+        this.bytes = 0;
+        this.sent = new Uint32Array(0);
+    }
+    // The range it mirrors: a new buffer when it moved or grew, all zero as a new copy is.
+    fit(base, bytes) {
+        if (base === this.base && bytes === this.bytes) return;
+        this.buffer.destroy();
+        this.buffer = this.device.createBuffer({ size: Math.max(bytes, 4), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+        this.base = base;
+        this.bytes = bytes;
+        this.sent = new Uint32Array(bytes >>> 2);
+    }
+    // Every word the processes changed since the last call, sent: the bytes sent.
+    sync() {
+        const now = new Uint32Array(this.memory.buffer, this.base, this.bytes >>> 2), sent = this.sent;
+        let total = 0;
+        for (let c = 0; c < now.length; c += CHUNK) {
+            const end = Math.min(c + CHUNK, now.length);
+            let first = c;
+            while (first < end && now[first] === sent[first]) first++;
+            if (first === end) continue;
+            let last = end - 1;
+            while (now[last] === sent[last]) last--;
+            const words = now.subarray(first, last + 1);
+            sent.set(words, first);
+            // A copy out of the shared memory: a browser's write takes no shared bytes everywhere.
+            this.device.queue.writeBuffer(this.buffer, first * 4, sent, first, words.length);
+            total += words.length * 4;
+        }
+        return total;
+    }
+}
+
+const PRESENT = `
+@group(0) @binding(0) var<storage, read> P: array<u32>;
+@group(0) @binding(1) var<uniform> V: vec4<u32>;
+@vertex fn v(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32((i << 1u) & 2u) * 2.0 - 1.0, 1.0 - f32(i & 2u) * 2.0, 0.0, 1.0);
+}
+// A pixel as the display packs it for the panel (payloads/display main.rs \`pack10\`): blue from bit 22, green from 12, red from 2, ten bits each.
+@fragment fn f(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let w = P[V.x + u32(p.y) * V.y + u32(p.x)];
+    return vec4<f32>(f32((w >> 2u) & 1023u), f32((w >> 12u) & 1023u), f32(w >> 22u), 1023.0) / 1023.0;
+}`;
+
+// The service on `os` (kernel.js `boot`), its shaders under `base`: `blocks` says each client's GPU block by its process (the region's number), `phases` is the display's phases' region.
+// Returns `show(address, width, height)`: the frame at that address of the page's memory (in the phases, or any region given in `layers`) drawn on `canvas`.
+export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }) {
+    const adapter = await navigator.gpu?.requestAdapter();
+    if (!adapter) throw new Error("this browser gives no WebGPU adapter");
+    const device = await adapter.requestDevice({ requiredLimits: { maxBufferSize: adapter.limits.maxBufferSize, maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize } });
+    device.onuncapturederror = (e) => say("gpu: " + e.error.message);
+    say("gpu: the browser's adapter: " + [adapter.info.vendor, adapter.info.architecture, adapter.info.description].filter(Boolean).join(", ") + (adapter.info.isFallbackAdapter ? " (a software one)" : ""));
+    const memory = os.memory;
+    const words = (addr, n) => new BigUint64Array(memory.buffer, addr, n);
+    const arena = new Mirror(device, memory), glass = new Mirror(device, memory);
+    const others = layers.map((region) => ({ region, mirror: new Mirror(device, memory) }));
+    const none = [0, 1].map(() => device.createBuffer({ size: 4, usage: GPUBufferUsage.STORAGE }));
+    const layout = device.createBindGroupLayout({
+        entries: [0, 1, 2, 3, 4].map((binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: binding === 0 ? "read-only-storage" : "storage" } })),
+    });
+    const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
+    const clients = new Map();
+    const said = new Set();
+    const once = (line) => { if (!said.has(line)) { said.add(line); say(line); } };
+
+    // One job of client `c`, number `n`: its status.
+    const run = async (c, n) => {
+        const block = os.regionAt(c.block);
+        const rec = words(c.ring + HEADER + RECORD * Number(n & BigInt(c.depth - 1)), 80);
+        const head = rec[KERNEL];
+        const kernel = c.kernels[Number(head & 0xFFFFFFFFn)];
+        const uniforms = Number((head & ~TOP) >> 32n);
+        const gx = Number(rec[GRID] & 0xFFFFFFFFn), gy = Number(rec[GRID] >> 32n);
+        const groups = gx * gy;
+        if (!kernel || uniforms > 64 || groups === 0) return S_REFUSED;
+        if (kernel.barred && groups > 65535) {
+            once("gpu: a job of " + groups + " workgroups for a kernel with a barrier, which the page runs in one row of at most 65535: refused");
+            return S_REFUSED;
+        }
+        if (c.jobs < 4) say("gpu: job " + n + ": kernel " + Number(head & 0xFFFFFFFFn) + ", " + gx + " by " + gy + " workgroups of " + (1 << kernel.wg) + ", " + uniforms + " uniforms");
+        const row = kernel.barred ? groups : Math.min(groups, ROW);
+        const j = new Uint32Array(J_WORDS);
+        j[0] = groups << kernel.wg;
+        j[1] = row << kernel.wg;
+        if (head & TOP) {
+            j[2] = Number(rec[RESOURCES] & 0xFFFFFFFFn);
+            j[3] = Number(rec[RESOURCES] >> 32n);
+        }
+        const p = os.regionAt(phases);
+        j.set([ARENA[0], ARENA[1], block.bytes, 0, PHASES[0], PHASES[1], p.bytes, 0], 4);
+        for (let u = 0; u < uniforms; u++) {
+            j[32 + 2 * u] = Number(rec[UNIFORMS + u] & 0xFFFFFFFFn);
+            j[33 + 2 * u] = Number(rec[UNIFORMS + u] >> 32n);
+        }
+        arena.fit(block.base, block.bytes);
+        glass.fit(p.base, p.bytes);
+        arena.sync();
+        glass.sync();
+        const record = device.createBuffer({ size: j.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        device.queue.writeBuffer(record, 0, j);
+        const bound = device.createBindGroup({ layout, entries: [record, arena.buffer, glass.buffer, none[0], none[1]].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(kernel.pipeline);
+        pass.setBindGroup(0, bound);
+        pass.dispatchWorkgroups(row, Math.ceil(groups / row));
+        pass.end();
+        device.pushErrorScope("validation");
+        device.queue.submit([encoder.finish()]);
+        const [error] = await Promise.all([device.popErrorScope(), device.queue.onSubmittedWorkDone()]);
+        record.destroy();
+        if (error) {
+            once("gpu: a job failed: " + error.message);
+            return S_FAILED;
+        }
+        return S_DONE;
+    };
+
+    // The client's jobs from the last one ended to the last one submitted, in order, each one's result written and its client woken.
+    const pump = async (c) => {
+        if (c.pumping) return;
+        c.pumping = true;
+        const head = words(c.ring, 16);
+        for (;;) {
+            const n = c.done;
+            if (n >= (Atomics.load(head, SUBMIT) & ~TOP)) break;
+            const rec = words(c.ring + HEADER + RECORD * Number(n & BigInt(c.depth - 1)), 80);
+            const t0 = BigInt.asUintN(64, os.now());
+            const status = await run(c, n);
+            const t1 = BigInt.asUintN(64, os.now());
+            rec[STARTED] = t0;
+            rec[ENDED_AT] = t1;
+            rec[SUBMITTED] = t0;
+            rec[SEEN] = t1;
+            rec[STATUS] = status;
+            c.done = n + 1n;
+            // The first jobs' times said, a browser's GPU being whatever the machine has.
+            if (c.jobs++ < 4) say("gpu: job " + n + " ended with status " + status + " after " + Number(t1 - t0) / 1000 + " ms");
+            Atomics.store(head, DONE, c.done);
+            os.wake(c.ring + DONE * 8);
+        }
+        c.pumping = false;
+    };
+
+    const load = async (c, at, reply) => {
+        const block = os.regionAt(c.block);
+        const [w0, key, w2] = words(block.base + at, 3);
+        if ((w0 & 0xFFFFFFFFn) !== MARK) {
+            say("gpu: a kernel that is not in the page's form (Valhall words, which no browser's GPU runs): refused");
+            return reply(new Uint8Array([1]));
+        }
+        const name = key.toString(16).toUpperCase().padStart(16, "0");
+        try {
+            const code = await (await fetch(base + "kernels/" + name + ".wgsl")).text();
+            const module = device.createShaderModule({ code });
+            const pipeline = await device.createComputePipelineAsync({ layout: pipelineLayout, compute: { module, entryPoint: "main" } });
+            const handle = c.kernels.push({ pipeline, wg: Number(w0 >> 32n), barred: (w2 >> 32n & 1n) === 1n }) - 1;
+            reply(new Uint8Array([0, handle & 255, handle >> 8 & 255, handle >> 16 & 255, handle >>> 24, 8]));
+        } catch (e) {
+            say("gpu: kernel " + name + " refused: " + e.message);
+            reply(new Uint8Array([1]));
+        }
+    };
+
+    os.serve("gpu", (m, pid, reply) => {
+        if (!blocks.has(pid)) {
+            once("gpu: a call from process " + pid + ", which holds no GPU block: refused");
+            return reply(new Uint8Array([1]));
+        }
+        let c = clients.get(pid);
+        if (!c) clients.set(pid, c = { block: blocks.get(pid), kernels: [], ring: 0, depth: 1, done: 0n, pumping: false, jobs: 0 });
+        const u32 = (i) => new DataView(m.buffer).getUint32(i, true);
+        switch (m[0]) {
+            // The queue opened at a place in the block, 2^depth jobs deep (crates/gpuq `Ring::open`): the jobs from its submitted count on are the ones served.
+            case 3: {
+                c.ring = os.regionAt(c.block).base + u32(1);
+                c.depth = 1 << m[5];
+                const head = words(c.ring, 16);
+                const s = Atomics.load(head, SUBMIT) & ~TOP;
+                Atomics.store(head, SUBMIT, s);
+                Atomics.store(head, ENDED, 0n);
+                Atomics.store(head, DONE, s);
+                c.done = s;
+                os.watch(c.ring, () => pump(c));
+                return reply(new Uint8Array([0]));
+            }
+            // A kernel loaded (crates/gpuq request `OP_KERNEL`): its place in the block from byte 3.
+            case 9:
+                return load(c, u32(3), reply);
+            // The view named, or the memory told again: taken; every puck slot's frames are the page's to read whole, 32 of them.
+            case 5: {
+                const r = new Uint8Array(18).fill(32);
+                r[0] = r[1] = 0;
+                return reply(r);
+            }
+            // The queue closed, the client's standing given up, what is cached on the GPU declared, a kernel let go: taken, and nothing to do for a browser's GPU.
+            case 4: case 7: case 8: case 11:
+                return reply(new Uint8Array([0]));
+            default:
+                once("gpu: request " + m[0] + " is not answered yet");
+                return reply(new Uint8Array([1]));
+        }
+    });
+
+    // The glass: the frame at an address, drawn on the canvas.
+    const context = canvas.getContext("webgpu");
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    context.configure({ device, format, alphaMode: "opaque" });
+    const module = device.createShaderModule({ code: PRESENT });
+    const present = device.createRenderPipeline({ layout: "auto", vertex: { module, entryPoint: "v" }, fragment: { module, entryPoint: "f", targets: [{ format }] } });
+    const view = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    return {
+        device,
+        jobs: () => [...clients.values()].reduce((n, c) => n + c.jobs, 0),
+        show(address, width, height) {
+            const p = os.regionAt(phases);
+            let mirror = null, at = 0;
+            if (address >= p.base && address < p.base + p.bytes) {
+                glass.fit(p.base, p.bytes);
+                [mirror, at] = [glass, address - p.base];
+            }
+            for (const o of others) {
+                const r = os.regionAt(o.region);
+                if (address >= r.base && address < r.base + r.bytes) {
+                    o.mirror.fit(r.base, r.bytes);
+                    [mirror, at] = [o.mirror, address - r.base];
+                }
+            }
+            if (!mirror) return once("gpu: the layer's address " + address.toString(16) + " is in no region the page shows");
+            mirror.sync();
+            if (canvas.width !== width || canvas.height !== height) [canvas.width, canvas.height] = [width, height];
+            device.queue.writeBuffer(view, 0, new Uint32Array([at >>> 2, width, height, 0]));
+            const bound = device.createBindGroup({ layout: present.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: mirror.buffer } }, { binding: 1, resource: { buffer: view } }] });
+            const encoder = device.createCommandEncoder();
+            const pass = encoder.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" }] });
+            pass.setPipeline(present);
+            pass.setBindGroup(0, bound);
+            pass.draw(3);
+            pass.end();
+            device.queue.submit([encoder.finish()]);
+        },
+    };
+}

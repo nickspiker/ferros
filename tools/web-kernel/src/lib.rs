@@ -33,6 +33,8 @@ mod host {
         pub fn exit(pid: u32, code: u64) -> !;
         /// This worker's thread ended and its process lives on; does not come back.
         pub fn end_thread() -> !;
+        /// A word for the page's own services (the GPU's, on the page's thread, which never sleeps in the kernel): kind 0, a call waits on the endpoint `value` it serves; kind 1, the word at address `value`, which it watches, was woken.
+        pub fn ring(kind: u32, value: u32);
     }
 }
 
@@ -178,6 +180,8 @@ struct Region {
     name: Vec<u8>,
     base: usize,
     bytes: usize,
+    /// The addresses kept for it: what it may grow to in place (a GPU block; `sys_dma`'s 2), its bytes for one that does not grow.
+    reserve: usize,
 }
 
 /// A piece of hardware as a driver sees it: its registers, a word each, holding what was last written.
@@ -202,6 +206,8 @@ struct Endpoint {
     poller: Option<usize>,
     /// A server has received on it.
     served: bool,
+    /// The page serves it (`endpoint_host`): a call is queued and the page rung, and the page takes it and answers it with `host_take` and `host_reply`.
+    host: bool,
 }
 
 struct Kernel {
@@ -211,6 +217,8 @@ struct Kernel {
     regions: Vec<Region>,
     devices: Vec<Device>,
     lines: Vec<Line>,
+    /// The words the page's services watch (`watch`): a wake on one rings the page.
+    watched: Vec<u32>,
     /// The device's facts (crates/sys `facts`), a word each, as the page set them.
     facts: [u64; FACTS],
     /// Where the next region goes, and where the regions' part of the memory ends.
@@ -357,13 +365,18 @@ fn sys_call(cap: u64, moff: u64, mlen: u64, roff: u64, rcap: u64) -> u64 {
                 }
                 ep.queue.push_back((me, msg));
                 let server = ep.receivers.pop_front().or(ep.poller);
+                let hosted = ep.host;
                 k.threads[me].state = State::Calling;
                 k.threads[me].reply = None;
                 if let Some(s) = server {
                     unpark(k.threads[s].wake);
                 }
-                k.threads[me].wake
+                (k.threads[me].wake, hosted)
             };
+            let (wake, hosted) = wake;
+            if hosted {
+                unsafe { host::ring(0, index as u32) };
+            }
             let reply = loop {
                 park(wake, 0);
                 let mut g = K.lock();
@@ -495,22 +508,31 @@ fn sys_wait(woff: u64, expected: u64, deadline: u64, flags: u64) -> u64 {
 
 fn sys_wake(woff: u64, count: u64) -> u64 {
     let me = CUR.get();
-    with(|k| {
+    let (n, watched) = with(|k| {
         let p = k.threads[me].proc;
-        let mut n = 0;
-        for t in k.threads.iter_mut() {
-            if n >= count {
-                break;
-            }
-            if t.proc == p && matches!(t.state, State::Waiting(a, _) if a == woff) {
-                t.state = State::Running;
-                t.woken = true;
-                unpark(t.wake);
-                n += 1;
-            }
+        (wake(k, Some(p), woff, count), k.watched.contains(&(woff as u32)))
+    });
+    if watched {
+        unsafe { host::ring(1, woff as u32) };
+    }
+    n
+}
+
+/// Up to `count` threads waiting on the word at `woff` woken, of process `p` alone or of any (the page's services wake a client on a word of memory they share with it): how many.
+fn wake(k: &mut Kernel, p: Option<usize>, woff: u64, count: u64) -> u64 {
+    let mut n = 0;
+    for t in k.threads.iter_mut() {
+        if n >= count {
+            break;
         }
-        n
-    })
+        if p.is_none_or(|p| t.proc == p) && matches!(t.state, State::Waiting(a, _) if a == woff) {
+            t.state = State::Running;
+            t.woken = true;
+            unpark(t.wake);
+            n += 1;
+        }
+    }
+    n
 }
 
 fn sys_sleep(deadline: u64) -> u64 {
@@ -576,12 +598,26 @@ fn sys_arc(op: u64, n: u64) -> u64 {
 }
 
 /// A region's address, or its size (process.rs SYS_DMA, x1 0 and 1): the same for every holder.
-fn sys_dma(cap: u64, op: u64) -> u64 {
+/// And a GPU block grown in place to 2 to the `n` bytes (x1 2, crates/sys `gpu_block_ask`): its size after, which is at least what it held.
+fn sys_dma(cap: u64, op: u64, n: u64) -> u64 {
     let Some((T_REGION, _, index)) = parse(&utoken(cap)) else { return ERR };
-    with(|k| match op {
-        0 => k.regions[index as usize].base as u64,
-        1 => k.regions[index as usize].bytes as u64,
-        _ => ERR,
+    with(|k| {
+        let r = &mut k.regions[index as usize];
+        match op {
+            0 => r.base as u64,
+            1 => r.bytes as u64,
+            2 => {
+                // WHY the two tests: the power is the caller's number; one a shift cannot take, or a size past the addresses kept for the region, is refused as the device refuses a block past what it can give.
+                if n >= 32 || 1usize << n > r.reserve {
+                    return ERR;
+                }
+                if 1usize << n > r.bytes {
+                    r.bytes = 1 << n;
+                }
+                r.bytes as u64
+            }
+            _ => ERR,
+        }
     })
 }
 
@@ -718,7 +754,7 @@ pub extern "C" fn syscall(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, _
         nr::WAIT => sys_wait(a0, a1, a2, a3),
         nr::WAKE => sys_wake(a0, a1),
         nr::ARC => sys_arc(a0, a1),
-        nr::DMA if a1 < 2 => sys_dma(a0, a1),
+        nr::DMA if a1 < 3 => sys_dma(a0, a1, a2),
         nr::PANIC => sys_panic(a0, a1, a2, a3, a4),
         nr::THREAD_SPAWN => {
             let me = CUR.get();
@@ -821,7 +857,7 @@ pub extern "C" fn boot(end: u32, regions: u32, regions_end: u32) {
     KEND.store(end as usize, Ordering::Release);
     unsafe { ALLOC.init(base, top, 0) };
     *T0.lock() = unsafe { host::now_us() };
-    *K.lock() = Some(Kernel { procs: Vec::new(), threads: Vec::new(), endpoints: Vec::new(), regions: Vec::new(), devices: Vec::new(), lines: Vec::new(), facts: [0; FACTS], region_next: regions as usize, region_end: regions_end as usize, serial: 0, unanswered: Vec::new() });
+    *K.lock() = Some(Kernel { procs: Vec::new(), threads: Vec::new(), endpoints: Vec::new(), regions: Vec::new(), devices: Vec::new(), lines: Vec::new(), watched: Vec::new(), facts: [0; FACTS], region_next: regions as usize, region_end: regions_end as usize, serial: 0, unanswered: Vec::new() });
 }
 
 /// Kernel memory for the page: a worker's stack, its thread block, a name on its way in.
@@ -846,23 +882,89 @@ pub extern "C" fn endpoint(name: *const u8, len: u32) -> u32 {
     with(|k| match k.endpoints.iter().position(|e| e.name == name) {
         Some(i) => i as u32,
         None => {
-            k.endpoints.push(Endpoint { name, queue: VecDeque::new(), receivers: VecDeque::new(), poller: None, served: false });
+            k.endpoints.push(Endpoint { name, queue: VecDeque::new(), receivers: VecDeque::new(), poller: None, served: false, host: false });
             k.endpoints.len() as u32 - 1
         }
     })
 }
 
-/// The region of this name, `bytes` of the regions' part of the memory, made at its first asking.
+/// Endpoint `e` is the page's to serve from now.
 #[unsafe(no_mangle)]
-pub extern "C" fn region(name: *const u8, len: u32, bytes: u32) -> u32 {
+pub extern "C" fn endpoint_host(e: u32) {
+    with(|k| {
+        k.endpoints[e as usize].host = true;
+        k.endpoints[e as usize].served = true;
+    })
+}
+
+/// The page, serving endpoint `e`: its oldest call's message into `buf` (as much as `cap` holds), and at `out` the message's length, the caller's process and the caller's thread, which `host_reply` takes. 0 when no call waits.
+#[unsafe(no_mangle)]
+pub extern "C" fn host_take(e: u32, buf: *mut u8, cap: u32, out: *mut u32) -> u32 {
+    with(|k| {
+        let Some((t, msg)) = k.endpoints[e as usize].queue.pop_front() else { return 0 };
+        // WHY the min: the buffer is the page's and the message a process's; what does not fit is left out, and the page is told the whole length.
+        let n = msg.len().min(cap as usize);
+        unsafe {
+            core::ptr::copy_nonoverlapping(msg.as_ptr(), buf, n);
+            *out = msg.len() as u32;
+            *out.add(1) = k.threads[t].proc as u32;
+            *out.add(2) = t as u32;
+        }
+        1
+    })
+}
+
+/// The page's answer to the call thread `tid` waits in.
+#[unsafe(no_mangle)]
+pub extern "C" fn host_reply(tid: u32, msg: *const u8, len: u32) {
+    let msg = name_of(msg, len);
+    with(|k| {
+        let t = &mut k.threads[tid as usize];
+        if t.state == State::Calling {
+            t.reply = Some(Ok(msg));
+            unpark(t.wake);
+        }
+    })
+}
+
+/// The page watches the word at `addr`: a process's wake on it rings the page (`host::ring` kind 1).
+#[unsafe(no_mangle)]
+pub extern "C" fn watch(addr: u32) {
+    with(|k| {
+        if !k.watched.contains(&addr) {
+            k.watched.push(addr);
+        }
+    })
+}
+
+/// The page wakes up to `count` threads, of any process, waiting on the word at `addr`.
+#[unsafe(no_mangle)]
+pub extern "C" fn wake_word(addr: u32, count: u32) -> u32 {
+    with(|k| wake(k, None, addr as u64, count as u64) as u32)
+}
+
+/// Region `i`'s address and its bytes now.
+#[unsafe(no_mangle)]
+pub extern "C" fn region_base(i: u32) -> u32 {
+    with(|k| k.regions[i as usize].base as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn region_bytes(i: u32) -> u32 {
+    with(|k| k.regions[i as usize].bytes as u32)
+}
+
+/// The region of this name, `bytes` of the regions' part of the memory with `reserve` bytes of addresses kept for it (what it may grow to), made at its first asking.
+#[unsafe(no_mangle)]
+pub extern "C" fn region(name: *const u8, len: u32, bytes: u32, reserve: u32) -> u32 {
     let name = name_of(name, len);
     with(|k| match k.regions.iter().position(|r| r.name == name) {
         Some(i) => i as u32,
         None => {
             let base = k.region_next;
-            assert!(base + bytes as usize <= k.region_end, "the regions' part of the memory is full");
-            k.region_next = base + bytes as usize;
-            k.regions.push(Region { name, base, bytes: bytes as usize });
+            assert!(bytes <= reserve && base + reserve as usize <= k.region_end, "the regions' part of the memory is full");
+            k.region_next = base + reserve as usize;
+            k.regions.push(Region { name, base, bytes: bytes as usize, reserve: reserve as usize });
             k.regions.len() as u32 - 1
         }
     })
