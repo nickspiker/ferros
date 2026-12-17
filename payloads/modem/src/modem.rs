@@ -244,15 +244,16 @@ fn survey(rep: &mut Vec<u8>) -> bool {
     kv(rep, "s2mpu_hsi1.version", rd(S2MPU_HSI1 + 0x60));
     kv(rep, "s2mpu_hsi1.prot_en", rd(S2MPU_HSI1 + 0x0));
     kv(rep, "sysmmu_hsi1.ctrl", rd(SYSMMU_HSI1));
-    // ELBI and DBI only where they answer: the PHY isolated (PMU bit 0 clear) or powered (UDBG G#C700 bit 1 clear, `phy`'s ch0 enable).
+    // ELBI and DBI only where they answer: the PHY powered (UDBG G#C700 bit 1 clear, `phy`'s ch0 enable), whatever its isolation.
+    // Isolated and powered down they do not: the cellular switch off then on (husky, 2026-12-16) left the PHY so (`off`: `phy_pwrdn`, then the isolation), and the next start's read of ELBI G#2C8 stalled the kernel's core until the watchdog (the boot after named it: the core's last register access G#1210_02C8, platform.rs `note_mmio`).
     // Android's suspended link leaves the PHY powered down with its isolation released (the jump of 2026-11-15: PMU G#4C1, C700 G#2), where an ELBI read stalled the bus (the first jump the modem ran on, 2026-11-01, the APM watchdog).
     let pll = rd(UDBG + 0xC700);
     kv(rep, "udbg.c700", pll);
-    if rd(PMU_PCIE0 as usize) & 1 == 0 || pll & 2 == 0 {
+    if pll & 2 == 0 {
         kv(rep, "elbi.ltssm", rd(ELBI + 0x2C8));
         kv(rep, "dbi.id", rd(DBI));
     } else {
-        line(rep, alloc::format!("ELBI/DBI not read: the PHY powered down with its isolation released\n"));
+        line(rep, alloc::format!("ELBI/DBI not read: the PHY powered down\n"));
     }
     kv(rep, "boot_stage", rd(BOOT_STAGE));
     true
@@ -333,9 +334,6 @@ pub fn off(rep: &mut Vec<u8>) {
 
 /// Stage 2: PHY. Pins (PERST low, CLKREQ function 2 pull-up), SOC+G#4000 = G#15, PMU PHY isolation released, the ch0 power-down clear, then the ch0 PHY configuration with its lock polls (logged, not fatal, as Linux does).
 fn phy(rep: &mut Vec<u8>) {
-    for off in [0x10, 0x14, 0x18] {
-        wr(ELBI + off, 0);
-    }
     PERST.out(false);
     CLKREQ.func(2);
     CLKREQ.pud(3);
@@ -365,6 +363,10 @@ fn phy(rep: &mut Vec<u8>) {
     }
     clr(SOC + 0x4004, 1 << 2);
     set(SOC + 0x4004, 0x3 << 4);
+    // The controller's three interrupt enables cleared here, the first ELBI access of a start, and not at the top as before: there the PHY may still be powered down (after `off`), where ELBI stalls the core (`survey`).
+    for off in [0x10, 0x14, 0x18] {
+        wr(ELBI + off, 0);
+    }
     wr(ELBI + 0x080, 0x4);
     wr(ELBI + 0x3A4, 0xF);
     wr(ELBI + 0x3A4, 0xD);
@@ -3626,7 +3628,7 @@ fn since_up_ms() -> u64 {
 /// `up`'s phases from power-on to the handshake, each one's end marked as it ends; whether all of them went thru.
 fn up_phases(rep: &mut Vec<u8>, marks: &mut Vec<(&'static str, u64)>) -> bool {
     // Every bring-up starts from the CP and the link taken down (`off`), whatever ran them before: a cold boot, this driver's last run, or Android before a jump (the killswitch: its CP session and its suspended link are never adopted).
-    // `off` leaves the PHY isolated, the state `phy`'s first ELBI writes answer in (the 8a's switch off then on, 2026-11-13); Android's suspended link (the PHY powered down, its isolation released) stalls them.
+    // `off` leaves the PHY powered down and isolated, and `phy` touches ELBI only once it has powered the PHY up again: ELBI answered in that state on the 8a (its switch off then on, 2026-11-13) and stalled the core in it on husky (2026-12-16, `survey`), as it does over Android's suspended link (the PHY powered down, its isolation released).
     off(rep);
     power_on(rep, false);
     ms(200);
