@@ -76,6 +76,10 @@ const RING_ENDED: u64 = 1 << 63;
 static mut IRQ_STACK: [u8; 1 << 14] = [0; 1 << 14];
 
 const FIRMWARE: &str = "/firmware/brcm/BCM.hcd";
+/// komodo's patch, the file its own HAL's firmware_config.json names for its BCM4390. Its vendor partition has a BCM.hcd too, which the chip takes and launches and then answers nothing after (komodo, 2026-12-16).
+const FIRMWARE_KOMODO: &str = "/firmware/brcm/BCM_200.hcd";
+/// The longer of the two names, for the request's buffer.
+const FIRMWARE_MAX: usize = FIRMWARE_KOMODO.len();
 
 // The Exynos UART (serial_s3c.h, exynos_tty.c).
 const ULCON: u64 = 0x00;
@@ -430,11 +434,12 @@ impl Bt {
     /// The patch: Download_Minidriver, then every record of the file sent as an HCI command without waiting (fast download), the last (Launch_RAM) waited for.
     fn download(&mut self) -> Result<u32, &'static str> {
         let part = cap(self.grants, S_PART);
-        let mut req = [0u8; 9 + FIRMWARE.len()];
+        let name = if ferros_sys::komodo() { FIRMWARE_KOMODO } else { FIRMWARE };
+        let mut req = [0u8; 9 + FIRMWARE_MAX];
         req[0] = 1;
-        req[1..1 + FIRMWARE.len()].copy_from_slice(FIRMWARE.as_bytes());
+        req[1..1 + name.len()].copy_from_slice(name.as_bytes());
         let mut r = [0u8; 8];
-        if ferros_sys::call(part, &req[..1 + FIRMWARE.len()], &mut r) != 8 {
+        if ferros_sys::call(part, &req[..1 + name.len()], &mut r) != 8 {
             return Err("BCM.hcd not on vendor_a");
         }
         let size = u64::from_le_bytes(r);
@@ -447,13 +452,14 @@ impl Bt {
         }
         sleep_ms(64);
         req[0] = 2;
-        req[9..].copy_from_slice(FIRMWARE.as_bytes());
+        req[9..9 + name.len()].copy_from_slice(name.as_bytes());
+        let req = &mut req[..9 + name.len()];
         let chunk = unsafe { &mut *(&raw mut CHUNK) };
         let mut at = 0u64;
         let mut records = 0u32;
         while at < size {
             req[1..9].copy_from_slice(&at.to_le_bytes());
-            let got = ferros_sys::call(part, &req, chunk);
+            let got = ferros_sys::call(part, req, chunk);
             if got == 0 || got == ferros_sys::ERR {
                 return Err("BCM.hcd read failed");
             }
