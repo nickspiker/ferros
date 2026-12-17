@@ -17,7 +17,7 @@
   It reads your clock and your clock's offset from UTC, and nothing else about you.
   It keeps one thing in your browser, and only once you present a handle: the demo device's vault,
   two files (vault.0, vault.1) in this site's private storage, sealed under the handle you typed.
-  The handle itself is kept nowhere. "Wipe this device" under the glass removes both files.
+  The handle itself is kept nowhere. "Start over" under the device removes both files.
   Build it yourself: tools/web-deck.sh.
 -->
 <html lang="en">
@@ -91,6 +91,26 @@
          user-select: none;
       }
 
+      /* The two controls beside the device: the Glyph's one physical control, and the page's way back to a device no one has used. */
+      #controls {
+         display: flex;
+         justify-content: center;
+         gap: calc(2 * var(--ru));
+         margin: calc(2 * var(--ru)) 0 0;
+      }
+
+      #controls button {
+         font: inherit;
+         font-family: var(--mono);
+         font-size: calc(1.8 * var(--ru));
+         color: inherit;
+         background: none;
+         border: calc(0.15 * var(--ru)) solid var(--line);
+         border-radius: calc(3 * var(--ru));
+         padding: calc(0.8 * var(--ru)) calc(2.4 * var(--ru));
+         cursor: pointer;
+      }
+
       #kept,
       #deck-says {
          font-family: var(--mono);
@@ -146,11 +166,13 @@
 
       <canvas id="deck"></canvas>
       <p id="deck-says"></p>
-      <p id="kept" hidden>This device is kept in your browser, sealed under the handle you presented, and goes nowhere else. <a id="wipe" href="#">Wipe this device</a></p>
+      <p id="controls"><button id="kill" type="button">Kill switch</button><button id="wipe" type="button">Start over</button></p>
+      <p id="kept" hidden>This device is kept in your browser, sealed under the handle you presented, and goes nowhere else.</p>
 
       <p>This is ferros on a Glyph, the device it is made for. It opens where a device no one has used opens: the attest screen. Type a handle, any handle, on its keys or yours, and present it. The mark follows every letter, and what you typed becomes this device's seed: its wallpaper is that handle's and no other's.</p>
       <p>Then the deck. Each circle is a puck: a small program with a round face. Drag one and it pushes the others aside and stays where you leave it; drag the plane between them, or turn the wheel, to move or size all of it. Tap or turn a face and the puck answers: set the timer, flip the calendar, do a sum.</p>
       <p>Round the deck is the system. The ring at the bottom right is Deck: tap it to fit every circle to the glass, swipe it inward to pack them tight. The arrow at the bottom left is Back: tap it to undo, swipe it to do again. The circles along the top are the console: the clock and the radios. Pull down from the camera for the drawer, and drag a circle of it down to use it: sound, brightness, the torch, do not disturb. Everything you arrange is kept; reload, present the same handle, and it is as you left it.</p>
+      <p>Under the device are two controls. The kill switch is the Glyph's one physical control: it cuts the power, at once and without asking, and the keys go with it; power on, and the device starts cold and asks for its handle. Start over wipes the device and gives you one no one has used, for when it is bound to a handle you no longer have.</p>
 
       <h2>What is real here</h2>
       <table class="ledger">
@@ -173,6 +195,7 @@
          <tr><td>The radios, the torch, the sound</td><td>A page has none. The radios show as a device's do while it looks for a network and finds none; the torch and the sound keep their setting and light and sound nothing; the battery has no reading. A tap on a circle of the console or the drawer opens its page on a device; there are no pages here, so a tap does nothing.</td></tr>
          <tr><td>The brightness</td><td>A device sets its panel's light. A page cannot, so the picture itself is dimmed: it starts one stop under white, and the ring takes it one stop up or two down.</td></tr>
          <tr><td>Memory</td><td>The vault keeps the device's seed, where every circle stands, the timer, the calendar's view and the drawer's settings, each written as your finger lifts, as on a device. A timer left running is still running after a reload. The calculator's sum is not kept. Your browser may clear the vault with the rest of this site's data.</td></tr>
+         <tr><td>The kill switch</td><td>On a Glyph it is hardware: a light path that gates the power, with no processor able to refuse it. Here it is a button that ends the page's second thread, which held the only copy of the vault's open keys, and darkens the glass. Nothing is written on the way down.</td></tr>
          <tr><td>One device</td><td>It is open in one tab at a time: a second tab is told so and shows nothing.</td></tr>
       </table>
 
@@ -183,7 +206,7 @@
          <tr><td>worker.js</td><td>Six lines, written by hand: start the same WebAssembly on a second thread, for the mark's fine pass and the vault.</td></tr>
          <tr><td>Six lines in this file</td><td>Load the first two and start them.</td></tr>
          <tr><td>Fetched from elsewhere</td><td>Nothing.</td></tr>
-         <tr><td>Kept in your browser</td><td>Nothing until you present a handle. Then the vault: two files in this site's private storage, 2 MiB each to start, sealed under the handle. The handle is kept nowhere. "Wipe this device" under the glass removes both.</td></tr>
+         <tr><td>Kept in your browser</td><td>Nothing until you present a handle. Then the vault: two files in this site's private storage, 2 MiB each to start, sealed under the handle. The handle is kept nowhere. "Start over" under the device removes both.</td></tr>
          <tr><td>Cookies, trackers, things sent</td><td>None.</td></tr>
       </table>
       <p class="audit-note">View source. Build it yourself: tools/web-deck.sh.</p>

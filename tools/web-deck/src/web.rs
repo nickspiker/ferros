@@ -77,6 +77,9 @@ fn body(gpu: &Gpu, chrome: &Chrome, codes: &Codes, rim: u32) {
     gpu.body(&px);
 }
 
+/// The page's address mark that says to wipe the device before anything else: how a killed device, which has no worker, starts over.
+const WIPE_FIRST: &str = "#wipe";
+
 /// Which screen has the glass.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -90,6 +93,8 @@ struct App {
     /// The system's layer in front of the deck, and the screen whose front the GPU holds whole (None: none yet at this size).
     chrome: Chrome,
     fronted: Option<Screen>,
+    /// The kill switch is thrown: the power is cut, the glass is dark and takes nothing, until the power is back and the device starts cold.
+    dead: bool,
     /// The chrome took the pointer that is down: its moves and its lift are the chrome's.
     system: bool,
     /// What was asked of the vault with the seed now presented.
@@ -181,6 +186,13 @@ impl App {
         let dt = if self.moving { (at - self.last) * (1. / 1000.) } else { 0. };
         self.last = at;
         if self.probing {
+            return;
+        }
+        // Killed: the body, and a glass that gives no light.
+        if self.dead {
+            if let Err(e) = self.gpu.frame(&self.deck, false, 0xFFFF << 48, 0.) {
+                say(&e);
+            }
             return;
         }
         if self.screen == Screen::Attest {
@@ -467,10 +479,53 @@ fn dim(sys: &Sys) -> f32 {
     libm::exp2f(-(sys.brightness as f32) * DIM_STOPS * (1. / (1 << 8) as f32))
 }
 
+impl App {
+    /// The kill switch (docs/GLYPH.md "Kill Switch": the device's one physical control, a power cut with no firmware in the loop; docs/KILLSWITCH.md: the keys are gone with the power, the sealed blocks stay).
+    /// Thrown: the worker is ended where it stands, and with it the vault's open keys, the only copy this page has of them; the device's seed and its wallpaper are dropped; the glass is dark and takes no touch. Nothing is asked and nothing is tidied, as a power cut asks nothing.
+    /// Thrown back, the power is on and the device starts cold: the page loads again, and a bound device asks for its handle.
+    fn kill(&mut self) {
+        if self.dead {
+            window().location().reload().expect("a page reloads");
+            return;
+        }
+        self.dead = true;
+        if let Some(worker) = self.worker.take() {
+            worker.terminate();
+        }
+        (self.wall, self.unlocking, self.fining, self.keeps) = (None, None, None, false);
+        if let Some(e) = window().document().and_then(|d| d.get_element_by_id("kill")) {
+            e.set_text_content(Some("Power on"));
+        }
+        say("The kill switch cut the power. The keys were only in memory and are gone; what the device kept stays sealed on the disk. Power on starts it cold.");
+        self.ask();
+    }
+
+    /// Start over: the vault's two files removed and the page loaded again, a device no one has used. The worker does it (work.rs job 3); a killed device has none, so the next page's does.
+    fn start_over(&mut self) {
+        let wipe = js_sys::Array::of1(&JsValue::from(crate::work::JOB_WIPE));
+        if let Some(worker) = &self.worker {
+            let _ = worker.post_message(&wipe);
+            return;
+        }
+        // Its ended worker's hold on the two files goes only with the page, so the page loads again marked to wipe before anything else (`run`).
+        let _ = window().location().set_hash(WIPE_FIRST);
+        window().location().reload().expect("a page reloads");
+    }
+}
+
 /// `f` with the app, when it is up.
 fn with(f: impl FnOnce(&mut App)) {
     APP.with(|a| {
         if let Some(app) = a.borrow_mut().as_mut() {
+            f(app)
+        }
+    });
+}
+
+/// `f` with the app, when it is up and has power: a killed device takes no touch and no key.
+fn live(f: impl FnOnce(&mut App)) {
+    with(|app| {
+        if !app.dead {
             f(app)
         }
     });
@@ -516,7 +571,7 @@ async fn run() -> Result<(), String> {
     let frame_fn: js_sys::Function = frame.as_ref().unchecked_ref::<js_sys::Function>().clone();
     frame.forget();
     let attest = Attest::new(w as usize, h as usize, blake3::derive_key(MARK_CONTEXT, &[]));
-    APP.with(|a| *a.borrow_mut() = Some(App { gpu, deck, chrome, fronted: None, system: false, asked_of: Vec::new(), attest, screen: Screen::Attest, codes: Codes::new(), stale: true, probing: false, keeps: false, unlocking: None, worker: None, mark_gen: 0, fining: None, shown: String::new(), wall: None, glyphs, canvas: canvas.clone(), theme: 0, base: 10, last: 0., moving: false, asked: false, timeout: None, frame: frame_fn }));
+    APP.with(|a| *a.borrow_mut() = Some(App { gpu, deck, chrome, fronted: None, dead: false, system: false, asked_of: Vec::new(), attest, screen: Screen::Attest, codes: Codes::new(), stale: true, probing: false, keeps: false, unlocking: None, worker: None, mark_gen: 0, fining: None, shown: String::new(), wall: None, glyphs, canvas: canvas.clone(), theme: 0, base: 10, last: 0., moving: false, asked: false, timeout: None, frame: frame_fn }));
 
     // The pointer, in device pixels of the glass: the canvas's, less the rim.
     fn at(e: &web_sys::PointerEvent, canvas: &web_sys::HtmlCanvasElement) -> (f64, f64) {
@@ -524,7 +579,7 @@ async fn run() -> Result<(), String> {
         (e.offset_x() as f64 * k - rim, e.offset_y() as f64 * k - rim)
     }
     listen(&canvas, "pointerdown", move |e: web_sys::PointerEvent| {
-        with(|app| {
+        live(|app| {
             let (x, y) = at(&e, &app.canvas);
             if app.screen == Screen::Attest {
                 let did = app.attest.press(x as i64, y as i64);
@@ -544,7 +599,7 @@ async fn run() -> Result<(), String> {
         })
     });
     listen(&canvas, "pointermove", move |e: web_sys::PointerEvent| {
-        with(|app| {
+        live(|app| {
             if app.screen == Screen::Attest {
                 return;
             }
@@ -562,7 +617,7 @@ async fn run() -> Result<(), String> {
         })
     });
     listen(&canvas, "pointerup", move |e: web_sys::PointerEvent| {
-        with(|app| {
+        live(|app| {
             let (x, y) = at(&e, &app.canvas);
             if app.screen == Screen::Attest {
                 let did = app.attest.release(x as i64, y as i64);
@@ -581,7 +636,7 @@ async fn run() -> Result<(), String> {
         })
     });
     listen(&canvas, "pointercancel", move |_: web_sys::PointerEvent| {
-        with(|app| {
+        live(|app| {
             if app.screen == Screen::Attest {
                 let did = app.attest.cancel();
                 return app.did(did);
@@ -597,7 +652,7 @@ async fn run() -> Result<(), String> {
     });
     // The wheel over the deck: the plane larger or smaller about the pointer, where the device has two fingers. The page does not scroll under it.
     listen(&canvas, "wheel", move |e: web_sys::Event| {
-        with(|app| {
+        live(|app| {
             if app.screen != Screen::Deck {
                 return;
             }
@@ -613,7 +668,7 @@ async fn run() -> Result<(), String> {
     });
     // The reader's own keyboard types on the attest screen as the glass's does: a character the honeycomb keyboard has, backspace, enter to present, escape to clear. A key held with control, alt or the command key is the browser's.
     listen(&window(), "keydown", move |e: web_sys::KeyboardEvent| {
-        with(|app| {
+        live(|app| {
             if app.screen != Screen::Attest || e.ctrl_key() || e.alt_key() || e.meta_key() {
                 return;
             }
@@ -676,19 +731,20 @@ async fn run() -> Result<(), String> {
                 // A value the vault did not take: the page says so, and goes on.
                 crate::work::JOB_PUT => say(&format!("The device did not keep that ({words}).")),
                 // Wiped: the page starts again, on a device no one has used. Not wiped: the page says why.
-                crate::work::JOB_WIPE if num(1) == 1 => window().location().reload().expect("a page reloads"),
+                crate::work::JOB_WIPE if num(1) == 1 => {
+                    // The worker ended first, so the device's name is free for the page that loads next.
+                    with(|app| {
+                        if let Some(worker) = app.worker.take() {
+                            worker.terminate();
+                        }
+                    });
+                    let _ = window().location().set_hash("");
+                    window().location().reload().expect("a page reloads")
+                }
                 crate::work::JOB_WIPE => say(&format!("The device was not wiped ({words}).")),
                 job => panic!("no answer {job}"),
             }
         });
-        // The page's wipe (index.html `wipe`): the worker closes the vault and removes its files.
-        if let Some(wipe) = window().document().and_then(|d| d.get_element_by_id("wipe")) {
-            let worker = worker.clone();
-            listen(&wipe, "click", move |e: web_sys::Event| {
-                e.prevent_default();
-                let _ = worker.post_message(&js_sys::Array::of1(&JsValue::from(crate::work::JOB_WIPE)));
-            });
-        }
         // A worker whose script does not load answers nothing: the page goes on without one.
         listen(&worker, "error", move |_: web_sys::Event| {
             with(|app| {
@@ -698,13 +754,21 @@ async fn run() -> Result<(), String> {
             })
         });
         with(|app| {
-            // What the device keeps, before the first frame.
-            if worker.post_message(&js_sys::Array::of1(&JsValue::from(crate::work::JOB_PROBE))).is_ok() {
+            // What the device keeps, before the first frame; or, marked so, the wipe before that, whose answer loads the page again unmarked.
+            let first = if window().location().hash().as_deref() == Ok(WIPE_FIRST) { crate::work::JOB_WIPE } else { crate::work::JOB_PROBE };
+            if worker.post_message(&js_sys::Array::of1(&JsValue::from(first))).is_ok() {
                 app.probing = true;
             }
             app.worker = Some(worker);
             app.refine();
         });
+    }
+    // The page's two controls beside the device (index.html): the kill switch, and start over.
+    if let Some(kill) = window().document().and_then(|d| d.get_element_by_id("kill")) {
+        listen(&kill, "click", move |_: web_sys::Event| with(App::kill));
+    }
+    if let Some(wipe) = window().document().and_then(|d| d.get_element_by_id("wipe")) {
+        listen(&wipe, "click", move |_: web_sys::Event| with(App::start_over));
     }
     with(App::ask);
     Ok(())
