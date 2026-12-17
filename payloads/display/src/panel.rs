@@ -43,21 +43,12 @@ pub fn brightness(v: u8) -> (f32, f32, bool, u16) {
 /// `brightness` for any number of 32nds of a stop, whole or not: the paper white's (ambient.rs `target`).
 pub fn brightness_f(v: f32) -> (f32, f32, bool, u16) {
     // akita's AK3B by husky's law (owner, 2026-11-08: "Why are we restricting full power mode?"): the brightest white half the panel's peak (its high brightness mode, 1400 cd/m²), the panel following the brightness down to its floor, every finer step in the pixels.
+    // komodo's KM4 by the same law from Google's `km4_btr_configs` (not measured on this unit): normal mode DBV 176 to 3271 for 2 to 1250 cd/m2, high brightness mode 3272 to 4095 for 1250 to 2050, the power law taken as 2.2.
+    if ferros_sys::komodo() {
+        return capability(v, 3271, 1250., 2050., 2.2);
+    }
     if ferros_sys::akita() {
-        let top_e = AK3B_HBM_NITS * e_light();
-        let white = top_e * 0.5 * libm::exp2f(-v * (1. / (1 << 5) as f32));
-        // WHY the floor (owner, 2026-11-08: "guess it goes the same for both"): never under an eighth of the panel's peak light (AK3B_HBM_NITS / 8, 175 cd/m², about DBV 1590), as husky; the emission duty drops below about DBV 1280 (photodiode, about 108 cd/m², where husky's drops too). An eighth of the normal top (100 cd/m², DBV 1234) would be under it.
-        let want = (white * 16.0).min(top_e) / e_light();
-        let floor = AK3B_HBM_NITS * (1. / (1 << 3) as f32);
-        let nits = if want > floor { want } else { floor };
-        // Google's curves (panel-google-ak3b.c): normal mode a 2.2 power law to 800 cd/m² at DBV 3175; high brightness mode linear from 800 at DBV 3176 to 1400 at 4095.
-        let hbm = nits > AK3B_TOP_NITS;
-        let dbv = if hbm {
-            (AK3B_DBV_TOP as f32 + 1. + (nits - AK3B_TOP_NITS) * ((4095 - AK3B_DBV_TOP - 1) as f32 / (AK3B_HBM_NITS - AK3B_TOP_NITS))) as u16
-        } else {
-            (AK3B_DBV_TOP as f32 * libm::powf(nits / AK3B_TOP_NITS, 1. / AK3B_GAMMA)) as u16
-        };
-        return (white, nits * e_light(), hbm, dbv);
+        return capability(v, AK3B_DBV_TOP, AK3B_TOP_NITS, AK3B_HBM_NITS, AK3B_GAMMA);
     }
     let top_e = HBM_NITS * e_light();
     let white = top_e * 0.5 * libm::exp2f(-v * (1. / (1 << 5) as f32));
@@ -67,6 +58,21 @@ pub fn brightness_f(v: f32) -> (f32, f32, bool, u16) {
     let floor = HBM_NITS * (1. / (1 << 3) as f32);
     let (hbm, dbv, native) = panel_for(if want > floor { want } else { floor });
     (white, native * e_light(), hbm, dbv)
+}
+
+/// `brightness_f` for a panel known by Google's capability table: normal mode a power law (`gamma`) up to `top_nits` at DBV `top`, high brightness mode linear from there to `hbm_nits` at DBV 4095.
+/// akita's AK3B by husky's law (owner, 2026-11-08: "Why are we restricting full power mode?"): the brightest white half the panel's peak (its high brightness mode), the panel following the brightness down to its floor, every finer step in the pixels.
+fn capability(v: f32, top: u16, top_nits: f32, hbm_nits: f32, gamma: f32) -> (f32, f32, bool, u16) {
+    let top_e = hbm_nits * e_light();
+    let white = top_e * 0.5 * libm::exp2f(-v * (1. / (1 << 5) as f32));
+    // WHY the floor (owner, 2026-11-08: "guess it goes the same for both"): never under an eighth of the panel's peak light (akita: 175 cd/m², about DBV 1590), as husky; the emission duty drops below about DBV 1280 on akita (photodiode, about 108 cd/m², where husky's drops too).
+    // WHY the min: the panel has no more light than its peak, and the pixels carry what is asked above it (the law's headroom, as husky's `panel_for` ends at its top).
+    let want = (white * 16.0).min(top_e) / e_light();
+    let floor = hbm_nits * (1. / (1 << 3) as f32);
+    let nits = if want > floor { want } else { floor };
+    let hbm = nits > top_nits;
+    let dbv = if hbm { (top as f32 + 1. + (nits - top_nits) * ((4095 - top - 1) as f32 / (hbm_nits - top_nits))) as u16 } else { (top as f32 * libm::powf(nits / top_nits, 1. / gamma)) as u16 };
+    (white, nits * e_light(), hbm, dbv)
 }
 
 /// The illuminance's softness at zero, in lux (`paper_v`): a lux of 0 (a dark room) reads as 2^-5 lux (half the softness), a white of 0.01 cd/m², far under what the pixels can show at the panel's dimmest setting, so a dark room's screen is black; and never 0 itself, which has no logarithm.

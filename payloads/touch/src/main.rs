@@ -119,6 +119,11 @@ impl Port {
         mmio_write(g, EINT_PEND, 1);
         mmio_write(g, EINT_MASK, mmio_read(g, EINT_MASK) as u32 & !1);
     }
+    /// The line masked in the bank: it no longer reaches the GIC.
+    fn irq_off(&self) {
+        let g = cap(self.grants, S_GPIO);
+        mmio_write(g, EINT_MASK, mmio_read(g, EINT_MASK) as u32 | 1);
+    }
     /// The line handled: the bank's pending bit cleared, the GIC line unmasked.
     fn irq_done(&self) {
         mmio_write(cap(self.grants, S_GPIO), EINT_PEND, 1);
@@ -357,6 +362,7 @@ macro_rules! say {
 }
 
 mod goodix;
+mod syna;
 
 /// Bring the controller up from cold, as the kernel's `touch::up` did until KERNEL-OUT.md move 1: the `touch` power switch (the port's clocks, reset low, DVDD, 1 ms, AVDD, 15 ms, reset high), then the probe's order from the oracle capture — the controller-ready event (up to 2 s), the GPIO6 fix-up (`FTS_GPIO6_UNUSED`: bit 7 of hardware register G#2000_00DE), the chip ID, and scan mode active with every sensing bit on (`A0 00 FF`, after the two-byte zero write to G#2000_0000 the controller needs before a mode change). Each step goes to the console; a step that fails is said and the rest still run, as the kernel's did.
 fn bring_up(p: &Port, grants: u64) -> bool {
@@ -409,11 +415,17 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     // akita carries a Goodix where husky has the FTM5 (fact 84; goodix.rs): the same port, reset and rails, its own protocol.
     let akita = ferros_sys::facts().board() == Some(2);
     let mut gdx = None;
+    // komodo carries a Synaptics S3908 (fact 84; syna.rs): the same port and interrupt line, its own protocol.
+    let komodo = ferros_sys::facts().board() == Some(3);
+    let mut syn = None;
     // Up to three tries, the controller switched fully off between them: after the jump from Android (the controller still in Android's session) the first bring-up found no controller-ready event, and a restart of this process brought it up (2026-11-01).
     for attempt in 0..3 {
         let up = if akita {
             gdx = goodix::bring_up(&p, grants, cap(grants, S_POWER));
             gdx.is_some()
+        } else if komodo {
+            syn = syna::bring_up(&p, grants, cap(grants, S_POWER));
+            syn.is_some()
         } else {
             bring_up(&p, grants)
         };
@@ -435,15 +447,19 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     let mut readers = Readers { list: Vec::new(), held: Vec::new() };
     let tick = freq() / 128;
     p.irq_setup(akita);
+    // komodo with no controller answering: nothing here reads a message, so a line the controller holds low would fire on every pass; it stays masked in the bank and the loop runs on its tick.
+    if komodo && syn.is_none() {
+        p.irq_off();
+    }
     let mut screen_off = false;
     // akita: the line fired since the last pass (an edge, gone by the time the pin could be read).
     let mut fired = false;
     loop {
         // The process watchdog's pet, once a pass (ferros_sys::pet; measuring, `diag pets`).
         ferros_sys::pet();
-        // Screen off, sensing off (owner, 2026-10-25: lean power): the controller stops scanning while the screen is dark and starts again when it comes back, as the vendor driver's mode handler does on screen down/up — scan mode active with every sensing bit clear (`A0 00 00`) or set (`A0 00 FF`), each after the two-byte zero write to G#2000_0000 the controller needs before a mode change. The FTM5's commands only: akita's Goodix sleeps by a command through its command address (`brl_suspend`), not written yet, and keeps scanning.
+        // Screen off, sensing off (owner, 2026-10-25: lean power): the controller stops scanning while the screen is dark and starts again when it comes back, as the vendor driver's mode handler does on screen down/up — scan mode active with every sensing bit clear (`A0 00 00`) or set (`A0 00 FF`), each after the two-byte zero write to G#2000_0000 the controller needs before a mode change. The FTM5's commands only: akita's Goodix sleeps by a command through its command address (`brl_suspend`), and komodo's Synaptics by its own (`syna_tcm_sleep`, commands G#2C and G#2D); neither is written yet, and both keep scanning.
         let off = ferros_sys::pref(ferros_sys::PREF_SCREEN_OFF) == 1;
-        if off != screen_off && !akita {
+        if off != screen_off && !akita && !komodo {
             p.transact(&[0xFA, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00], &mut []);
             p.transact(&[0xA0, 0x00, if off { 0x00 } else { 0xFF }], &mut []);
         }
@@ -455,7 +471,11 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
             if fired || p.irq() {
                 g.frame(&p, &mut t);
             }
-        } else if p.irq() {
+        } else if let Some(s) = syn.as_mut() {
+            if p.irq() {
+                s.event(&p, &mut t);
+            }
+        } else if !komodo && p.irq() {
             let mut batch = [[0u8; EVT_SIZE]; 32];
             let n = p.drain(&mut batch);
             for e in batch[..n].iter() {
@@ -517,7 +537,7 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                     1 + k * REC
                 }
                 2 => {
-                    // The panel's largest coordinates: husky's HK3 1344 × 2992, akita's AK3B 1080 × 2400 (its tree's panel-max-x/y).
+                    // The panel's largest coordinates: husky's HK3 1344 × 2992, akita's AK3B 1080 × 2400 (its tree's panel-max-x/y), komodo's 1344 × 2992 as husky's (its tree's `goog,display-resolution`; syna.rs scales the firmware's coordinates onto it).
                     let (xm, ym): (u16, u16) = if akita { (1079, 2399) } else { (1343, 2991) };
                     out[0..2].copy_from_slice(&xm.to_le_bytes());
                     out[2..4].copy_from_slice(&ym.to_le_bytes());

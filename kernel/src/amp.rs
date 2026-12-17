@@ -38,6 +38,10 @@ fn pin_out(bank: usize, pin: u32, high: bool) {
 
 /// The `amp` power switch (process.rs POWERS): on = the port's clocks, USI mode and setup (spi.rs), buck A on if it was off, the right's select an output held high (inactive), then both resets as the driver's reset path does them (low 2 ms, high 2 ms); the process then waits for each one's OTP boot. Off = both held in reset; buck A is left as it is (whether anything else hangs on it is not known). False when HSI1 is off (the right's reset unreachable), the port's clocks stay gated, or the PMIC does not answer.
 pub fn power(on: bool) -> bool {
+    // Refused on komodo: gpp1-1, husky's left amplifier reset, is its touch controller's reset there (touch.rs), and its amplifiers' own pins are not written yet.
+    if crate::board::komodo() {
+        return false;
+    }
     if !on {
         pin_out(GPP1, 1, false);
         if !hsi1_gpio_ok() {

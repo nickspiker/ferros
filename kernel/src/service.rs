@@ -2168,7 +2168,7 @@ fn facts() -> [u64; crate::process::FACT_COUNT] {
     // 90: the rights in use as the privacy indicators show them (process.rs USES, ferros_sys::uses; the owner, 2026-11-26): bits 0-7 lit now (camera, microphones, fine location, nearby, motion, screen), bits 8-15 used since the person last looked and not lit now, bits 16 and up a count of every change. The kernel's own marks and the claims, never a kist's word.
     v[90] = crate::process::USES.load(core::sync::atomic::Ordering::Acquire);
     // 84: which board (ferros_kernel board.rs): 1 husky (Pixel 8 Pro), 2 akita (Pixel 8a). For the drivers whose part differs between them (the touch controller).
-    v[84] = 1 + crate::board::akita() as u64;
+    v[84] = 1 + crate::board::akita() as u64 + 2 * crate::board::komodo() as u64;
     // 82: whether this device allows Android from within ferros (ANDROID_ALLOWED: 2 yes, 1 no).
     v[82] = match ANDROID_ALLOWED.load(Relaxed) { 0 => crate::process::FACT_UNKNOWN, s => s };
     // 81: the panel's VCI (panel_power.rs): 2 on, 1 off, unknown until the service loop has read it.
@@ -3579,8 +3579,8 @@ pub fn run(mut b: Boot) -> ! {
     // The power-on is proven after ferros's own restart or reload (b157) and not after the hv's jump from Android: b159, 2026-12-15, the owner's power and volume up in Android, stopped the device at this point with the glass black until the watchdog's cold start.
     // So after that jump a GPU found down is left down, as every start left it before, until the jump's case is measured by hand (`diag pd on g3d`).
     let power = if crate::platform::from_android() { crate::pd::Power::Leave } else { crate::pd::Power::On };
-    // Not on komodo yet: the power-on writes husky's PLL and divider words (pd.rs `g3d_on`), none checked against komodo's clocks. Its GPU is left as the bootloader left it, with no GPU service.
-    let fresh = !crate::board::komodo() && crate::pd::gpu_fresh(&mut out, power);
+    // komodo too since 2026-12-16: Google's kernel for it has the same power sequence and CMU words as husky's (cal-if/zuma, compared file by file), and `diag "pd fresh gpu"` there brought its GPU to its reset, both PLLs locked, and the service up on the firmware its own vendor partition carries.
+    let fresh = crate::pd::gpu_fresh(&mut out, power);
     for l in out.split(|&c| c == b'\n').filter(|l| !l.is_empty()) {
         crate::flashlog::line(&alloc::format!("gpu fresh: {}", core::str::from_utf8(l).unwrap_or("?")));
     }

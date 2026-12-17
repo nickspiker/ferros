@@ -6,6 +6,10 @@ use core::ptr::{read_volatile, write_volatile};
 /// Reset: gpp21-2 (`pinctrl@10C40000` bank G#40).
 const GPP21: usize = 0x10C4_0040;
 const RESET_PIN: u32 = 2;
+/// komodo's reset: gpp1-1 (`pinctrl` bank G#20; its tree's `synaptics,reset-gpio`), active low as husky's.
+/// The same pin is husky's left amplifier reset (amp.rs), so the `amp` switch is refused on komodo.
+const KOMODO_GPP1: usize = 0x1084_0020;
+const KOMODO_RESET_PIN: u32 = 1;
 
 /// The two rails on S2MPG14 (s2mpg14-register.h, s2mpg14-regulator.c): bit 7 enables, [5:0] selects the voltage.
 const L25M_CTRL: u32 = 0x43;
@@ -27,10 +31,11 @@ fn spin_us(us: u64) {
 }
 
 fn set_reset(high: bool) {
-    let d = rd(GPP21 + 4);
-    wr(GPP21 + 4, if high { d | 1 << RESET_PIN } else { d & !(1 << RESET_PIN) });
-    let c = rd(GPP21);
-    wr(GPP21, (c & !(0xF << (RESET_PIN * 4))) | 1 << (RESET_PIN * 4));
+    let (bank, pin) = if crate::board::komodo() { (KOMODO_GPP1, KOMODO_RESET_PIN) } else { (GPP21, RESET_PIN) };
+    let d = rd(bank + 4);
+    wr(bank + 4, if high { d | 1 << pin } else { d & !(1 << pin) });
+    let c = rd(bank);
+    wr(bank, (c & !(0xF << (pin * 4))) | 1 << (pin * 4));
 }
 
 /// Program a rail's voltage, then enable it, then read it back.
@@ -53,6 +58,16 @@ pub fn power(on: bool) -> bool {
         return false;
     }
     set_reset(false);
+    // komodo (board.rs): the Synaptics S3908 in Google's order (`syna_dev_power_on`): AVDD at 3.3 V, then DVDD at 1.8 V, the reset held low 2 ms past them, reset high. The touch process waits the 50 ms after it (payloads/touch syna.rs).
+    // Its rails are husky's by name in its tree (S2MPG14_LDO4 and S2MPG14_LDO25); not yet measured on the device.
+    if crate::board::komodo() {
+        if rail_on(L4M_CTRL, L4M_3V3).is_err() || rail_on(L25M_CTRL, L25M_1V8).is_err() {
+            return false;
+        }
+        spin_us(1 << 11);
+        set_reset(true);
+        return true;
+    }
     if rail_on(L25M_CTRL, L25M_1V8).is_err() {
         return false;
     }

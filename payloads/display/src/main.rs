@@ -179,6 +179,12 @@ fn frame_no() -> u32 {
 static ONE_FRAME: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// 1 while the panel holds a frame it was sent (husky's HK3), so the trigger is masked once each armed frame starts; 0 on akita, whose AK3B as ABL leaves it shows a single frame for about 18 of 60 refreshes (docs/AK3B.md): there DECON stays triggered on every TE once armed, as the kernel's gate does, until that is understood.
 static PANEL_HOLDS: AtomicU64 = AtomicU64::new(1);
+/// Whether this board's pipe is kept as its bootloader lit it: akita's AK3B and komodo's KM4, whose power-up from reset and own scripts are not written here.
+/// There the modeset checks the bootloader's raster and changes only the blend, the panel is sent its brightness, its sleep and its wake and nothing of HK3's, and DECON stays triggered on every TE.
+/// komodo's KM4 (2026-12-16) is taken the way akita's AK3B was on its first day; whether it holds a frame is not measured yet.
+pub(crate) fn kept() -> bool {
+    ferros_sys::akita() || ferros_sys::komodo()
+}
 /// TRIG_CON with the TE trigger masked, where the panel holds a frame; as it is, where it does not.
 fn trigger_masked(t: u32) -> u32 {
     if PANEL_HOLDS.load(Ordering::Acquire) == 1 { (t & !HW_TRIG_EN) | HW_TRIG_MASK } else { t }
@@ -567,9 +573,9 @@ fn screen_light(grants: u64, dsi: &ferros_dsi::Dsim<DsiGrant>, found: &LinkState
         l.s(b"display: screen on: the link is down; the pipe brought up again\n");
         l.flush_flash();
     }
-    // akita's AK3B has no power-up from reset in ferros (docs/AK3B.md): its pipe is ABL's, never rebuilt.
-    if ferros_sys::akita() {
-        l.s(b"display: akita: the AK3B's power-up from reset is not written; the panel left as it is\n");
+    // akita's AK3B has no power-up from reset in ferros (docs/AK3B.md), nor has komodo's KM4: the pipe is ABL's, never rebuilt.
+    if kept() {
+        l.s(b"display: this panel's power-up from reset is not written; the panel left as it is\n");
         l.flush_flash();
         return;
     }
@@ -711,7 +717,7 @@ fn link_state(grants: u64, dsi: &ferros_dsi::Dsim<DsiGrant>) -> LinkState {
 impl LinkState {
     /// The link up and the panel answering: the DPU's domains on, DSIM running, the TE pin DECON's, the panel's rails on, its power mode read. akita as before 2026-11-21 (the DPU on and DSIM running): its pipe is ABL's and never rebuilt (`screen_light`), and its reads may answer the previous read's.
     fn up(&self) -> bool {
-        if ferros_sys::akita() {
+        if kept() {
             return self.dpu != 1 && self.alive;
         }
         self.dpu != 1 && self.alive && self.te_fn == 2 && self.vci != 1 && self.pm.is_some()
@@ -1695,8 +1701,9 @@ fn build_lut(lut: &mut [u16], white: f32, peak_e: f32) {
 fn set_panel(dsi: &ferros_dsi::Dsim<DsiGrant>, hbm: bool, dbv: u16) -> bool {
     PANEL_SENT.fetch_add(1, Ordering::Relaxed);
     PANEL_SENT_LAST.store((hbm as u64) << 16 | dbv as u64, Ordering::Release);
-    if ferros_sys::akita() {
+    if kept() {
         // WRCTRLD as Google's ak3b_update_wrctrld: BCTRL always, HBM G#C0 with it.
+        // komodo's KM4 takes the same two packets (Google's `km4_update_wrctrld` and `gs_dcs_set_brightness`: G#53 with G#20 and the HBM bits, G#51 big-endian, no test key).
         return dsi.dcs(&[0x53, if hbm { 0xE0 } else { 0x20 }]).and_then(|_| dsi.dcs(&[0x51, (dbv >> 8) as u8, dbv as u8])).is_ok();
     }
     let r = dsi.dcs(&[0xF0, 0x5A, 0x5A]).and_then(|_| dsi.dcs(&[0x53, if hbm { 0xE0 } else { 0x20 }])).and_then(|_| dsi.dcs(&[0x51, (dbv >> 8) as u8, dbv as u8])).and_then(|_| dsi.dcs(&[0xF0, 0xA5, 0xA5]));
@@ -1766,7 +1773,7 @@ static PANEL_FLOOR: AtomicU32 = AtomicU32::new(0);
 /// A deliberate departure from Google's rule (`hk3_get_te2_option`: fixed only with early exit and a floor under 30 Hz, changeable otherwise): their sensor window never used the slot; ours does. Measured by the duty agent (DISPLAY-CALIB.md section 8, commit 36413c4f): with TE2 fixed the dark slot sits 260 to 555 µs after the rise at the idle floor, at a manual 60 and at a manual 120 Hz, 5 percent deep each; with TE2 changeable it smeared to a quarter at the idle floor and moved to 7942 µs at 60 Hz, where the sensors' window (366 to 515 µs) caught lit integrations.
 /// Until 2026-12-05 it always wrote changeable (undoing the IDLE scripts' fixed TE2); that morning by the floor, as Google; since the measurement fixed always. The rate and idle ops send it after their scripts (`PANEL_FLOOR` is kept for them and the console).
 fn te2(dsi: &ferros_dsi::Dsim<DsiGrant>) {
-    if ferros_sys::akita() {
+    if kept() {
         return;
     }
     let _ = dsi.dcs(&[0xF0, 0x5A, 0x5A]);
@@ -9414,10 +9421,12 @@ fn server(grants: u64) -> ! {
     ferros_sys::sleep_until(now() + freq() / 1000);
     // akita's AK3B (docs/AK3B.md): the server takes ABL's lit pipe — its 8 bpc link at 60 Hz, ABL's raster, PPS and brightness — and sends the panel nothing of HK3's (no idle floor or TE mode, no brightness or TE2). The modeset takes DECON to the 10 bpc blend on that same link and raster only after checking ABL's every raster word against AK3B's (modeset.rs `akita_check`), and sends the panel nothing. 120 Hz and the brightness policy wait on the owner's design (AK3B.md "For the owner"). A DPU or panel left off, or a jump from Android, needs AK3B's own power-up and init, not written: refused.
     let akita = ferros_sys::akita();
-    if akita {
+    // komodo's KM4 the same way (`kept`).
+    let kept = kept();
+    if kept {
         let f = ferros_sys::facts().0;
         if f[30] == 1 || f[81] == 1 || f[31] == 6 {
-            log.s(b"display: akita's panel is not as ABL lit it (DPU or panel off, or a jump): AK3B's power-up is not written (docs/AK3B.md)\n");
+            log.s(b"display: the panel is not as ABL lit it (DPU or panel off, or a jump), and its power-up is not written (docs/AK3B.md)\n");
             log.flush();
             ferros_sys::exit(3);
         }
@@ -9438,7 +9447,7 @@ fn server(grants: u64) -> ! {
     let t_ms = now();
     // After the jump from a running Android (SYS_FACTS 31 = 6) the pipe runs Android's raster and panel mode (already 10 bpc). The raster below is then DECON's own output (the blender's background size), not the layer DMA's, which holds whatever layer Android drew last (1008x2023 on the sixth jump, 2026-11-01). The modeset is not forced: forcing it under Android's panel state was followed by the APM watchdog on jumps seven to nine.
     // Fact 31 = 7, ferros's own restart: the pipe is the last session's, and the whole modeset runs again the same way (on akita the panel's power-up is still not written, so there the pipe is taken as it stands).
-    let jumped = match ferros_sys::facts().0[31] { 6 => true, 7 => !akita, _ => false };
+    let jumped = match ferros_sys::facts().0[31] { 6 => true, 7 => !kept, _ => false };
     // Android switches the panel between 1008x2244 (its default "high resolution") and 1344x2992. A jump from 1008x2244 is drawn at that raster (touch then lands off: the controller reports in 1344x2992). Forcing the WQHD modeset there switched DECON and the DSC encoders but not the panel, which kept decoding in its scaled mode (the picture three-up, garbage below; the thirteenth jump, 2026-11-01): the stock driver changes the panel's resolution inside a full re-initialisation (reset, init set, PPS, C3/F2), not yet ported. Android set to "Full resolution" jumps clean.
     // After the jump the whole modeset runs again (force): with DECON left as Android configured it, ferros's frames never completed (the frame counter stood still, "settle timeout", the panel holding Android's last frame: the thirty-fifth jump). From Android's scaled mode as well: the modeset's PPS and resolution commands take the panel to its full raster (jump 37, 2026-11-02; the thirteenth jump's three-up had other causes, the X3 never launched among them).
     // The panel off (SYS_FACTS 81 = 1: its VCI off, a jump from a screen Android had timed out, or ferros's own `panel off`): its rails and reset pulse through the `panel` switch now, its init set inside the modeset after the link starts, display on after the first frame (DISPLAY-DESIGN.md §8 state B). The modeset is forced then: a running pipe needs the panel's PPS and init all the same.
@@ -9748,7 +9757,7 @@ fn server(grants: u64) -> ! {
     log.s(b" Mbps\n");
     log.flush();
     // The panel to 120 Hz (owner, 2026-12-03): the HK3's own script and DSIM's command-TE timers for it, as op 7 does from the host. ABL leaves it at 60 and a jump leaves it as Android had it, so every cold boot ran at 60 and a jumped one at 120, and the frame-counted flings came out a quarter as long after a jump.
-    if !ferros_sys::akita() {
+    if !kept {
         let (_, fail) = dsi.sequence(ferros_dsi::hk3::REFRESH_120);
         dsi.set_cmd_te(120, hs_mbps, width as u32);
         if fail.is_none() {
@@ -9758,7 +9767,7 @@ fn server(grants: u64) -> ! {
         log.s(if fail.is_none() { b"display: the panel at 120 Hz\n" as &[u8] } else { b"display: the panel's 120 Hz script failed; left as it was\n" });
     }
     // Nothing moves between presents, so the panel may rest: the 10 Hz auto-rate floor (its own engine drops the refresh when frames stop and comes back for the next one; DISPLAY-POWER.md: 150–190 mW under 120 Hz) — with the TE kept fixed at 120 Hz, as Android runs it: DECON triggers on TE, so a changeable TE at the floor would make every present wait for the next 100 ms tick (measured 10 Hz on the pin, 2026-10-16 night). Fixed, the panel inserts the frame at once and the saving stays. A client can change the floor (op 8).
-    if dsi.alive() && !akita {
+    if dsi.alive() && !kept {
         log.at(b"panel idle + TE commands");
         let (_, f1) = dsi.sequence(ferros_dsi::hk3::IDLE_10);
         if f1.is_none() {
@@ -9772,8 +9781,8 @@ fn server(grants: u64) -> ! {
     // 10 bits when the kernel has put DECON in the 10 bpc blend (GLOBAL_CON bit 20, set by the modeset before the shell starts): the layer becomes 10-bit and every frame goes through the present stage, with the panel at its peak (HBM) so the table's headroom is real. Otherwise the 8-bit copy, as before.
     let ten = pipe.rd(S_DECON, 0x0020) & (1 << 20) != 0;
     // akita reaches 10 bits only through the modeset with ABL's own raster (modeset.rs `akita_check`); the 8-bit copy no longer feeds the compositor's phases (the publish writes them unconditionally), so without the blend there is nothing to draw with.
-    if akita && !ten {
-        log.s(b"display: akita: the pipe is not in the 10 bpc blend; the 8-bit path cannot draw the shell\n");
+    if kept && !ten {
+        log.s(b"display: the pipe is not in the 10 bpc blend; the 8-bit path cannot draw the shell\n");
         log.flush();
         ferros_sys::exit(3);
     }
@@ -9880,7 +9889,7 @@ fn server(grants: u64) -> ! {
         log.flush();
     }
     // The room's light (ambient.rs): husky alone, where the leak and the matrix were measured; asleep on the light mailbox, and idle while the white preference is absolute.
-    if !ferros_sys::akita() && ferros_sys::thread_spawn(ambient::thread, unsafe { &mut *(&raw mut AMBIENT_STACK) }, grants) != 0 {
+    if !kept && ferros_sys::thread_spawn(ambient::thread, unsafe { &mut *(&raw mut AMBIENT_STACK) }, grants) != 0 {
         log.s(b"display: no ambient thread: the white preference stays absolute\n");
         log.flush();
     }
@@ -11929,7 +11938,7 @@ fn server(grants: u64) -> ! {
                     len = n;
                 }
                 // 31 `panel off` (development: the bench for state B, DISPLAY-DESIGN.md §8): display off, sleep in, the 100 ms the panel needs, then its rails and reset through the `panel` switch; the screen stays dark until a display server starts and powers it up again (`diag "restart display"`). Replies 0, or 1 if the switch refused.
-                Some(31) if option_env!("FERROS_PRODUCTION").is_none() && !akita => {
+                Some(31) if option_env!("FERROS_PRODUCTION").is_none() && !kept => {
                     dsi_lock();
                     let _ = dsi.dcs(&[0x28]);
                     let _ = dsi.dcs(&[0x10]);
@@ -11979,7 +11988,7 @@ fn server(grants: u64) -> ! {
                     out[0] = fail.is_some() as u8 * 3;
                 }
                 // 7 and 8 are HK3's scripts: refused on akita (`_`).
-                Some(7) if m.len() >= 2 && !akita => {
+                Some(7) if m.len() >= 2 && !kept => {
                     let (script, fps) = match m[1] {
                         60 => (ferros_dsi::hk3::REFRESH_60, 60),
                         120 => (ferros_dsi::hk3::REFRESH_120, 120),
@@ -12004,7 +12013,7 @@ fn server(grants: u64) -> ! {
                     out[0] = PANEL_HZ.load(Ordering::Acquire) as u8;
                     len = 1;
                 }
-                Some(8) if m.len() >= 2 && !akita => {
+                Some(8) if m.len() >= 2 && !kept => {
                     let script = match m[1] {
                         30 => Some(ferros_dsi::hk3::IDLE_30),
                         10 => Some(ferros_dsi::hk3::IDLE_10),

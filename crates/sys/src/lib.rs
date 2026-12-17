@@ -1541,7 +1541,7 @@ pub const CUTOUT_BOTTOM_AKITA: f32 = 101.8303;
 pub const CUTOUT_HOLE: (f32, f32, f32) = (671.5, 75.0, 43.5610);
 pub const CUTOUT_HOLE_AKITA: (f32, f32, f32) = (539.5, 69.0, 32.8303);
 
-/// The board fact (SYS_FACTS 84: 1 husky, 2 akita) as first read, 0 until then: it does not change while a process runs.
+/// The board fact (SYS_FACTS 84: 1 husky, 2 akita, 3 komodo) as first read, 0 until then: it does not change while a process runs.
 static BOARD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Whether this device is akita (the Pixel 8a), for what differs from husky's panel and parts.
@@ -1552,6 +1552,16 @@ pub fn akita() -> bool {
         BOARD.store(b, Ordering::Relaxed);
     }
     b == 2
+}
+
+/// Whether this device is komodo (the Pixel 9 Pro XL), for what differs from husky's panel and parts.
+pub fn komodo() -> bool {
+    let mut b = BOARD.load(Ordering::Relaxed);
+    if b == 0 {
+        b = facts().0[84];
+        BOARD.store(b, Ordering::Relaxed);
+    }
+    b == 3
 }
 
 /// This panel's cutout bottom (`CUTOUT_BOTTOM`, `CUTOUT_BOTTOM_AKITA`).
@@ -2401,7 +2411,7 @@ impl Facts {
     fn get(&self, i: usize) -> Option<u64> {
         Some(self.0[i]).filter(|&v| v != u64::MAX)
     }
-    /// Which board (fact 84): 1 husky (Pixel 8 Pro), 2 akita (Pixel 8a). For a driver whose part differs between them.
+    /// Which board (fact 84): 1 husky (Pixel 8 Pro), 2 akita (Pixel 8a), 3 komodo (Pixel 9 Pro XL). For a driver whose part differs between them.
     pub fn board(&self) -> Option<u64> {
         self.get(84)
     }

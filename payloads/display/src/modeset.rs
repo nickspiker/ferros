@@ -139,7 +139,8 @@ struct Raster {
 /// WQHD on the 8 bpc link.
 fn raster() -> Raster {
     // akita's AK3B at ABL's raster (its underrun word is ABL's: `akita_check`).
-    let cfg = if ferros_sys::akita() { ferros_dsc::AKITA } else { ferros_dsc::HUSKY_WQHD };
+    // komodo's KM4 the same way: ABL's raster, its slices 34 rows where husky's are 187.
+    let cfg = if ferros_sys::akita() { ferros_dsc::AKITA } else if ferros_sys::komodo() { ferros_dsc::KOMODO } else { ferros_dsc::HUSKY_WQHD };
     let sw = cfg.slice_width as u32;
     let comp = sw / 3;
     let threshold = (sw.div_ceil(3) + 3) / 4 * 4 * 2;
@@ -367,7 +368,8 @@ impl M<'_> {
             self.restore(S_DECON_SUB, dsc, snap, &[]);
             self.wr(S_DECON_SUB, dsc + DSC_CONTROL3, 3 << 12 | r.comp);
             // akita: each encoder keeps ABL's own PPS words (restored above): they describe its half of the picture (pic_width 540, initial_dec_delay 436), not the panel's PPS (1080, 526), as read on akita 2026-11-08.
-            if ferros_sys::akita() {
+            // komodo's the same: ABL's encoders are kept whole, whatever halves they hold.
+            if crate::kept() {
                 continue;
             }
             for i in 0..22 {
@@ -495,12 +497,13 @@ pub fn ten_bpc(p: &Pipe, dsi: &ferros_dsi::Dsim<crate::DsiGrant>, force: bool, j
         };
         let hs = ferros_dsi::pll_hs_clk(|off| c.phy[off as usize / 4]);
         // akita: the same raster ABL runs, so every raster word this sequence writes must already be ABL's; any that is not stops the modeset before a register is touched (the pipe stays at 8 bpc).
-        let akita = ferros_sys::akita();
+        // komodo's KM4 the same way (main.rs `kept`).
+        let akita = crate::kept();
         let mut r = r;
         if akita {
             let bad = akita_check(&r, &c);
             if !bad.is_empty() {
-                m.say(b"modeset: akita's AK3B raster does not match ABL's pipe, left at 8 bpc:");
+                m.say(b"modeset: this panel's raster does not match ABL's pipe, left at 8 bpc:");
                 m.say(&bad);
                 m.say(b"\n");
                 return m.rep;

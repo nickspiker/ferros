@@ -98,6 +98,15 @@ pub const HUSKY_WQHD: Config = husky(1344, 2992, 672, 592, 5177, 9, 112);
 /// husky FHD: 1008×2244, two 504×187 slices per line, scaled up in the panel.
 pub const HUSKY_FHD: Config = husky(1008, 2244, 504, 508, 4482, 7, 150);
 
+/// komodo's KM4 at its full raster: 1344×2992, two 672×34 slices per line, 8 bpc at 8 bpp (Google's `panel-gs-km4.c` `wqhd_pps_config`, kernel/google-modules/display/panels/caimito, android-gs-caimito-6.1-android15-qpr2).
+/// Every other field is husky's; the slice height and the three figures that follow from it are its own.
+pub const KOMODO: Config = {
+    let mut c = husky(1344, 2992, 672, 592, 932, 9, 616);
+    c.slice_height = 34;
+    c.nfl_bpg_offset = 745;
+    c
+};
+
 /// Pack the 128-byte PPS (DSC 1.1 §4.1 / drm_dsc_pps_payload_pack). Reserved bytes are zero.
 pub fn pps(c: &Config) -> [u8; 128] {
     let mut p = [0u8; 128];
