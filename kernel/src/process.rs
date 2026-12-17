@@ -6084,6 +6084,21 @@ fn approve_syscall(p: &Process, f: &Frame) -> u64 {
             p.write(f.x[2], &r[..n]);
             r.len() as u64
         }
+        // 37, this device's anchor (photon docs/identity-anchor.md "The ferros anchor"; owner, 2026-12-14: "in ferros since it's not printed where everyone and their dog can read it, we assume it's legitimately private, like the papers but it also does not change, thus needs to be a distinct Rust type"): the public half of the Ed25519 key whose seed the kernel derives from the ira under `ANCHOR_CONTEXT`, 32 bytes into the buffer at x2 → 0, ERR before vault boot has kept an ira.
+        // The identity service states it at a mint and in a binding request (fgtw `Anchor::Ferros`). It is the same at every boot and after every reset, and moves only if the board's ira does. The private half is made here, used for nothing yet, and wiped.
+        // WHY the length check: x3 is the caller's room, and the answer is 32 bytes or nothing.
+        37 if unlock_right && !p.kist && f.x[3] >= 32 => match crate::ira::derive(ANCHOR_CONTEXT) {
+            Some(mut s) => {
+                let mut sk = ed25519_dalek::SigningKey::from_bytes(&s);
+                let pk = sk.verifying_key().to_bytes();
+                // The signing key holds the seed by value and wipes nothing when dropped.
+                crate::keys::wipe_value_to_dram(&mut sk);
+                crate::keys::wipe_to_dram(&mut s);
+                p.write(f.x[2], &pk);
+                0
+            }
+            None => ERR,
+        },
         19 if f.x[2] == 0 && (settings || unlock_right) => crate::settings::GUARDS.load(Acquire),
         19 if f.x[2] == 1 && settings && !p.kist && approve::guard::known(f.x[3]) => {
             let was = crate::settings::GUARDS.fetch_or(1 << f.x[3], AcqRel);
@@ -6219,6 +6234,9 @@ fn approve_settle(r: Result<u64, ()>, present: bool, unlock: fn(u8, Option<&[u8;
     // The pages asleep on a word look again: the one that asked takes what is held for it (op 20) or draws what was applied. With no lock and no unlock around an approve there is no other wake.
     wake_word_waiters();
 }
+
+/// The anchor key's derivation context (SYS_UNLOCK op 37), as the ferros session gave it to the design on 2026-12-14. Changing it makes every ferros device a new anchor.
+const ANCHOR_CONTEXT: &str = "ferros 2026-12-14 anchor key v0";
 
 /// The A/B updater (update.rs; docs/FLASHER.md "Updating while locked" (a)), SYS_UNLOCK ops 24 to 30 and 33. Under the kernel lock.
 /// 33 the write's progress (Settings, Unlock or Stow; update.rs `progress`, "The write's progress") into the buffer at x2, x3 its room → the record's whole length (what fits is written). Its changes ring `BELL_UPDATE`.
@@ -7901,7 +7919,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
             0
         }
         // Attest to approve, ops 16 to 20, the plain lock, op 21, "Allow unlocking"'s flag, op 23, the approve's cancel, op 31, and device remote control's read, op 32, and the admitted computers' read, op 34 (`approve_syscall`).
-        SYS_UNLOCK if (16..=21).contains(&f.x[1]) || f.x[1] == 23 || f.x[1] == 31 || f.x[1] == 32 || f.x[1] == 34 => {
+        SYS_UNLOCK if (16..=21).contains(&f.x[1]) || f.x[1] == 23 || f.x[1] == 31 || f.x[1] == 32 || f.x[1] == 34 || f.x[1] == 37 => {
             f.x[0] = approve_syscall(p, f);
             // Op 21 locked the identity (an ask locks nothing since 2026-12-08, and the bell then has nothing to say).
             identity_bell();

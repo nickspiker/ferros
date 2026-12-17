@@ -2062,7 +2062,7 @@ impl Client {
         }
     }
 
-    /// Mint this identity (the attest screen asks, after the permanence warning and the retype), only on a fresh verdict: fgtw's `ensure_member` (genesis signed by this device and the identity, published, fetched back: the seed's slot settles on one genesis, and only a chain naming this device counts), then the fleet key, founded by this device as the only member (`mint_fleet_key`, from the kernel's entropy). Returns 0 minted, 2 not fresh, 4 another genesis won the handle (it has a fleet now), 5 the seed refused or did not answer.
+    /// Mint this identity (the attest screen asks, after the permanence warning and the retype), only on a fresh verdict: fgtw's `ensure_member` (genesis signed by this device and the identity, published, fetched back: the seed's slot settles on one genesis, and only a chain naming this device counts), then the fleet key, founded by this device as the only member (`mint_fleet_key`, from the kernel's entropy). Returns 0 minted, 2 not fresh, 3 the kernel gave no anchor key, 4 another genesis won the handle (it has a fleet now), 5 the seed refused or did not answer.
     fn mint(&mut self) -> u8 {
         let (Some(hp), Some(seed)) = (self.hp, self.identity_seed) else { return 1 };
         if self.verdict != V_FRESH {
@@ -2070,7 +2070,14 @@ impl Client {
         }
         fgtw::set_clock(eagle());
         let t = self.seed();
-        let member = fgtw::client::ensure_member(&t, &self.keys, &hp, &seed);
+        // The founding device states its anchor (photon docs/identity-anchor.md rule 0: to mint, the founding device must be an anchor): the kernel's key, of the ferros kind.
+        // With none (a kernel from before the op) nothing is minted: a genesis with no anchor is the one the root will refuse, and it cannot be taken back.
+        let Some(anchor) = ferros_sys::anchor(cap(self.log.grants, S_UNLOCK)) else {
+            self.log.put(b"fgtw: NOT minted: the kernel gave no anchor key (a kernel from before the anchor), and an identity is not founded without one");
+            self.log.line();
+            return 3;
+        };
+        let member = fgtw::client::ensure_member_plated(&t, &self.keys, &hp, &seed, Some(anchor), fgtw::fleet::plate::FERROS);
         let (chain, key) = match &member {
             Ok(()) => {
                 fgtw::set_clock(eagle());
@@ -2207,7 +2214,11 @@ impl Client {
         ferros_sys::sleep_until(now() + ferros_sys::freq() / 1000);
         let mut s = [0u8; 32];
         kernel_entropy(&mut s);
-        let req = join::bind_request(&self.keys, &seed, &hp, t, &s);
+        // The request states this device's anchor under both signatures (photon docs/identity-anchor.md): the kernel's key, of the ferros kind. A kernel from before the op states none, as every request did until now; any device may join, anchor or not.
+        let req = match ferros_sys::anchor(cap(self.log.grants, S_UNLOCK)) {
+            Some(anchor) => fgtw::protocol::bind_request_plated(&self.keys, &seed, &hp, t, &s, Some(anchor), fgtw::fleet::plate::FERROS),
+            None => join::bind_request(&self.keys, &seed, &hp, t, &s),
+        };
         let framed = join::bind_req(&req, &hp, &self.keys, t);
         ferros_sys::pin(0);
         let ms = ferros_sys::us_since(t0) / 1000;
@@ -2251,7 +2262,8 @@ impl Client {
             section.add_field("kb", vsf::VsfType::ge(b.to_bytes()));
         }
         if let Some(p) = &req.plate {
-            section.add_field("pl", vsf::VsfType::hb(p.to_vec()));
+            // A ferros anchor is a key and rides as one; a plate is a hash (fgtw protocol.rs `bind_req`, client.rs: the marker must agree with the kind or the request is malformed).
+            section.add_field("pl", if req.plate_kind == fgtw::fleet::plate::FERROS { vsf::VsfType::ke(p.to_vec()) } else { vsf::VsfType::hb(p.to_vec()) });
         }
         if req.plate_kind != fgtw::fleet::plate::UNSTATED {
             section.add_field("pk", vsf::VsfType::u(req.plate_kind as usize, false));

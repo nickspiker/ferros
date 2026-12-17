@@ -4259,6 +4259,12 @@ pub fn person_key_held(cap: u64) -> Option<bool> {
     (r != ERR).then_some(r & 4 == 4)
 }
 
+/// This device's anchor (SYS_UNLOCK op 37, the Unlock right; photon docs/identity-anchor.md "The ferros anchor"): the public half of the key the kernel derives from the die's own secret, the same at every boot and after every reset. None without the right, from a kernel without the op, or before the kernel holds its ira.
+pub fn anchor(cap: u64) -> Option<[u8; 32]> {
+    let mut k = [0u8; 32];
+    (svc(nr::UNLOCK, cap, 37, off(k.as_mut_ptr()), 32, 0) == 0).then_some(k)
+}
+
 /// Android on this device (SYS_UNLOCK op 13, the Settings right; docs/BOOT.md "Android only by the identity's choice"): what the Settings page asks of the kernel. Each but `State` only while a person is present.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Android {
