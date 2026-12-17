@@ -81,12 +81,12 @@
       }
 
       /* The Glyph from the front (docs/GLYPH.md): a sapphire face in a flush rubber rim, no port, no button, no opening, as tall as the window allows.
-         The canvas is the whole device: the glass 1344 of its 1408 columns (the panel the layout is drawn for, 2992 rows), the rim the 32 either side, 1.5 mm on a 6 inch face.
+         The canvas is the whole device: the glass 1344 of its 1408 columns and twice as tall as wide, 2688 rows, the rim the 32 on every side, 1.5 mm on a 6 inch face; so the body is 1408 by 2752.
          No curve here is CSS's: the glass's corners are ferros's own trim, and the body round it is drawn by the same code (two large corners, two small, every one a superellipse); outside the body the canvas is empty and the page shows. */
       #deck {
          display: block;
-         height: min(88vh, calc(92vw * 3056 / 1408));
-         aspect-ratio: 1408 / 3056;
+         height: min(88vh, calc(92vw * 2752 / 1408));
+         aspect-ratio: 1408 / 2752;
          margin: 0 auto;
          touch-action: none;
          user-select: none;
@@ -114,7 +114,7 @@
          cursor: pointer;
       }
 
-      #kept,
+      .fine,
       #deck-says {
          font-family: var(--mono);
          font-size: calc(1.8 * var(--ru));
@@ -122,99 +122,23 @@
          margin: calc(2 * var(--ru)) 0;
       }
 
-      h2 {
-         font-size: calc(2.8 * var(--ru));
-         font-weight: 400;
-         margin: calc(6 * var(--ru)) 0 calc(2 * var(--ru));
-      }
-
       p {
          margin: calc(2 * var(--ru)) 0;
-      }
-
-      .ledger {
-         width: 100%;
-         border-collapse: collapse;
-         margin: calc(3 * var(--ru)) 0 calc(1.5 * var(--ru));
-         font-family: var(--mono);
-         font-size: calc(1.7 * var(--ru));
-      }
-
-      .ledger td {
-         padding: calc(0.9 * var(--ru)) 0;
-         border-bottom: calc(0.1 * var(--ru)) solid var(--line);
-         color: var(--dim);
-         text-align: left;
-         vertical-align: top;
-      }
-
-      .ledger td:first-child {
-         color: var(--ink);
-         padding-right: calc(2 * var(--ru));
-         white-space: nowrap;
-      }
-
-      .audit-note {
-         font-family: var(--mono);
-         font-size: calc(1.7 * var(--ru));
-         color: var(--faint);
       }
    </style>
 </head>
 <body>
    <main>
       <nav>
-         <a href="/">ferros.org</a> · <a href="https://github.com/nickspiker/ferros/tree/forge/tools/web-deck">this demo's source</a>
+         <a href="/">ferros.org</a>
       </nav>
 
       <canvas id="deck"></canvas>
       <p id="deck-says"></p>
       <p id="controls"><button id="kill" type="button">Power on</button><button id="wipe" type="button">Start over</button></p>
-      <p id="kept" hidden>This device is kept in your browser, sealed under the handle you presented, and goes nowhere else.</p>
-
-      <p>This is ferros on a Glyph, the device it is made for. It opens where a device no one has used opens: the attest screen. Type a handle, any handle, on its keys or yours, and present it. The mark follows every letter, and what you typed becomes this device's seed: its wallpaper is that handle's and no other's.</p>
-      <p>Then the deck. Each circle is a puck: a small program with a round face. Drag one and it pushes the others aside and stays where you leave it; drag the plane between them to move all of it, and turn the wheel or use two fingers to size it. Tap a puck and it comes to the middle of the glass; there its face answers a tap or a turn: set the timer, flip the calendar, do a sum. A puck that is not in the middle takes no taps of its own.</p>
-      <p>Round the deck is the system. The ring at the bottom right is Deck: tap it to go back from a puck in the middle to the deck as it was, or to fit every circle to the glass, and swipe it inward to pack them tight. The arrow at the bottom left is Back: tap it to undo, swipe it to do again. The circles along the top are the console: the clock and the radios. Pull down from the camera for the drawer, and drag a circle of it down to use it: sound, brightness, the torch, do not disturb. Everything you arrange is kept; reload, present the same handle, and it is as you left it.</p>
-      <p>Under the device are two controls. The first is its power. The device comes off: power it on and the ring on the glass is its boot, the kernel's own ring. The whole circle is the whole boot, each wedge one step of it from when it began to when it ended, the inner lane the boot itself and the outer lane the work beside it on a second thread, the disc in the middle the reason for the boot. It is drawn to the length of the last boot, which a bound device keeps; a device that has kept none draws its ring whole, once, as the boot ends. While the device has power the same control is the killswitch, the Glyph's one physical control: it cuts the power, at once and without asking, and the keys go with it; power on, and the device starts cold and asks for its handle. Start over is the killswitch and then a wipe: it leaves you a device no one has used, off, for when it is bound to a handle you no longer have.</p>
-
-      <h2>What is real here</h2>
-      <table class="ledger">
-         <tr><td>The attest screen</td><td>The device's own mark, drawn again at every letter, its own keyboard and its own words.</td></tr>
-         <tr><td>The wallpaper</td><td>The device's own picture of a seed: the same seed draws the same picture on every device. Here your processor draws it, a few rows a frame; a device draws it once on its GPU and keeps it.</td></tr>
-         <tr><td>The faces</td><td>The device's own drawing code, compiled for your browser instead of the device. The sun, moon and tide are worked out here, now, from the same ephemeris and the same tide constituents.</td></tr>
-         <tr><td>The pack</td><td>The device's own: the circles grow until they jam against each other and the glass.</td></tr>
-         <tr><td>The trim, the helm, the console, the drawer</td><td>Laid out by the device's own rules for this glass (every circle tangent to the glass, the big circle and its neighbours) and drawn as its display draws them, written again here from that code. The glass's corners are ferros's, two large and two small, and the body round it is drawn with the same curve.</td></tr>
-         <tr><td>The colour</td><td>The device's own pixels (opacity and darkness, 16 bits a channel, composed front to back), turned into your screen's sRGB in one last step.</td></tr>
-      </table>
-
-      <h2>What is not</h2>
-      <table class="ledger">
-         <tr><td>The vault</td><td>The device's own storage engine and its own sealing, writing two copies and reading each back, as a device does on its flash. Reload and the device is bound: it asks for its handle, and takes no other.</td></tr>
-         <tr><td>The operating system</td><td>No kernel and no radio is in this page. On a device each puck is its own process and the kernel keeps them apart; here they share one.</td></tr>
-         <tr><td>The identity</td><td>A handle typed here is looked up nowhere, minted nowhere and sent nowhere: no fleet, no proof, no key. Any handle is taken, and its seed here is the demo's own, so this is not the wallpaper that handle has on a device.</td></tr>
-         <tr><td>The Glyph</td><td>A drawing of a device that is not built yet: a sapphire face in a rubber rim, sealed, with nothing to press.</td></tr>
-         <tr><td>The place</td><td>The page does not ask where you are. It reads your clock's offset from UTC and stands the device on that meridian, 32 degrees north; the tide is the nearest of four stations it carries.</td></tr>
-         <tr><td>The seal</td><td>On a device the vault's keys are held by hardware and never leave it. A browser has no such place, so here they are made from the handle you type: what is kept is as safe as that handle is hard to guess.</td></tr>
-         <tr><td>The radios, the torch, the sound</td><td>A page has none. The radios show as a device's do while it looks for a network and finds none; the torch and the sound keep their setting and light and sound nothing; the battery has no reading. A tap on a circle of the console or the drawer opens its page on a device; there are no pages here, so a tap does nothing.</td></tr>
-         <tr><td>The brightness</td><td>A device sets its panel's light. A page cannot, so the picture itself is dimmed: it starts one stop under white, and the ring takes it one stop up or two down.</td></tr>
-         <tr><td>Memory</td><td>The vault keeps the device's seed, where every circle stands, the timer, the calendar's view and the drawer's settings, each written as your finger lifts, as on a device. A timer left running is still running after a reload. The calculator's sum is not kept. Your browser may clear the vault with the rest of this site's data.</td></tr>
-         <tr><td>The killswitch</td><td>On a Glyph it is hardware: a light path that gates the power, with no processor able to refuse it. Here it is a button that ends the page's second thread, which held the only copy of the vault's open keys, and darkens the glass. Nothing is written on the way down.</td></tr>
-         <tr><td>The boot</td><td>A device's boot is its hardware coming up: the storage link, the keys, the vault. Here it is the page's own work: the typeface, the system's layer, the pucks, the attest screen, and beside them the second thread starting and reading what the device keeps. The ring and its rules are the kernel's; the steps and their times are this page's, measured as they run.</td></tr>
-         <tr><td>One device</td><td>It is open in one tab at a time: a second tab is told so and shows nothing.</td></tr>
-      </table>
-
-      <h2>What runs on this page</h2>
-      <table class="ledger">
-         <tr><td>ferros_web_deck_bg.wasm</td><td>The demo: Rust from the repository's tools/web-deck, compiled to WebAssembly.</td></tr>
-         <tr><td>ferros_web_deck.js</td><td>Written by wasm-bindgen: the calls the WebAssembly makes into your browser (the canvas, WebGPU, the pointer, the clock).</td></tr>
-         <tr><td>worker.js</td><td>Six lines, written by hand: start the same WebAssembly on a second thread, for the mark's fine pass and the vault.</td></tr>
-         <tr><td>Six lines in this file</td><td>Load the first two and start them.</td></tr>
-         <tr><td>Fetched from elsewhere</td><td>Nothing.</td></tr>
-         <tr><td>Kept in your browser</td><td>Nothing until you present a handle. Then the vault: two files in this site's private storage, 2 MiB each to start, sealed under the handle. The handle is kept nowhere. "Start over" under the device removes both.</td></tr>
-         <tr><td>Cookies, trackers, things sent</td><td>None.</td></tr>
-      </table>
-      <p class="audit-note">View source. Build it yourself: tools/web-deck.sh.</p>
+      <p class="fine">Power on, then present any handle. Nothing leaves this page; what you arrange is kept in this browser, sealed under that handle.</p>
    </main>
+
    <script type="module">
       import init from "./ferros_web_deck.js";
       const says = document.getElementById("deck-says");

@@ -35,8 +35,9 @@ const AIR_SHIFT: u32 = 10;
 /// The rounds a push gets to settle, the device's eight.
 const PUSH_ROUNDS: u32 = 1 << 3;
 
-/// The rows of the glass a kept place is measured on (the Pro's): a world unit is a pixel of a canvas this tall, so a place kept on one canvas stands in the same spot of another.
-const WORLD_ROWS: f64 = 2992.;
+/// The columns of the glass a kept place is measured on (the Pro's): a world unit is a pixel of a canvas this wide, so a place kept on one canvas stands in the same spot of another.
+/// By the width and not the height: the Glyph's glass is twice as tall as wide where the Pro's is taller, and a place kept on the taller canvas this page first had is the same number either way.
+const WORLD_COLUMNS: f64 = 1344.;
 
 /// What a demo puck's thing is derived under, from its face's name: the demo's pucks have no developer's key to be named by (ferros_thing `kist`).
 const THING_CONTEXT: &str = "ferros.org demo 2026-12-16 puck thing";
@@ -310,7 +311,7 @@ impl Deck {
     /// The wheel at (x, y), canvas pixels: the plane larger or smaller by `f` about that point, where the device has two fingers.
     /// Refused where the kept form could not hold a circle (ferros_kept::deck `radius_ok`: a radius of 1 to 2^16 - 1 world units).
     pub fn zoom(&mut self, x: f64, y: f64, f: f64) -> bool {
-        let world = WORLD_ROWS / self.h;
+        let world = WORLD_COLUMNS / self.w;
         // WHY the test: a radius outside that range has no kept form, and the deck's document would not be written at all (`document` returns None); PROOF: the wheel has no end of its own, so a few hundred notches reach either bound.
         if self.pucks.iter().any(|p| !ferros_kept::deck::radius_ok(libm::floor(p.size * self.k * f * world) as i64)) {
             return false;
@@ -339,7 +340,7 @@ impl Deck {
             self.gesture();
             self.zooming = true;
         }
-        let world = WORLD_ROWS / self.h;
+        let world = WORLD_COLUMNS / self.w;
         let f = if self.pucks.iter().any(|p| !ferros_kept::deck::radius_ok(libm::floor(p.size * self.k * f * world) as i64)) { 1. } else { f };
         let c = (x - self.mid.0, y - self.mid.1);
         self.k *= f;
@@ -371,7 +372,7 @@ impl Deck {
 
     /// Every circle's place as the device's deck document keeps one (ferros_kept::deck): by its thing, its centre in world units x256 from the room's middle, its radius in world units, upright.
     pub fn places(&self) -> Kept {
-        let world = WORLD_ROWS / self.h;
+        let world = WORLD_COLUMNS / self.w;
         let mut kept = Kept::default();
         for p in &self.pucks {
             let at = At { x: libm::floor(p.goal.0 * world * 256.) as i64, y: libm::floor(p.goal.1 * world * 256.) as i64 };
@@ -384,7 +385,7 @@ impl Deck {
     /// The demo's circles share one zoom, so it is read from the radii: each was floored to a whole world unit, so the largest zoom any of them gives is the nearest to the one kept.
     /// Then no two overlap (the device's `push_apart(None)` after its places load): the floors can leave a pixel's share of overlap.
     pub fn restore(&mut self, kept: &Kept) {
-        let world = WORLD_ROWS / self.h;
+        let world = WORLD_COLUMNS / self.w;
         let mut k = 0f64;
         for p in &mut self.pucks {
             let Some(place) = kept.get(&Self::thing(p.face.name())) else { continue };

@@ -1,6 +1,7 @@
 //! Where the system's controls stand on the glass: the display's own solves, restated (payloads/display/src/main.rs `GlassOutline`, `corner_layout`, `chrome_rows`, `dash_row`; quick.rs `layout`, `middle`, `chain`, `root`, `rows`; ferros_sys `active_circle`).
 //! - **What is the device's**: every equation here, and fluor's corner parameters (`fluor::paint::edge::glass_corner_params`, called), so the glass has its big corners top left and bottom right and its small ones at the other two.
-//! - **What is this file's**: the panel's facts. The display reads husky's from ferros_sys (the camera hole measured on its glass, the glass's corner radius tuned on it); a canvas is husky's panel at another size, so each is husky's times the canvas's width over husky's 1344 columns.
+//! - **What is this file's**: the panel's facts. The display reads husky's from ferros_sys (the camera hole measured on its glass, the glass's corner radius tuned on it); a canvas is husky's camera on a Glyph's glass, so the hole and the cutout are husky's times the canvas's width over husky's 1344 columns, and the glass's corner radius is the Glyph's, a share of its width.
+//!   The glass's height is the canvas's own: the Glyph's is twice its width (owner, 2026-12-16: "Screen should be 2:1 on the actual glyph"), which the page sets and nothing here assumes.
 //! The hairline and a circle's rim stay one pixel, as on the device: they are a pixel's own antialiasing, whatever the pixel's size.
 
 /// husky's panel columns, which its measured facts are in.
@@ -9,8 +10,11 @@ const HUSKY_W: f32 = 1344.;
 const HUSKY_HOLE: (f32, f32, f32) = (671.5, 75.0, 43.5610);
 /// The bottom of husky's camera cutout (ferros_sys `CUTOUT_BOTTOM`).
 const HUSKY_CUTOUT_BOTTOM: f32 = 118.5610;
-/// husky's glass corner radius (display main.rs `GLASS_RADIUS`).
+/// husky's glass corner radius (display main.rs `GLASS_RADIUS`), which the device's solved values are checked against.
+#[cfg(test)]
 const HUSKY_GLASS_RADIUS: f32 = 80.5;
+/// The Glyph's glass corner radius: the glass's width over this, a twelfth, which on a glass twice as tall as wide is a 24th of its height (owner, 2026-12-16, of husky's 80.5 in 1344, about a 17th: "it feels a smidge too small of a radius at the moment"; the twelfth is this file's pick for him to judge, 112 of 1344 columns).
+const GLASS_PART: f32 = 14.;
 
 /// The edge's hairline, in pixels: the outermost pixel of the glass (display main.rs `EDGE_HAIRLINE`).
 pub const EDGE_HAIRLINE: f32 = 1.;
@@ -31,7 +35,13 @@ pub struct Panel {
 impl Panel {
     pub fn new(w: usize, h: usize) -> Panel {
         let s = w as f32 / HUSKY_W;
-        Panel { w, h, hole: (HUSKY_HOLE.0 * s, HUSKY_HOLE.1 * s, HUSKY_HOLE.2 * s), cutout_bottom: HUSKY_CUTOUT_BOTTOM * s, glass_radius: HUSKY_GLASS_RADIUS * s }
+        Panel { w, h, hole: (HUSKY_HOLE.0 * s, HUSKY_HOLE.1 * s, HUSKY_HOLE.2 * s), cutout_bottom: HUSKY_CUTOUT_BOTTOM * s, glass_radius: w as f32 / GLASS_PART }
+    }
+
+    /// husky's own panel at a canvas's size, its glass radius with the rest.
+    #[cfg(test)]
+    pub fn husky(w: usize, h: usize) -> Panel {
+        Panel { glass_radius: HUSKY_GLASS_RADIUS * w as f32 / HUSKY_W, ..Panel::new(w, h) }
     }
 
     /// The circle an app lives in (ferros_sys `active_circle`): tangent to the bottom of the camera cutout and to the bottom of the screen, centred.
@@ -413,7 +423,7 @@ mod tests {
     /// husky's own size: the quick row as docs/QUICK.md has it solved, to a pixel.
     #[test]
     fn the_quick_row_is_the_devices() {
-        let p = Panel::new(1344, 2992);
+        let p = Panel::husky(1344, 2992);
         let o = GlassOutline::new(&p);
         let (row, floor) = quick(&p, &o);
         assert!((floor - 383.).abs() < 1.5, "floor {floor}");
@@ -436,8 +446,9 @@ mod tests {
     /// The corners' circles: every one inside the glass by its hairline and rim, outside the app's circle, and the eight of the console and the two of the helm among them.
     #[test]
     fn the_corner_circles_touch_the_app_circle_inside_the_glass() {
-        for (w, h) in [(1344, 2992), (672, 1496)] {
-            let p = Panel::new(w, h);
+        // husky's panel at two sizes, and the Glyph's glass, twice as tall as wide, at two.
+        for (w, h, glyph) in [(1344, 2992, false), (672, 1496, false), (1344, 2688, true), (600, 1200, true)] {
+            let p = if glyph { Panel::new(w, h) } else { Panel::husky(w, h) };
             let o = GlassOutline::new(&p);
             let cs = corners(&p, &o);
             let (cx, cy, rr) = p.circle();

@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<!--
+  The page for an address this site has nothing at.
+  With this file here the site answers such an address with it and a 404;
+  without it, every unknown address was answered with the front page and a 200.
+  No script, no cookie, nothing fetched.
+-->
+<html lang="en">
+<head>
+   <meta charset="utf-8">
+   <meta name="viewport" content="width=device-width, initial-scale=1">
+   <title>ferros: nothing here</title>
+   <meta name="robots" content="noindex">
+   <style>
+      :root {
+         --ru: 1vw;
+      }
+
+      @media (min-aspect-ratio: 1/1) {
+         :root {
+            --ru: 1vh;
+         }
+      }
+
+      * {
+         margin: 0;
+         padding: 0;
+         box-sizing: border-box;
+      }
+
+      body {
+         background: #0a0e13;
+         color: #e1e8f0;
+         font-family: Charter, 'Bitstream Charter', Georgia, serif;
+         font-size: calc(2.2 * var(--ru));
+         line-height: 1.75;
+      }
+
+      main {
+         width: min(calc(94 * var(--ru)), 72ch);
+         margin: 0 auto;
+         padding: calc(8 * var(--ru)) calc(2 * var(--ru));
+         text-align: center;
+      }
+
+      a {
+         color: #8b949e;
+      }
+   </style>
+</head>
+<body>
+   <main>
+      <p>Nothing is at this address.</p>
+      <p><a href="/">ferros.org</a></p>
+   </main>
+</body>
+</html>

@@ -1,0 +1,2 @@
+/demo /gone 302
+/demo/* /gone 302

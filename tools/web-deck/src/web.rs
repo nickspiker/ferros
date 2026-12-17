@@ -226,13 +226,6 @@ fn window() -> web_sys::Window {
     web_sys::window().expect("a page has a window")
 }
 
-/// The page's line that says something is kept here, with its way to wipe it (index.html `kept`): shown while this browser holds a vault.
-fn show_kept(shown: bool) {
-    if let Some(e) = window().document().and_then(|d| d.get_element_by_id("kept")) {
-        let _ = if shown { e.remove_attribute("hidden") } else { e.set_attribute("hidden", "") };
-    }
-}
-
 /// What the page's reader is told when the deck cannot be shown, in the page's own words.
 fn say(words: &str) {
     if let Some(e) = window().document().and_then(|d| d.get_element_by_id("deck-says")) {
@@ -534,7 +527,6 @@ impl App {
         if state == 2 {
             self.attest.bind();
             self.mark_gen += 1;
-            show_kept(true);
         }
         self.stale = true;
         self.refine();
@@ -558,7 +550,6 @@ impl App {
                 self.open(&device);
             }
             _ => {
-                show_kept(true);
                 self.restore(values);
                 self.open(&device);
             }
@@ -655,7 +646,6 @@ fn wiped(done: bool, words: &str) {
     });
     let _ = window().location().set_hash("");
     POWER.set(Power::Off);
-    show_kept(false);
     if done {
         say("Started over: this device keeps nothing and is bound to no one. Power on starts it.");
     } else {
