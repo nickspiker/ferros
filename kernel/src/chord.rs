@@ -1,7 +1,7 @@
 //! The chords under ferros (HV.md "The chords", WINDOWS.md "Stop"), read by the service loop from the keys' pins each pass (either volume key's edge and the power key's press are interrupts that wake it): pure, no hardware, so tools/chords tests it on the host.
 //! - Power + volume up: ferros restarts (restart.rs; owner, 2026-11-10).
 //! - Power + volume down: the app in front stops (owner, 2026-11-18: "power plus vol down kills"; process.rs `stop_front`).
-//! - Volume up + volume down: the kill switch, answered by the interrupt itself (main.rs `.Lirq`), never here; with all three down it has already cut the power.
+//! - Volume up + volume down: the killswitch, answered by the interrupt itself (main.rs `.Lirq`), never here; with all three down it has already cut the power.
 //! - A volume key pressed alone (2026-11-29, docs/AUDIO.md "The rocker"): a step of the sound, on the press (the other two keys up), never while power is down (a chord's); a key held from before the loop started steps nothing until it has been seen up.
 //!
 //! Each chord arms only once its keys are not all down, so a hold that began before the loop started (the gate's volume down, the chord that jumped here from Android or started this restart) never fires, and a hold fires once.

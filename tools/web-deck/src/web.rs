@@ -93,7 +93,7 @@ struct App {
     /// The system's layer in front of the deck, and the screen whose front the GPU holds whole (None: none yet at this size).
     chrome: Chrome,
     fronted: Option<Screen>,
-    /// The kill switch is thrown: the power is cut, the glass is dark and takes nothing, until the power is back and the device starts cold.
+    /// The killswitch is thrown: the power is cut, the glass is dark and takes nothing, until the power is back and the device starts cold.
     dead: bool,
     /// The chrome took the pointer that is down: its moves and its lift are the chrome's.
     system: bool,
@@ -480,7 +480,7 @@ fn dim(sys: &Sys) -> f32 {
 }
 
 impl App {
-    /// The kill switch (docs/GLYPH.md "Kill Switch": the device's one physical control, a power cut with no firmware in the loop; docs/KILLSWITCH.md: the keys are gone with the power, the sealed blocks stay).
+    /// The killswitch (docs/GLYPH.md "Killswitch": the device's one physical control, a power cut with no firmware in the loop; docs/KILLSWITCH.md: the keys are gone with the power, the sealed blocks stay).
     /// Thrown: the worker is ended where it stands, and with it the vault's open keys, the only copy this page has of them; the device's seed and its wallpaper are dropped; the glass is dark and takes no touch. Nothing is asked and nothing is tidied, as a power cut asks nothing.
     /// Thrown back, the power is on and the device starts cold: the page loads again, and a bound device asks for its handle.
     fn kill(&mut self) {
@@ -496,7 +496,7 @@ impl App {
         if let Some(e) = window().document().and_then(|d| d.get_element_by_id("kill")) {
             e.set_text_content(Some("Power on"));
         }
-        say("The kill switch cut the power. The keys were only in memory and are gone; what the device kept stays sealed on the disk. Power on starts it cold.");
+        say("The killswitch cut the power. The keys were only in memory and are gone; what the device kept stays sealed on the disk. Power on starts it cold.");
         self.ask();
     }
 
@@ -763,7 +763,7 @@ async fn run() -> Result<(), String> {
             app.refine();
         });
     }
-    // The page's two controls beside the device (index.html): the kill switch, and start over.
+    // The page's two controls beside the device (index.html): the killswitch, and start over.
     if let Some(kill) = window().document().and_then(|d| d.get_element_by_id("kill")) {
         listen(&kill, "click", move |_: web_sys::Event| with(App::kill));
     }

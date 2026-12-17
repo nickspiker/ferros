@@ -1,4 +1,4 @@
-//! The kill switch while the seed runs: volume up + volume down held together is PSCI SYSTEM_OFF, the power cut, as everywhere else (docs/KILLSWITCH.md; kernel/src/killswitch.rs; hv/src/main.rs `chord`).
+//! The killswitch while the seed runs: volume up + volume down held together is PSCI SYSTEM_OFF, the power cut, as everywhere else (docs/KILLSWITCH.md; kernel/src/killswitch.rs; hv/src/main.rs `chord`).
 //!
 //! Why here: the seed takes no interrupts, and once the hv's core or a kernel has branched into it nothing else reads the keys until the kernel it starts arms its own killswitch.
 //! Measured on husky 2026-12-12: a jump from Android that stopped held the screen for about 45 s, and the chord did nothing in all of it.

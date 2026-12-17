@@ -36,7 +36,7 @@
 //!
 //! **Phase 2 (mid-term): Custom ABL handoff** Build a modified ABL (EDK2-based, Fairphone publishes sources). Our ABL reads RPMB (ABL has TrustZone access), stashes the anchor key in a reserved-memory DTB node, then boots our kernel. Our kernel reads it from the DTB. One-way handoff: RPMB → ABL → DTB → kernel. Key is in RAM only during boot, cleared after anchor ring scan completes.
 //!
-//! **Phase 3 (Glyph): Own the stack** On Glyph hardware we control the secure world. Anchor key lives in a dedicated CSR or crypto coprocessor register. Kill-switch zeroes the register → anchors become unfindable → ledger cryptographically erased.
+//! **Phase 3 (Glyph): Own the stack** On Glyph hardware we control the secure world. Anchor key lives in a dedicated CSR or crypto coprocessor register. Killswitch zeroes the register → anchors become unfindable → ledger cryptographically erased.
 //!
 //! # VSF Encoding
 //!
@@ -182,7 +182,7 @@ pub enum KeyStoreBackend {
 
     /// **Glyph (Phase 3):** RISC-V CSR in crypto coprocessor.
     ///
-    /// Register is hardware write-once-per-boot, read-disabled after initial load. Kill-switch zeroes it.
+    /// Register is hardware write-once-per-boot, read-disabled after initial load. Killswitch zeroes it.
     RiscvCsr {
         /// CSR address.
         csr: u16,

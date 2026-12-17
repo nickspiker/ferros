@@ -145,7 +145,7 @@ Fairphone publishes bootloader sources (EDK2-based). We build a modified ABL tha
 This gets us RPMB-backed security without needing to reverse-engineer QTEE's SMC interface from EL1. One-way handoff: RPMB → ABL → DTB → kernel → zero.
 
 **Phase 3 — Own the stack (Glyph)**
-On Glyph hardware we control the secure world. Anchor key lives in a dedicated CSR or crypto coprocessor register. Hardware write-once-per-boot, read-disabled after initial load. Kill-switch zeroes the register → anchors become unfindable → ledger cryptographically erased.
+On Glyph hardware we control the secure world. Anchor key lives in a dedicated CSR or crypto coprocessor register. Hardware write-once-per-boot, read-disabled after initial load. Killswitch zeroes the register → anchors become unfindable → ledger cryptographically erased.
 
 ### The Two Trust Domains
 
@@ -158,7 +158,7 @@ On Glyph hardware we control the secure world. Anchor key lives in a dedicated C
 | Phase 2: RPMB via ABL handoff     |  |                                   |
 |          (hardware-isolated)       |  | offset = BLAKE3(key || slot ||    |
 | Phase 3: CSR / crypto coproc      |  |          "anchor_offset")         |
-|          (kill-switch erasable)    |  |          % device_capacity        |
+|          (killswitch erasable)    |  |          % device_capacity        |
 |                                    |  |                                   |
 | Contains:                          |  | anchor → commit_hash → objects    |
 |   AnchorKey (32 bytes)             |  +------------------------------------+
@@ -194,7 +194,7 @@ Ring slots reserve 128 bytes for the *maximum* size. Only the encoded bytes are 
 | Corrupt one device | FS dead | FS dead | Other mesh device has independent key + ring | Same |
 | Physical access to one device | Full access | Full access | Need BOTH devices (mesh) | Same + need RPMB auth on each |
 
-**Phase 1 is weaker on single-device key isolation** — the key is on the same UFS. But the mesh is the primary defense: dual device, dual vendor. Phase 2 adds hardware isolation. Phase 3 adds kill-switch erasure.
+**Phase 1 is weaker on single-device key isolation** — the key is on the same UFS. But the mesh is the primary defense: dual device, dual vendor. Phase 2 adds hardware isolation. Phase 3 adds killswitch erasure.
 
 ### Scale Scenarios
 
@@ -204,6 +204,6 @@ Ring slots reserve 128 bytes for the *maximum* size. Only the encoded bytes are 
 
 **FP5 Phase 2:** Same ring, key handed off from RPMB via custom ABL. Hardware-isolated key store. Attacker needs TrustZone compromise on BOTH devices.
 
-**Glyph:** Key in CSR (read-disabled after boot). Kill-switch zeroes CSR = anchors unfindable = cryptographic erasure.
+**Glyph:** Key in CSR (read-disabled after boot). Killswitch zeroes CSR = anchors unfindable = cryptographic erasure.
 
 **Distributed cluster:** Each node stores its own anchor ring. Network discovery replaces RPMB — nodes announce mesh_id + latest generation over authenticated channels.

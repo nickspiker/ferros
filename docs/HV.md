@@ -47,7 +47,7 @@ HCR_EL2.VM = 1 with VTCR_EL2 for 40-bit IPA, 4 KiB granule, a flat identity map 
 
 That is the "Android can use the phone but cannot touch the boot chain" promise, enforced below the kernel. Android's own slot (a) stays writable so OTAs of Android itself still work — until they try to switch the Boot LU, which the firewall refuses; the owner switches slots from ferros.
 
-Also M1: the kill switch at EL2. GICv3 group 0 reserved for the hv (the volume-key SPIs 29 and 32 as group 0 → FIQ → EL2 with HCR_EL2.FMO = 1), Linux keeps group 1. Linux's GICD writes to those two interrupts' group bits are trapped (GICD page) and ignored. Vol Up + Vol Down held → PSCI SYSTEM_OFF from EL2, whatever Android is doing.
+Also M1: the killswitch at EL2. GICv3 group 0 reserved for the hv (the volume-key SPIs 29 and 32 as group 0 → FIQ → EL2 with HCR_EL2.FMO = 1), Linux keeps group 1. Linux's GICD writes to those two interrupts' group bits are trapped (GICD page) and ignored. Vol Up + Vol Down held → PSCI SYSTEM_OFF from EL2, whatever Android is doing.
 
 ### M2 — the live oracle
 
@@ -63,7 +63,7 @@ A ring in the hv's RAM of every trapped access (address, value, width, read/writ
 
 ## Where root was needed, and where it goes
 
-The owner's direction (2026-10-17): a factory-signed, unrooted Android as the guest. The hv needs nothing from Android. Magisk was for the handoff era and for flipping the Boot LU from inside Android, and the firewall closes that path anyway. What root still buys today is the way back to ferros from inside Android (`tools/husky-to-ferros.sh`; SELinux refused the sysfs write even as root, so it falls back to fastboot). That moves into the hv: the kill switch at EL2 (Vol Up + Vol Down → SYSTEM_OFF whatever Android is doing, asked for on the first day) and a second chord that switches the Boot LU and reboots into ferros. Then slot a carries the hv plus Google's own signed images, untouched.
+The owner's direction (2026-10-17): a factory-signed, unrooted Android as the guest. The hv needs nothing from Android. Magisk was for the handoff era and for flipping the Boot LU from inside Android, and the firewall closes that path anyway. What root still buys today is the way back to ferros from inside Android (`tools/husky-to-ferros.sh`; SELinux refused the sysfs write even as root, so it falls back to fastboot). That moves into the hv: the killswitch at EL2 (Vol Up + Vol Down → SYSTEM_OFF whatever Android is doing, asked for on the first day) and a second chord that switches the Boot LU and reboots into ferros. Then slot a carries the hv plus Google's own signed images, untouched.
 
 ## Status
 
@@ -155,7 +155,7 @@ The owner, 2026-11-21: Android starts only when the attested identity chose it, 
   - **Measured on slot b (2026-11-01).** Android booted with CPU 3 offline. The keys worked in Android (33 edges forwarded of 34 taken). Power + volume up blanked the screen at once, and the next boot went straight to ferros: GATE_ANSWER 5, with counters 1 / 0 / 1 / 34 / 33 / 35 / 1 / 0 / – / 1 / 0 / INTID 60 / frame 3 / 0 / 3.
   - **Costs:** the reset goes through ABL, so its unlocked-device warning shows each time, and Android's RAM is lost. Keeping Android's RAM and skipping ABL is the swap without a reset (the reverse swap). Suspend with core 3 is not measured yet (no stop counted that session).
   - **Still polled:** the kill chord's old trap-time check stays alongside, as a fallback.
-- **Under ferros the same keys mean** (no hv in the path; the kernel's service loop reads the pins, ferros_kernel chord.rs): power + volume up restarts ferros (restart.rs, 2026-11-10; on a boot with no hv from the kernel's own kept copy, BOOT.md "The kernel's own kept copy", 2026-12-10; since 2026-12-11 the image the hv keeps for it is the packed seed, kept on every build and not `FERROS_HV_CORE` builds alone, so the restart is a jump to the seed, with 2^12 watchdog ticks armed first: ONE-VAULT.md "A restart is a jump to the seed, as built", built and not run on a device); power + volume down ends the app in front at once (2026-11-18, owner: "power plus vol down kills"; WINDOWS.md "Stop"), where under Android it stays Android's screenshot; volume up + volume down is the kill switch, as everywhere. The hv's handling of power + volume down is untouched: it forwards those edges to Android as before.
+- **Under ferros the same keys mean** (no hv in the path; the kernel's service loop reads the pins, ferros_kernel chord.rs): power + volume up restarts ferros (restart.rs, 2026-11-10; on a boot with no hv from the kernel's own kept copy, BOOT.md "The kernel's own kept copy", 2026-12-10; since 2026-12-11 the image the hv keeps for it is the packed seed, kept on every build and not `FERROS_HV_CORE` builds alone, so the restart is a jump to the seed, with 2^12 watchdog ticks armed first: ONE-VAULT.md "A restart is a jump to the seed, as built", built and not run on a device); power + volume down ends the app in front at once (2026-11-18, owner: "power plus vol down kills"; WINDOWS.md "Stop"), where under Android it stays Android's screenshot; volume up + volume down is the killswitch, as everywhere. The hv's handling of power + volume down is untouched: it forwards those edges to Android as before.
 
 ## Sleep under the hv: the SoC never slept (measured on the 8a, 2026-11-24)
 

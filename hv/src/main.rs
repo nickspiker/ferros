@@ -1812,7 +1812,7 @@ mod splash {
     }
 }
 
-/// The kill chord at EL2: Vol Up + Vol Down held together, read off the always-on GPIO banks on every trap the hv takes (thousands a second while Linux runs, and continuously in any early-boot livelock), so no GIC work is needed yet; the GIC group-0 FIQ hook (HV.md M1) makes it instant to the microsecond. Action: power off, the kill switch proper. A fastboot variant (stamp the mode through EL3, fire the cluster watchdogs, ~20 s) was measured working on 2026-10-17 and dropped in favour of this; it lives in git history if the dev loop ever wants a gesture for it.
+/// The kill chord at EL2: Vol Up + Vol Down held together, read off the always-on GPIO banks on every trap the hv takes (thousands a second while Linux runs, and continuously in any early-boot livelock), so no GIC work is needed yet; the GIC group-0 FIQ hook (HV.md M1) makes it instant to the microsecond. Action: power off, the killswitch proper. A fastboot variant (stamp the mode through EL3, fire the cluster watchdogs, ~20 s) was measured working on 2026-10-17 and dropped in favour of this; it lives in git history if the dev loop ever wants a gesture for it.
 mod chord {
     use core::arch::asm;
     use core::ptr::{read_volatile, write_volatile};
@@ -2632,7 +2632,7 @@ mod hvcore {
         rd(WATCHDOGS[0]) as u64 | (rd(WATCHDOGS[0] + 0x08) as u64) << 32
     }
 
-    /// The kill chord inside the jump (owner: the kill switch works everywhere; "the jump is a killswitch").
+    /// The kill chord inside the jump (owner: the killswitch works everywhere; "the jump is a killswitch").
     /// Once the hv core is in `jump` it takes no interrupt again, so nothing read the keys from the chord until ferros armed its own killswitch: volume up + volume down did nothing while a jump hung (the owner, 2026-12-12).
     /// Read here in every loop the jump waits in, and between its firmware calls; a call that never returns is past this and is the watchdog's.
     fn kill_check() {

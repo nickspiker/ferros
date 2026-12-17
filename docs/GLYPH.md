@@ -11,7 +11,7 @@
 
 1. Hermetic. Zero ports, zero membranes, zero acoustic openings. The body is sealed, period.
 2. Nothing is replaceable. No serviceable parts, no wear items, no doors. Built once, sealed once.
-3. One physical control: the kill switch. Everything else is the glass.
+3. One physical control: the killswitch. Everything else is the glass.
 4. Kill means dead. Hardware power cut, keys zeroed, no firmware in the loop, no software veto.
 5. Passive auth always. The device knows you the way your dog does. No unlock ceremonies. Ever.
 6. Design for the tech of 2032-2035, not 2026. Bet on maturing curves, not shipping parts.
@@ -143,11 +143,11 @@ The only case material with metal-class heat spreading AND zero electromagnetic 
 
 ---
 
-## Kill Switch
+## Killswitch
 
 - **Optical.** Emitter + detector inside sealed volume, actuator blocks the light path thru the sapphire.
 - **Fail-dark = dead.** Light present: run. Light absent: off. Every failure mode — blocked path, dead emitter, cut sensing power, cracked window, water in the cavity — collapses to off. The switch can never fail toward on.
-- **No firmware in the loop.** Detector output gates the main power FET directly. If a processor can veto it, it's a request, not a kill switch.
+- **No firmware in the loop.** Detector output gates the main power FET directly. If a processor can veto it, it's a request, not a killswitch.
 - Kill = power cut + CSR key zeroing. 0ms.
 - Optical sidesteps magnetic actuation entirely (fridge magnets, car mounts, MRI, stranger-with-a-neodymium DoS) and doesn't care that the LRA is a magnet on a spring.
 
@@ -250,7 +250,7 @@ Crypto only (BTC, SOL, XMR, TOKEN). Decentralized web only. No press, no review 
 | Battery (LTO or solid-state) | $20-50 |
 | Radios + cellular module | $30-60 |
 | Wireless charging | $5-10 |
-| LRA, slab piezo, mic module, kill-switch optics | $10-25 |
+| LRA, slab piezo, mic module, killswitch optics | $10-25 |
 | PMIC, IMU, passives, misc, assembly | $40-70 |
 | **Total** | **~$470-970** |
 

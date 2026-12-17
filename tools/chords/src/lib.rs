@@ -51,7 +51,7 @@ mod tests {
 
     #[test]
     fn all_three_never_stops() {
-        // Both volume keys are the kill switch, answered by the interrupt before any pass reads the keys. All three never read as the stop; power + volume up is inside them, the restart's keys as before this change.
+        // Both volume keys are the killswitch, answered by the interrupt before any pass reads the keys. All three never read as the stop; power + volume up is inside them, the restart's keys as before this change.
         let mut c = Chords::new();
         assert!(!run(&mut c, &[NONE, ALL, ALL]).iter().any(|a| matches!(a, Act::Stop { .. })));
     }
@@ -59,14 +59,14 @@ mod tests {
     const UP: Keys = Keys { power: false, vol_up: true, vol_down: false };
     const BOTH: Keys = Keys { power: false, vol_up: true, vol_down: true };
 
-    /// A volume key alone steps the sound once a press (2026-11-29, docs/AUDIO.md "The rocker"): on the press, never while held, never with power down, never with both keys down (the kill switch), never for a key held from before the loop.
+    /// A volume key alone steps the sound once a press (2026-11-29, docs/AUDIO.md "The rocker"): on the press, never while held, never with power down, never with both keys down (the killswitch), never for a key held from before the loop.
     #[test]
     fn a_volume_key_alone_steps_once_a_press() {
         let mut c = Chords::new();
         assert_eq!(run(&mut c, &[NONE, UP, UP, UP, NONE, UP, NONE, DOWN, DOWN, NONE]), vec![Act::Volume { up: true }, Act::Volume { up: true }, Act::Volume { up: false }]);
         // Power held first: the volume key is the chord's.
         assert_eq!(run(&mut c, &[POWER, RESTART]), vec![Act::Restart]);
-        // Both keys at once, from nothing: the kill switch's, no step.
+        // Both keys at once, from nothing: the killswitch's, no step.
         let mut c = Chords::new();
         assert_eq!(run(&mut c, &[NONE, BOTH, NONE]), vec![]);
         // Held as the loop starts: nothing until it has been seen up.
