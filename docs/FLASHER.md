@@ -428,6 +428,16 @@ Hosted images are production builds (owner, 2026-11-24), and production has no w
 
 **Not run on a device; a device run checks first:** that a marked slot on a set without values behaves as before (the camera driver's reads of plain names untouched); the offer's line naming the values and "A#n to send" counting only them on the second pass; the boot's "A#4 board values" line; the driver's ranger session starting (docs/CAMERA.md) with no `cam.tof.*` plain name on the device; and, on a fallback boot, the old slot's own line and its own reads.
 
+### A fresh device comes up whole (owner, 2026-12-17)
+
+The owner, after komodo came up with no wallpaper and no icons (its system set had been seated by hand, not by the installer): "Can't be having someone flash a new OS, mint an identity, then get a blank screen", "Maybe a couple hidden system components that we host or eventulaly get from other devices". On the source: "Sibling fetch with no tap, absolutely. If it's someone I don't even know and the hash checks out? We good." So a source carries no trust: any device may serve a system object as long as its BLAKE3 is the one the ferros-signed release names.
+
+The order he approved:
+0. **The time zones ride in the release** (built 2026-12-17). Before this they were in no release: every device that had them got them by `ferros-bridge store put zones`. They are now a value every board carries: ferros_kist::system `VALUE_NAMES` (`zones`, a whole plain name beside the scoped `cam.` ones, never a program's name), named in the signed release with an empty board, so the install door's values station stores it and an update's set names it. tools/flash/publish.sh makes the document at the publish with tools/tzvsf from that computer's tz database (the same input gives the same bytes: husky's stored copy and a new run both hash to G#A3F6EE00). The kernel reads it thru its set (zone.rs, system.rs `get`), so a boot on a slot's set reads that release's zones. Run: the tests (ferros_kist `the_kernel_values_are_no_programs`, ferros-flash `the_time_zones_go_to_every_board`), and husky on this kernel from a reload reads its plain name as before ("zones: A#312 zones, A#156 mobile country codes"). Not run: a publish with it, an install, an update.
+1. **A boot finds what is missing and fetches it unasked**: other devices first, then get.ferros.org. Not built.
+2. **The glass names a missing component and says it is being fetched.** Not built.
+3. **komodo is a board in the release.** Not built; a release build and the ferros key.
+
 ### The write on the attest screen (built 2026-12-09; not yet run on a device)
 
 The owner, 2026-12-09, after approving an update on the Pro and watching the kernel's amber line over a black glass: "Update yellow text on black isn't terrible but can we keep the attest screen but nix the keyboard and the blinkie/words and put a progress bar and centered text below it showing what the old amber and black terminal text did?"

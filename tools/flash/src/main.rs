@@ -879,7 +879,7 @@ mod publish {
 
     /// `release make --channel <c> --commit <hex40> --ordinal <A#n> --key <key.vsf> --out <release.vsf> --file <role> <board|-> <platform|-> <name> <path> ... --built <board> <hex40> ... --base <board> <build> <url> <sha256 hex> <size> ... --values <board> <directory> ...`
     /// Each file is hashed here and copied to `<out dir>/<blake3 hex>`, the name the host serves it under.
-    /// `--values`: a board's values (release.rs `values_dir`: one file a value, its name the vault name), each hashed and copied the same way; a directory that is absent or empty gives the board none, said here.
+    /// `--values`: a board's values (release.rs `values_dir`: one file a value, its name the vault name), each hashed and copied the same way; a directory that is absent or empty gives the board none, said here. The board `-` is every board (the kernel's own values, ferros_kist::system `VALUE_NAMES`: the time zones).
     pub fn make(a: &[String]) {
         // A git commit, the full 40 hex digits: the release's own, and each boot image's.
         fn commit_of(h: &str, what: &str) -> [u8; 20] {
@@ -914,7 +914,8 @@ mod publish {
                     continue;
                 }
                 "--values" if i + 2 < a.len() => {
-                    value_dirs.push((a[i + 1].clone(), a[i + 2].clone()));
+                    // `-` for the board, as `--file` has it: a value every board carries (release.rs `values_for`: an empty board).
+                    value_dirs.push((if a[i + 1] == "-" { String::new() } else { a[i + 1].clone() }, a[i + 2].clone()));
                     i += 3;
                     continue;
                 }
@@ -1004,13 +1005,13 @@ mod publish {
         for (board, from) in &value_dirs {
             let found = ferros_flash::release::values_dir(std::path::Path::new(from)).unwrap_or_else(|e| die(e));
             if found.is_empty() {
-                println!("no board values for {board}: {from} is absent or empty, so this release carries none for it");
+                println!("no board values for {}: {from} is absent or empty, so this release carries none for it", if board.is_empty() { "every board" } else { board });
             }
             for (name, bytes) in found {
                 let v = ferros_flash::release::Value::of(board, &name, &bytes);
                 let to = dir.join(v.file_name());
                 std::fs::write(&to, &bytes).unwrap_or_else(|e| die(format!("{}: {e}", to.display())));
-                println!("{}\tboard value {name} for {board}, A#{} bytes", v.file_name(), v.size);
+                println!("{}\tboard value {name} for {}, A#{} bytes", v.file_name(), if board.is_empty() { "every board" } else { board }, v.size);
                 values.push(v);
             }
         }

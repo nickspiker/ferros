@@ -217,7 +217,7 @@ pub fn step(store: &mut Option<crate::vault_boot::ShimStore>) {
     // Only with a vault open: before it, the read is not yet possible, and the table stays stale for the pass after.
     if store.is_some() && TABLE_STALE.swap(false, Ordering::AcqRel) {
         // The vault's lock alone (process.rs `VAULT`): a read of the vault, the kernel lock free for the other cores meanwhile.
-        let doc = crate::process::VAULT.with(|| store.as_mut().and_then(|s| s.get_by_key("zones").ok().flatten()));
+        let doc = crate::process::VAULT.with(|| store.as_mut().and_then(|s| crate::system::get(s, "zones").ok().flatten()));
         let t = doc.as_deref().and_then(read_table);
         crate::flashlog::line(&match &t {
             Some(t) => alloc::format!("zones: A#{} zones, A#{} mobile country codes", t.ids.len(), t.mcc.len()),

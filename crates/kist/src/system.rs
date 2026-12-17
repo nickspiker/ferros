@@ -36,10 +36,14 @@ pub fn name_ok(name: &str) -> bool {
 /// A release names a value by its full vault name, so this list is all a release can reach: no person's name (their scopes are not here), no reserved name (a leading NUL), no program's (a program's name has no dot).
 pub const VALUE_SCOPES: [&str; 1] = ["cam."];
 
-/// A board value's name as a release may give it: one of `VALUE_SCOPES`, then a name within it of lowercase letters, digits, `.`, `-` and `_`, up to 96 bytes.
+/// The kernel's own values a release may carry, each a plain vault name the kernel itself reads, the same on every board: the time zones (kernel zone.rs, made by tools/tzvsf; owner, 2026-12-17: "Can't be having someone flash a new OS, mint an identity, then get a blank screen").
+/// None is a program's name (`the_kernel_values_are_no_programs`), so a set's names still never meet.
+pub const VALUE_NAMES: [&str; 1] = ["zones"];
+
+/// A board value's name as a release may give it: one of `VALUE_NAMES` whole, or one of `VALUE_SCOPES`, then a name within it of lowercase letters, digits, `.`, `-` and `_`, up to 96 bytes.
 /// WHY the bound: the name comes from a release (signed, but still bytes from a host) and is compared with the names a process asks its scope for, which the kernel holds to 96 bytes of printable ASCII (process.rs `store_forward`).
 pub fn value_ok(name: &str) -> bool {
-    VALUE_SCOPES.iter().any(|p| name.strip_prefix(p).is_some_and(|rel| !rel.is_empty() && rel.len() <= 96 && rel.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-' || b == b'_')))
+    VALUE_NAMES.contains(&name) || VALUE_SCOPES.iter().any(|p| name.strip_prefix(p).is_some_and(|rel| !rel.is_empty() && rel.len() <= 96 && rel.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-' || b == b'_')))
 }
 
 /// A set of programs as one id: BLAKE3 derived over each program's name and capsule in name order, so the same programs give the same id whatever order a release lists them in. The device's running set and a release's are compared by it (the door's Read [15], the window's "up to date").
@@ -94,7 +98,7 @@ const PROGRAM: &str = "program";
 const VALUE: &str = "value";
 
 impl Set {
-    /// The object `name` names, if the set has it: a program's capsule, or a board value (their names never meet: a value's has a dot).
+    /// The object `name` names, if the set has it: a program's capsule, or a board value (their names never meet: a value's has a dot, or is one of `VALUE_NAMES`).
     pub fn blake3_of(&self, name: &str) -> Option<[u8; 32]> {
         self.capsules.iter().chain(&self.values).find(|c| c.name == name).map(|c| c.blake3)
     }
@@ -378,6 +382,19 @@ mod tests {
     }
 
     /// `NAMES` is tools/production-capsules.sh's set, name for name.
+    /// The kernel's own values (2026-12-17): each whole name is a value's and no program's, nothing near it is, and a set keeps one and reads it back beside a scoped one.
+    #[test]
+    fn the_kernel_values_are_no_programs() {
+        for v in VALUE_NAMES {
+            assert!(value_ok(v) && !NAMES.contains(&v), "{v}");
+        }
+        assert!(!value_ok("zones.x") && !value_ok("zone") && !value_ok("zoness"));
+        let with = Set { values: alloc::vec![cap("zones", 7), cap("cam.tof.fw", 8)], ..set(0, 1, &[cap("init", 1)]) };
+        let back = Set::read(&with.document(0).unwrap()).unwrap();
+        assert_eq!(back.blake3_of("zones"), Some(cap("zones", 7).blake3));
+        assert!(back.names_value("zones"));
+    }
+
     #[test]
     fn the_names_are_the_production_set() {
         let script = include_str!("../../../tools/production-capsules.sh");

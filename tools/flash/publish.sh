@@ -115,6 +115,11 @@ for b in akita husky; do
         echo "== $b: no board values ($VALUES is absent or empty): this release carries none for $b, so a driver that reads them from the vault finds none on a production device"
     fi
 done
+# The kernel's own values, the same for every board (ferros_kist::system `VALUE_NAMES`; owner, 2026-12-17: no device comes up from an install without them): the time zones, made here from this computer's tz database (tools/tzvsf) and named `zones`, the vault name the kernel reads.
+mkdir -p "$OUT/values-every-board"
+cargo run -q --manifest-path tools/tzvsf/Cargo.toml --target-dir "$T" -- "$OUT/values-every-board/zones"
+FILES+=(--values - "$OUT/values-every-board")
+echo "== every board: the time zones, $(stat -c %s "$OUT/values-every-board/zones") bytes"
 # The ferros AVB key's public blob (avb_custom_key), from the owner's key by path; the key itself never leaves keys/.
 AVB_KEY=${FERROS_AVB_KEY:-/mnt/Harbor/Code/keys/avb.vsf}
 if [ -r "$AVB_KEY" ]; then

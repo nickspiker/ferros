@@ -68,8 +68,11 @@ const FIRMWARE: &[u8] = b"aoc.";
 /// The release's board values (docs/FLASHER.md "Board values"; ferros_kist::system `VALUE_SCOPES`, kept the same by hand since this file has no crate to read it from): stored between the firmware and the programs, they are neither, so their puts and read-backs leave the line where it stands and are never counted as programs.
 const VALUES: [&[u8]; 1] = [b"cam."];
 
+/// The kernel's own values a release carries by their whole names (ferros_kist::system `VALUE_NAMES`, kept the same by hand as `VALUES`): the time zones.
+const NAMED: [&[u8]; 1] = [b"zones"];
+
 fn value(key: &[u8]) -> bool {
-    VALUES.iter().any(|p| key.starts_with(p))
+    VALUES.iter().any(|p| key.starts_with(p)) || NAMED.contains(&key)
 }
 
 /// The key whose put shuts the door.

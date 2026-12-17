@@ -177,7 +177,7 @@ impl Artefact {
 pub struct Value {
     /// The board it is for (empty for one every board takes).
     pub board: String,
-    /// Its full vault name (`cam.tof.fw`), under one of ferros_kist::system `VALUE_SCOPES`.
+    /// Its full vault name (`cam.tof.fw`), under one of ferros_kist::system `VALUE_SCOPES`, or one of its `VALUE_NAMES` whole (`zones`).
     pub name: String,
     pub size: u64,
     pub blake3: [u8; 32],
@@ -463,6 +463,17 @@ mod tests {
     fn keys() -> ([u8; 32], [u8; 32]) {
         let seed = [42u8; 32];
         (seed, ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes())
+    }
+
+    /// The kernel's own value (2026-12-17): the time zones named for every board, signed and read back, and found for each board.
+    #[test]
+    fn the_time_zones_go_to_every_board() {
+        let (seed, public) = keys();
+        let r = Release { values: vec![Value::of("", "zones", b"made-up zones")], ..sample() };
+        let back = Release::verify(&r.sign(&seed).unwrap(), &public).unwrap();
+        for board in ["husky", "akita", "komodo"] {
+            assert_eq!(back.values_for(board).map(|v| v.name.as_str()).collect::<Vec<_>>(), ["zones"], "{board}");
+        }
     }
 
     /// Board values with made-up bytes: signed and read back; each held to its BLAKE3; another board's left out; a changed hash in the document breaks the signature.
