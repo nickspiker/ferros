@@ -5,10 +5,11 @@
 <title>ferros in a page</title>
 <body style="margin: 0; background: #000; color: #9a9">
 <canvas id="glass" style="display: block; margin: auto; max-width: 100vw; max-height: 100dvh"></canvas>
+<button id="wintest" style="margin: 1em">window test</button>
 <pre id="console" style="margin: 1em; font-size: 0.7em; white-space: pre-wrap; overflow-wrap: anywhere"></pre>
 <script type="module">
     // The page that tries the kernel: the console's lines as they come, the processes started as init starts them on the device.
-    import { boot, ENDPOINT, REGION, DEVICE, LINE, SWITCH, SEND, RECV } from "./kernel.js";
+    import { boot, ENDPOINT, REGION, DEVICE, LINE, SWITCH, SURFACE, SEND, RECV } from "./kernel.js";
     import { gpu } from "./gpu.js";
     const out = document.getElementById("console");
     const say = (line) => { out.textContent += line + "\n"; console.log(line); };
@@ -36,10 +37,12 @@
     os.set(dpu.dsim[1], 0x68, 1 << 12 | 1 << 10 | 1 << 8);
     const frame = os.line("frame-start");
     // The GPU service is the page's (gpu.js), over the browser's GPU; the display's block of it starts at one frame and grows in place as the display asks (its slots 27 and 28, payloads/display gpu.rs).
+    // The apps' surfaces first, so they start on a surface's boundary: four slots of addresses, where the device's kernel keeps sixteen.
+    const surfaces = os.surfaces(4);
     const fb = os.region("display-fb", 32 * MiB), phases = os.region("display-phases", 64 * MiB), block = os.region("display-block", 2 * MiB, 512 * MiB);
     const blocks = new Map();
-    const service = await gpu(os, { base: "./", canvas: document.getElementById("glass"), say, blocks, phases, layers: [fb] });
-    const grants = [[1, ENDPOINT, display, RECV], [8, REGION, fb, 3], [14, REGION, phases, 3], [17, REGION, os.region("display-sprites", 64 * MiB), 3], [18, REGION, os.region("display-canvas", 32 * MiB), 3], [16, LINE, frame, 3], [23, SWITCH, 0, 3], [24, SWITCH, 1, 3], [25, SWITCH, 2, 3], [27, ENDPOINT, os.endpoint("gpu"), SEND], [28, REGION, block, 3]];
+    const service = await gpu(os, { base: "./", canvas: document.getElementById("glass"), say, blocks, phases, surfaces, layers: [fb] });
+    const grants = [[1, ENDPOINT, display, RECV], [15, REGION, surfaces, 3], [8, REGION, fb, 3], [14, REGION, phases, 3], [17, REGION, os.region("display-sprites", 64 * MiB), 3], [18, REGION, os.region("display-canvas", 32 * MiB), 3], [16, LINE, frame, 3], [23, SWITCH, 0, 3], [24, SWITCH, 1, 3], [25, SWITCH, 2, 3], [27, ENDPOINT, os.endpoint("gpu"), SEND], [28, REGION, block, 3]];
     for (const [slot, device] of Object.values(dpu)) grants.push([slot, DEVICE, device, 3]);
     blocks.set(await os.spawn("display", grants), block);
     // The panel: at each of the page's frames, when the display has armed one (DECON's trigger on and not masked, main.rs `arm`), the frame starts: the layer's reader's address is what the glass shows, the frame-start bit is pending and its line raised.
@@ -57,6 +60,10 @@
     await os.spawn("touch", [[1, ENDPOINT, touch, RECV], [2, DEVICE, os.device("usi2-spi", 1 << 16), 3], [3, DEVICE, os.device("gpio-gpn0", 1 << 16), 3], [4, LINE, os.line("touch-int"), 3], [5, SWITCH, 3, 3]]);
     // The map holds the Settings right (crates/sys `CALLER_SETTINGS`), as init grants it on the device.
     os.holds(await os.spawn("map", [[1, ENDPOINT, display, SEND], [2, ENDPOINT, touch, SEND]]), 1 << 8);
+    // The window test (payloads/wintest): an app as the device starts one, its console, the display, touch and a surface of its own.
+    document.getElementById("wintest").onclick = () => os.spawn("wintest", [[1, ENDPOINT, display, SEND], [2, ENDPOINT, touch, SEND], [3, SURFACE]], new Uint8Array([0, 0]));
+    // For whoever tries the page from its console.
+    globalThis.ferros = { os, service, dpu, regions: { phases, fb, surfaces, block } };
     const glass = document.getElementById("glass");
     glass.style.touchAction = "none";
     // A pointer is a finger: its number the lowest free one (an injector holds at most eight), its place in panel pixels.

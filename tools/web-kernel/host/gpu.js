@@ -14,6 +14,8 @@ const S_DONE = 0n, S_FAILED = 2n, S_REFUSED = 7n;
 const MARK = 0x73677766n;
 // Where a client's block and the display's phases lie in GPU addresses (crates/sys gpu `ARENA_VA`, `PHASES_VA`): the low word and the high.
 const ARENA = [0x80000000, 0], PHASES = [0, 2];
+// And the apps' surfaces (crates/sys gpu `SURFACES_VA` plus `SURFACES_WINDOW` less `SURFACES_PA`): slot k a surface's bytes times k from here.
+const SURFACES = [0, 0x50];
 // The job's record as a shader reads it (ssa/wgsl.rs): the windows from word 4, the uniforms from word 32.
 const J_WORDS = 32 + 128;
 // The most workgroups a dispatch row holds: a browser's limit is 65535 a dimension.
@@ -120,7 +122,7 @@ const PRESENT = `
 
 // The service on `os` (kernel.js `boot`), its shaders under `base`: `blocks` says each client's GPU block by its process (the region's number), `phases` is the display's phases' region.
 // Returns `show(address, width, height)`: the frame at that address of the page's memory (in the phases, or any region given in `layers`) drawn on `canvas`.
-export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }) {
+export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, layers = [] }) {
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw new Error("this browser gives no WebGPU adapter");
     const device = await adapter.requestDevice({ requiredLimits: { maxBufferSize: adapter.limits.maxBufferSize, maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize } });
@@ -130,6 +132,7 @@ export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }
     const words = (addr, n) => new BigUint64Array(memory.buffer, addr, n);
     const comparers = new Comparers(base);
     const arena = new Mirror(device, memory, comparers), glass = new Mirror(device, memory, comparers);
+    const apps = new Mirror(device, memory, comparers);
     const others = layers.map((region) => ({ region, mirror: new Mirror(device, memory, comparers) }));
     // The display said its phases are the GPU's to write and no process's (crates/sys gpu `OP_CACHED`, `CACHED_PHASES`): then nothing of them is compared, the GPU's copy being the only one written.
     let phasesCached = false;
@@ -185,7 +188,10 @@ export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }
             once("gpu: a job of " + groups + " workgroups for a kernel with a barrier, which the page runs in one row of at most 65535: refused");
             return S_REFUSED;
         }
-        if (c.jobs < 4) say("gpu: job " + n + ": kernel " + Number(head & 0xFFFFFFFFn) + ", " + gx + " by " + gy + " workgroups of " + (1 << kernel.wg) + ", " + uniforms + " uniforms");
+        // Said: a queue's first four jobs, and each kernel's first.
+        const first = !kernel.ran;
+        kernel.ran = true;
+        if (c.jobs < 4 || first || location.hash.includes("jobs")) say("gpu: job " + n + ": kernel " + Number(head & 0xFFFFFFFFn) + ", " + gx + " by " + gy + " workgroups of " + (1 << kernel.wg) + ", " + uniforms + " uniforms");
         const row = kernel.barred ? groups : Math.min(groups, ROW);
         const j = new Uint32Array(J_WORDS);
         j[0] = groups << kernel.wg;
@@ -195,7 +201,8 @@ export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }
             j[3] = Number(rec[RESOURCES] >> 32n);
         }
         const p = os.regionAt(phases);
-        j.set([ARENA[0], ARENA[1], block.bytes, 0, PHASES[0], PHASES[1], p.bytes, 0], 4);
+        const sf = os.regionAt(surfaces);
+        j.set([ARENA[0], ARENA[1], block.bytes, 0, PHASES[0], PHASES[1], p.bytes, 0, SURFACES[0], SURFACES[1], sf.bytes, 0], 4);
         for (let u = 0; u < uniforms; u++) {
             j[32 + 2 * u] = Number(rec[UNIFORMS + u] & 0xFFFFFFFFn);
             j[33 + 2 * u] = Number(rec[UNIFORMS + u] >> 32n);
@@ -216,12 +223,16 @@ export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }
             unnamed(block, [...pairs, ...apart, c.ring, HEADER + RECORD * c.depth], await arena.sync());
             sent = arena.last;
         } else sent = await arena.named(pairs);
+        // The apps' surfaces: what the display named of them for this job (payloads/display gpu.rs `compose`).
+        apps.fit(sf.base, sf.bytes);
+        if (apps.fresh) await apps.sync();
+        else sent += await apps.named(pairs);
         // The phases are the GPU's alone once the display has said so; before that they are compared whole.
         if (!phasesCached) await glass.sync();
         c.sync = [performance.now() - t0, sent];
         const record = device.createBuffer({ size: j.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
         device.queue.writeBuffer(record, 0, j);
-        const bound = device.createBindGroup({ layout, entries: [record, arena.buffer, glass.buffer, none[0], none[1]].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+        const bound = device.createBindGroup({ layout, entries: [record, arena.buffer, glass.buffer, apps.buffer, none[1]].map((buffer, binding) => ({ binding, resource: { buffer } })) });
         const encoder = device.createCommandEncoder();
         const pass = encoder.beginComputePass();
         pass.setPipeline(kernel.pipeline);
@@ -258,7 +269,7 @@ export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }
             rec[STATUS] = status;
             c.done = n + 1n;
             // The first jobs' times said, a browser's GPU being whatever the machine has.
-            if (c.jobs++ < 4) say("gpu: job " + n + " ended with status " + status + " after " + Number(t1 - t0) / 1000 + " ms, " + c.sync[0].toFixed(1) + " of them bringing the GPU's copy of the block up to date (" + (c.sync[1] >> 10) + " KiB sent" + (check ? ", the whole block compared" : "") + ")");
+            if (c.jobs++ < 4 || status !== S_DONE) say("gpu: job " + n + " ended with status " + status + " after " + Number(t1 - t0) / 1000 + " ms, " + c.sync[0].toFixed(1) + " of them bringing the GPU's copy of the block up to date (" + (c.sync[1] >> 10) + " KiB sent" + (check ? ", the whole block compared" : "") + ")");
             Atomics.store(head, DONE, c.done);
             os.wake(c.ring + DONE * 8);
         }
@@ -338,6 +349,8 @@ export async function gpu(os, { base, canvas, say, blocks, phases, layers = [] }
     const view = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const service = {
         device,
+        // The GPU's copies, for whoever looks into them from the page's console.
+        mirrors: { arena, glass, apps },
         jobs: () => [...clients.values()].reduce((n, c) => n + c.jobs, 0),
         show(address, width, height) {
             const p = os.regionAt(phases);

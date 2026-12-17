@@ -5,9 +5,11 @@
 #![no_std]
 #![no_main]
 
+#[cfg(target_arch = "aarch64")]
 use core::arch::global_asm;
 use ferros_sys::{call, cap, console, exit, freq, now, sleep_until, window};
 
+#[cfg(target_arch = "aarch64")]
 // The entry with the image header (as ahau, the modem driver and hive carry it), so the zeroed static below is in the arc and the arc lands in the big pool: this window is the smallest test of a masked process there.
 global_asm!(
     r#"
@@ -27,6 +29,12 @@ _entry:
 "#,
     main = sym wintest_main
 );
+/// A WebAssembly build's entry (docs/TOKA.md "The image"; ferros_sys `entry!`'s twin): the module's exported `_ferros_main`.
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub extern "C" fn _ferros_main(grants: u64, input: u64, input_len: u64) {
+    wintest_main(grants, input, input_len)
+}
 
 /// Twenty megabytes of nothing, so the arc is 32 MiB and lives in the big pool.
 static mut BULK: [u64; (20 << 20) / 8] = [0; (20 << 20) / 8];

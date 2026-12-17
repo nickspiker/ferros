@@ -1,4 +1,8 @@
 fn main() {
+    // The native image's link alone: a WebAssembly build (docs/TOKA.md) links as a module and takes none of it.
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") {
+        return;
+    }
     let ld = std::path::Path::new("payloads/wintest/payload.ld");
     println!("cargo:rustc-link-arg=-T{}", ld.display());
     // Position-independent link: absolute addresses in data become .rela.dyn entries that ferros_sys::relocate() applies at entry (the vtables of `dyn` traits, for one — fontdue's outline builder faulted at an unrelocated one on 2026-10-16).

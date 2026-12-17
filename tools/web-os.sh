@@ -14,8 +14,8 @@ out="$here/target/web/os"
 # Kept as low as it goes: a browser on a small device refuses a memory it has no addresses for, and the map's end is the whole of what the page asks.
 kernel=(16 64)
 regions=(64 1024)
-declare -A place=([display]="1024 1280" [map]="1280 1408" [touch]="1408 1424")
-pages=$((1424 * 16))
+declare -A place=([display]="1024 1280" [map]="1280 1408" [touch]="1408 1424" [wintest]="1424 1488")
+pages=$((1488 * 16))
 # Shared memory, imported, so every module is over the one memory; the stack pointer and the table exported, so a thread starts on its own stack at its own entry.
 flags="-C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=4294967296 -C link-arg=--export=__stack_pointer -C link-arg=--export-table"
 std="-Z build-std=core,alloc,compiler_builtins"

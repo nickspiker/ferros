@@ -1,4 +1,4 @@
-// One thread of one process: the kernel's module and the payload's over the one memory, the payload's seven imports bound straight to the kernel's exports.
+// One thread of one process: the kernel's module and the payload's over the one memory, the payload's imports bound straight to the kernel's exports.
 // It never comes back to its event loop: a payload's entry does not return, and a thread that waits sleeps inside the kernel.
 
 class Ended extends Error {}
@@ -30,7 +30,7 @@ onmessage = ({ data }) => {
     };
     const p = new WebAssembly.Instance(pmod, {
         env: { memory },
-        ferros: { syscall, syscall_x1: k.syscall_x1, arc_offset: k.arc_offset, arc_load8: k.arc_load8, arc_load64: k.arc_load64, now: k.now, freq: k.freq },
+        ferros: { syscall, syscall_x1: k.syscall_x1, arc_offset: k.arc_offset, arc_load8: k.arc_load8, arc_load64: k.arc_load64, now: k.now, freq: k.freq, handle_base: k.handle_base, handle_mask: k.handle_mask, handle_load8: k.handle_load8, handle_load32: k.handle_load32, handle_load64: k.handle_load64, handle_store8: k.handle_store8, handle_store32: k.handle_store32, handle_store64: k.handle_store64 },
     }).exports;
     try {
         if (first) {

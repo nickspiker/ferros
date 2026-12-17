@@ -39,6 +39,8 @@ function pagesOf(bytes) {
 const STACK = 1 << 17;
 // What a grant names (src/lib.rs `T_ENDPOINT`, `T_REGION`, `T_DEVICE`, `T_LINE`, `T_SWITCH`).
 export const ENDPOINT = 2, REGION = 4, DEVICE = 5, LINE = 6, SWITCH = 7;
+// A grant's kind for the page alone: a surface of the process's own, given at its start as the device's kernel gives an app one (src/lib.rs `surface`).
+export const SURFACE = 0x100;
 export const SEND = 1, RECV = 2;
 
 export async function boot(base, say) {
@@ -117,6 +119,9 @@ export async function boot(base, say) {
         endpoint: (name) => named(name, k.endpoint),
         // A region of `bytes`, with `reserve` bytes of addresses kept for it when it may grow in place (a GPU block).
         region: (name, bytes, reserve = bytes) => named(name, (p, n) => k.region(p, n, bytes, reserve)),
+        // The apps' surfaces: the region the display holds whole, of `slots` surfaces; and the display's word for the app window in front.
+        surfaces: (slots) => k.surfaces(slots),
+        front: () => k.front(),
         regionAt: (region) => ({ base: k.region_base(region) >>> 0, bytes: k.region_bytes(region) >>> 0 }),
         // The page as a server: `handler(message, pid, reply)` for each call on the endpoint; `watch` a word a client wakes, `wake` the threads waiting on one; the counter as the processes read it.
         serve(name, handler) {
@@ -157,7 +162,14 @@ export async function boot(base, say) {
             const image = await load(name);
             const at = plan.place[name];
             const pid = named(name, (p, n) => k.proc_new(p, n, at.image, image.end, at.end));
-            for (const [slot, kind, index, rights] of grants) k.proc_grant(pid, slot, kind, index, rights);
+            for (const [slot, kind, index, rights] of grants) {
+                if (kind !== SURFACE) k.proc_grant(pid, slot, kind, index, rights);
+                else {
+                    const surface = k.surface(pid) >>> 0;
+                    if (surface === 0xFFFFFFFF) say(name + ": every surface is held; it starts with none");
+                    else k.proc_grant(pid, slot, REGION, surface, 3);
+                }
+            }
             lend(input, (p, n) => k.proc_input(pid, p, n));
             procs.set(pid, { name, module: image.module, workers: [] });
             worker(pid, { tid: k.thread_new(pid), first: true });

@@ -650,6 +650,9 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     for (i, w) in wins.iter().enumerate() {
         let s = slot::WIN as usize + 4 * i;
         u[s..s + 4].copy_from_slice(&w.words());
+        // The window's surface said as written, a screen of it (ferros_sys::gpu `wrote`, nothing on a device): its owner writes it and this job reads it.
+        #[cfg(target_arch = "wasm32")]
+        ferros_sys::gpu::wrote(unsafe { (crate::SURFS + w.slot * ferros_sys::SURFACE_BYTES + crate::PORCH) as *const u8 }, width * height * 8);
     }
     present_words(c, &mut u, slot::PLIGHT, slot::PCODE, Some(slot::SET), Some(slot::SET_ABS), None);
     let nu = slot::RESERVED as usize + kernel::CONSTS.len();
@@ -1397,6 +1400,9 @@ pub fn check(k: usize, width: usize, height: usize) -> Option<(u64, u64, u32, u3
     for (i, w) in wins.iter().enumerate() {
         let s = slot::WIN as usize + 4 * i;
         u[s..s + 4].copy_from_slice(&w.words());
+        // The window's surface said as written, a screen of it (ferros_sys::gpu `wrote`, nothing on a device): its owner writes it and this job reads it.
+        #[cfg(target_arch = "wasm32")]
+        ferros_sys::gpu::wrote(unsafe { (crate::SURFS + w.slot * ferros_sys::SURFACE_BYTES + crate::PORCH) as *const u8 }, width * height * 8);
     }
     present_words(c, &mut u, slot::PLIGHT, slot::PCODE, Some(slot::SET), Some(slot::SET_ABS), None);
     let nu = slot::RESERVED as usize + kernel::CONSTS.len();

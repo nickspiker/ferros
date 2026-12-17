@@ -17,7 +17,7 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::cell::Cell;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use ferros_heap::{Arc, ArcHeap, SpinLock};
 
 mod host {
@@ -65,6 +65,7 @@ mod nr {
     pub const WAKE: u64 = 17;
     pub const DMA: u64 = 7;
     pub const PET: u64 = 28;
+    pub const BELL: u64 = 38;
     pub const ARC: u64 = 40;
     pub const CALLER: u64 = 42;
     /// The page's own: GPU memory a process wrote (crates/sys gpu `PAGE_WROTE`).
@@ -189,7 +190,23 @@ struct Region {
     bytes: usize,
     /// The addresses kept for it: what it may grow to in place (a GPU block; `sys_dma`'s 2), its bytes for one that does not grow.
     reserve: usize,
+    /// How far past its base its holder is told it starts (`sys_dma`): an app's surface's porch (crates/sys `window::PORCH`), 0 for any other.
+    porch: usize,
 }
+
+/// One slot of the apps' surfaces (crates/sys `SURFACE_BYTES` each, in the `surfaces` region): the process it was given to, and the generation it was given under.
+struct Surface {
+    owner: Option<usize>,
+    generation: u8,
+}
+/// A surface slot's bytes and an app surface's porch (crates/sys `SURFACE_BYTES`, `window::PORCH`).
+const SURFACE_BYTES: usize = 32 << 20;
+const PORCH: usize = 64;
+/// The bit of a process's holdings that says it holds surface slot 0 (crates/sys `CALLER_SURFACE0`).
+const CALLER_SURFACE0: u32 = 32;
+/// The bells this kernel rings (crates/sys `BELL_SLOTS`, `BELL_FRONT`).
+const BELL_SLOTS: u64 = 12;
+const BELL_FRONT: u64 = 17;
 
 /// A piece of hardware as a driver sees it: its registers, a word each, holding what was last written.
 /// The page plays the hardware: it sets the words a driver reads at its start (`device_set`) and reads the ones a driver wrote (`device_get`).
@@ -226,6 +243,12 @@ struct Kernel {
     lines: Vec<Line>,
     /// The GPU memory processes said they wrote since the page's GPU service last took the list (crates/sys gpu `wrote`): (address, bytes).
     wrote: Vec<(u32, u32)>,
+    /// The apps' surfaces: the region they lie in (`surfaces`), and its slots.
+    surfaces: Option<usize>,
+    slots: Vec<Surface>,
+    /// The words registered for the slots' bell (`BELL_SLOTS`), and the display's word for the app in front (`BELL_FRONT`), which is read and never written.
+    slot_bells: Vec<u32>,
+    front: u32,
     /// The GPU memory processes named apart (crates/sys gpu `apart`), not yet taken by the page: (address, bytes).
     apart: Vec<(u32, u32)>,
     /// The words the page's services watch (`watch`): a wake on one rings the page.
@@ -640,7 +663,7 @@ fn sys_dma(cap: u64, op: u64, n: u64) -> u64 {
     with(|k| {
         let r = &mut k.regions[index as usize];
         match op {
-            0 => r.base as u64,
+            0 => (r.base + r.porch) as u64,
             1 => r.bytes as u64,
             2 => {
                 // WHY the two tests: the power is the caller's number; one a shift cannot take, or a size past the addresses kept for the region, is refused as the device refuses a block past what it can give.
@@ -721,6 +744,35 @@ fn sys_irq_wait(cap: u64, deadline: u64) -> u64 {
     }
 }
 
+/// The slots' bell's word (crates/sys `surface_generation`): bits 4k to 4k + 3 slot k's generation while a live process holds it, 0 otherwise.
+fn slots_word(k: &Kernel) -> u64 {
+    k.slots.iter().enumerate().fold(0, |w, (i, s)| w | (if s.owner.is_some() { s.generation as u64 } else { 0 }) << (4 * i))
+}
+
+/// The slots changed hands: every word registered for their bell written and whoever waits on one woken.
+fn slots_ring(k: &mut Kernel) {
+    let w = slots_word(k);
+    for i in 0..k.slot_bells.len() {
+        let at = k.slot_bells[i];
+        // SAFETY: the word is a process's own AtomicU64 in the one memory, registered by its `bell` call.
+        unsafe { AtomicU64::from_ptr(at as usize as *mut u64) }.store(w, Ordering::Release);
+        wake(k, None, at as u64, u64::MAX);
+    }
+}
+
+/// A doorbell registered (process.rs SYS_BELL): the slots' word written now and at every change of hands, the display's word for the app in front kept to be read.
+fn sys_bell(source: u64, woff: u64) -> u64 {
+    with(|k| {
+        if source == BELL_FRONT {
+            k.front = woff as u32;
+        } else {
+            k.slot_bells.push(woff as u32);
+            slots_ring(k);
+        }
+        0
+    })
+}
+
 fn sys_exit(code: u64) -> ! {
     let me = CUR.get();
     let p = with(|k| {
@@ -731,6 +783,18 @@ fn sys_exit(code: u64) -> ! {
         for &(_, caller) in &waiting {
             k.threads[caller].reply = Some(Err(()));
             unpark(k.threads[caller].wake);
+        }
+        // Its surfaces are nobody's from here, and the slots' bell says so (process.rs: however a process ended).
+        let mut freed = false;
+        for (i, s) in k.slots.iter_mut().enumerate() {
+            if s.owner == Some(p) {
+                s.owner = None;
+                k.procs[p].holds &= !(1 << (CALLER_SURFACE0 + i as u32));
+                freed = true;
+            }
+        }
+        if freed {
+            slots_ring(k);
         }
         p
     });
@@ -811,6 +875,8 @@ pub extern "C" fn syscall(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, _
             0
         }),
         nr::IRQ_WAIT => sys_irq_wait(a0, a1),
+        // The other bells' sources have nothing behind them in the page yet, and are said unanswered as any call is.
+        nr::BELL if a0 == BELL_SLOTS || a0 == BELL_FRONT => sys_bell(a0, a1),
         // A line is masked from its raise to its holder's wait, which is this kernel's `pending`: the ack has nothing left to do.
         nr::IRQ_ACK if matches!(parse(&utoken(a0)), Some((T_LINE, _, _))) => 0,
         // A switch (process.rs SYS_POWER): the page's hardware has no rails, so on and off both succeed.
@@ -899,7 +965,7 @@ pub extern "C" fn boot(end: u32, regions: u32, regions_end: u32) {
     KEND.store(end as usize, Ordering::Release);
     unsafe { ALLOC.init(base, top, 0) };
     *T0.lock() = unsafe { host::now_us() };
-    *K.lock() = Some(Kernel { procs: Vec::new(), threads: Vec::new(), endpoints: Vec::new(), regions: Vec::new(), devices: Vec::new(), lines: Vec::new(), wrote: Vec::new(), apart: Vec::new(), watched: Vec::new(), facts: [0; FACTS], region_next: regions as usize, region_end: regions_end as usize, serial: 0, unanswered: Vec::new() });
+    *K.lock() = Some(Kernel { procs: Vec::new(), threads: Vec::new(), endpoints: Vec::new(), regions: Vec::new(), devices: Vec::new(), lines: Vec::new(), wrote: Vec::new(), surfaces: None, slots: Vec::new(), slot_bells: Vec::new(), front: 0, apart: Vec::new(), watched: Vec::new(), facts: [0; FACTS], region_next: regions as usize, region_end: regions_end as usize, serial: 0, unanswered: Vec::new() });
 }
 
 /// Kernel memory for the page: a worker's stack, its thread block, a name on its way in.
@@ -1071,10 +1137,102 @@ pub extern "C" fn region(name: *const u8, len: u32, bytes: u32, reserve: u32) ->
             let base = k.region_next;
             assert!(bytes <= reserve && base + reserve as usize <= k.region_end, "the regions' part of the memory is full");
             k.region_next = base + reserve as usize;
-            k.regions.push(Region { name, base, bytes: bytes as usize, reserve: reserve as usize });
+            k.regions.push(Region { name, base, bytes: bytes as usize, reserve: reserve as usize, porch: 0 });
             k.regions.len() as u32 - 1
         }
     })
+}
+
+/// The apps' surfaces: a region of `slots` surfaces (crates/sys `SURFACE_BYTES` each), which the display holds whole; its number.
+/// The device's kernel keeps sixteen slots of addresses; the page keeps as many as it is asked for, and a process past the last is given none.
+#[unsafe(no_mangle)]
+pub extern "C" fn surfaces(slots: u32) -> u32 {
+    let i = region(b"surfaces".as_ptr(), 8, slots * SURFACE_BYTES as u32, slots * SURFACE_BYTES as u32);
+    with(|k| {
+        // WHY: the display finds a surface's slot from its address's low bits (payloads/display main.rs `surface_of`), which holds only for a region that starts on a surface's boundary.
+        assert!(k.regions[i as usize].base % SURFACE_BYTES == 0, "the surfaces must start on a multiple of a surface's bytes");
+        k.surfaces = Some(i as usize);
+        k.slots = (0..slots).map(|_| Surface { owner: None, generation: 0 }).collect();
+    });
+    i
+}
+
+/// A surface for process `pid`, as the device's kernel gives an app one at its start: a free slot under its next generation, the process's holdings saying so (crates/sys `caller_holds_surface`), the slots' bell rung. The surface's region, or all ones with no slot free.
+#[unsafe(no_mangle)]
+pub extern "C" fn surface(pid: u32) -> u32 {
+    with(|k| {
+        let (Some(whole), Some(i)) = (k.surfaces, k.slots.iter().position(|s| s.owner.is_none())) else { return u32::MAX };
+        // A generation is 1 to 15, 0 being nobody's.
+        k.slots[i] = Surface { owner: Some(pid as usize), generation: k.slots[i].generation % 15 + 1 };
+        k.procs[pid as usize].holds |= 1 << (CALLER_SURFACE0 + i as u32);
+        let base = k.regions[whole].base + i * SURFACE_BYTES;
+        k.regions.push(Region { name: Vec::from(&b"surface"[..]), base, bytes: SURFACE_BYTES, reserve: SURFACE_BYTES, porch: PORCH });
+        slots_ring(k);
+        k.regions.len() as u32 - 1
+    })
+}
+
+/// The display's word for the app window in front (crates/sys `front_word`), 0 before the display registered one.
+#[unsafe(no_mangle)]
+pub extern "C" fn front() -> u64 {
+    // SAFETY: the word is the display's own AtomicU64 in the one memory, registered by its `bell_front` call.
+    with(|k| if k.front == 0 { 0 } else { unsafe { AtomicU64::from_ptr(k.front as usize as *mut u64) }.load(Ordering::Acquire) })
+}
+
+/// The region behind this thread's process's grant `slot` (docs/TOKA.md "Intrinsics", crates/sys `Handle`): its base and its mask, (0, 0) for a slot that holds no region.
+/// A region's addresses are a power of two of bytes wherever a handle is used (a surface).
+fn handle(slot: u32) -> (usize, usize) {
+    let me = CUR.get();
+    with(|k| {
+        let p = &k.procs[k.threads[me].proc];
+        // WHY the test: the slot is the process's number, and one past its grants holds nothing.
+        if slot as usize >= p.grants.len() {
+            return (0, 0);
+        }
+        match parse(&p.grants[slot as usize]) {
+            Some((T_REGION, _, i)) => (k.regions[i as usize].base, k.regions[i as usize].reserve - 1),
+            _ => (0, 0),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn handle_base(slot: u32) -> u64 {
+    handle(slot).0 as u64
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn handle_mask(slot: u32) -> u64 {
+    handle(slot).1 as u64
+}
+/// Where handle `slot`'s offset `off` lies: the offset masked, as the device's instruction forms mask it, so no access leaves the region.
+fn handle_at(slot: u32, off: u64) -> usize {
+    let (base, mask) = handle(slot);
+    assert!(base != 0, "an access thru a handle that holds no region");
+    base + (off as usize & mask)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn handle_load8(slot: u32, off: u64) -> u32 {
+    unsafe { (handle_at(slot, off) as *const u8).read() as u32 }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn handle_load32(slot: u32, off: u64) -> u32 {
+    unsafe { (handle_at(slot, off) as *const u32).read_unaligned() }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn handle_load64(slot: u32, off: u64) -> u64 {
+    unsafe { (handle_at(slot, off) as *const u64).read_unaligned() }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn handle_store8(slot: u32, off: u64, v: u32) {
+    unsafe { (handle_at(slot, off) as *mut u8).write(v as u8) }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn handle_store32(slot: u32, off: u64, v: u32) {
+    unsafe { (handle_at(slot, off) as *mut u32).write_unaligned(v) }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn handle_store64(slot: u32, off: u64, v: u64) {
+    unsafe { (handle_at(slot, off) as *mut u64).write_unaligned(v) }
 }
 
 /// The hardware of this name with `bytes` of registers, all zero, made at its first asking.
