@@ -14,6 +14,22 @@ use fluor::pixel::{Blend, BlendMode};
 use layout::{radio_of, Corner, GlassOutline, Panel, Zone, QUICK_N};
 use paint::{Layer, QuickLook};
 
+/// The glass's trim alone for a canvas `w` by `h`, as a layer (G2t16): the mask is black, its darkness whole, premultiplied its α in every lane.
+/// What a device shows of its glass before anything runs on it, and all the front the boot's ring and the attest screen have.
+pub fn trim_of(w: usize, h: usize) -> Vec<u64> {
+    paint::trim(&Panel::new(w, h)).iter().map(|&a| (a as u64) * 0x0001_0001_0001_0001).collect()
+}
+
+/// The device's body round a glass `w` by `h` (paint.rs `body`), with no chrome made: the first thing drawn, before the device has power.
+pub fn body_of(w: usize, h: usize, rim: usize, fill: u64, line: u64) -> (usize, usize, Vec<u64>) {
+    paint::body(&Panel::new(w, h), rim, fill, line)
+}
+
+/// The camera's knockout on a glass `w` by `h`: centre and radius, canvas pixels.
+pub fn hole_of(w: usize, h: usize) -> (f32, f32, f32) {
+    Panel::new(w, h).hole
+}
+
 /// The settings the chrome shows and changes; the page keeps them in the vault.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Sys {
@@ -175,8 +191,7 @@ impl Chrome {
         let outline = GlassOutline::new(&panel);
         let circles = layout::corners(&panel, &outline);
         let (row, floor) = layout::quick(&panel, &outline);
-        // The mask is black: its darkness whole, premultiplied its α in every lane.
-        let trim: Vec<u64> = paint::trim(&panel).iter().map(|&a| (a as u64) * 0x0001_0001_0001_0001).collect();
+        let trim = trim_of(w, h);
         let (chrome_top, chrome_bot) = panel.chrome_rows();
         // The console's rows (display quick.rs `rows`): the app circle's chrome rows, or down to the quick row's floor and its circles' reach, whichever is lower.
         let need = floor as usize + (1 << 2);

@@ -20,6 +20,29 @@ pub const FIRST_BLOCKS: u64 = 1 << (RING_LOG2 + 1);
 const ADDRESS_CONTEXT: &str = "ferros.org demo 2026-12-16 vault address key";
 const SEAL_CONTEXT: &str = "ferros.org demo 2026-12-16 vault sealing key";
 
+/// The contexts the device's own two keys are derived under: the kernel's store, which holds what the device keeps for itself before anyone has presented a handle.
+/// On a device those keys come from its ira, which only its own chip can make; a page has no such thing, so here they are the same for every reader, and what is kept under them is sealed in form only. It holds one number, how long the last boot took.
+const KERNEL_ADDRESS_CONTEXT: &str = "ferros.org demo 2026-12-16 kernel store address key";
+const KERNEL_SEAL_CONTEXT: &str = "ferros.org demo 2026-12-16 kernel store sealing key";
+
+/// The last boot's length, as the device's kernel names it (kernel checklist.rs `SPAN_KEY`): the document `boot`, one section `boot` with `span_us`.
+const BOOT: &[u8] = b"boot";
+
+/// A boot's length as that document: a complete VSF file stamped `now` (Eagle oscillations).
+pub fn span_document(us: u64, now: i64) -> Option<Vec<u8>> {
+    let mut s = VsfSection::new("boot");
+    s.add_field("span_us", VsfType::u(us as usize, false));
+    vsf::VsfBuilder::new().creation_time_oscillations(now).provenance_only().add_section_direct(s).build().ok()
+}
+
+/// The length read back from a document that is whole.
+pub fn span_read(doc: &[u8]) -> Option<u64> {
+    vsf::verification::is_original(doc).ok()?;
+    let (h, end) = VsfHeader::decode(doc).ok()?;
+    let sections = h.sections(doc, end).ok()?;
+    sections.iter().find(|s| s.name == "boot")?.get_field("span_us")?.values.iter().find_map(|v| v.as_u64())
+}
+
 /// The wallpaper seed's name, as the device names it: the scope `ahau.` and the value `wallpaper`.
 const WALLPAPER: &[u8] = b"ahau.wallpaper";
 
@@ -101,6 +124,25 @@ impl<A: BlockDev, B: BlockDev, N: Nonces> Keep<A, B, N> {
         }
     }
 
+    /// The device's own domain (the kernel's store).
+    fn kernel() -> Domain {
+        Domain { addr: blake3::derive_key(KERNEL_ADDRESS_CONTEXT, &[]), seal: blake3::derive_key(KERNEL_SEAL_CONTEXT, &[]) }
+    }
+
+    /// The last boot's length, microseconds, when the device kept one: read at the boot, before any handle, as the kernel reads it right after its vault opens.
+    pub fn span(&mut self) -> Option<u64> {
+        self.store.get(&Self::kernel(), BOOT).ok().flatten().and_then(|doc| span_read(&doc))
+    }
+
+    /// This boot's length kept for the next one's scale. A device no one is bound to keeps nothing, this included: its vault stays empty, which is what says it is unbound.
+    pub fn put_span(&mut self, us: u64) -> Result<(), String> {
+        if !self.bound() {
+            return Ok(());
+        }
+        let doc = span_document(us, (self.clock)()).ok_or("the boot's document was not made")?;
+        self.store.put(&Self::kernel(), BOOT, &doc).map_err(|e| format!("the vault did not take the boot's length: {e:?}"))
+    }
+
     /// A value kept under the identity's domain, written thru to both copies before this returns, as every write on the device is. Refused until a seed has opened the device.
     pub fn put(&mut self, name: &[u8], doc: &[u8]) -> Result<(), String> {
         let d = self.domain.as_ref().ok_or("no handle has opened this device")?;
@@ -179,6 +221,9 @@ mod tests {
         {
             let mut k = Keep::open(a.clone(), b.clone(), Count(0), now).expect("a new vault");
             assert!(!k.bound());
+            // Unbound, the boot's length is not kept: nothing is written before a handle is presented.
+            assert_eq!(k.put_span(1), Ok(()));
+            assert!(!k.bound() && k.span().is_none());
             assert_eq!(k.unlock(&mine), Ok(Unlocked::Bound));
             assert!(k.bound());
             assert_eq!(k.put(b"map.deck", b"the places"), Ok(()));
@@ -188,6 +233,10 @@ mod tests {
         assert!(k.bound());
         assert_eq!(k.unlock(&other), Ok(Unlocked::Denied));
         assert!(k.domain.is_none());
+        // The device's own number is read with no handle, and a denied handle changes nothing of it.
+        assert_eq!(k.span(), None);
+        assert_eq!(k.put_span(412_000), Ok(()));
+        assert_eq!(k.span(), Some(412_000));
         // Denied, the device gives nothing and takes nothing.
         assert!(k.get(b"map.deck").is_none() && k.put(b"map.deck", b"another's").is_err());
         assert_eq!(k.unlock(&mine), Ok(Unlocked::Opened));

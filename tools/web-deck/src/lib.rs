@@ -3,6 +3,7 @@
 //! The faces are the device's own code behind `puck::Face` (faces.rs), the deck packs them with the device's own pack (deck.rs), and the compose is this crate's, front to back on WebGPU (gpu.rs, wasm32 only).
 
 pub mod attest;
+pub mod boot;
 pub mod clock;
 pub mod deck;
 pub mod faces;

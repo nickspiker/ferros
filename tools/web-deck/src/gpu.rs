@@ -213,13 +213,12 @@ impl Gpu {
         );
     }
 
-    /// One frame: the front, then the deck's circles as they stand when `circles` (none on the attest screen, where the ground is the whole glass), over the ground, over `field` (an opaque G2t16 pixel), at `dim` of the panel's light.
-    pub fn frame(&mut self, deck: &Deck, circles: bool, field: u64, dim: f32) -> Result<(), String> {
+    /// One frame: the front, then `deck`'s circles as they stand (None: no circle, as on the attest screen, where the ground is the whole glass, and on a device with no deck yet), over the ground, over `field` (an opaque G2t16 pixel), at `dim` of the panel's light.
+    pub fn frame(&mut self, deck: Option<&Deck>, field: u64, dim: f32) -> Result<(), String> {
         let list: Vec<Circle> = deck
-            .order
             .iter()
-            .filter(|_| circles)
-            .map(|&i| {
+            .flat_map(|deck| deck.order.iter().map(move |&i| (deck, i)))
+            .map(|(deck, i)| {
                 let p = &deck.pucks[i];
                 Circle {
                     centre: [(deck.mid.0 + p.pos.0) as f32, (deck.mid.1 + p.pos.1) as f32],

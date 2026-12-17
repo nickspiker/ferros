@@ -1,10 +1,10 @@
-//! The demo's second thread: this crate again, started by web/demo/worker.js in a worker of the page's, so work longer than a frame never holds the glass.
+//! The demo's second thread: this crate again, started by web/alumina/worker.js in a worker of the page's, so work longer than a frame never holds the glass.
 //! On the device the attest mark is drawn on a thread of its own (payloads/ahau `start_fresh_mark`); a page has one thread and its workers, and a worker shares no memory with it, so each job comes as a message and its result goes back as one.
 //!
 //! Messages are arrays, a number first that says which job:
 //! - 0, the mark's fine pass. To the worker: [0, generation, radius, bound (0 or 1), salt (32 bytes), handle]. Back: [0, generation, the mark's pixels as bytes].
 //!   The worker keeps its own mark between jobs (tapuwae's maps of the set are the handle's to reuse), a new one when the radius or the kind changes.
-//! - 1, what the device keeps. To the worker: [1]. Back: [1, state, words]: 0 this page can keep nothing (the words say why: no storage given), 1 nothing is kept yet, 2 the device is bound, 3 the device is open in another tab.
+//! - 1, what the device keeps. To the worker: [1]. Back: [1, state, words, span]: the last boot's length in microseconds as the device kept it (keep.rs `span`), 0 when it kept none; and the state, 0 this page can keep nothing (the words say why: no storage given), 1 nothing is kept yet, 2 the device is bound, 3 the device is open in another tab.
 //!   Asked before the first frame, and asked without making anything: a reader who presents no handle has nothing written to their disk.
 //!   The device is one device: the first tab to ask holds its name (`DEVICE`, a lock of the browser's, held for the worker's life and let go by the browser when the tab closes), and every other tab is told 3 and shows nothing.
 //! - 2, a device seed presented. To the worker: [2, seed (32 bytes), names (an array of byte strings)]. Back: [2, result, words, values]: 0 the vault failed (the words say how), 1 the device is now bound to the seed, 2 the seed opened it, 3 denied.
@@ -13,6 +13,8 @@
 //! - 3, the device wiped. To the worker: [3]. Back: [3, done (0 or 1), words]. The vault is closed and its two files removed from the reader's disk: everything the page kept is gone, and the next load finds a device no one has used.
 //!   A device's own wipe destroys its keys and leaves the sealed blocks (they are sand without the keys); here the files are the reader's disk space and theirs to have back.
 //! - 4, a value to keep. To the worker: [4, name (bytes), document (bytes)]. Nothing back when it is kept (written thru to both copies before the next job is taken); [4, 0, words] when it is not.
+//!
+//! - 5, a boot's length to keep for the next boot's ring. To the worker: [5, microseconds]. Nothing back: a device with no vault open, or bound to no one, keeps none.
 //!
 //! The vault is here because only a worker has a file's synchronous handle (opfs.rs), which the engine's block device needs; on the device it is a process of its own (payloads/vault) for the kernel's reasons.
 
@@ -33,6 +35,9 @@ pub const JOB_UNLOCK: u32 = 2;
 pub const JOB_WIPE: u32 = 3;
 /// A value to keep.
 pub const JOB_PUT: u32 = 4;
+
+/// A boot's length to keep.
+pub const JOB_BOOT: u32 = 5;
 
 /// The demo device's one name in this browser: the lock a tab holds while it is the device.
 const DEVICE: &str = "ferros.org demo device";
@@ -96,25 +101,25 @@ async fn alone() -> bool {
     wasm_bindgen_futures::JsFuture::from(got).await.ok().and_then(|v| v.as_bool()).unwrap_or(true)
 }
 
-/// Job 1: what is kept, found without making a file.
-async fn probe() -> (u32, String) {
+/// Job 1: what is kept, found without making a file; and the last boot's length, microseconds, 0 when none is kept.
+async fn probe() -> (u32, String, u64) {
     if !alone().await {
-        return (3, String::new());
+        return (3, String::new(), 0);
     }
     let dir = match opfs::directory().await {
         Ok(d) => d,
-        Err(e) => return (0, opfs::words(&e)),
+        Err(e) => return (0, opfs::words(&e), 0),
     };
     if !opfs::exists(&dir, COPIES[0]).await && !opfs::exists(&dir, COPIES[1]).await {
-        return (1, String::new());
+        return (1, String::new(), 0);
     }
     match open_vault(&dir).await {
         Ok(mut v) => {
-            let bound = v.bound();
+            let (bound, span) = (v.bound(), v.span().unwrap_or(0));
             VAULT.with(|k| *k.borrow_mut() = Some(v));
-            (if bound { 2 } else { 1 }, String::new())
+            (if bound { 2 } else { 1 }, String::new(), span)
         }
-        Err(e) => (0, e),
+        Err(e) => (0, e, 0),
     }
 }
 
@@ -201,9 +206,14 @@ pub fn work(msg: JsValue) {
             answer(JOB_MARK, &generation, &px);
         }
         JOB_PROBE => wasm_bindgen_futures::spawn_local(async {
-            let (state, words) = probe().await;
-            answer(JOB_PROBE, &state.into(), &words.into());
+            let (state, words, span) = probe().await;
+            let back = js_sys::Array::of4(&JsValue::from(JOB_PROBE), &state.into(), &words.into(), &(span as f64).into());
+            js_sys::global().unchecked_into::<web_sys::DedicatedWorkerGlobalScope>().post_message(&back).expect("the page takes the worker's answer");
         }),
+        JOB_BOOT => {
+            // Not kept is not said: the next boot draws its ring whole at its end, as a first boot does.
+            let _ = VAULT.with(|k| k.borrow_mut().as_mut().map(|v| v.put_span(num(1) as u64)));
+        }
         JOB_UNLOCK => {
             let mut seed = [0u8; 32];
             js_sys::Uint8Array::new(&msg.get(1)).copy_to(&mut seed);

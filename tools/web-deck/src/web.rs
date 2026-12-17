@@ -1,10 +1,13 @@
 //! The page's side: the canvas, the pointer, the keys, the clock and the frames.
-//! The glass opens on the attest screen; a handle presented there is taken as it stands, its seed becomes the demo device's, and the deck comes up over that seed's wallpaper.
+//! The device ships off: its body and a dark glass are the first thing drawn, before anything else is made (`Shell`), and the page's power control starts it.
+//! The boot is the work itself (the typeface, the system's layer, the deck, the attest screen, and beside them the worker's start and its word on what the device keeps), each step a wedge of the kernel's boot ring as it ends (boot.rs).
+//! The boot ends on the attest screen; a handle presented there is taken as it stands, its seed becomes the demo device's, and the deck comes up over that seed's wallpaper.
 //! In front of the deck is the system's own layer (chrome.rs: the glass's trim, the helm, the console, the drawer), which takes the pointer first; what it leaves is the deck's.
 //! Everything the person arranges is kept as it is made, at the lift: the deck's places, a face's own state, the settings; a reload under the same handle finds them (keep.rs, work.rs).
 //! A frame is drawn when something changed and at no other time: a pointer or key event, a circle still easing, wallpaper rows still to draw, or the moment a face says it next looks different (its deadline, a real one: the device's puck wakes at the same moment).
 
 use crate::attest::{Attest, Did};
+use crate::boot::{Boot, Step, BLACK};
 use crate::chrome::{Act, Chrome, Sys};
 use crate::deck::Deck;
 use crate::gpu::Gpu;
@@ -12,7 +15,7 @@ use crate::pixel::Codes;
 use crate::puck::Env;
 use crate::wall::Wall;
 use ferros_glyphs::Glyphs;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -58,13 +61,13 @@ fn glass(w: u32, h: u32) -> (u32, u32, u32) {
 /// The body layer's mark for a pixel that is the glass's (shader.wgsl): no opacity under whole darkness, which no drawn pixel has.
 const GLASS_HERE: u64 = 0x0000_FFFF_FFFF_FFFF;
 
-/// The device's body round the glass (chrome.rs `body`: the trim's corners carried out by the rim, fluor's walk), sent to the compose whole, once a size.
-/// The glass's own pixels are marked in it: every pixel of the glass's box that the trim does not mask whole, and the camera's knockout, which the trim masks but which is the glass's.
+/// The device's body round a glass `w` by `h` (chrome.rs `body_of`: the trim's corners carried out by the rim, fluor's walk), sent to the compose whole, once a size.
+/// The glass's own pixels are marked in it: every pixel of the glass's box that `trim` does not mask whole, and the camera's knockout, which the trim masks but which is the glass's.
 /// What is left of the box is its corners outside the glass's curve, where the body's rubber and its edge show.
-fn body(gpu: &Gpu, chrome: &Chrome, codes: &Codes, rim: u32) {
+fn body(gpu: &Gpu, (w, h): (usize, usize), trim: &[u64], codes: &Codes, rim: u32) {
     let rim = rim as usize;
-    let (across, _, mut px) = chrome.body(rim, codes.grey(BODY_GREY), codes.grey(BODY_LINE));
-    let ((w, h), trim, (hx, hy, hr)) = (chrome.size(), chrome.trim(), chrome.hole());
+    let (across, _, mut px) = crate::chrome::body_of(w, h, rim, codes.grey(BODY_GREY), codes.grey(BODY_LINE));
+    let (hx, hy, hr) = crate::chrome::hole_of(w, h);
     for y in 0..h {
         for x in 0..w {
             let (dx, dy) = (x as f32 + 0.5 - hx, y as f32 + 0.5 - hy);
@@ -77,8 +80,71 @@ fn body(gpu: &Gpu, chrome: &Chrome, codes: &Codes, rim: u32) {
     gpu.body(&px);
 }
 
-/// The page's address mark that says to wipe the device before anything else: how a killed device, which has no worker, starts over.
+/// The page's address marks, each read once as the page loads.
+/// To wipe the device before anything else, and stay off: how it starts over, since a worker that was ended keeps its hold on the vault's two files for as long as its page lives.
 const WIPE_FIRST: &str = "#wipe";
+/// The power is on: how a killed device starts again, for the same reason. The press was before the page loaded, so the boot's zero is the page's own.
+const POWER_ON: &str = "#on";
+
+/// Whether the device has power.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Power {
+    /// Off, as it ships, and no worker of this page has held the vault: the power control starts it where it stands.
+    Off,
+    /// Off, and being wiped: the control waits for that.
+    Wiping,
+    /// The boot is under way, its ring on the glass.
+    Booting,
+    On,
+    /// The killswitch cut the power: the glass is dark and takes nothing, and the power back on is the page loaded again.
+    Dead,
+}
+
+/// The device before its boot has ended: a body, a glass, and nothing running on it.
+/// It is drawn first, before anything else is made, so the device is on the page as soon as the GPU is; the boot then draws its ring here, and at its end the GPU goes to the app and this is gone.
+struct Shell {
+    gpu: Gpu,
+    canvas: web_sys::HtmlCanvasElement,
+    codes: Codes,
+    /// The glass's trim, all the front there is until the system's layer is made.
+    trim: Vec<u64>,
+    /// The boot under way.
+    boot: Option<Boot>,
+    worker: Option<web_sys::Worker>,
+    /// The worker's word on what the device keeps (work.rs job 1's state and words), once it has come.
+    kept: Option<(u32, String)>,
+    /// The boot path waiting on that word: what to call when it comes, or when the power goes.
+    waiting: Option<js_sys::Function>,
+}
+
+impl Shell {
+    /// Everything that is the canvas's size, made for the size it has now: the trim, the body, the front, and the ring when a boot is under way.
+    fn lay(&mut self) {
+        let (rim, w, h) = glass(self.canvas.width(), self.canvas.height());
+        self.trim = crate::chrome::trim_of(w as usize, h as usize);
+        body(&self.gpu, (w as usize, h as usize), &self.trim, &self.codes, rim);
+        self.gpu.front_rows(0, &self.trim);
+        if let Some(boot) = self.boot.as_mut() {
+            boot.size(w as usize);
+        }
+    }
+
+    /// The glass as it stands: the boot's ring with every step that has ended, or with no boot a glass that gives no light.
+    fn show(&mut self) {
+        let light = match self.boot.as_mut() {
+            Some(boot) => {
+                boot.draw_new();
+                let (top, px) = boot.band();
+                self.gpu.ground_rows(top as u32, px);
+                dim(&Sys::default())
+            }
+            None => 0.,
+        };
+        if let Err(e) = self.gpu.frame(None, BLACK, light) {
+            say(&e);
+        }
+    }
+}
 
 /// Which screen has the glass.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,8 +159,6 @@ struct App {
     /// The system's layer in front of the deck, and the screen whose front the GPU holds whole (None: none yet at this size).
     chrome: Chrome,
     fronted: Option<Screen>,
-    /// The killswitch is thrown: the power is cut, the glass is dark and takes nothing, until the power is back and the device starts cold.
-    dead: bool,
     /// The pointers down on the glass, the first down first: each one's number and where it is, pixels of the glass.
     fingers: Vec<(i32, f64, f64)>,
     /// A second finger landed on the deck: the first two move and size the plane together, and nothing else is touched, until every finger is off.
@@ -108,8 +172,6 @@ struct App {
     codes: Codes,
     /// The attest screen changed since its ground was sent.
     stale: bool,
-    /// The worker has been asked what the device keeps and has not said: nothing is drawn until it does, so a bound device never shows the unbound screen first.
-    probing: bool,
     /// The worker holds a vault this page may keep things in.
     keeps: bool,
     /// A device seed is with the vault, its answer not back yet.
@@ -139,6 +201,25 @@ struct App {
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
+    static POWER: Cell<Power> = const { Cell::new(Power::Off) };
+}
+
+/// `f` with the shell, while the device is one.
+fn shell<T>(f: impl FnOnce(&mut Shell) -> T) -> Option<T> {
+    SHELL.with(|s| s.borrow_mut().as_mut().map(f))
+}
+
+/// The browser's clock, milliseconds since the page began.
+fn now() -> f64 {
+    window().performance().expect("a page has a clock").now()
+}
+
+/// The power control's word (index.html `kill`): what it does next.
+fn label(words: &str) {
+    if let Some(e) = window().document().and_then(|d| d.get_element_by_id("kill")) {
+        e.set_text_content(Some(words));
+    }
 }
 
 fn window() -> web_sys::Window {
@@ -189,12 +270,9 @@ impl App {
         // A frame after stillness starts the ease from no time passed, not from however long the deck sat.
         let dt = if self.moving { (at - self.last) * (1. / 1000.) } else { 0. };
         self.last = at;
-        if self.probing {
-            return;
-        }
         // Killed: the body, and a glass that gives no light.
-        if self.dead {
-            if let Err(e) = self.gpu.frame(&self.deck, false, 0xFFFF << 48, 0.) {
+        if POWER.get() == Power::Dead {
+            if let Err(e) = self.gpu.frame(None, BLACK, 0.) {
                 say(&e);
             }
             return;
@@ -211,7 +289,7 @@ impl App {
                 self.fronted = Some(Screen::Attest);
             }
             // The ground is the whole glass, opaque: no circle, and a field nothing shows of.
-            if let Err(e) = self.gpu.frame(&self.deck, false, 0xFFFF << 48, dim(&self.chrome.sys)) {
+            if let Err(e) = self.gpu.frame(None, BLACK, dim(&self.chrome.sys)) {
                 say(&e);
             }
             return;
@@ -253,7 +331,7 @@ impl App {
         }
         let soonest = first(deck.paint(&mut env, |p| gpu.upload(p)), chrome.deadline(&env));
         let field = ferros_puck::square::solid(ferros_theme::THEMES[*theme].field());
-        if let Err(e) = gpu.frame(deck, true, field, dim(&chrome.sys)) {
+        if let Err(e) = gpu.frame(Some(deck), field, dim(&chrome.sys)) {
             say(&e);
             return;
         }
@@ -384,6 +462,26 @@ impl App {
         self.ask();
     }
 
+    /// The canvas has a new size and the GPU has it: everything that is the glass's size, made again for it.
+    fn relaid(&mut self) {
+        let (rim, w, h) = glass(self.canvas.width(), self.canvas.height());
+        self.chrome = Chrome::new(w as usize, h as usize, self.chrome.sys);
+        self.fronted = None;
+        self.system = false;
+        body(&self.gpu, (w as usize, h as usize), self.chrome.trim(), &self.codes, rim);
+        let (cx, cy, cr) = self.chrome.circle();
+        self.deck.resize(w as f64, h as f64, (cx, cy), cr);
+        self.attest.resize(w as usize, h as usize);
+        self.stale = true;
+        self.mark_gen += 1;
+        self.refine();
+        // The wallpaper is a picture of its frame's size: the same seed's, drawn again.
+        if let Some((wall, seed)) = self.wall.as_mut() {
+            *wall = Wall::new(seed, w as usize, h as usize);
+        }
+        self.ask();
+    }
+
     /// What the helm asked of the deck (payloads/map `helm_tap` and its swipes, on the deck): Deck's tap fits every circle to the screen and its swipe packs them into it; Back's tap goes back a gesture and its swipe forward again.
     fn act(&mut self, act: Act) {
         match act {
@@ -427,14 +525,8 @@ impl App {
         }
     }
 
-    /// The worker's answer to what the device keeps (work.rs job 1): the first frame waits for it.
+    /// What the worker said the device keeps (work.rs job 1), which the boot waited for, so a bound device never shows the unbound screen first: the attest screen made to say it, and its first frame asked.
     fn probed(&mut self, state: u32, words: &str) {
-        // Another tab is the device: this one shows nothing and takes nothing, for as long as it is open.
-        if state == 3 {
-            say("This device is open in another tab. It is one device with one glass: use it there, or close that tab and load this one again.");
-            return;
-        }
-        self.probing = false;
         self.keeps = state != 0;
         if state == 0 {
             say(&format!("Nothing is kept in this tab ({words})."));
@@ -493,38 +585,245 @@ fn dim(sys: &Sys) -> f32 {
     libm::exp2f(-(sys.brightness as f32) * DIM_STOPS * (1. / (1 << 8) as f32))
 }
 
-impl App {
-    /// The killswitch (docs/GLYPH.md "Killswitch": the device's one physical control, a power cut with no firmware in the loop; docs/KILLSWITCH.md: the keys are gone with the power, the sealed blocks stay).
-    /// Thrown: the worker is ended where it stands, and with it the vault's open keys, the only copy this page has of them; the device's seed and its wallpaper are dropped; the glass is dark and takes no touch. Nothing is asked and nothing is tidied, as a power cut asks nothing.
-    /// Thrown back, the power is on and the device starts cold: the page loads again, and a bound device asks for its handle.
-    fn kill(&mut self) {
-        if self.dead {
-            window().location().reload().expect("a page reloads");
-            return;
-        }
-        self.dead = true;
-        if let Some(worker) = self.worker.take() {
+/// The killswitch (docs/GLYPH.md "Killswitch": the device's one physical control, a power cut with no firmware in the loop; docs/KILLSWITCH.md: the keys are gone with the power, the sealed blocks stay).
+/// The worker is ended where it stands, and with it the vault's open keys, the only copy this page has of them; the device's seed and its wallpaper are dropped; a boot under way stops where it is; the glass is dark and takes no touch. Nothing is asked and nothing is tidied, as a power cut asks nothing.
+fn cut() {
+    POWER.set(Power::Dead);
+    shell(|s| {
+        if let Some(worker) = s.worker.take() {
             worker.terminate();
         }
-        (self.wall, self.unlocking, self.fining, self.keeps) = (None, None, None, false);
-        if let Some(e) = window().document().and_then(|d| d.get_element_by_id("kill")) {
-            e.set_text_content(Some("Power on"));
+        s.boot = None;
+        s.gpu.clear_ground();
+        s.show();
+        // The boot path, if it waits on the worker's word, goes on to find the power gone.
+        if let Some(go) = s.waiting.take() {
+            let _ = go.call0(&JsValue::NULL);
         }
-        say("The killswitch cut the power. The keys were only in memory and are gone; what the device kept stays sealed on the disk. Power on starts it cold.");
-        self.ask();
-    }
+    });
+    with(|app| {
+        if let Some(worker) = app.worker.take() {
+            worker.terminate();
+        }
+        (app.wall, app.unlocking, app.fining, app.keeps) = (None, None, None, false);
+        app.ask();
+    });
+    label("Power on");
+    say("The killswitch cut the power. The keys were only in memory and are gone; what the device kept stays sealed on the disk. Power on starts it cold.");
+}
 
-    /// Start over: the vault's two files removed and the page loaded again, a device no one has used. The worker does it (work.rs job 3); a killed device has none, so the next page's does.
-    fn start_over(&mut self) {
-        let wipe = js_sys::Array::of1(&JsValue::from(crate::work::JOB_WIPE));
-        if let Some(worker) = &self.worker {
-            let _ = worker.post_message(&wipe);
+/// The page's power control: on a device that is off, the power on; on one that has power, the killswitch.
+fn power() {
+    match POWER.get() {
+        Power::Off => {
+            POWER.set(Power::Booting);
+            label("Killswitch");
+            say("");
+            let zero = now();
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Err(e) = boot(zero).await {
+                    say(&e);
+                }
+            });
+        }
+        // A killed device's ended worker holds the vault's files until its page goes: the power on is the page again, marked.
+        Power::Dead => {
+            let _ = window().location().set_hash(POWER_ON);
+            window().location().reload().expect("a page reloads");
+        }
+        Power::Wiping => {}
+        Power::Booting | Power::On => cut(),
+    }
+}
+
+/// Start over: the killswitch, then the vault's two files removed, and the device left off, one no one has used (owner, 2026-12-16: "start over should trigger a killswitch and requiring the user to power it on").
+/// The page loads again marked to wipe (`run`), since a worker this page ended still holds the files.
+fn start_over() {
+    if matches!(POWER.get(), Power::Booting | Power::On) {
+        cut();
+    }
+    let _ = window().location().set_hash(WIPE_FIRST);
+    window().location().reload().expect("a page reloads");
+}
+
+/// The worker's answer to the wipe (work.rs job 3): that worker ended, so the device's name and files are free, and the device off, to be powered on.
+fn wiped(done: bool, words: &str) {
+    shell(|s| {
+        if let Some(worker) = s.worker.take() {
+            worker.terminate();
+        }
+    });
+    let _ = window().location().set_hash("");
+    POWER.set(Power::Off);
+    show_kept(false);
+    if done {
+        say("Started over: this device keeps nothing and is bound to no one. Power on starts it.");
+    } else {
+        say(&format!("The device was not wiped ({words})."));
+    }
+}
+
+/// The worker's word on what the device keeps, and the last boot's length it kept (microseconds, 0 for none): the worker's step ends, the ring has its scale, and the boot path goes on if it was waiting.
+/// The ring is drawn by the boot path's next step, as the kernel's draws what another core finished.
+fn probed(state: u32, words: &str, span_us: f64) {
+    shell(|s| {
+        if s.kept.is_some() {
             return;
         }
-        // Its ended worker's hold on the two files goes only with the page, so the page loads again marked to wipe before anything else (`run`).
-        let _ = window().location().set_hash(WIPE_FIRST);
-        window().location().reload().expect("a page reloads");
+        s.kept = Some((state, words.into()));
+        if let Some(boot) = s.boot.as_mut() {
+            boot.end(Step::Worker, now());
+            boot.scale(span_us * (1. / 1000.));
+        }
+        if let Some(go) = s.waiting.take() {
+            let _ = go.call0(&JsValue::NULL);
+        }
+    });
+}
+
+/// The worker did not start, or stopped on an error: the device goes on with nothing kept, and says so.
+fn failed() {
+    let words = "the page's worker did not start";
+    if POWER.get() == Power::Wiping {
+        return wiped(false, words);
     }
+    shell(|s| s.worker = None);
+    probed(0, words, 0.);
+    with(|app| {
+        (app.worker, app.fining, app.unlocking, app.keeps) = (None, None, None, false);
+        say(&format!("Nothing is kept in this tab ({words})."));
+    });
+}
+
+/// The second thread (work.rs, started by web/alumina/worker.js), its answers sent where they go. None from a browser that gives the page no worker.
+fn worker() -> Option<web_sys::Worker> {
+    let options = web_sys::WorkerOptions::new();
+    options.set_type(web_sys::WorkerType::Module);
+    let worker = web_sys::Worker::new_with_options("./worker.js", &options).ok()?;
+    listen(&worker, "message", move |e: web_sys::MessageEvent| {
+        let msg: js_sys::Array = e.data().unchecked_into();
+        // The worker is this crate too (work.rs): its answers have the shape written there.
+        let num = |i: u32| msg.get(i).as_f64().expect("an answer's numbers are numbers") as u32;
+        let words = msg.get(2).as_string().unwrap_or_default();
+        match num(0) {
+            crate::work::JOB_MARK => {
+                let bytes = js_sys::Uint8Array::new(&msg.get(2)).to_vec();
+                let px: Vec<u64> = bytemuck::pod_collect_to_vec(&bytes);
+                with(|app| app.refined(num(1), &px));
+            }
+            crate::work::JOB_PROBE => probed(num(1), &words, msg.get(3).as_f64().unwrap_or(0.)),
+            crate::work::JOB_UNLOCK => with(|app| app.unlocked(num(1), &words, &msg.get(3).unchecked_into())),
+            // A value the vault did not take: the page says so, and goes on.
+            crate::work::JOB_PUT => say(&format!("The device did not keep that ({words}).")),
+            crate::work::JOB_WIPE => wiped(num(1) == 1, &words),
+            job => panic!("no answer {job}"),
+        }
+    });
+    // A worker whose script does not load answers nothing.
+    listen(&worker, "error", move |_: web_sys::Event| failed());
+    Some(worker)
+}
+
+/// The browser's next shown frame.
+async fn shown() {
+    let frame = js_sys::Promise::new(&mut |go, _| {
+        window().request_animation_frame(&go).expect("the page gives frames");
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(frame).await;
+}
+
+/// A step of the boot path has ended: on the ring, shown, and the path goes on from there, so the showing is the black between two wedges. False when the power went meanwhile.
+async fn stepped(step: Step) -> bool {
+    shell(|s| {
+        if let Some(boot) = s.boot.as_mut() {
+            boot.step(step, now());
+        }
+        s.show();
+    });
+    shown().await;
+    shell(|s| {
+        if let Some(boot) = s.boot.as_mut() {
+            boot.path(now());
+        }
+    });
+    POWER.get() == Power::Booting
+}
+
+/// The boot, from the press at `zero` (the browser's clock) to the attest screen's first frame: the device made, step by step, each step on the ring as it ends (boot.rs).
+async fn boot(zero: f64) -> Result<(), String> {
+    // The reason's disc answers the press; the worker starts beside the boot path, and is asked what the device keeps.
+    let (w, h) = shell(|s| {
+        let (_, w, h) = glass(s.canvas.width(), s.canvas.height());
+        let mut boot = Boot::new(zero, w as usize);
+        s.worker = worker().filter(|k| k.post_message(&js_sys::Array::of1(&JsValue::from(crate::work::JOB_PROBE))).is_ok());
+        match s.worker {
+            Some(_) => boot.begin(Step::Worker, now()),
+            None => s.kept = Some((0, "this browser gave the page no worker".into())),
+        }
+        s.boot = Some(boot);
+        s.show();
+        (w as usize, h as usize)
+    })
+    .ok_or("the device has no glass")?;
+    shown().await;
+    shell(|s| s.boot.as_mut().map(|b| b.path(now())));
+    let glyphs = Glyphs::with_arena(ferros_glyphs::FONT, 1 << 15).ok_or("the typeface does not load")?;
+    if !stepped(Step::Typeface).await {
+        return Ok(());
+    }
+    let chrome = Chrome::new(w, h, Sys::default());
+    if !stepped(Step::Chrome).await {
+        return Ok(());
+    }
+    let faces = crate::faces::all();
+    // The clock and the calculator a quarter larger than the rest: they hold the most to read.
+    let sizes: Vec<f64> = faces.iter().map(|f| if matches!(f.name(), "clock" | "basecalc") { 1.25 } else { 1. }).collect();
+    let (cx, cy, cr) = chrome.circle();
+    let deck = Deck::new(faces, &sizes, w as f64, h as f64, (cx, cy), cr);
+    if !stepped(Step::Deck).await {
+        return Ok(());
+    }
+    let attest = Attest::new(w, h, blake3::derive_key(MARK_CONTEXT, &[]));
+    if !stepped(Step::Mark).await {
+        return Ok(());
+    }
+    // The worker's word, when it has not come yet.
+    let word = shell(|s| s.kept.is_none().then(|| js_sys::Promise::new(&mut |go, _| s.waiting = Some(go)))).flatten();
+    if let Some(word) = word {
+        let _ = wasm_bindgen_futures::JsFuture::from(word).await;
+    }
+    if !stepped(Step::Vault).await {
+        return Ok(());
+    }
+    // Another tab is the device: this one stays on its ring and takes nothing, for as long as that one is open.
+    if shell(|s| s.kept.as_ref().is_some_and(|k| k.0 == 3)) == Some(true) {
+        say("This device is open in another tab. It is one device with one glass: use it there, or close that tab and load this one again.");
+        return Ok(());
+    }
+    let Shell { mut gpu, canvas, codes, boot, worker, kept, .. } = SHELL.with(|s| s.borrow_mut().take()).ok_or("the device has no glass")?;
+    let (mut boot, (state, words)) = (boot.ok_or("the boot has no ring")?, kept.ok_or("the worker gave no word")?);
+    let frame = Closure::<dyn FnMut()>::new(|| with(App::draw));
+    let frame_fn: js_sys::Function = frame.as_ref().unchecked_ref::<js_sys::Function>().clone();
+    frame.forget();
+    // The boot is over: its ring whole on the glass for the frame before the attest screen's, and its length kept for the next boot's scale.
+    boot.step(Step::Init, now());
+    let span = boot.close();
+    let (top, px) = boot.band();
+    gpu.ground_rows(top as u32, px);
+    gpu.frame(None, BLACK, dim(&Sys::default()))?;
+    if let Some(worker) = &worker {
+        let _ = worker.post_message(&js_sys::Array::of2(&JsValue::from(crate::work::JOB_BOOT), &JsValue::from(libm::floor(span * 1000.))));
+    }
+    let mut app = App { gpu, deck, chrome, fronted: None, fingers: Vec::new(), pinching: false, system: false, asked_of: Vec::new(), attest, screen: Screen::Attest, codes, stale: true, keeps: false, unlocking: None, worker, mark_gen: 0, fining: None, shown: String::new(), wall: None, glyphs, canvas, theme: 0, base: 10, last: 0., moving: false, asked: false, timeout: None, frame: frame_fn };
+    // A glass that changed size while the boot ran: everything made for the old one, made again.
+    let (_, gw, gh) = glass(app.canvas.width(), app.canvas.height());
+    if app.chrome.size() != (gw as usize, gh as usize) {
+        app.relaid();
+    }
+    app.probed(state, &words);
+    APP.with(|a| *a.borrow_mut() = Some(app));
+    POWER.set(Power::On);
+    Ok(())
 }
 
 /// `f` with the app, when it is up.
@@ -538,11 +837,9 @@ fn with(f: impl FnOnce(&mut App)) {
 
 /// `f` with the app, when it is up and has power: a killed device takes no touch and no key.
 fn live(f: impl FnOnce(&mut App)) {
-    with(|app| {
-        if !app.dead {
-            f(app)
-        }
-    });
+    if POWER.get() == Power::On {
+        with(f)
+    }
 }
 
 /// A listener on `target` for `kind`, kept for the page's life.
@@ -571,21 +868,13 @@ async fn run() -> Result<(), String> {
     let (across, down) = pixels(&canvas);
     canvas.set_width(across);
     canvas.set_height(down);
-    let (rim, w, h) = glass(across, down);
+    let (rim, _, _) = glass(across, down);
     let gpu = Gpu::new(canvas.clone(), across, down, rim).await?;
-    let glyphs = Glyphs::with_arena(ferros_glyphs::FONT, 1 << 15).ok_or("the typeface does not load")?;
-    let faces = crate::faces::all();
-    // The clock and the calculator a quarter larger than the rest: they hold the most to read.
-    let sizes: Vec<f64> = faces.iter().map(|f| if matches!(f.name(), "clock" | "basecalc") { 1.25 } else { 1. }).collect();
-    let chrome = Chrome::new(w as usize, h as usize, Sys::default());
-    body(&gpu, &chrome, &Codes::new(), rim);
-    let (cx, cy, cr) = chrome.circle();
-    let deck = Deck::new(faces, &sizes, w as f64, h as f64, (cx, cy), cr);
-    let frame = Closure::<dyn FnMut()>::new(|| with(App::draw));
-    let frame_fn: js_sys::Function = frame.as_ref().unchecked_ref::<js_sys::Function>().clone();
-    frame.forget();
-    let attest = Attest::new(w as usize, h as usize, blake3::derive_key(MARK_CONTEXT, &[]));
-    APP.with(|a| *a.borrow_mut() = Some(App { gpu, deck, chrome, fronted: None, dead: false, fingers: Vec::new(), pinching: false, system: false, asked_of: Vec::new(), attest, screen: Screen::Attest, codes: Codes::new(), stale: true, probing: false, keeps: false, unlocking: None, worker: None, mark_gen: 0, fining: None, shown: String::new(), wall: None, glyphs, canvas: canvas.clone(), theme: 0, base: 10, last: 0., moving: false, asked: false, timeout: None, frame: frame_fn }));
+    // The very first pass: the device itself, its body and the glass's edge round a glass that gives no light, before anything that runs on it is made.
+    let mut first = Shell { gpu, canvas: canvas.clone(), codes: Codes::new(), trim: Vec::new(), boot: None, worker: None, kept: None, waiting: None };
+    first.lay();
+    first.show();
+    SHELL.with(|s| *s.borrow_mut() = Some(first));
 
     // The pointer, in device pixels of the glass: the canvas's, less the rim.
     fn at(e: &web_sys::PointerEvent, canvas: &web_sys::HtmlCanvasElement) -> (f64, f64) {
@@ -758,90 +1047,55 @@ async fn run() -> Result<(), String> {
         })
     });
     listen(&window(), "resize", move |_: web_sys::Event| {
+        // Before its boot has ended the device is its shell: the body and the glass at the new size, and the ring when one is up.
+        shell(|s| {
+            let (across, down) = pixels(&s.canvas);
+            if (across, down) != (s.canvas.width(), s.canvas.height()) && across > 0 && down > 0 {
+                s.canvas.set_width(across);
+                s.canvas.set_height(down);
+                s.gpu.resize(across, down, glass(across, down).0);
+                s.lay();
+                s.show();
+            }
+        });
         with(|app| {
             let (across, down) = pixels(&app.canvas);
             if (across, down) != (app.canvas.width(), app.canvas.height()) && across > 0 && down > 0 {
                 app.canvas.set_width(across);
                 app.canvas.set_height(down);
-                let (rim, w, h) = glass(across, down);
-                app.gpu.resize(across, down, rim);
-                app.chrome = Chrome::new(w as usize, h as usize, app.chrome.sys);
-                app.fronted = None;
-                app.system = false;
-                body(&app.gpu, &app.chrome, &app.codes, rim);
-                let (cx, cy, cr) = app.chrome.circle();
-                app.deck.resize(w as f64, h as f64, (cx, cy), cr);
-                app.attest.resize(w as usize, h as usize);
-                app.stale = true;
-                app.mark_gen += 1;
-                app.refine();
-                // The wallpaper is a picture of its frame's size: the same seed's, drawn again.
-                if let Some((wall, seed)) = app.wall.as_mut() {
-                    *wall = Wall::new(seed, w as usize, h as usize);
-                }
-                app.ask();
+                app.gpu.resize(across, down, glass(across, down).0);
+                app.relaid();
             }
         })
     });
-    // The second thread, for the mark's fine pass. A browser that gives none leaves the mark at its quick pass.
-    let options = web_sys::WorkerOptions::new();
-    options.set_type(web_sys::WorkerType::Module);
-    if let Ok(worker) = web_sys::Worker::new_with_options("./worker.js", &options) {
-        listen(&worker, "message", move |e: web_sys::MessageEvent| {
-            let msg: js_sys::Array = e.data().unchecked_into();
-            // The worker is this crate too (work.rs): its answers have the shape written there.
-            let num = |i: u32| msg.get(i).as_f64().expect("an answer's numbers are numbers") as u32;
-            let words = msg.get(2).as_string().unwrap_or_default();
-            match num(0) {
-                crate::work::JOB_MARK => {
-                    let bytes = js_sys::Uint8Array::new(&msg.get(2)).to_vec();
-                    let px: Vec<u64> = bytemuck::pod_collect_to_vec(&bytes);
-                    with(|app| app.refined(num(1), &px));
-                }
-                crate::work::JOB_PROBE => with(|app| app.probed(num(1), &words)),
-                crate::work::JOB_UNLOCK => with(|app| app.unlocked(num(1), &words, &msg.get(3).unchecked_into())),
-                // A value the vault did not take: the page says so, and goes on.
-                crate::work::JOB_PUT => say(&format!("The device did not keep that ({words}).")),
-                // Wiped: the page starts again, on a device no one has used. Not wiped: the page says why.
-                crate::work::JOB_WIPE if num(1) == 1 => {
-                    // The worker ended first, so the device's name is free for the page that loads next.
-                    with(|app| {
-                        if let Some(worker) = app.worker.take() {
-                            worker.terminate();
-                        }
-                    });
-                    let _ = window().location().set_hash("");
-                    window().location().reload().expect("a page reloads")
-                }
-                crate::work::JOB_WIPE => say(&format!("The device was not wiped ({words}).")),
-                job => panic!("no answer {job}"),
-            }
-        });
-        // A worker whose script does not load answers nothing: the page goes on without one.
-        listen(&worker, "error", move |_: web_sys::Event| {
-            with(|app| {
-                app.worker = None;
-                app.fining = None;
-                app.probed(0, "the page's worker did not start");
-            })
-        });
-        with(|app| {
-            // What the device keeps, before the first frame; or, marked so, the wipe before that, whose answer loads the page again unmarked.
-            let first = if window().location().hash().as_deref() == Ok(WIPE_FIRST) { crate::work::JOB_WIPE } else { crate::work::JOB_PROBE };
-            if worker.post_message(&js_sys::Array::of1(&JsValue::from(first))).is_ok() {
-                app.probing = true;
-            }
-            app.worker = Some(worker);
-            app.refine();
-        });
-    }
-    // The page's two controls beside the device (index.html): the killswitch, and start over.
+    // The page's two controls beside the device (index.html): the power, and start over.
     if let Some(kill) = window().document().and_then(|d| d.get_element_by_id("kill")) {
-        listen(&kill, "click", move |_: web_sys::Event| with(App::kill));
+        listen(&kill, "click", move |_: web_sys::Event| power());
     }
     if let Some(wipe) = window().document().and_then(|d| d.get_element_by_id("wipe")) {
-        listen(&wipe, "click", move |_: web_sys::Event| with(App::start_over));
+        listen(&wipe, "click", move |_: web_sys::Event| start_over());
     }
-    with(App::ask);
+    // What the page before this one asked of it, each mark read once.
+    match window().location().hash().as_deref() {
+        // The wipe, by a worker of its own that is ended when it answers; the device stays off.
+        Ok(WIPE_FIRST) => {
+            POWER.set(Power::Wiping);
+            let asked = shell(|s| {
+                s.worker = worker().filter(|k| k.post_message(&js_sys::Array::of1(&JsValue::from(crate::work::JOB_WIPE))).is_ok());
+                s.worker.is_some()
+            });
+            if asked != Some(true) {
+                wiped(false, "this browser gave the page no worker");
+            }
+        }
+        // The power back on after the killswitch: the press was the page before's, so the boot's zero is this page's own.
+        Ok(POWER_ON) => {
+            let _ = window().location().set_hash("");
+            POWER.set(Power::Booting);
+            label("Killswitch");
+            boot(0.).await?;
+        }
+        _ => {}
+    }
     Ok(())
 }
