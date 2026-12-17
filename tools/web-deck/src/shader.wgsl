@@ -1,4 +1,4 @@
-// The glass's compose: one pass over the canvas, every circle front to back under what is already there, then the ground (the person's wallpaper behind the deck, or the attest screen whole), the field last, then the one step back to light for the browser's sRGB canvas.
+// The glass's compose: one pass over the canvas, front to back: the front (the glass's trim, the helm, the console and the drawer), every circle under what is already there, then the ground (the person's wallpaper behind the deck, or the attest screen whole), the field last, then the one step back to light for the browser's sRGB canvas.
 // A pixel is ferros's α + darkness (G2t16): four counts of 65536ths, α and each channel's premultiplied darkness of a VSF RGB gamma2tanh code.
 
 struct Circle {
@@ -17,6 +17,8 @@ struct Deck {
     // The field under every circle: darkness of blue, green, red, then α, the atlas's lane order.
     field: vec4f,
     count: u32,
+    // The share of its light the panel gives: 1 at its brightest, less as the person turns the brightness down.
+    dim: f32,
 }
 
 @group(0) @binding(0) var<uniform> deck: Deck;
@@ -24,6 +26,8 @@ struct Deck {
 @group(0) @binding(2) var atlas: texture_2d<u32>;
 // The ground: the canvas's own size, a texel a pixel, empty (α 0) where nothing is drawn yet.
 @group(0) @binding(3) var ground: texture_2d<u32>;
+// The front: the canvas's own size too, empty where the system draws nothing in front of the deck.
+@group(0) @binding(4) var front: texture_2d<u32>;
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -72,8 +76,12 @@ fn oetf(v: f32) -> f32 {
 fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
     let p = at.xy;
     // Front to back: each layer lands in the room the α so far leaves (`under`: d + s · (65536 − α) / 65536, every lane alike), and an opaque pixel ends the walk.
-    var acc = vec4f(0.);
+    // The front goes into the empty accumulator first: what is in front of everything is composed before everything.
+    var acc = vec4f(textureLoad(front, vec2i(p), 0));
     for (var i = 0u; i < deck.count; i++) {
+        if acc.w >= 65535. {
+            break;
+        }
         let k = circles[i];
         let cover = edge(distance(p, k.centre) - k.radius);
         if cover > 0. {
@@ -91,7 +99,8 @@ fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
     // The panel boundary: light over black is α − darkness, a gamma2tanh code; its light is atanh(code)² (vsf's linearize_gamma2tanh).
     let code = (vec3f(acc.w) - acc.zyx) * (1. / 65536.);
     let root = atanh(code);
-    let light = root * root;
+    // The brightness is the panel's, not the picture's: on the device it sets the white's luminance (payloads/display panel.rs `brightness_f`), which a page cannot, so here the light itself is scaled by the same share.
+    let light = root * root * deck.dim;
     // VSF RGB to linear sRGB, vsf's VSF_RGB2SRGB (column-major).
     let m = mat3x3f(2.0357785, -0.22416154, -0.013291905, -0.82268447, 1.2170213, -0.07314528, -0.008118144, -0.044580925, 0.9950618);
     var c = m * light;

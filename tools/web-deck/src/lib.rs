@@ -19,3 +19,4 @@ mod opfs;
 mod web;
 #[cfg(target_arch = "wasm32")]
 mod work;
+pub mod chrome;

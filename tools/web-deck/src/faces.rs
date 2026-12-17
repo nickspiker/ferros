@@ -19,11 +19,30 @@ use ferros_puck::{fmt, Full, Writer, LIST_MAX, OSC};
 use ferros_sky::{Illumination, MoonDay, Place, SunDay};
 use ferros_tide::station::{unit, Catalog, Station};
 use ferros_tide::Tide;
+use vsf::file_format::{VsfHeader, VsfSection};
+use vsf::{EtType, VsfType};
 
 // basecalc's dial as the puck builds it: std/basecalc/src/main.rs has it for ferros alone, so it is taken in here by path, unchanged.
 #[allow(dead_code)]
 #[path = "../../../std/basecalc/src/dial.rs"]
 mod dial;
+
+/// A kept document's section `name`, when the document is whole (its provenance hash holds) and has one: how each puck reads its own value back (payloads/pucks/src/timer.rs `load`, calendar.rs `load`).
+fn kept_section(doc: &[u8], name: &str) -> Option<VsfSection> {
+    vsf::verification::is_original(doc).ok()?;
+    let (h, end) = VsfHeader::decode(doc).ok()?;
+    h.sections(doc, end).ok()?.into_iter().find(|s| s.name == name)
+}
+
+/// A section's 64-bit float field.
+fn kept_float(s: &VsfSection, name: &str) -> Option<f64> {
+    s.get_field(name)?.values.iter().find_map(|v| if let VsfType::f6(x) = v { Some(*x) } else { None })
+}
+
+/// A section as its puck's whole document, stamped `now`.
+fn kept_document(s: VsfSection, now: i64) -> Option<Vec<u8>> {
+    vsf::VsfBuilder::new().creation_time_oscillations(now).provenance_only().add_section_direct(s).build().ok()
+}
 
 /// Every face the demo has, in deck order.
 pub fn all() -> Vec<Box<dyn Face>> {
@@ -281,6 +300,21 @@ impl Face for Calendar {
         self.moved = true;
         true
     }
+    /// calendar.rs `keep`: the view at rest, which is where a settle under way lands.
+    fn kept(&self, now: i64) -> Option<(&'static [u8], Vec<u8>)> {
+        let v = self.settle.map_or(self.view, |t| View { shift: t.shift + t.slide, slide: 0., turns: t.turns });
+        let mut s = VsfSection::new("calendar");
+        s.add_field("shift", VsfType::f6(v.shift));
+        s.add_field("turns", VsfType::f6(v.turns));
+        Some((b"calendar", kept_document(s, now)?))
+    }
+    /// calendar.rs `load`, with its checks: a shift must be a time (finite), the weeks on the face a positive one, or the face has no geometry to draw.
+    fn restore(&mut self, doc: &[u8]) {
+        let Some(s) = kept_section(doc, "calendar") else { return };
+        let (Some(shift), Some(turns)) = (kept_float(&s, "shift").filter(|t| t.is_finite()), kept_float(&s, "turns").filter(|t| t.is_finite() && *t > 0.)) else { return };
+        self.view = View { shift, slide: 0., turns };
+        (self.drag, self.settle) = (None, None);
+    }
 }
 
 // ---------------------------------------------------------------- timer
@@ -454,6 +488,50 @@ impl Face for TimerFace {
         let (a, b) = (timer::angle(q14(from.0, d), q14(from.1, d)), timer::angle(q14(to.0, d), q14(to.1, d)));
         self.st.turn(timer::unwrap(a, b), ferros_faces::osc(env.now));
         true
+    }
+    /// timer.rs `keep`: the mode, the time set, the timer's end or its time left, the stopwatch's start or its count.
+    fn kept(&self, now: i64) -> Option<(&'static [u8], Vec<u8>)> {
+        let (st, when) = (&self.st, |t: i128| VsfType::e(i64::try_from(t).map_or(EtType::e7(t), EtType::e6)));
+        let mut s = VsfSection::new("timer");
+        s.add_field("stopwatch", VsfType::u0(st.stopwatch));
+        s.add_field("set", VsfType::f6(st.set));
+        match st.run {
+            Run::Idle => {}
+            Run::Running { end } => s.add_field("end", when(end)),
+            Run::Paused { left } => s.add_field("left", VsfType::f6(left)),
+        }
+        match st.watch {
+            Watch::Running { since } => s.add_field("since", when(since as i128)),
+            Watch::Stopped { elapsed } => s.add_field("elapsed", VsfType::f6(elapsed)),
+        }
+        Some((b"timer", kept_document(s, now)?))
+    }
+    /// timer.rs `load`, with its checks: a time set must be a time (finite, more than zero) for the dial to turn it, a time left likewise, a count not negative.
+    /// So a timer started before a reload is still running after it, and one whose end passed meanwhile is done.
+    fn restore(&mut self, doc: &[u8]) {
+        let Some(s) = kept_section(doc, "timer") else { return };
+        let when = |name: &str| {
+            s.get_field(name)?.values.iter().find_map(|v| match v {
+                VsfType::e(EtType::e5(t)) => Some(*t as i128),
+                VsfType::e(EtType::e6(t)) => Some(*t as i128),
+                VsfType::e(EtType::e7(t)) => Some(*t),
+                _ => None,
+            })
+        };
+        let Some(set) = kept_float(&s, "set").filter(|t| t.is_finite() && *t > 0.) else { return };
+        let Some(stopwatch) = s.get_field("stopwatch").and_then(|f| f.values.iter().find_map(|v| v.as_u64())) else { return };
+        let run = match (when("end"), kept_float(&s, "left").filter(|t| t.is_finite() && *t > 0.)) {
+            (Some(end), _) => Run::Running { end },
+            (None, Some(left)) => Run::Paused { left },
+            (None, None) => Run::Idle,
+        };
+        let watch = match (when("since").and_then(|t| i64::try_from(t).ok()), kept_float(&s, "elapsed").filter(|t| t.is_finite() && *t >= 0.)) {
+            (Some(since), _) => Watch::Running { since },
+            (None, Some(elapsed)) => Watch::Stopped { elapsed },
+            (None, None) => Watch::Stopped { elapsed: 0. },
+        };
+        self.st = State { stopwatch: stopwatch != 0, set, run, watch };
+        self.armed = None;
     }
 }
 
@@ -662,6 +740,30 @@ mod tests {
             c.paint(&mut px, D, &mut env);
         }
         assert_eq!(c.view.shift, 0.);
+    }
+
+    /// A timer set running and a calendar turned are kept as their pucks keep them, and a new face takes each back: the timer still running to the same end.
+    #[test]
+    fn the_timer_and_the_calendar_come_back() {
+        let mut t = TimerFace::new();
+        t.st.set = 300.;
+        t.st.toggle(1 << 40);
+        let (name, doc) = t.kept(1 << 40).expect("a timer keeps its state");
+        assert_eq!(name, b"timer");
+        let mut back = TimerFace::new();
+        back.restore(&doc);
+        assert!(back.st == t.st && matches!(back.st.run, Run::Running { .. }));
+        // A document that is not whole changes nothing.
+        let mut cut = TimerFace::new();
+        cut.restore(&doc[..doc.len() - 1]);
+        assert!(cut.st == TimerFace::new().st);
+        let mut c = Calendar::new();
+        c.view = View { shift: 86400., slide: 0., turns: 8. };
+        let (name, doc) = c.kept(1 << 40).expect("a calendar keeps its view");
+        assert_eq!(name, b"calendar");
+        let mut back = Calendar::new();
+        back.restore(&doc);
+        assert!(back.view == c.view);
     }
 
     #[test]

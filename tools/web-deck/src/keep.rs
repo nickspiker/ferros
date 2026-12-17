@@ -4,7 +4,10 @@
 //! - **Bound**: a vault with anything in it is a bound device. The handle that opens it is the one whose keys find `ahau.wallpaper` and whose wallpaper seed it holds; any other finds nothing, and is denied.
 //! No browser here: the two devices are the caller's (opfs.rs in a browser, memory in the tests).
 
+use crate::chrome::Sys;
 use ferros_kept::secret::{self, Kind};
+use vsf::file_format::{VsfHeader, VsfSection};
+use vsf::VsfType;
 use ferros_store::{Domain, Nonces, Store};
 use manifestus::{BlockDev, DeletePolicy, Mirror, Vault};
 
@@ -19,6 +22,33 @@ const SEAL_CONTEXT: &str = "ferros.org demo 2026-12-16 vault sealing key";
 
 /// The wallpaper seed's name, as the device names it: the scope `ahau.` and the value `wallpaper`.
 const WALLPAPER: &[u8] = b"ahau.wallpaper";
+
+/// The deck's places, as the device's map names them: its scope `map.` and ferros_kept::deck's `deck`.
+pub const DECK: &[u8] = b"map.deck";
+/// The settings the chrome shows and changes (chrome.rs `Sys`), one document of the demo's own.
+/// On a device each is a preference the kernel keeps (ferros_sys `PREF_BRIGHTNESS`, `PREF_SOUND`, the torch's level, `PREF_RADIOS_OFF`) and do not disturb is the identity's; a page has no kernel, so they are kept together here.
+pub const SETTINGS: &[u8] = b"demo.settings";
+
+/// The settings as a document: a complete VSF file, one section `settings`, stamped `now` (Eagle oscillations).
+pub fn settings_document(sys: &Sys, now: i64) -> Option<Vec<u8>> {
+    let mut s = VsfSection::new("settings");
+    s.add_field("brightness", VsfType::u(sys.brightness as usize, false));
+    s.add_field("sound", VsfType::u(sys.sound as usize, false));
+    s.add_field("torch", VsfType::u(sys.torch as usize, false));
+    s.add_field("quiet", VsfType::u0(sys.dnd));
+    s.add_field("radios_off", VsfType::u(sys.radios_off as usize, false));
+    vsf::VsfBuilder::new().creation_time_oscillations(now).provenance_only().add_section_direct(s).build().ok()
+}
+
+/// The settings read back from a document that is whole. None for anything else: a field missing or past its range (a sound mode there is none of).
+pub fn settings_read(doc: &[u8]) -> Option<Sys> {
+    vsf::verification::is_original(doc).ok()?;
+    let (h, end) = VsfHeader::decode(doc).ok()?;
+    let sections = h.sections(doc, end).ok()?;
+    let s = sections.iter().find(|s| s.name == "settings")?;
+    let byte = |name: &str| s.get_field(name)?.values.iter().find_map(|v| v.as_u64()).and_then(|v| u8::try_from(v).ok());
+    Some(Sys { brightness: byte("brightness")?, sound: byte("sound").filter(|m| *m < 3)?, torch: byte("torch")?, dnd: byte("quiet")? != 0, radios_off: byte("radios_off")? })
+}
 
 /// What presenting a seed did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,6 +99,18 @@ impl<A: BlockDev, B: BlockDev, N: Nonces> Keep<A, B, N> {
         } else {
             Ok(Unlocked::Denied)
         }
+    }
+
+    /// A value kept under the identity's domain, written thru to both copies before this returns, as every write on the device is. Refused until a seed has opened the device.
+    pub fn put(&mut self, name: &[u8], doc: &[u8]) -> Result<(), String> {
+        let d = self.domain.as_ref().ok_or("no handle has opened this device")?;
+        self.store.put(d, name, doc).map_err(|e| format!("the vault did not take the value: {e:?}"))
+    }
+
+    /// The value kept under `name`: None when there is none, or no seed has opened the device.
+    pub fn get(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        let d = self.domain.as_ref()?;
+        self.store.get(d, name).ok().flatten()
     }
 }
 
@@ -123,6 +165,14 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_come_back() {
+        let sys = Sys { brightness: 40, sound: 2, torch: 200, dnd: true, radios_off: 5 };
+        let doc = settings_document(&sys, 1).expect("the settings make a document");
+        assert_eq!(settings_read(&doc), Some(sys));
+        assert_eq!(settings_read(&doc[..doc.len() - 1]), None);
+    }
+
+    #[test]
     fn binds_then_takes_its_seed_alone_across_a_reload() {
         let (a, b) = (Mem::new(), Mem::new());
         let (mine, other) = ([3u8; 32], [4u8; 32]);
@@ -131,14 +181,19 @@ mod tests {
             assert!(!k.bound());
             assert_eq!(k.unlock(&mine), Ok(Unlocked::Bound));
             assert!(k.bound());
+            assert_eq!(k.put(b"map.deck", b"the places"), Ok(()));
         }
         // The same blocks again, as a reload finds them.
         let mut k = Keep::open(a.clone(), b.clone(), Count(1 << 32), now).expect("the vault again");
         assert!(k.bound());
         assert_eq!(k.unlock(&other), Ok(Unlocked::Denied));
         assert!(k.domain.is_none());
+        // Denied, the device gives nothing and takes nothing.
+        assert!(k.get(b"map.deck").is_none() && k.put(b"map.deck", b"another's").is_err());
         assert_eq!(k.unlock(&mine), Ok(Unlocked::Opened));
         assert!(k.domain.is_some());
+        assert_eq!(k.get(b"map.deck").as_deref(), Some(&b"the places"[..]));
+        assert!(k.get(b"timer.timer").is_none());
         // The two copies hold the same blocks: the second is the first's mirror.
         assert!(*a.0.lock().unwrap() == *b.0.lock().unwrap());
     }

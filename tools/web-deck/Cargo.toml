@@ -36,6 +36,8 @@ vsf = { version = "0.11", path = "../../../vsf", default-features = false }
 manifestus = { path = "../../../manifestus", default-features = false }
 ferros_store = { path = "../../crates/store" }
 ferros_kept = { path = "../../crates/kept" }
+# The system's controls (chrome.rs): the vessel every console and quick circle's body is, the orb crate's, as the display draws it.
+orb = { path = "../../crates/orb" }
 # The person's wallpaper from their wallpaper seed (wall.rs): the crate's CPU rows, the one source the device's GPU kernels are recorded from.
 wallpaper = { path = "../../crates/wallpaper" }
 

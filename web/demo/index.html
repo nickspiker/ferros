@@ -81,7 +81,7 @@
 
       /* The Glyph from the front (docs/GLYPH.md): a sapphire face in a flush rubber rim, no port, no button, no opening, as tall as the window allows.
          Every length is a share of the glass's width, taken as 1344 units (the panel the layout is drawn for, 2992 tall), a 6 inch face making a millimetre about 21.5 of them:
-         the rim 1.5 mm (32), the case's corners 6 mm (129), the sapphire's 8.5 mm (183), so the rubber is widest at the corners, where a drop lands. */
+         the rim 1.5 mm (32), the case's corners 6 mm (129). The glass drawn is the Pro's panel, the one the system's layout is solved for, so its corners are that panel's (80.5); ferros draws its own trim inside them. */
       #glyph {
          height: min(88vh, calc(92vw * 3056 / 1408));
          aspect-ratio: 1408 / 3056;
@@ -98,7 +98,7 @@
          display: block;
          width: calc(100% * 1344 / 1408);
          height: calc(100% * 2992 / 3056);
-         border-radius: calc(100% * 183 / 1344) / calc(100% * 183 / 2992);
+         border-radius: calc(100% * 80.5 / 1344) / calc(100% * 80.5 / 2992);
          touch-action: none;
          user-select: none;
       }
@@ -161,7 +161,8 @@
       <p id="kept" hidden>This device is kept in your browser, sealed under the handle you presented, and goes nowhere else. <a id="wipe" href="#">Wipe this device</a></p>
 
       <p>This is ferros on a Glyph, the device it is made for. It opens where a device no one has used opens: the attest screen. Type a handle, any handle, on its keys or yours, and present it. The mark follows every letter, and what you typed becomes this device's seed: its wallpaper is that handle's and no other's.</p>
-      <p>Then the deck. Each circle is a puck: a small program with a round face. Drag one and the deck packs itself around where you drop it. Tap or turn a face and the puck answers: set the timer, flip the calendar, do a sum.</p>
+      <p>Then the deck. Each circle is a puck: a small program with a round face. Drag one and it pushes the others aside and stays where you leave it; drag the plane between them, or turn the wheel, to move or size all of it. Tap or turn a face and the puck answers: set the timer, flip the calendar, do a sum.</p>
+      <p>Round the deck is the system. The ring at the bottom right is Deck: tap it to fit every circle to the glass, swipe it inward to pack them tight. The arrow at the bottom left is Back: tap it to undo, swipe it to do again. The circles along the top are the console: the clock and the radios. Pull down from the camera for the drawer: sound, brightness, the torch, do not disturb. Everything you arrange is kept; reload, present the same handle, and it is as you left it.</p>
 
       <h2>What is real here</h2>
       <table class="ledger">
@@ -169,6 +170,7 @@
          <tr><td>The wallpaper</td><td>The device's own picture of a seed: the same seed draws the same picture on every device. Here your processor draws it, a few rows a frame; a device draws it once on its GPU and keeps it.</td></tr>
          <tr><td>The faces</td><td>The device's own drawing code, compiled for your browser instead of the device. The sun, moon and tide are worked out here, now, from the same ephemeris and the same tide constituents.</td></tr>
          <tr><td>The pack</td><td>The device's own: the circles grow until they jam against each other and the glass.</td></tr>
+         <tr><td>The trim, the helm, the console, the drawer</td><td>Laid out by the device's own rules for this glass (every circle tangent to the glass, the big circle and its neighbours) and drawn as its display draws them, written again here from that code. The glass's corners are ferros's: two large, two small.</td></tr>
          <tr><td>The colour</td><td>The device's own pixels (opacity and darkness, 16 bits a channel, composed front to back), turned into your screen's sRGB in one last step.</td></tr>
       </table>
 
@@ -180,7 +182,10 @@
          <tr><td>The Glyph</td><td>A drawing of a device that is not built yet: a sapphire face in a rubber rim, sealed, with nothing to press.</td></tr>
          <tr><td>The place</td><td>The page does not ask where you are. It reads your clock's offset from UTC and stands the device on that meridian, 32 degrees north; the tide is the nearest of four stations it carries.</td></tr>
          <tr><td>The seal</td><td>On a device the vault's keys are held by hardware and never leave it. A browser has no such place, so here they are made from the handle you type: what is kept is as safe as that handle is hard to guess.</td></tr>
-         <tr><td>Memory</td><td>The vault keeps that the device is bound, and to which seed. The deck's own state is not in it yet: reload and the timer is gone; on a device it is in the vault before your finger lifts. Your browser may also clear the vault with the rest of this site's data.</td></tr>
+         <tr><td>The radios, the torch, the sound</td><td>A page has none. The radios show as a device's do while it looks for a network and finds none; the torch and the sound keep their setting and light and sound nothing; the battery has no reading. The console's circles open no pages here.</td></tr>
+         <tr><td>The brightness</td><td>A device sets its panel's light. A page cannot, so the picture itself is dimmed, by at most three stops.</td></tr>
+         <tr><td>Memory</td><td>The vault keeps the device's seed, where every circle stands, the timer, the calendar's view and the drawer's settings, each written as your finger lifts, as on a device. A timer left running is still running after a reload. The calculator's sum is not kept. Your browser may clear the vault with the rest of this site's data.</td></tr>
+         <tr><td>One device</td><td>It is open in one tab at a time: a second tab is told so and shows nothing.</td></tr>
       </table>
 
       <h2>What runs on this page</h2>

@@ -31,4 +31,11 @@ pub trait Face {
     fn drag(&mut self, _from: (f32, f32), _to: (f32, f32), _d: usize, _env: &mut Env) -> bool {
         false
     }
+    /// What the face keeps, as its puck keeps it on the device: the value's name in the puck's own scope and its document, a complete VSF file stamped `now` (Eagle oscillations). None for a face that keeps nothing.
+    /// Asked at each lift on the face; what the device's vault would hold then.
+    fn kept(&self, _now: i64) -> Option<(&'static [u8], Vec<u8>)> {
+        None
+    }
+    /// The face as its kept document says it was. A document that is not this face's, or not whole, leaves the face as it is.
+    fn restore(&mut self, _doc: &[u8]) {}
 }

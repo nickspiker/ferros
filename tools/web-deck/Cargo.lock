@@ -695,6 +695,7 @@ dependencies = [
  "js-sys",
  "libm",
  "manifestus",
+ "orb",
  "tapuwae",
  "vsf",
  "wallpaper",
@@ -1699,6 +1700,15 @@ name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
+
+[[package]]
+name = "orb"
+version = "0.1.0"
+dependencies = [
+ "fluor",
+ "libm",
+ "vsf",
+]
 
 [[package]]
 name = "parking_lot"
