@@ -304,13 +304,16 @@ pub static UFS_LOST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 pub static WRITE_RULE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 /// The window of rule 2: the first and the last block of LU 0 a write may touch.
 pub static WRITE_WINDOW: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+/// One block outside the window that rule 2 lets be written too: bit 63 set, the LU in bits 32 to 39, the block in the low 32. Zero is none.
+/// komodo's is the slot record in devinfo (LU 3, block 6): its bootloader takes a try from the booted slot at every start until that slot is marked successful, and with none left it stops in fastboot (komodo, 2026-12-16, six starts after the seed went into slot b).
+pub static WRITE_BLOCK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Whether `n` blocks at `lba` of `lun` may be written under `WRITE_RULE`.
 fn may_write(lun: u8, lba: u32, n: usize) -> bool {
     use core::sync::atomic::Ordering::Relaxed;
     match WRITE_RULE.load(Relaxed) {
         0 => true,
-        2 => lun == 0 && n > 0 && lba as u64 >= WRITE_WINDOW[0].load(Relaxed) && lba as u64 + n as u64 - 1 <= WRITE_WINDOW[1].load(Relaxed),
+        2 => (lun == 0 && n > 0 && lba as u64 >= WRITE_WINDOW[0].load(Relaxed) && lba as u64 + n as u64 - 1 <= WRITE_WINDOW[1].load(Relaxed)) || (n == 1 && WRITE_BLOCK.load(Relaxed) == 1 << 63 | (lun as u64) << 32 | lba as u64),
         _ => false,
     }
 }

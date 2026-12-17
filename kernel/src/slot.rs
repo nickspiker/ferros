@@ -7,14 +7,18 @@
 use ferros_hal::ufs::UfsController;
 
 const UFS_BASE: usize = 0x1320_0000;
-const DEVINFO_LUN: u8 = 3;
-const DEVINFO_LBA: u32 = 6;
+pub const DEVINFO_LUN: u8 = 3;
+pub const DEVINFO_LBA: u32 = 6;
 const SLOT_WORDS: usize = 0x30;
 const FLAG_SUCCESSFUL: u8 = 1 << 1;
 const FLAG_ACTIVE: u8 = 1 << 2;
 /// Bit 3: set on the slot that was de-activated by a switch (`fastboot --set-active` leaves it on the old slot and clears it on the new; measured 2026-10-17). A slot carrying it is not booted. Earlier guessed as "fastboot-ok".
 const FLAG_DEACTIVATED: u8 = 1 << 3;
 const FLAG_KNOWN: u8 = 0x0F;
+/// The flags this board's record may carry. komodo's bootloader sets one more bit, G#10, on both slots (its meaning not known; `fastboot getvar` reports the four below it as husky's are read, 2026-12-16), kept as found by every write here.
+fn known() -> u8 {
+    if crate::board::komodo() { FLAG_KNOWN | 0x10 } else { FLAG_KNOWN }
+}
 /// The retries `switch_for_update` gives the slot an update wrote (what `fastboot --set-active` gives): the bootloader boots it unmarked at most this many times (proving.rs holds its restarts to that).
 pub const UPDATE_RETRIES: u8 = 3;
 
@@ -139,7 +143,7 @@ fn mark_slot_held(booted: Result<usize, u32>, prove: bool) -> SlotMark {
         return m;
     }
     let flags = [block[SLOT_WORDS + 1], block[SLOT_WORDS + 5]];
-    if flags.iter().any(|f| f & !FLAG_KNOWN != 0) {
+    if flags.iter().any(|f| f & !known() != 0) {
         m.result = UNKNOWN_FLAGS;
         return m;
     }
@@ -183,7 +187,7 @@ pub fn set_word(slot: usize, retries: u8, flags: u8) -> u32 {
     crate::process::UFS.with(|| set_word_held(slot, retries, flags))
 }
 fn set_word_held(slot: usize, retries: u8, flags: u8) -> u32 {
-    if slot > 1 || flags & !FLAG_KNOWN != 0 {
+    if slot > 1 || flags & !known() != 0 {
         return BAD_FORMAT;
     }
     let ufs = UfsController::new(UFS_BASE);
@@ -273,7 +277,7 @@ fn set_active_held(slot: usize) -> u32 {
         return BAD_FORMAT;
     }
     let flags = [block[SLOT_WORDS + 1], block[SLOT_WORDS + 5]];
-    if flags.iter().any(|f| f & !FLAG_KNOWN != 0) {
+    if flags.iter().any(|f| f & !known() != 0) {
         return UNKNOWN_FLAGS;
     }
     // Exactly what `fastboot --set-active` leaves (measured 2026-10-17 from Android after a switch to a: a = retries 2/3, flags G#06; b = flags G#0A): the new slot gets 3 retries, the active bit, and bit 3 CLEARED; the old slot loses the active bit and GAINS bit 3. Bit 3 marks the de-activated slot; ABL would not boot a slot still carrying it (our first write left it on a: ABL moved active back to b without even trying a).
@@ -300,7 +304,7 @@ fn set_active_held(slot: usize) -> u32 {
 pub fn update_ready(running: usize) -> Result<(), &'static str> {
     let w = words().ok_or("devinfo unreadable")?;
     let (mine, other) = ((w[running] >> 8) as u8, (w[1 - running] >> 8) as u8);
-    if mine & !FLAG_KNOWN != 0 || other & !FLAG_KNOWN != 0 {
+    if mine & !known() != 0 || other & !known() != 0 {
         return Err("devinfo carries a slot flag this kernel does not know");
     }
     if mine & FLAG_ACTIVE == 0 || other & FLAG_ACTIVE != 0 {
@@ -331,7 +335,7 @@ fn switch_for_update_held(slot: usize) -> u32 {
         return BAD_FORMAT;
     }
     let flags = [block[SLOT_WORDS + 1], block[SLOT_WORDS + 5]];
-    if flags.iter().any(|f| f & !FLAG_KNOWN != 0) {
+    if flags.iter().any(|f| f & !known() != 0) {
         return UNKNOWN_FLAGS;
     }
     let mut want = block.clone();

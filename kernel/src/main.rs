@@ -1894,6 +1894,8 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
                 use core::sync::atomic::Ordering::Relaxed;
                 ferros_hal::ufs::WRITE_WINDOW[0].store(first as u64, Relaxed);
                 ferros_hal::ufs::WRITE_WINDOW[1].store(first as u64 + blocks as u64 - 1, Relaxed);
+                // And the slot record's one block, so the slot the seed is in can be marked successful (slot.rs).
+                ferros_hal::ufs::WRITE_BLOCK.store(1 << 63 | (slot::DEVINFO_LUN as u64) << 32 | slot::DEVINFO_LBA as u64, Relaxed);
                 ferros_hal::ufs::WRITE_RULE.store(2, Relaxed);
             }
         }
@@ -2033,8 +2035,8 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // A slot not yet marked proves itself first when this boot runs its own set and the bootloader started it (ferros_kist::proving `at_boot`; owner, 2026-12-09; docs/BOOT.md "The slot proves itself"): it is left unmarked here (`UNPROVEN`) and marked by the service loop once the GPU ran a job, the display's frame started on the panel and the attest screen's process is up (proving.rs).
     // Until then a build that cannot draw still loses a retry at every reset and falls back. On the plain names, and after a jump, the slot is marked here as before; a slot an earlier boot marked is never unmarked.
     let prove = ferros_kist::proving::at_boot(own_set, platform::jumped()) == ferros_kist::proving::Boot::Prove;
-    // Not on komodo: it is started from RAM while its slots hold its Android, and the mark is a write to husky's place in devinfo.
-    let mark = if dtb_addr != 0 && dtb_addr & 1 == 0 && store.is_some() && !board::komodo() && (!board::akita() || through_hv || cfg!(ferros_production)) {
+    // komodo too since 2026-12-16: the seed is in its slot b, its record reads as husky's, and an unmarked slot there ran out of tries in six starts.
+    let mark = if dtb_addr != 0 && dtb_addr & 1 == 0 && store.is_some() && (!board::akita() || through_hv || cfg!(ferros_production)) {
         let m = slot::mark_booted_slot(dtb_addr, prove);
         if m.result == slot::MARKED || m.result == slot::ALREADY {
             checklist::mark(checklist::Item::Slot);

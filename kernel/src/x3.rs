@@ -413,10 +413,8 @@ extern "C" fn ferros_x3_main(hop: usize) -> ! {
         crate::killswitch::arm();
         crate::killswitch::arm_power_key();
         // Its clock: the bootloader leaves the X3's cluster at 1164 MHz; 2.91 GHz is its top step (ACPM DVFS, `diag dvfs`). The service loop sleeps in WFI between work, so the clock costs only while something is being done.
-        // Not on komodo yet: the rate is the X3's own top step, and komodo's Cortex-X4 has its own table, not read yet (it runs at the clock its bootloader left).
-        if !crate::board::komodo() {
-            let _ = crate::acpm::dvfs_set(4, 2_910_000);
-        }
+        // komodo's Cortex-X4: 3.105 GHz, the top of its cluster in Google's device tree (zumapro-cpu.dtsi `max-freq`), asked by hand first (komodo, 2026-12-16: `diag dvfs set 4 3105000` answered Ok, and 2^20 adds measured 3111 MHz against the bootloader's 1163).
+        let _ = crate::acpm::dvfs_set(4, if crate::board::komodo() { 3_105_000 } else { 2_910_000 });
         crate::checklist::at("service on the X3");
         crate::service::run(b)
     }
