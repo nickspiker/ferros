@@ -1,2 +1,5 @@
 /alumina/*
   Cache-Control: no-cache
+/alumina/os/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp

@@ -48,7 +48,14 @@ export async function boot(base, say) {
     };
     const kernel = await load("kernel");
     // The whole map from the start: the browser keeps the addresses and gives pages as they are first written.
-    const memory = new WebAssembly.Memory({ initial: plan.pages, maximum: 65536, shared: true });
+    // No more is ever asked than the map holds, so the browser keeps addresses for that and not for all a 32-bit memory could be.
+    if (!crossOriginIsolated) throw new Error("this page was not served cross-origin isolated, so the browser gives it no shared memory");
+    let memory;
+    try {
+        memory = new WebAssembly.Memory({ initial: plan.pages, maximum: plan.pages, shared: true });
+    } catch (e) {
+        throw new Error("this browser refused the one memory of " + (plan.pages >> 4) + " MiB that ferros's processes share: " + e.message);
+    }
     const none = () => { throw new Error("the page's own instance of the kernel is no process"); };
     const text = (k, n) => new TextDecoder().decode(new Uint8Array(memory.buffer, k, n).slice());
     const k = new WebAssembly.Instance(kernel.module, {

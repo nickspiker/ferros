@@ -1,8 +1,11 @@
 <!doctype html>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
 <title>ferros in a page</title>
-<canvas id="glass" style="height: 90vh; float: right"></canvas>
-<pre id="console"></pre>
+<body style="margin: 0; background: #000; color: #9a9">
+<canvas id="glass" style="display: block; margin: auto; max-width: 100vw; max-height: 100dvh"></canvas>
+<pre id="console" style="margin: 1em; font-size: 0.7em; white-space: pre-wrap; overflow-wrap: anywhere"></pre>
 <script type="module">
     // The page that tries the kernel: the console's lines as they come, the processes started as init starts them on the device.
     import { boot, ENDPOINT, REGION, DEVICE, LINE, SWITCH, SEND, RECV } from "./kernel.js";
