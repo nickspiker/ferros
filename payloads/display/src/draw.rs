@@ -782,9 +782,9 @@ fn baked(c: [u16; 3]) -> [u16; 3] {
 /// `lit`: the mark's own colours, else its grey (the map at rest). Returns the rectangle it touched.
 pub fn logo(px: &mut [Px], width: usize, height: usize, cx: i64, cy: i64, r: i64, c: i64, s: i64, lit: bool) -> Rect {
     const N: usize = LOGO.len();
-    // The longest row this draws into: the screen's width, or a sprite's side (SPRITE_MAX).
+    // The edge map's columns: a row longer than this is worked in stretches of it, one after another (a run ends at a stretch's end and the next starts at the same value, since nothing changes between edges).
+    // Until 2026-12-16 a row wider than the map stopped the thread ("logo: a row wider than its edge map"): the circles' thread draws the mark into a buffer of the circle's own side, which passes 2048 pixels when the mark is zoomed into (the Pro, three times at each of that day's two starts).
     const ROW: usize = 2048;
-    assert!(width <= ROW, "logo: a row wider than its edge map");
     if r < 256 {
         return Rect::EMPTY;
     }
@@ -861,57 +861,63 @@ pub fn logo(px: &mut [Px], width: usize, height: usize, cx: i64, cy: i64, r: i64
             continue;
         }
         let (xa, xb) = (xa as usize, xb as usize);
-        near[xa..=xb].fill(false);
-        // The columns within a step of an edge, a pixel wider each way: x's centre is at dx = x + 0.5 − cx.
-        let mut mark = |lo: f32, hi: f32| {
-            let (a, b) = ((cxf + lo - 1.5) as i64, (cxf + hi + 0.5) as i64);
-            let (a, b) = (a.max(xa as i64), b.min(xb as i64));
-            if a <= b {
-                near[a as usize..=b as usize].fill(true);
+        let mut xs = xa;
+        while xs <= xb {
+            // This stretch of the row: `ROW` columns, or what is left of it.
+            let xe = if xb - xs < ROW { xb } else { xs + ROW - 1 };
+            near[..=xe - xs].fill(false);
+            // The columns within a step of an edge, a pixel wider each way: x's centre is at dx = x + 0.5 − cx.
+            let mut mark = |lo: f32, hi: f32| {
+                let (a, b) = ((cxf + lo - 1.5) as i64, (cxf + hi + 0.5) as i64);
+                let (a, b) = (a.max(xs as i64), b.min(xe as i64));
+                if a <= b {
+                    near[a as usize - xs..=b as usize - xs].fill(true);
+                }
+            };
+            for &rr in &radii[..nr] {
+                // The band ρ ∈ (rr − 1, rr + 1) on this row: |dx| from √((rr − 1)² − dy²) to √((rr + 1)² − dy²).
+                let (o2, i2) = ((rr + 1.0) * (rr + 1.0) - dy * dy, (rr - 1.0) * (rr - 1.0) - dy * dy);
+                if o2 > 0.0 {
+                    let (o, i) = (libm::sqrtf(o2), if i2 > 0.0 { libm::sqrtf(i2) } else { 0.0 });
+                    mark(-o, -i);
+                    mark(i, o);
+                }
             }
-        };
-        for &rr in &radii[..nr] {
-            // The band ρ ∈ (rr − 1, rr + 1) on this row: |dx| from √((rr − 1)² − dy²) to √((rr + 1)² − dy²).
-            let (o2, i2) = ((rr + 1.0) * (rr + 1.0) - dy * dy, (rr - 1.0) * (rr - 1.0) - dy * dy);
-            if o2 > 0.0 {
-                let (o, i) = (libm::sqrtf(o2), if i2 > 0.0 { libm::sqrtf(i2) } else { 0.0 });
-                mark(-o, -i);
-                mark(i, o);
+            for &(nx, ny) in &sides[..ns] {
+                // The band |nx·dx + ny·dy| < 1 on this row; a side nearly along the row covers it whole where it is within a step.
+                if libm::fabsf(nx) > 1e-6 {
+                    let (p, q) = ((-1.0 - ny * dy) / nx, (1.0 - ny * dy) / nx);
+                    if p < q { mark(p, q) } else { mark(q, p) }
+                } else if libm::fabsf(ny * dy) < 1.0 {
+                    mark(-half - 1.0, half + 1.0);
+                }
             }
-        }
-        for &(nx, ny) in &sides[..ns] {
-            // The band |nx·dx + ny·dy| < 1 on this row; a side nearly along the row covers it whole where it is within a step.
-            if libm::fabsf(nx) > 1e-6 {
-                let (p, q) = ((-1.0 - ny * dy) / nx, (1.0 - ny * dy) / nx);
-                if p < q { mark(p, q) } else { mark(q, p) }
-            } else if libm::fabsf(ny * dy) < 1.0 {
-                mark(-half - 1.0, half + 1.0);
-            }
-        }
-        // Runs: a pixel near an edge on its own, else the run to the next one at its first pixel's value.
-        let row = y as usize * width;
-        let mut x = xa;
-        while x <= xb {
-            let dx = x as f32 + 0.5 - cxf;
-            if near[x] {
+            // Runs: a pixel near an edge on its own, else the run to the next one at its first pixel's value.
+            let row = y as usize * width;
+            let mut x = xs;
+            while x <= xe {
+                let dx = x as f32 + 0.5 - cxf;
+                if near[x - xs] {
+                    let l = exact(dx, dy);
+                    if l >> 48 != 0 {
+                        px[row + x] = under(px[row + x], l);
+                    }
+                    x += 1;
+                    continue;
+                }
+                let mut e = x;
+                while e + 1 <= xe && !near[e + 1 - xs] {
+                    e += 1;
+                }
                 let l = exact(dx, dy);
                 if l >> 48 != 0 {
-                    px[row + x] = under(px[row + x], l);
+                    for p in &mut px[row + x..=row + e] {
+                        *p = under(*p, l);
+                    }
                 }
-                x += 1;
-                continue;
+                x = e + 1;
             }
-            let mut e = x;
-            while e + 1 <= xb && !near[e + 1] {
-                e += 1;
-            }
-            let l = exact(dx, dy);
-            if l >> 48 != 0 {
-                for p in &mut px[row + x..=row + e] {
-                    *p = under(*p, l);
-                }
-            }
-            x = e + 1;
+            xs = xe + 1;
         }
         tx0 = tx0.min(xa as i64);
         tx1 = tx1.max(xb as i64);

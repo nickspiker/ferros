@@ -37,7 +37,45 @@ static mut BUFS: [Buf; CIRCLES] = [NONE; CIRCLES];
 static mut ROOM_AT: usize = 0;
 static mut ROOM_WORDS: usize = 0;
 /// The room not given out: stretches (place, words) in order of place, no two touching. The render thread's alone.
-static mut FREE: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
+/// `FREE_N` of them in an arc run of the list's own (`Room`), never the heap.
+/// Until 2026-12-16 the list was a `Vec` on the render thread's heap, which is a bump the render thread takes back to its mark after every pass (main.rs `Bump::reset`): the list's first four places were made before the mark and lasted, but once more than four stretches lay free the `Vec` grew into the pass's scratch, and the next passes' scratch was written over the list.
+/// A place read from it was then whatever lay there, and the circles' thread was handed a buffer at no address (the Pro, 2026-12-16 19:57:29: a fault in display.10 clearing a 625-pixel buffer at G#D3CB0BBB953B4B20, the pass after a restarted puck's rooms were given back).
+static mut FREE: super::Room = super::NO_ROOM;
+static mut FREE_N: usize = 0;
+const STRETCH: usize = core::mem::size_of::<(usize, usize)>();
+
+/// The free stretches.
+fn free() -> &'static mut [(usize, usize)] {
+    unsafe {
+        // WHY: a list never grown has no run, and a slice of none must not be made from a null pointer.
+        if FREE_N == 0 {
+            return &mut [];
+        }
+        // SAFETY: the run is the list's alone, starts on a page (an arc grow) and holds `FREE_N` stretches (`free_insert` fitted it); the render thread's alone.
+        core::slice::from_raw_parts_mut((*(&raw const FREE)).at as *mut (usize, usize), FREE_N)
+    }
+}
+
+/// A stretch put at place k of the list, those from k on moved up one. False when the arc has no memory for a longer list: the list is as it was.
+fn free_insert(k: usize, stretch: (usize, usize)) -> bool {
+    let n = unsafe { FREE_N };
+    if !unsafe { (*(&raw mut FREE)).fit_keep((n + 1) * STRETCH, n * STRETCH) } {
+        return false;
+    }
+    unsafe { FREE_N = n + 1 };
+    let list = free();
+    list.copy_within(k..n, k + 1);
+    list[k] = stretch;
+    true
+}
+
+/// The stretch at place k taken out of the list, those past it moved down one.
+fn free_remove(k: usize) {
+    let list = free();
+    let n = list.len();
+    list.copy_within(k + 1..n, k);
+    unsafe { FREE_N = n - 1 };
+}
 /// A buffer found no stretch long enough though enough is free in all: the room is given out afresh at the next scene's start (`scene_start`).
 static mut PACK: bool = false;
 
@@ -46,18 +84,19 @@ pub fn room(at: usize, words: usize) {
     unsafe {
         ROOM_AT = at;
         ROOM_WORDS = words;
-        (*(&raw mut FREE)).clear();
-        (*(&raw mut FREE)).push((0, words));
+        FREE_N = 0;
     }
+    // With no memory for the list nothing is free, and every circle is refused its room (`place`).
+    free_insert(0, (0, words));
 }
 
 /// `words` of the room, from the first stretch that holds them; None when no stretch does.
 fn take(words: usize) -> Option<usize> {
-    let free = unsafe { &mut *(&raw mut FREE) };
+    let free = free();
     let k = free.iter().position(|f| f.1 >= words)?;
     let at = free[k].0;
     if free[k].1 == words {
-        free.remove(k);
+        free_remove(k);
     } else {
         free[k] = (at + words, free[k].1 - words);
     }
@@ -69,16 +108,22 @@ fn give(room: (usize, usize)) {
     if room.1 == 0 {
         return;
     }
-    let free = unsafe { &mut *(&raw mut FREE) };
-    let k = free.iter().position(|f| f.0 > room.0).unwrap_or(free.len());
-    free.insert(k, room);
-    if k + 1 < free.len() && free[k].0 + free[k].1 == free[k + 1].0 {
-        free[k].1 += free[k + 1].1;
-        free.remove(k + 1);
+    let list = free();
+    let k = list.iter().position(|f| f.0 > room.0).unwrap_or(list.len());
+    if !free_insert(k, room) {
+        // The stretch is lost to the room until the next start: said, never guessed at.
+        ferros_sys::console(unsafe { super::PANIC_GRANTS }, b"display: circles' room: no memory for the list of free stretches, one is lost\n");
+        return;
     }
-    if k > 0 && free[k - 1].0 + free[k - 1].1 == free[k].0 {
-        free[k - 1].1 += free[k].1;
-        free.remove(k);
+    let list = free();
+    if k + 1 < list.len() && list[k].0 + list[k].1 == list[k + 1].0 {
+        list[k].1 += list[k + 1].1;
+        free_remove(k + 1);
+    }
+    let list = free();
+    if k > 0 && list[k - 1].0 + list[k - 1].1 == list[k].0 {
+        list[k - 1].1 += list[k].1;
+        free_remove(k);
     }
 }
 
@@ -285,6 +330,20 @@ static mut STACK: [u8; 1 << 15] = [0; 1 << 15];
 /// Measuring: the buffers the circles' thread drew since its queue was last empty, their time and the longest, counter ticks.
 static mut WORKED: (u64, u64, u64) = (0, 0, 0);
 
+/// A console line built on a thread's own stack.
+/// The one line written into it is 77 characters and three numbers of at most 20 digits each, under its 256 bytes; a longer one would stop the thread at the index, loudly.
+struct Line {
+    text: [u8; 1 << 8],
+    n: usize,
+}
+impl core::fmt::Write for Line {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.text[self.n..self.n + s.len()].copy_from_slice(s.as_bytes());
+        self.n += s.len();
+        Ok(())
+    }
+}
+
 /// The circles' thread: asleep until a circle is asked for, then each asked circle's buffer drawn into its spare room, the render thread rung when one is ready (`puck::redraw`: the deck's last frame again, which takes it).
 /// An asking older than `AGE` is passed over. A buffer drawn across a change of the bake is not handed over (its colours are of two bakes): the circle is idle again and the next resting scene asks anew.
 extern "C" fn worker(_: u64) -> ! {
@@ -296,7 +355,10 @@ extern "C" fn worker(_: u64) -> ! {
             if n != 0 {
                 unsafe { WORKED = (0, 0, 0) };
                 let us = |v: u64| v * 1_000_000 / ferros_sys::freq();
-                ferros_sys::console(unsafe { super::PANIC_GRANTS }, alloc::format!("display: circles' buffers: A#{n} drawn off the render thread in A#{} us, the longest A#{} us\n", us(ticks), us(longest)).as_bytes());
+                // On this thread's stack, never the heap: the heap is the render thread's bump, which no other thread may move (main.rs `Bump`), and until 2026-12-16 this line was a `format!` on it.
+                let mut line = Line { text: [0; 1 << 8], n: 0 };
+                let _ = core::fmt::write(&mut line, format_args!("display: circles' buffers: A#{n} drawn off the render thread in A#{} us, the longest A#{} us\n", us(ticks), us(longest)));
+                ferros_sys::console(unsafe { super::PANIC_GRANTS }, &line.text[..line.n]);
             }
             ferros_sys::wait(&ASKS, a, 0);
             continue;
@@ -531,7 +593,7 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
     // WHY not while moving, nor twice running, nor when too little is free: giving it out afresh draws every buffer again, which a motion's frames must not pay for, and which changes nothing where the room is too small for this view and not cluttered.
     let refused = |words: usize| unsafe {
         DRAWN.2 += 1;
-        if !moving && !TURNED && (*(&raw const FREE)).iter().map(|f| f.1).sum::<usize>() >= words {
+        if !moving && !TURNED && free().iter().map(|f| f.1).sum::<usize>() >= words {
             PACK = true;
         }
     };
