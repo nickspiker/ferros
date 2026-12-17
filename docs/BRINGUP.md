@@ -74,9 +74,14 @@ Owner, 2026-12-17: "then we have calibration stuffs too. the pixel trace on the 
 
 | Line item | husky | akita | komodo |
 |---|---|---|---|
-| Corner pixel trace (which pixels light) | measured (11-08; left corners traced, right mirrored) | partial (radius fitted by eye to 96, no row by row trace) | taken (husky's) |
-| Camera hole pixel trace | measured (11-08) | measured (11-08) | taken (husky's) |
-| Side keys' rows | measured (11-06) | measured (11-06) | none |
+| Mask outline: each corner's dead pixels, row by row | measured (11-08; the left corners traced, the right mirrored, checked in the dark) | partial (no trace; the radius fitted by eye) | taken (husky's map) |
+| Mask outline: the glass radius fitted over the trace | measured (80.5) | partial (95.25, fitted by eye) | taken (husky's 80.5) |
+| Mask outline: the camera hole's dead pixels, row by row | measured (11-08; rows 33 to 116, checked by the white ring) | measured (11-08) | taken (husky's map) |
+| Mask outline: the hole's knockout circle and bottom row | measured | measured | taken (husky's) |
+| Side keys: the power key's top and bottom row | measured (11-06: 933 to 1124) | measured (11-06: 629 to 797) | taken (husky's rows, kernel board.rs) |
+| Side keys: the rocker's top and bottom row | measured (11-06: 1279 to 1660) | measured (11-06: 932 to 1271) | taken (husky's rows) |
+| Side keys: which key is which pin, and the chords | measured | built (same pins, untested) | partial (pins read; chords untried) |
+| Light and proximity sensor's place under the glass | ? | ? | ? |
 | Refresh rates counted | measured (every mode) | measured (60, 120, 30) | none (60 Hz only) |
 | Emission duty against brightness (photodiode) | measured (12-05) | partial (the knee found; per rate unmeasured) | none |
 | Luminance, transfer, primaries' spectra (i1 Pro) | measured (10-17, 10-22: 227 spectral readings) | measured (11-08: 234 spectral readings) | taken (Google's brightness table) |
