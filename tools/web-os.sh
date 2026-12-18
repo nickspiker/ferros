@@ -6,8 +6,6 @@
 # Into target/web/os for now, with the page that tries it (host/test.html): it is not the site's until it shows the deck.
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
-# The script's own argument, kept before the map's lines take the positions.
-want="$1"
 out="$here/target/web/os"
 # The memory's map, in MiB: a 32-bit memory's 4096, and who lies where. A program's place starts with its first stack (1 MiB), then its image, then what its arc grows into, up to the place's end.
 # The places are the address space's partition, which a link needs fixed; a program that outgrows its place is refused more, said on the console.
@@ -48,13 +46,4 @@ for p in "${!place[@]}"; do
     cp "$here/target/web/wasm32-unknown-unknown/release/$p.wasm" "$out/$p.wasm"
 done
 cp "$here/tools/web-kernel/host/"* "$out/"
-# `--site`: the same files into the site's source, the page as its index, for a deploy of web/ (web/README.md); built, not kept (.gitignore).
-# Under /alumina/os, with the two headers a shared memory needs (web/_headers).
-if [ "$want" = "--site" ]; then
-    site="$here/web/alumina/os"
-    rm -rf "$site"
-    mkdir -p "$site"
-    cp -r "$out/"* "$site/"
-    mv "$site/test.html" "$site/index.html"
-fi
 ls -l "$out"

@@ -39,4 +39,3 @@ toka/tests/apk/iface/build/
 # The demo page: built by tools/web-deck.sh, not kept.
 web/alumina/ferros_web_deck.js
 web/alumina/ferros_web_deck_bg.wasm
-web/alumina/os/
