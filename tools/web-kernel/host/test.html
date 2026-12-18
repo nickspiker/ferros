@@ -86,7 +86,9 @@
     const surfaces = os.surfaces(4);
     const fb = os.region("display-fb", 32 * MiB), phases = os.region("display-phases", 64 * MiB), block = os.region("display-block", 2 * MiB, 512 * MiB);
     const blocks = new Map();
-    const service = await gpu(os, { base: "./", canvas: document.getElementById("glass"), say, blocks, phases, surfaces, rim: 32, radius: 80.5, layers: [fb] });
+    // The kernel's own panel: what the glass shows from the press until the display's first frame.
+    const panel = os.region("kernel-panel", 16 * MiB);
+    const service = await gpu(os, { base: "./", canvas: document.getElementById("glass"), say, blocks, phases, surfaces, rim: 32, radius: 80.5, layers: [fb, panel] });
     step();
     const grants = [[1, ENDPOINT, display, RECV], [15, REGION, surfaces, 3], [8, REGION, fb, 3], [14, REGION, phases, 3], [17, REGION, os.region("display-sprites", 64 * MiB), 3], [18, REGION, os.region("display-canvas", 32 * MiB), 3], [16, LINE, frame, 3], [23, SWITCH, 0, 3], [24, SWITCH, 1, 3], [25, SWITCH, 2, 3], [27, ENDPOINT, os.endpoint("gpu"), SEND], [28, REGION, block, 3]];
     for (const [slot, device] of Object.values(dpu)) grants.push([slot, DEVICE, device, 3]);
@@ -105,22 +107,58 @@
         if (state !== "on") return;
         const trigger = os.get(dpu.decon[1], 0x30);
         if ((trigger & 1) === 1 && (trigger & 16) === 0) {
+            ring.end(3);
+            ring.close();
             service.show(os.get(dpu.dma0[1], 0x40), 1344, 2992);
             os.set(dpu.decon[1], 0x70, os.get(dpu.decon[1], 0x70) | 1 << 12);
             os.raise(frame);
         }
         requestAnimationFrame(tick);
     };
+    // The boot ring, as the device's kernel draws it (kernel/src/checklist.rs, the pixels by the crate both share): the centre disc at the press, in the colour of a cold start, then a wedge a step as each ends, as long as its share of the start.
+    // The steps are this page's own, timed as they happen: each program made and its first thread given a worker, and, in the second lane because it runs beside them, the display from its start to its first frame.
+    // A whole circle is the last start's length. The page keeps nothing from one loading to the next, so here that is never known, and as on a device at its first power on the wedges wait for the end, which is the display's first frame, and are not seen.
+    const ring = {
+        NAMES: ["display started", "touch started", "map started", "the display's first frame"],
+        LANE: [0, 0, 0, 1],
+        at: os.regionAt(panel).base, zero: 0, circle: 0, closed: false, drawn: 0, begun: [], ended: [],
+        press() {
+            this.zero = performance.now();
+            os.ringDisc(this.at, 1344, 0);
+            service.show(this.at, 1344, 2992);
+        },
+        begin(s) { this.begun[s] ??= performance.now(); },
+        end(s) {
+            if (this.closed || this.ended[s] !== undefined) return;
+            this.ended[s] = performance.now();
+            if (this.circle === 0) return;
+            os.ringWedge(this.at, 1344, this.LANE[s], (this.begun[s] - this.zero) / this.circle, (this.ended[s] - this.zero) / this.circle, this.drawn++, this.NAMES.length);
+            service.show(this.at, 1344, 2992);
+        },
+        close() {
+            if (this.closed) return;
+            this.closed = true;
+            say("boot: " + this.NAMES.map((n, s) => n + " " + Math.floor(this.begun[s] - this.zero) + " to " + Math.floor(this.ended[s] - this.zero) + " ms").join(", "));
+        },
+    };
     // Power on: the programs started in the order init starts them on the device, and the panel's frames begun.
     const power = async () => {
         state = "on";
         kill.textContent = "Power off";
+        ring.press();
         requestAnimationFrame(tick);
+        ring.begin(0);
         blocks.set(await os.spawn("display", grants), block);
+        ring.end(0);
+        ring.begin(3);
+        ring.begin(1);
         // The device's touch server, with no controller behind its port (its bring-up finds none and it serves all the same): the page's pointers reach it as an injector's contacts do (payloads/touch op 3), so every reader gets them as it gets a finger's.
         await os.spawn("touch", [[1, ENDPOINT, touch, RECV], [2, DEVICE, os.device("usi2-spi", 1 << 16), 3], [3, DEVICE, os.device("gpio-gpn0", 1 << 16), 3], [4, LINE, os.line("touch-int"), 3], [5, SWITCH, 3, 3]]);
+        ring.end(1);
+        ring.begin(2);
         // The map holds the Settings right (crates/sys `CALLER_SETTINGS`), as init grants it on the device.
         os.holds(await os.spawn("map", [[1, ENDPOINT, display, SEND], [2, ENDPOINT, touch, SEND], [3, SETTINGS, 0, SEND]]), 1 << 8);
+        ring.end(2);
     };
     // The power control is the killswitch: off, everything ferros runs here ends at once and the glass goes dark. On again is a start from cold: the page starts over and powers the device when it is whole (`on` in its address says so).
     const kill = document.getElementById("kill"), again = (on) => {

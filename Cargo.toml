@@ -3,6 +3,7 @@ resolver = "3"
 exclude = ["crates/rt", "crates/fluor", "std/hello", "std/probe", "std/fluordemo", "std/photon", "crates/rawcodec", "tools/raw-codec"]
 members = [
     "crates/layout",
+    "crates/bootring",
     "crates/constant_time_eq",
     "crates/ext4",
     "crates/f2fs",

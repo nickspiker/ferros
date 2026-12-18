@@ -163,9 +163,14 @@ dependencies = [
 name = "ferros-web-kernel"
 version = "0.1.0"
 dependencies = [
+ "ferros_bootring",
  "ferros_heap",
  "fluor",
 ]
+
+[[package]]
+name = "ferros_bootring"
+version = "0.0.0"
 
 [[package]]
 name = "ferros_heap"

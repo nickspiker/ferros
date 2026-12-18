@@ -1353,6 +1353,34 @@ pub extern "C" fn body(w: u32, h: u32, rim: u32, radius: f32, out: *mut u8) {
     walk_window_edges(bw, bh, sb, &cb, ss, &cs, &mut on_clip, &mut on_hair);
 }
 
+/// A boot ring pixel on the page's panel: the ring's colour (eight bits a channel, red highest) as the word the page's glass reads (host/gpu.js: ten bits a channel, blue from bit 22, green from 12, red from 2), each channel's top two bits repeated below it.
+/// No bounds are checked: the ring is a third of the width in radius about the width's middle and ends above the width's own length down the panel (crates/bootring `ring`), and the page's panel is taller than it is wide.
+fn ring_put(fb: *mut u32, w: u32) -> impl FnMut(i32, i32, u32) {
+    move |x, y, rgb| {
+        let ten = |sh: u32| {
+            let c = (rgb >> sh) & 0xFF;
+            c << 2 | c >> 6
+        };
+        // SAFETY: inside the panel the page lent (above).
+        unsafe { fb.add(y as usize * w as usize + x as usize).write(ten(0) << 22 | ten(8) << 12 | ten(16) << 2) };
+    }
+}
+
+/// The boot ring's centre disc on the panel at `fb`, `w` pixels wide, in the colour of why the device started (crates/bootring `REASON_RGB`): what the device's kernel draws at the press (kernel/src/checklist.rs `ring_start`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ring_disc(fb: *mut u32, w: u32, reason: u32) {
+    let g = ferros_bootring::ring(w as i32);
+    ferros_bootring::disc(&g, ferros_bootring::REASON_RGB[reason as usize], &mut ring_put(fb, w));
+}
+
+/// One step's wedge: in lane `lane`, from `a0` to `a1` of the circle's `FINE` parts, the `i`th of `n` steps by colour (kernel/src/checklist.rs `draw_new`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ring_wedge(fb: *mut u32, w: u32, lane: u32, a0: u32, a1: u32, i: u32, n: u32) {
+    let g = ferros_bootring::ring(w as i32);
+    let (r1, r2) = g.lanes[lane as usize];
+    ferros_bootring::wedge(&g, r1, r2, a0 as i32, a1 as i32, ferros_bootring::ramp(i, n), &mut ring_put(fb, w));
+}
+
 /// The hardware of this name with `bytes` of registers, all zero, made at its first asking.
 #[unsafe(no_mangle)]
 pub extern "C" fn device(name: *const u8, len: u32, bytes: u32) -> u32 {

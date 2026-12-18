@@ -11,6 +11,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 ferros_heap = { path = "../../crates/heap" }
+# The boot ring (`ring_disc`, `ring_wedge`): the device kernel's own geometry and pixels (kernel/src/checklist.rs draws with the same crate).
+ferros_bootring = { path = "../../crates/bootring" }
 # The device's body round the glass (`body`): fluor's own corner walk, as the display walks the glass's edge with it.
 fluor = { path = "../../../fluor", default-features = false, features = ["host-bare"] }
 

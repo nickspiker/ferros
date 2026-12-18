@@ -126,6 +126,9 @@ export async function boot(base, say) {
             k.kfree(at, n, 1);
             return px;
         },
+        // The boot ring on a panel `w` wide at `fb` of the memory (src/lib.rs `ring_disc`, `ring_wedge`): the centre disc, and a step's wedge from `from` to `to` of the circle (each a share of 1), the `i`th of `n`.
+        ringDisc: (fb, w, reason) => k.ring_disc(fb, w, reason),
+        ringWedge: (fb, w, lane, from, to, i, n) => k.ring_wedge(fb, w, lane, Math.floor(from * (1 << 18)), Math.floor(Math.min(to, 1) * (1 << 18)), i, n),
         // A program fetched and compiled ahead of its start.
         preload: (name) => load(name),
         // The killswitch: every thread of every process ended at once, with no word to any of them. Nothing runs after it; the page starts again to run anything.

@@ -39,6 +39,8 @@ ferros_ledger = { path = "../crates/ledger", features = ["ring"] }
 ferros_charge = { path = "../crates/charge" }
 ferros_cable = { path = "../crates/cable", features = ["alloc"] }
 ferros_heap = { path = "../crates/heap" }
+# The boot ring's geometry and pixels (checklist.rs), shared with the page's kernel.
+ferros_bootring = { path = "../crates/bootring" }
 # The glass console: text straight onto the scanned buffer for a panic, a dead process, a stalled boot (glass.rs).
 ferros_glass = { path = "../crates/glass" }
 # The process console: one fixed ring (2026-11-14).

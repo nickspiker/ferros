@@ -1,0 +1,7 @@
+[package]
+name = "ferros_bootring"
+edition.workspace = true
+license.workspace = true
+description = "The boot ring's geometry and pixels, shared by the device's kernel and the page's"
+
+[dependencies]
