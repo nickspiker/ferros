@@ -12,9 +12,13 @@ fn main() {
     } else {
         "kernel/aarch64.ld"
     };
-    println!("cargo:rustc-link-arg=-T{}", ld);
+    // A demo build (below) is a wasm module: no linker script places it.
+    let demo = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32");
+    if !demo {
+        println!("cargo:rustc-link-arg=-T{}", ld);
+    }
     // A section the Pixel script does not name stops the link: one the linker placed past `__data_end` by itself would be loaded by the bootloader and left out of the copy the kernel keeps of its own image (restart.rs `keep`), so a restart from the copy would run without it.
-    if pixel8 && !shim {
+    if pixel8 && !shim && !demo {
         println!("cargo:rustc-link-arg=--orphan-handling=error");
     }
     if shim {
@@ -63,6 +67,11 @@ fn main() {
         println!("cargo:rustc-cfg=ferros_production");
     }
     println!("cargo:rustc-check-cfg=cfg(ferros_production)");
+    // The demo build (owner, 2026-12-18: "Production, development and demo"): the same kernel built for a browser page, wasm32, over the page's body of machine.rs. The target says it: nothing but a build for wasm32 is a demo, and a build for wasm32 is nothing else.
+    println!("cargo:rustc-check-cfg=cfg(ferros_demo)");
+    if demo {
+        println!("cargo:rustc-cfg=ferros_demo");
+    }
     // FERROS_DOOR_OPEN=1: a development build whose install door (install.rs) is open whatever the device holds, to test its ops on an installed device. Never with FERROS_PRODUCTION (install.rs refuses to compile so).
     println!("cargo:rustc-check-cfg=cfg(ferros_door_open)");
     println!("cargo:rerun-if-env-changed=FERROS_DOOR_OPEN");
