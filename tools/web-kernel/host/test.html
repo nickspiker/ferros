@@ -62,68 +62,84 @@
     addEventListener("unhandledrejection", (e) => stopped(e.reason?.stack ?? e.reason));
     const os = await boot("./", say);
     step();
-    const display = os.endpoint("display"), touch = os.endpoint("touch");
     const MiB = 1 << 20;
-    // The device as its facts say it (crates/sys `facts`): husky, its display unit powered, a cold start.
-    os.fact(30, 2);
-    os.fact(84, 1);
-    // A person is present and no approve waits over them (crates/sys `glass_is_the_persons`): the deck takes touches.
-    os.fact(83, 2);
-    // The display unit as the display server finds it after the bootloader and the kernel's modeset: every block's registers by the slot its source names (payloads/display main.rs `S_DECON`, ...), 64 KiB each.
-    const dpu = {};
-    for (const [slot, name] of [[2, "decon"], [3, "win"], [4, "wincon"], [5, "dma0"], [6, "dpp0"], [7, "gpp0"], [10, "dsim"], [11, "dphy"], [12, "sramc0"], [13, "hdrcomm0"], [19, "decon-sub"], [20, "dqe"], [21, "dqe-cgc"], [22, "dpu-sysreg"]]) dpu[name] = [slot, os.device(name, 1 << 16)];
-    // The blend at 10 bits a channel (modeset.rs `GLOBAL_CON_TEN_BPC`), the TE pin on its function, the base layer on window 5, and husky's raster at the layer's reader (main.rs `RDMA_IMG_SIZE`).
-    os.set(dpu.decon[1], 0x20, 1 << 20);
-    os.set(dpu.gpp0[1], 0, 2 << 12);
-    os.set(dpu.wincon[1], 5 * 0x1000, 1);
-    os.set(dpu.dma0[1], 0x1C, 2992 * 65536 + 1344);
-    // The link up with its four data lanes and its clock lane, its command FIFOs empty and nothing in its receive FIFO (crates/dsi `alive`, `wait_fifo`, `read`): what the display sends the panel goes nowhere, there being no panel but the page, and what it asks the panel is never answered.
-    os.set(dpu.dsim[1], 0x4C, 0x1F);
-    os.set(dpu.dsim[1], 0x68, 1 << 12 | 1 << 10 | 1 << 8);
-    const frame = os.line("frame-start");
-    // The GPU service is the page's (gpu.js), over the browser's GPU; the display's block of it starts at one frame and grows in place as the display asks (its slots 27 and 28, payloads/display gpu.rs).
-    // The apps' surfaces first, so they start on a surface's boundary: four slots of addresses, where the device's kernel keeps sixteen.
-    const surfaces = os.surfaces(4);
-    const fb = os.region("display-fb", 32 * MiB), phases = os.region("display-phases", 64 * MiB), block = os.region("display-block", 2 * MiB, 512 * MiB);
-    const blocks = new Map();
-    // The kernel's own panel: what the glass shows from the press until the display's first frame.
-    const panel = os.region("kernel-panel", 16 * MiB);
-    const service = await gpu(os, { base: "./", canvas: document.getElementById("glass"), say, blocks, phases, surfaces, rim: 32, radius: 80.5, layers: [fb, panel] });
+    // The GPU service is the page's (gpu.js), over the browser's GPU.
+    const service = await gpu(os, { base: "./", canvas: document.getElementById("glass"), say, rim: 32, radius: 80.5 });
     step();
-    const grants = [[1, ENDPOINT, display, RECV], [15, REGION, surfaces, 3], [8, REGION, fb, 3], [14, REGION, phases, 3], [17, REGION, os.region("display-sprites", 64 * MiB), 3], [18, REGION, os.region("display-canvas", 32 * MiB), 3], [16, LINE, frame, 3], [23, SWITCH, 0, 3], [24, SWITCH, 1, 3], [25, SWITCH, 2, 3], [27, ENDPOINT, os.endpoint("gpu"), SEND], [28, REGION, block, 3]];
-    for (const [slot, device] of Object.values(dpu)) grants.push([slot, DEVICE, device, 3]);
     // ferros's programs fetched and compiled, so the device is whole before it is powered.
     for (const name of ["display", "touch", "map"]) {
         await os.preload(name);
         step();
     }
+    // The device under a kernel just started: its endpoints, its hardware as the programs will find it, its regions. Done at the page's loading and again at every start from cold, the kernel keeping nothing across one.
+    let display, touch, dpu, frame, panel, block, grants, blocks;
+    const fit = () => {
+        display = os.endpoint("display");
+        touch = os.endpoint("touch");
+        // The device as its facts say it (crates/sys `facts`): husky, its display unit powered, a cold start.
+        os.fact(30, 2);
+        os.fact(84, 1);
+        // A person is present and no approve waits over them (crates/sys `glass_is_the_persons`): the deck takes touches.
+        os.fact(83, 2);
+        // The display unit as the display server finds it after the bootloader and the kernel's modeset: every block's registers by the slot its source names (payloads/display main.rs `S_DECON`, ...), 64 KiB each.
+        dpu = {};
+        for (const [slot, name] of [[2, "decon"], [3, "win"], [4, "wincon"], [5, "dma0"], [6, "dpp0"], [7, "gpp0"], [10, "dsim"], [11, "dphy"], [12, "sramc0"], [13, "hdrcomm0"], [19, "decon-sub"], [20, "dqe"], [21, "dqe-cgc"], [22, "dpu-sysreg"]]) dpu[name] = [slot, os.device(name, 1 << 16)];
+        // The blend at 10 bits a channel (modeset.rs `GLOBAL_CON_TEN_BPC`), the TE pin on its function, the base layer on window 5, and husky's raster at the layer's reader (main.rs `RDMA_IMG_SIZE`).
+        os.set(dpu.decon[1], 0x20, 1 << 20);
+        os.set(dpu.gpp0[1], 0, 2 << 12);
+        os.set(dpu.wincon[1], 5 * 0x1000, 1);
+        os.set(dpu.dma0[1], 0x1C, 2992 * 65536 + 1344);
+        // The link up with its four data lanes and its clock lane, its command FIFOs empty and nothing in its receive FIFO (crates/dsi `alive`, `wait_fifo`, `read`): what the display sends the panel goes nowhere, there being no panel but the page, and what it asks the panel is never answered.
+        os.set(dpu.dsim[1], 0x4C, 0x1F);
+        os.set(dpu.dsim[1], 0x68, 1 << 12 | 1 << 10 | 1 << 8);
+        frame = os.line("frame-start");
+        // The apps' surfaces first, so they start on a surface's boundary: four slots of addresses, where the device's kernel keeps sixteen.
+        // The display's block of the GPU starts at one frame and grows in place as the display asks (its slots 27 and 28, payloads/display gpu.rs).
+        const surfaces = os.surfaces(4);
+        const fb = os.region("display-fb", 32 * MiB), phases = os.region("display-phases", 64 * MiB);
+        block = os.region("display-block", 2 * MiB, 512 * MiB);
+        // The kernel's own panel: what the glass shows from the press until the display's first frame.
+        panel = os.region("kernel-panel", 16 * MiB);
+        blocks = new Map();
+        service.fit({ blocks, phases, surfaces, layers: [fb, panel] });
+        grants = [[1, ENDPOINT, display, RECV], [15, REGION, surfaces, 3], [8, REGION, fb, 3], [14, REGION, phases, 3], [17, REGION, os.region("display-sprites", 64 * MiB), 3], [18, REGION, os.region("display-canvas", 32 * MiB), 3], [16, LINE, frame, 3], [23, SWITCH, 0, 3], [24, SWITCH, 1, 3], [25, SWITCH, 2, 3], [27, ENDPOINT, os.endpoint("gpu"), SEND], [28, REGION, block, 3]];
+        for (const [slot, device] of Object.values(dpu)) grants.push([slot, DEVICE, device, 3]);
+        // For whoever tries the page from its console.
+        globalThis.ferros = { os, service, dpu, regions: { phases, fb, surfaces, block } };
+    };
+    fit();
     // The device is in the page, dark: the loading circle goes and the power control works.
     service.dark(1344, 2992);
     shown = true;
     document.getElementById("loading").style.opacity = 0;
     // The panel: at each of the page's frames, when the display has armed one (DECON's trigger on and not masked, main.rs `arm`), the frame starts: the layer's reader's address is what the glass shows, the frame-start bit is pending and its line raised.
-    let state = "off";
-    const tick = () => {
-        if (state !== "on") return;
+    // `powered` counts the power ons: a frame asked under one is not another's.
+    let state = "off", powered = 0;
+    const tick = (mine) => {
+        if (state !== "on" || mine !== powered) return;
         const trigger = os.get(dpu.decon[1], 0x30);
         if ((trigger & 1) === 1 && (trigger & 16) === 0) {
-            ring.end(3);
-            ring.close();
-            service.show(os.get(dpu.dma0[1], 0x40), 1344, 2992);
+            const layer = os.get(dpu.dma0[1], 0x40);
+            // The display arms frames before it has pointed the layer at one of its own (it leaves the layer on the boot ring until then, payloads/display main.rs): the ring stays, and the boot ends at the first frame that is the display's.
+            if (layer !== 0) {
+                ring.end(3);
+                ring.close();
+                service.show(layer, 1344, 2992);
+            }
             os.set(dpu.decon[1], 0x70, os.get(dpu.decon[1], 0x70) | 1 << 12);
             os.raise(frame);
         }
-        requestAnimationFrame(tick);
+        requestAnimationFrame(() => tick(mine));
     };
     // The boot ring, as the device's kernel draws it (kernel/src/checklist.rs, the pixels by the crate both share): the centre disc at the press, in the colour of a cold start, then a wedge a step as each ends, as long as its share of the start.
     // The steps are this page's own, timed as they happen: each program made and its first thread given a worker, and, in the second lane because it runs beside them, the display from its start to its first frame.
-    // A whole circle is the last start's length. The page keeps nothing from one loading to the next, so here that is never known, and as on a device at its first power on the wedges wait for the end, which is the display's first frame, and are not seen.
+    // A whole circle is the last start's length, as on a device. The page keeps it while it is open: at the first power on of a loading it is not known, and as on a device at its first the wedges wait for the end, which is the display's first frame, and are not seen.
     const ring = {
         NAMES: ["display started", "touch started", "map started", "the display's first frame"],
         LANE: [0, 0, 0, 1],
-        at: os.regionAt(panel).base, zero: 0, circle: 0, closed: false, drawn: 0, begun: [], ended: [],
+        circle: 0,
         press() {
-            this.zero = performance.now();
+            Object.assign(this, { at: os.regionAt(panel).base, zero: performance.now(), closed: false, drawn: 0, begun: [], ended: [] });
             os.ringDisc(this.at, 1344, 0);
             service.show(this.at, 1344, 2992);
         },
@@ -138,15 +154,18 @@
         close() {
             if (this.closed) return;
             this.closed = true;
+            // This start's length is the next one's circle.
+            this.circle = this.ended[3] - this.zero;
             say("boot: " + this.NAMES.map((n, s) => n + " " + Math.floor(this.begun[s] - this.zero) + " to " + Math.floor(this.ended[s] - this.zero) + " ms").join(", "));
         },
     };
     // Power on: the programs started in the order init starts them on the device, and the panel's frames begun.
     const power = async () => {
         state = "on";
+        const mine = ++powered;
         kill.textContent = "Power off";
         ring.press();
-        requestAnimationFrame(tick);
+        requestAnimationFrame(() => tick(mine));
         ring.begin(0);
         blocks.set(await os.spawn("display", grants), block);
         ring.end(0);
@@ -160,27 +179,37 @@
         os.holds(await os.spawn("map", [[1, ENDPOINT, display, SEND], [2, ENDPOINT, touch, SEND], [3, SETTINGS, 0, SEND]]), 1 << 8);
         ring.end(2);
     };
-    // The power control is the killswitch: off, everything ferros runs here ends at once and the glass goes dark. On again is a start from cold: the page starts over and powers the device when it is whole (`on` in its address says so).
-    const kill = document.getElementById("kill"), again = (on) => {
-        location.hash = location.hash.replace(/#?,?\bon\b/, "") + (on ? (location.hash.length > 1 ? "," : "") + "on" : "");
-        location.reload();
-    };
-    kill.disabled = false;
-    kill.onclick = () => {
-        if (state === "off") return power();
-        if (state === "killed") return again(true);
+    // Off: the killswitch. Everything ferros runs here ends at once, with no word to any of it, and the glass goes dark.
+    const off = () => {
         state = "killed";
         os.kill();
         service.dark(1344, 2992);
         kill.textContent = "Power on";
     };
-    // Start over: the page from nothing, the device unpowered. Nothing is kept here yet, so there is nothing else to remove.
-    document.getElementById("wipe").onclick = () => again(false);
+    // A start from cold after that: the kernel started again over the memory cleared (kernel.js `cold`), and the device put under it. The page is not loaded again; what loading fetched and compiled is the device, and outlasts its power.
+    const cold = async () => {
+        state = "starting";
+        await os.cold();
+        fit();
+    };
+    const kill = document.getElementById("kill");
+    kill.disabled = false;
+    kill.onclick = async () => {
+        if (state === "on") return off();
+        if (state === "starting") return;
+        if (state === "killed") await cold();
+        power();
+    };
+    // Start over: the device unpowered, from nothing. Nothing is kept here yet, so there is nothing else to remove.
+    document.getElementById("wipe").onclick = async () => {
+        if (state === "starting") return;
+        if (state === "on") off();
+        if (state === "killed") await cold();
+        state = "off";
+    };
     if (/\bon\b/.test(location.hash)) power();
     // The window test (payloads/wintest): an app as the device starts one, its console, the display, touch and a surface of its own.
     document.getElementById("wintest").onclick = () => os.spawn("wintest", [[1, ENDPOINT, display, SEND], [2, ENDPOINT, touch, SEND], [3, SURFACE]], new Uint8Array([0, 0]));
-    // For whoever tries the page from its console.
-    globalThis.ferros = { os, service, dpu, regions: { phases, fb, surfaces, block } };
     const glass = document.getElementById("glass");
     // Safari's own two finger zoom of the page, which it starts whatever touch-action says: the glass's two fingers are the deck's.
     for (const n of ["gesturestart", "gesturechange", "gestureend"]) glass.addEventListener(n, (e) => e.preventDefault());

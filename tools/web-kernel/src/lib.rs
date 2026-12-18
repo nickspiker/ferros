@@ -33,6 +33,8 @@ mod host {
         pub fn exit(pid: u32, code: u64) -> !;
         /// This worker's thread ended and its process lives on; does not come back.
         pub fn end_thread() -> !;
+        /// The number of the kernel this worker was started under (`gone`); the page's own instance answers the present one.
+        pub fn life() -> u32;
         /// A word for the page's own services (the GPU's, on the page's thread, which never sleeps in the kernel): kind 0, a call waits on the endpoint `value` it serves; kind 1, the word at address `value`, which it watches, was woken; kind 2, the call the page made as its thread `value` is answered.
         pub fn ring(kind: u32, value: u32);
     }
@@ -186,6 +188,8 @@ struct Proc {
     holds: u64,
     /// Its arc's top: the addresses under it past the image are its heap's, the ones above it its to ask for (`sys_arc`).
     top: usize,
+    /// Where its written part ends, for the page after a killswitch (`mark`): the top, or the image's end before it has one.
+    mark: &'static AtomicU32,
 }
 
 /// Memory more than one process may hold, at one address for all of them (the device's DMA regions).
@@ -197,6 +201,8 @@ struct Region {
     reserve: usize,
     /// How far past its base its holder is told it starts (`sys_dma`): an app's surface's porch (crates/sys `window::PORCH`), 0 for any other.
     porch: usize,
+    /// Where its bytes end, for the page after a killswitch (`mark`); the apps' surfaces whole are marked empty, each surface given being a region of its own.
+    mark: &'static AtomicU32,
 }
 
 /// One slot of the apps' surfaces (crates/sys `SURFACE_BYTES` each, in the `surfaces` region): the process it was given to, and the generation it was given under.
@@ -332,6 +338,30 @@ fn clock() -> u64 {
     (unsafe { host::now_us() } - *T0.lock()) as u64
 }
 
+/// The killswitch, as the threads see it. A browser ends a worker that is inside a program up to two seconds after the page asks (Chrome's forced end), so the page cannot take a thread for stopped because it was told to stop, and it starts no new kernel over memory a thread may still write.
+/// Two words under the kernel's place, where no clearing reaches: the number of the kernel now (the page adds one at the killswitch, host/kernel.js `kill`), and how many threads are running, which is every thread not asleep in `park`.
+/// A thread of a kernel that is gone ends itself at its next call or as it wakes, touching nothing of the kernel's on the way, and the page starts the next kernel when none runs.
+const LIFE_AT: usize = 0xF0_0000;
+fn life() -> &'static AtomicU32 {
+    // SAFETY: a word of the one memory no module's image or heap holds (tools/web-os.sh: the kernel's place starts a megabyte higher).
+    unsafe { &*(LIFE_AT as *const AtomicU32) }
+}
+fn running() -> &'static AtomicU32 {
+    // SAFETY: as `life`, the next word.
+    unsafe { &*((LIFE_AT + 4) as *const AtomicU32) }
+}
+/// This thread's kernel is gone.
+fn gone() -> bool {
+    unsafe { host::life() != life().load(Ordering::Acquire) }
+}
+/// A running thread stops being one; the page is woken if it waits for that.
+fn rest() {
+    running().fetch_sub(1, Ordering::AcqRel);
+    if gone() {
+        unsafe { core::arch::wasm32::memory_atomic_notify(running().as_ptr() as *mut i32, 1) };
+    }
+}
+
 /// Sleep until `unpark` or the counter reaches `deadline` (0: none): whether it was an unpark.
 fn park(w: &AtomicU32, deadline: u64) -> bool {
     loop {
@@ -347,13 +377,20 @@ fn park(w: &AtomicU32, deadline: u64) -> bool {
             }
             ((deadline - now) * 1000) as i64
         };
+        rest();
         unsafe { core::arch::wasm32::memory_atomic_wait32(w.as_ptr() as *mut i32, 0, timeout) };
+        // Woken under a later kernel (a timeout, or a wake meant for whoever has this word now): it ends here, before `w` or anything else of the kernel's is read.
+        if gone() {
+            unsafe { host::end_thread() }
+        }
+        running().fetch_add(1, Ordering::AcqRel);
     }
 }
 
 fn unpark(w: &AtomicU32) {
     w.store(1, Ordering::Release);
-    unsafe { core::arch::wasm32::memory_atomic_notify(w.as_ptr() as *mut i32, 1) };
+    // Every waiter on the word, not one: a thread of a kernel that is gone may still sleep on this address (the next kernel's heap gives the same addresses out again), and a wake for one would go to it, first in the line, and be lost. Woken, it ends itself (`park`).
+    unsafe { core::arch::wasm32::memory_atomic_notify(w.as_ptr() as *mut i32, u32::MAX) };
 }
 
 /// A call waits on an endpoint thread `t` polls.
@@ -651,6 +688,7 @@ fn sys_arc(op: u64, n: u64) -> u64 {
                 }
                 X1.set(p.top as u64);
                 p.top = new;
+                p.mark.store(new as u32, Ordering::Release);
                 new as u64
             }
             1 => {
@@ -682,6 +720,7 @@ fn sys_dma(cap: u64, op: u64, n: u64) -> u64 {
                 }
                 if 1usize << n > r.bytes {
                     r.bytes = 1 << n;
+                    r.mark.store((r.base + r.bytes) as u32, Ordering::Release);
                 }
                 r.bytes as u64
             }
@@ -888,6 +927,8 @@ fn sys_exit(code: u64) -> ! {
         p
     });
     console(p, b"ended\n");
+    // Its other threads are ended by the page where they stand: one of them that was running stays counted, and the next start from cold waits out the browser's two seconds for it.
+    rest();
     unsafe { host::exit(p as u32, code) }
 }
 
@@ -921,6 +962,11 @@ fn decimal(out: &mut Vec<u8>, mut v: u64) {
 /// The kernel's call `n` (crates/sys `svc`, thru toka's `syscall`).
 #[unsafe(no_mangle)]
 pub extern "C" fn syscall(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5: u64) -> u64 {
+    // After the killswitch nothing is answered: the thread ends here.
+    if gone() {
+        rest();
+        unsafe { host::end_thread() }
+    }
     match n {
         nr::EXIT => sys_exit(a0),
         nr::THREAD_EXIT => {
@@ -934,6 +980,7 @@ pub extern "C" fn syscall(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, _
             if last {
                 sys_exit(a0)
             }
+            rest();
             unsafe { host::end_thread() }
         }
         nr::CALL => sys_call(a0, a1, a2, a3, a4),
@@ -1060,6 +1107,30 @@ pub extern "C" fn boot(end: u32, regions: u32, regions_end: u32) {
     *K.lock() = Some(Kernel { procs: Vec::new(), threads: Vec::new(), endpoints: Vec::new(), regions: Vec::new(), devices: Vec::new(), lines: Vec::new(), wrote: Vec::new(), surfaces: None, slots: Vec::new(), slot_bells: Vec::new(), front: 0, base: (0, true), lang: (0, true), unkept: false, apart: Vec::new(), watched: Vec::new(), facts: [0; FACTS], region_next: regions as usize, region_end: regions_end as usize, serial: 0, unanswered: Vec::new() });
 }
 
+/// What of the memory has been written since `boot`, for the page to clear before it starts the kernel again (host/kernel.js `cold`): where the kernel's own heap ends, and for each region and process a word that holds where its written part ends (`mark`).
+/// The words are read by the page after the killswitch, when a thread ended mid-call may hold the kernel's lock for ever: so they are atomics the page reads from the memory itself, their addresses asked while the kernel still ran, and no call of these takes the lock but the two that give an address.
+#[unsafe(no_mangle)]
+pub extern "C" fn ktop() -> u32 {
+    KTOP.load(Ordering::Acquire) as u32
+}
+
+/// A word of the kernel's heap for one region's or process's end, never freed: the kernel's heap is cleared whole with the rest.
+fn mark(end: usize) -> &'static AtomicU32 {
+    alloc::boxed::Box::leak(alloc::boxed::Box::new(AtomicU32::new(end as u32)))
+}
+
+/// The address of the word holding where region `i`'s bytes end.
+#[unsafe(no_mangle)]
+pub extern "C" fn region_mark(i: u32) -> u32 {
+    with(|k| k.regions[i as usize].mark as *const AtomicU32 as u32)
+}
+
+/// The address of the word holding where process `pid`'s arc ends (its image's end until it starts).
+#[unsafe(no_mangle)]
+pub extern "C" fn proc_mark(pid: u32) -> u32 {
+    with(|k| k.procs[pid as usize].mark as *const AtomicU32 as u32)
+}
+
 /// Kernel memory for the page: a worker's stack, its thread block, a name on its way in.
 #[unsafe(no_mangle)]
 pub extern "C" fn kalloc(size: u32, align: u32) -> *mut u8 {
@@ -1134,7 +1205,7 @@ pub extern "C" fn host_thread() -> u32 {
         // The preferences every process starts with: all zero but the language's own switch (preference 38), since the page has no identity to follow and a device that followed one could set neither its language nor its base.
         let mut page = [0; 0x60];
         page[0x10 + 6] = 1;
-        k.procs.push(Proc { name: Vec::from(&b"page"[..]), grants: Vec::new(), input: Vec::new(), page, alive: true, line: Vec::new(), replies: Vec::new(), image: 0, image_end: 0, end: 0, holds: 0, top: 0 });
+        k.procs.push(Proc { name: Vec::from(&b"page"[..]), grants: Vec::new(), input: Vec::new(), page, alive: true, line: Vec::new(), replies: Vec::new(), image: 0, image_end: 0, end: 0, holds: 0, top: 0, mark: mark(0) });
         let t = thread(k, k.procs.len() - 1);
         k.threads[t].host = true;
         t as u32
@@ -1232,7 +1303,7 @@ pub extern "C" fn region(name: *const u8, len: u32, bytes: u32, reserve: u32) ->
             let base = k.region_next;
             assert!(bytes <= reserve && base + reserve as usize <= k.region_end, "the regions' part of the memory is full");
             k.region_next = base + reserve as usize;
-            k.regions.push(Region { name, base, bytes: bytes as usize, reserve: reserve as usize, porch: 0 });
+            k.regions.push(Region { name, base, bytes: bytes as usize, reserve: reserve as usize, porch: 0, mark: mark(base + bytes as usize) });
             k.regions.len() as u32 - 1
         }
     })
@@ -1247,6 +1318,7 @@ pub extern "C" fn surfaces(slots: u32) -> u32 {
         // WHY: the display finds a surface's slot from its address's low bits (payloads/display main.rs `surface_of`), which holds only for a region that starts on a surface's boundary.
         assert!(k.regions[i as usize].base % SURFACE_BYTES == 0, "the surfaces must start on a multiple of a surface's bytes");
         k.surfaces = Some(i as usize);
+        k.regions[i as usize].mark.store(k.regions[i as usize].base as u32, Ordering::Release);
         k.slots = (0..slots).map(|_| Surface { owner: None, generation: 0 }).collect();
     });
     i
@@ -1261,7 +1333,7 @@ pub extern "C" fn surface(pid: u32) -> u32 {
         k.slots[i] = Surface { owner: Some(pid as usize), generation: k.slots[i].generation % 15 + 1 };
         k.procs[pid as usize].holds |= 1 << (CALLER_SURFACE0 + i as u32);
         let base = k.regions[whole].base + i * SURFACE_BYTES;
-        k.regions.push(Region { name: Vec::from(&b"surface"[..]), base, bytes: SURFACE_BYTES, reserve: SURFACE_BYTES, porch: PORCH });
+        k.regions.push(Region { name: Vec::from(&b"surface"[..]), base, bytes: SURFACE_BYTES, reserve: SURFACE_BYTES, porch: PORCH, mark: mark(base + SURFACE_BYTES) });
         slots_ring(k);
         k.regions.len() as u32 - 1
     })
@@ -1442,7 +1514,7 @@ pub extern "C" fn proc_new(name: *const u8, len: u32, image: u32, image_end: u32
     with(|k| {
         // The preferences in effect are every process's: a new one starts with what the others hold.
         let page = k.procs.first().map_or([0; 0x60], |p| p.page);
-        k.procs.push(Proc { name, grants: alloc::vec![token(T_CONSOLE, RIGHT_SEND, 0)], input: Vec::new(), page, alive: true, line: Vec::new(), replies: Vec::new(), image: image as usize, image_end: image_end as usize, end: end as usize, holds: 0, top: 0 });
+        k.procs.push(Proc { name, grants: alloc::vec![token(T_CONSOLE, RIGHT_SEND, 0)], input: Vec::new(), page, alive: true, line: Vec::new(), replies: Vec::new(), image: image as usize, image_end: image_end as usize, end: end as usize, holds: 0, top: 0, mark: mark(image_end as usize) });
         k.procs.len() as u32 - 1
     })
 }
@@ -1482,6 +1554,7 @@ pub extern "C" fn thread_new(pid: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn thread_enter(tid: u32) {
     CUR.set(tid as usize);
+    running().fetch_add(1, Ordering::AcqRel);
 }
 
 /// The heap a process is given past its image before its first instruction, as the device's kernel maps one (process.rs `HEAP_START`): 4 MiB; the rest it asks for (`sys_arc`).
@@ -1502,6 +1575,7 @@ pub extern "C" fn start_grants() -> u32 {
     with(|k| {
         let p = k.threads[me].proc;
         k.procs[p].top = top;
+        k.procs[p].mark.store(top as u32, Ordering::Release);
     });
     uwrite(at as u64, &input);
     INPUT.set((at as u32, input.len() as u32));

@@ -60,6 +60,11 @@ class Mirror {
         this.bytes = 0;
         this.sent = new SharedArrayBuffer(0);
     }
+    // The memory under it was cleared: the next `fit` makes its buffer and its copy anew.
+    forget() {
+        this.base = 0;
+        this.bytes = 0;
+    }
     // The range it mirrors: a new buffer when it moved or grew, all zero as a new copy is.
     fit(base, bytes) {
         if (base === this.base && bytes === this.bytes) return;
@@ -138,8 +143,9 @@ const PRESENT = `
 }`;
 
 // The service on `os` (kernel.js `boot`), its shaders under `base`: `blocks` says each client's GPU block by its process (the region's number), `phases` is the display's phases' region.
-// Returns `show(address, width, height)`: the frame at that address of the page's memory (in the phases, or any region given in `layers`) drawn on `canvas`, inside `rim` pixels of the device's body.
-export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, rim = 0, radius = 0, layers = [] }) {
+// Made once a page: the browser's GPU, its compiled shaders and the device's body outlast a power off. `fit` gives it a started kernel's regions and makes it that kernel's GPU service.
+// `show(address, width, height)`: the frame at that address of the page's memory (in the phases, or any region given in `layers`) drawn on `canvas`, inside `rim` pixels of the device's body.
+export async function gpu(os, { base, canvas, say, rim = 0, radius = 0 }) {
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw new Error("this browser gives no WebGPU adapter");
     const device = await adapter.requestDevice({ requiredLimits: { maxBufferSize: adapter.limits.maxBufferSize, maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize } });
@@ -150,7 +156,8 @@ export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, rim
     const comparers = new Comparers(base);
     const arena = new Mirror(device, memory, comparers), glass = new Mirror(device, memory, comparers);
     const apps = new Mirror(device, memory, comparers);
-    const others = layers.map((region) => ({ region, mirror: new Mirror(device, memory, comparers) }));
+    // What a started kernel gives (`fit`): the blocks by process, the regions, and the layers' copies; `life` counts the kernels, so what was begun under one is dropped under the next.
+    let blocks = new Map(), phases = 0, surfaces = 0, others = [], life = 0;
     // The display said its phases are the GPU's to write and no process's (crates/sys gpu `OP_CACHED`, `CACHED_PHASES`): then nothing of them is compared, the GPU's copy being the only one written.
     let phasesCached = false;
     const check = location.hash.includes("check");
@@ -187,12 +194,13 @@ export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, rim
         entries: [0, 1, 2, 3, 4].map((binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: binding === 0 ? "read-only-storage" : "storage" } })),
     });
     const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
-    const clients = new Map();
+    let clients = new Map();
     const said = new Set();
     const once = (line) => { if (!said.has(line)) { said.add(line); say(line); } };
 
     // One job of client `c`, number `n`: its status.
     const run = async (c, n) => {
+        if (c.life !== life) return S_REFUSED;
         const block = os.regionAt(c.block);
         const rec = words(c.ring + HEADER + RECORD * Number(n & BigInt(c.depth - 1)), 80);
         const head = rec[KERNEL];
@@ -278,6 +286,8 @@ export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, rim
             const rec = words(c.ring + HEADER + RECORD * Number(n & BigInt(c.depth - 1)), 80);
             const t0 = BigInt.asUintN(64, os.now());
             const status = await run(c, n);
+            // The kernel this job was for is gone (a power off while the GPU worked): its queue is not there to write.
+            if (c.life !== life) return;
             const t1 = BigInt.asUintN(64, os.now());
             rec[STARTED] = t0;
             rec[ENDED_AT] = t1;
@@ -293,7 +303,8 @@ export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, rim
         c.pumping = false;
     };
 
-    const load = async (c, at, reply) => {
+    const load = async (c, at, answer) => {
+        const reply = (bytes) => { if (c.life === life) answer(bytes); };
         const block = os.regionAt(c.block);
         const [w0, key, w2] = words(block.base + at, 3);
         if ((w0 & 0xFFFFFFFFn) !== MARK) {
@@ -313,13 +324,13 @@ export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, rim
         }
     };
 
-    os.serve("gpu", (m, pid, reply) => {
+    const serve = () => os.serve("gpu", (m, pid, reply) => {
         if (!blocks.has(pid)) {
             once("gpu: a call from process " + pid + ", which holds no GPU block: refused");
             return reply(new Uint8Array([1]));
         }
         let c = clients.get(pid);
-        if (!c) clients.set(pid, c = { block: blocks.get(pid), kernels: [], ring: 0, depth: 1, done: 0n, pumping: false, jobs: 0 });
+        if (!c) clients.set(pid, c = { life, block: blocks.get(pid), kernels: [], ring: 0, depth: 1, done: 0n, pumping: false, jobs: 0 });
         const u32 = (i) => new DataView(m.buffer).getUint32(i, true);
         switch (m[0]) {
             // The queue opened at a place in the block, 2^depth jobs deep (crates/gpuq `Ring::open`): the jobs from its submitted count on are the ones served.
@@ -366,11 +377,23 @@ export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, rim
     const view = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const service = {
         device,
+        // A kernel just started: its regions and blocks taken, every copy on the GPU forgotten (the memory under them was cleared), the GPU endpoint served in it.
+        fit(given) {
+            life++;
+            ({ blocks, phases, surfaces } = given);
+            for (const o of others) o.mirror.buffer.destroy();
+            others = given.layers.map((region) => ({ region, mirror: new Mirror(device, memory, comparers) }));
+            for (const m of [arena, glass, apps]) m.forget();
+            clients = new Map();
+            phasesCached = false;
+            apart.length = 0;
+            serve();
+        },
         // The GPU's copies, for whoever looks into them from the page's console.
         mirrors: { arena, glass, apps },
         jobs: () => [...clients.values()].reduce((n, c) => n + c.jobs, 0),
         // The device with its glass dark: before it is powered, and after the killswitch.
-        dark: (width, height) => draw(null, 0, width, height),
+        dark: (width, height) => { shown = ++shows; draw(null, 0, width, height); },
         show(address, width, height) {
             const p = os.regionAt(phases);
             let mirror = null, at = 0;
@@ -387,11 +410,18 @@ export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, rim
             }
             if (!mirror) return once("gpu: the layer's address " + address.toString(16) + " is in no region the page shows");
             // A layer some process writes is brought up to date first, the frame drawn once it is; the phases while they are the GPU's alone are drawn as they stand.
-            if (mirror !== glass || !phasesCached) return mirror.sync().then(() => draw(mirror, at, width, height));
+            // A frame that waits for its layer's copy is dropped if the kernel has gone or a frame asked after it is on the glass already: never an older one over a newer.
+            const now = life, mine = ++shows;
+            if (mirror !== glass || !phasesCached) return mirror.sync().then(() => {
+                if (now !== life || mine < shown) return;
+                shown = mine;
+                draw(mirror, at, width, height);
+            });
+            shown = mine;
             draw(mirror, at, width, height);
         },
     };
-    let bodied = null;
+    let bodied = null, shows = 0, shown = 0;
     // The device drawn: the frame at `at` of `mirror` on its glass, or the glass dark with no mirror; `rim` pixels of body on every side.
     function draw(mirror, at, width, height) {
         {

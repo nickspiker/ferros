@@ -62,12 +62,46 @@ export async function boot(base, say) {
     }
     const none = () => { throw new Error("the page's own instance of the kernel is no process"); };
     const text = (k, n) => new TextDecoder().decode(new Uint8Array(memory.buffer, k, n).slice());
-    const k = new WebAssembly.Instance(kernel.module, {
-        env: { memory },
-        host: { exit: none, end_thread: none, spawn_thread: none, ring: () => {}, now_us: () => (performance.timeOrigin + performance.now()) * 1000, log: (p, n) => say(text(p, n)) },
-    }).exports;
-    k.boot(plan.kernel.end, plan.regions.base, plan.regions.end);
-    k.__wasm_init_tls(k.kalloc(k.__tls_size.value, k.__tls_align.value));
+    // The killswitch's two words (src/lib.rs `life`, `running`): the number of the kernel now, and how many threads run.
+    const LIFE = 0xF00000 >> 2, RUNNING = LIFE + 1;
+    const words = new Int32Array(memory.buffer);
+    // Every thread of the kernels before this one has stopped: none is counted running, or the browser's own forced end of a worker has passed.
+    // WHY a time at all: a thread deep in a program makes no call to end itself at, and a browser says nothing when it has ended a worker; Chrome ends one by force two seconds after it is asked, so 4096 ms is past that for certain. The wait is on the count's word and ends the moment it reaches nothing.
+    const stopped = async () => {
+        const until = performance.now() + 4096;
+        for (;;) {
+            const n = Atomics.load(words, RUNNING), left = until - performance.now();
+            if (n === 0 || left <= 0) return;
+            if (Atomics.waitAsync) {
+                const w = Atomics.waitAsync(words, RUNNING, n, left);
+                if (w.async) await w.value;
+            } else await new Promise((done) => setTimeout(done, left));
+        }
+    };
+    // The kernel and all it keeps: started here, and started again from nothing at each power on after a killswitch (`cold`).
+    const TAKE = 1 << 12;
+    let k, procs, marks, served, watched, taken, out, self, answered, calls;
+    const start = () => {
+        k = new WebAssembly.Instance(kernel.module, {
+            env: { memory },
+            host: { exit: none, end_thread: none, spawn_thread: none, ring: () => {}, life: () => Atomics.load(words, LIFE), now_us: () => (performance.timeOrigin + performance.now()) * 1000, log: (p, n) => say(text(p, n)) },
+        }).exports;
+        k.boot(plan.kernel.end, plan.regions.base, plan.regions.end);
+        k.__wasm_init_tls(k.kalloc(k.__tls_size.value, k.__tls_align.value));
+        procs = new Map();
+        // What this kernel has given out, for `cold`: where each region and each process's part begins and the address of the word that holds where it ends.
+        marks = [];
+        // What the page itself serves: an endpoint's calls by the endpoint's number, a watched word's wakes by its address (src/lib.rs `host::ring`).
+        served = new Map();
+        watched = new Map();
+        taken = k.kalloc(TAKE, 8);
+        out = k.kalloc(12, 4);
+        // The page's own calls: a thread of the kernel's for them, one call at a time, each answered thru its promise.
+        self = k.host_thread();
+        answered = null;
+        calls = Promise.resolve();
+    };
+    start();
 
     // Bytes into the kernel's memory for one call.
     const lend = (bytes, f) => {
@@ -78,15 +112,13 @@ export async function boot(base, say) {
         return r;
     };
     const named = (name, f) => lend(new TextEncoder().encode(name), f);
+    // A region noted for `cold`, once however often it is asked for by name.
+    const marked = (region) => {
+        const mark = k.region_mark(region) >>> 0;
+        if (!marks.some((m) => m[1] === mark)) marks.push([k.region_base(region) >>> 0, mark]);
+        return region;
+    };
 
-    const procs = new Map();
-    // What the page itself serves: an endpoint's calls by the endpoint's number, a watched word's wakes by its address (src/lib.rs `host::ring`).
-    const served = new Map(), watched = new Map();
-    const TAKE = 1 << 12;
-    const taken = k.kalloc(TAKE, 8), out = k.kalloc(12, 4);
-    // The page's own calls: a thread of the kernel's for them, one call at a time, each answered thru its promise.
-    const self = k.host_thread();
-    let answered = null, calls = Promise.resolve();
     const rung = (kind, value) => {
         if (kind === 1) return watched.get(value)?.();
         if (kind === 2) {
@@ -113,7 +145,7 @@ export async function boot(base, say) {
             }
         };
         w.onerror = (e) => say(p.name + ": worker error: " + e.message);
-        w.postMessage({ kmod: kernel.module, memory, pmod: p.module, pid, kstack: k.kalloc(STACK, 16) + STACK, ktls: k.kalloc(k.__tls_size.value, k.__tls_align.value), trace: location.hash.includes("trace"), ...init });
+        w.postMessage({ kmod: kernel.module, memory, pmod: p.module, pid, kstack: k.kalloc(STACK, 16) + STACK, ktls: k.kalloc(k.__tls_size.value, k.__tls_align.value), trace: location.hash.includes("trace"), life: Atomics.load(words, LIFE), ...init });
     };
 
     return {
@@ -133,16 +165,30 @@ export async function boot(base, say) {
         preload: (name) => load(name),
         // The killswitch: every thread of every process ended at once, with no word to any of them. Nothing runs after it; the page starts again to run anything.
         kill() {
+            // The kernel's number moves on first: a thread the browser has not ended yet ends itself at its next call (src/lib.rs `gone`).
+            Atomics.add(words, LIFE, 1);
             for (const p of procs.values()) {
                 for (const w of p.workers) w.terminate();
                 p.workers = [];
             }
         },
+        // A start from cold in the memory the page already has: every thread ended, everything written since the last start cleared (the kernel's own part, every region, every process's part, each to the end its mark holds: src/lib.rs `ktop`, `mark`), and the kernel started again over it.
+        // The memory is the same one, cleared, and not a second: a browser on a small device has not the addresses for two. The compiled programs are kept, being the same whatever ran.
+        // Cleared and not left: a program's image and a new arc are zero on a device, and a module starts its own data only where its memory says it has not yet.
+        async cold() {
+            this.kill();
+            await stopped();
+            Atomics.store(words, RUNNING, 0);
+            const ends = new Uint32Array(memory.buffer);
+            const spans = [[plan.kernel.image, k.ktop() >>> 0], ...marks.map(([from, mark]) => [from, Atomics.load(ends, mark >>> 2)])];
+            for (const [from, to] of spans) new Uint8Array(memory.buffer, from, to - from).fill(0);
+            start();
+        },
         endpoint: (name) => named(name, k.endpoint),
         // A region of `bytes`, with `reserve` bytes of addresses kept for it when it may grow in place (a GPU block).
-        region: (name, bytes, reserve = bytes) => named(name, (p, n) => k.region(p, n, bytes, reserve)),
+        region: (name, bytes, reserve = bytes) => marked(named(name, (p, n) => k.region(p, n, bytes, reserve))),
         // The apps' surfaces: the region the display holds whole, of `slots` surfaces; and the display's word for the app window in front.
-        surfaces: (slots) => k.surfaces(slots),
+        surfaces: (slots) => marked(k.surfaces(slots)),
         front: () => k.front(),
         regionAt: (region) => ({ base: k.region_base(region) >>> 0, bytes: k.region_bytes(region) >>> 0 }),
         // The page as a server: `handler(message, pid, reply)` for each call on the endpoint; `watch` a word a client wakes, `wake` the threads waiting on one; the counter as the processes read it.
@@ -184,10 +230,13 @@ export async function boot(base, say) {
             const image = await load(name);
             const at = plan.place[name];
             const pid = named(name, (p, n) => k.proc_new(p, n, at.image, image.end, at.end));
+            // A process's first stack is the megabyte under its image (tools/web-os.sh).
+            marks.push([at.image - (1 << 20), k.proc_mark(pid) >>> 0]);
             for (const [slot, kind, index, rights] of grants) {
                 if (kind !== SURFACE) k.proc_grant(pid, slot, kind, index, rights);
                 else {
                     const surface = k.surface(pid) >>> 0;
+                    if (surface !== 0xFFFFFFFF) marked(surface);
                     if (surface === 0xFFFFFFFF) say(name + ": every surface is held; it starts with none");
                     else k.proc_grant(pid, slot, REGION, surface, 3);
                 }

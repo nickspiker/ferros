@@ -4,7 +4,7 @@
 class Ended extends Error {}
 
 onmessage = ({ data }) => {
-    const { kmod, memory, pmod, pid, tid, kstack, ktls, first, entry, sp, arg } = data;
+    const { kmod, memory, pmod, pid, tid, kstack, ktls, first, entry, sp, arg, life } = data;
     const now = () => performance.timeOrigin + performance.now();
     const k = new WebAssembly.Instance(kmod, {
         env: { memory },
@@ -14,6 +14,7 @@ onmessage = ({ data }) => {
             spawn_thread: (pid, tid, entry, sp, arg) => postMessage({ thread: { pid, tid, entry, sp, arg } }),
             exit: (pid) => { postMessage({ exit: pid }); throw new Ended(); },
             end_thread: () => { throw new Ended(); },
+            life: () => life,
             ring: (kind, value) => postMessage({ ring: [kind, value >>> 0] }),
         },
     }).exports;
