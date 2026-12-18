@@ -89,7 +89,7 @@ pub struct Sent {
 /// The release, its programs and its boot image handed to the device behind `door` (running ferros, on `board`): checked here, offered, the programs the device asks for fetched (`program(capsule)`: its bytes) and sent a piece at a time, then the image, `progress(what, bytes sent, bytes in all)` as each goes; the device's check read, then its approve asked on the attest screen.
 /// The state after the ask: READY, the approve waiting on the device; the person types their handle there, and the device keeps the programs, writes, reads back and switches (`status` reads how it went).
 pub fn send(door: &mut dyn Door, doc: &[u8], image: &[u8], board: &str, program: &mut dyn FnMut(&Capsule) -> Result<Vec<u8>, String>, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<Sent, Stop> {
-    send_for(door, doc, image, board, program, progress, &release::ferros_bundle().map_err(Stop::Here)?)
+    send_for(door, doc, image, board, program, progress, &release::ferros_bundle())
 }
 
 /// `send` with `key` as the bundle trusted here (the tests stand a key of their own in for the ferros key).
@@ -907,9 +907,8 @@ mod tests {
         let other = release_doc(&img, &[22; 32]);
         assert!(matches!(send_for(&mut d, &other, &img, "husky", &mut |_| Err("no".into()), &mut |_, _, _| {}, &key()), Err(Stop::Here(s)) if s.contains("another key")));
         assert!(matches!(send_for(&mut d, &doc, &img, "akita", &mut |_| Err("no".into()), &mut |_, _, _| {}, &key()), Err(Stop::Here(s)) if s.contains("no boot image for this board")));
-        // The real key: this test's release is not the ferros key's, and before that key's bundle is pinned no release is taken at all.
-        let want = if ferros_kist::native::FERROS_BUNDLE.is_empty() { "pins no bundle for the ferros key" } else { "another key" };
-        assert!(matches!(send(&mut d, &doc, &img, "husky", &mut |_| Err("no".into()), &mut |_, _, _| {}), Err(Stop::Here(s)) if s.contains(want)));
+        // The real key: this test's release is not the ferros key's.
+        assert!(matches!(send(&mut d, &doc, &img, "husky", &mut |_| Err("no".into()), &mut |_, _, _| {}), Err(Stop::Here(s)) if s.contains("another key")));
         assert!(!d.offered);
     }
 
@@ -981,9 +980,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("release.vsf"), release_doc(&img, &SEED)).unwrap();
         let e = fetch(dir.to_str().unwrap(), "husky").unwrap_err();
-        // Before the ferros key's bundle is pinned no release is taken at all; once it is, this one is another key's.
-        let want = if ferros_kist::native::FERROS_BUNDLE.is_empty() { "pins no bundle for the ferros key" } else { "another key" };
-        assert!(e.contains(want), "{e}");
+        assert!(e.contains("another key"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,9 +7,9 @@
 
 use vsf::{VsfBuilder, VsfHeader, VsfSection, VsfType};
 
-/// The keys a release must be signed with: the ferros key's three public halves, as the kernel pins them (ferros_kist::native `FERROS_BUNDLE`). The reason when this build pins none, and so takes no release.
-pub fn ferros_bundle() -> Result<fgtw::pq::KeyBundle, String> {
-    ferros_kist::native::ferros_bundle().ok_or_else(|| "this build pins no bundle for the ferros key (ferros_kist::native FERROS_BUNDLE is not set yet), so it takes no release".to_string())
+/// The keys a release must be signed with: the ferros key's three public halves, as the kernel pins them (ferros_kist::native `FERROS_BUNDLE`).
+pub fn ferros_bundle() -> fgtw::pq::KeyBundle {
+    ferros_kist::native::ferros_bundle()
 }
 
 /// A release's capsule as a production kernel takes it (ferros_kist::native; owner, 2026-12-04): masked code is stored and then sealed thru the door; native code is stored only when the ferros key signed it.
@@ -315,7 +315,7 @@ impl Release {
 
     /// A release read from its document, only if it passes the ferros key's bundle ([`ferros_bundle`]).
     pub fn read(doc: &[u8]) -> Result<Release, String> {
-        Release::verify(doc, &ferros_bundle()?)
+        Release::verify(doc, &ferros_bundle())
     }
 
     /// A release read from its document, only if it carries every egg of `bundle`'s and each holds (ferros_kist::update `signed_by`, the rule the device applies).
@@ -583,7 +583,7 @@ mod tests {
     fn another_key_or_a_changed_byte_is_refused() {
         let (seed, public) = keys();
         let doc = sample().sign(&seed).unwrap();
-        // The ferros key's own bundle (or none pinned): a test key's release is never taken.
+        // The ferros key's own bundle: a test key's release is never taken.
         assert!(Release::read(&doc).is_err());
         // A changed byte anywhere past the header (an artefact's hash, say) breaks the signature.
         let mut bad = doc.clone();

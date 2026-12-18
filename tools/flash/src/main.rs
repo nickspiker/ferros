@@ -1020,10 +1020,8 @@ mod publish {
         let signer = signer(&key);
         // The ferros key signs only what every build will take: its three public halves must be the ones pinned (ferros_kist::native `FERROS_BUNDLE`), or the release would be refused everywhere.
         if signer.public() == ferros_kist::native::FERROS_KEY {
-            match ferros_kist::native::ferros_bundle() {
-                Some(pinned) if pinned == signer.bundle() => {}
-                Some(_) => die(format!("{key}: the ferros key's three public halves are not the ones this build pins (ferros_kist::native FERROS_BUNDLE): nothing signed")),
-                None => die(format!("{key}: this build pins no bundle for the ferros key yet (ferros_kist::native FERROS_BUNDLE; `release bundle {key}` prints it): nothing signed")),
+            if signer.bundle() != ferros_flash::release::ferros_bundle() {
+                die(format!("{key}: the ferros key's three public halves are not the ones this build pins (ferros_kist::native FERROS_BUNDLE): nothing signed"));
             }
         } else {
             println!("{key}: not the ferros key, so no installer and no device takes this release (a test's or a bench's)");

@@ -85,8 +85,7 @@ pub const RELEASE_MASK: fgtw::fleet::scheme::Mask = fgtw::fleet::scheme::MASK_SP
 /// The release checked against the ferros key's bundle (`native::ferros_bundle`) and read for `board`'s boot image (`husky`, `akita`). A production build takes only the production channel.
 #[cfg(feature = "native")]
 pub fn release(doc: &[u8], board: &str, production: bool) -> Result<Offer, &'static str> {
-    let bundle = crate::native::ferros_bundle().ok_or("this build pins no bundle for the ferros key (native::FERROS_BUNDLE is not set yet), so it takes no release")?;
-    release_for(doc, board, production, &bundle)
+    release_for(doc, board, production, &crate::native::ferros_bundle())
 }
 
 /// The rule for a release's signature, the one every reader applies (the kernel, the installer, the bridge): the header's key is `bundle`'s Ed25519 key, and an egg of every scheme in [`RELEASE_MASK`] verifies against `bundle` over the file's hash.
@@ -383,9 +382,8 @@ mod tests {
     fn releases_refused() {
         let img = image(4, 7, 1, 0x11);
         let doc = release_doc(&TEST_SEED, "production", &[(ROLE_BOOT, "husky", &img)]);
-        // The ferros key itself: a test key's release is another key's once the bundle is pinned, and no release at all is taken before.
-        let pinned = if crate::native::FERROS_BUNDLE.is_empty() { "this build pins no bundle for the ferros key (native::FERROS_BUNDLE is not set yet), so it takes no release" } else { "the release is signed by another key than the ferros key" };
-        assert_eq!(release(&doc, "husky", true), Err(pinned));
+        // The ferros key itself: a test key's release is another key's.
+        assert_eq!(release(&doc, "husky", true), Err("the release is signed by another key than the ferros key"));
         assert_eq!(release_for(&doc, "husky", true, &key_of(&[8; 32])), Err("the release is signed by another key than the ferros key"));
         let mut bad = doc.clone();
         let at = bad.len() - 3;
