@@ -50,13 +50,11 @@ mod ira;
 mod kohi;
 #[path = "page/thermal.rs"]
 mod thermal;
-#[path = "page/checklist.rs"]
-mod checklist;
 #[path = "page/cachemap.rs"]
 mod cachemap;
 #[path = "page/absent.rs"]
 mod absent;
-use absent::{acpm, install, restart, amp, bt, camera_power, display, dpu_power, ffa, gps, idle, killswitch, nfc, panel_power, pcie_guard, prof, ptlink, s2mpu, smp, torch, touch};
+use absent::{acpm, modem, ready, install, restart, amp, bt, camera_power, display, dpu_power, ffa, gps, idle, killswitch, nfc, panel_power, pcie_guard, prof, ptlink, s2mpu, smp, torch, touch};
 
 /// The kernel's heap, the device's own allocator (main.rs `KERNEL_HEAP`): its first region is given at the page's start, and it grows by frames as on the device (kheap.rs).
 #[global_allocator]
@@ -69,3 +67,27 @@ pub fn heap_largest_free() -> usize {
 
 /// The core showing the kernel's own words on the glass (main.rs `GLASS_CORE`): 0, none.
 pub static GLASS_CORE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+mod service;
+mod checklist;
+mod doorwords;
+mod bootlock;
+
+/// A panic of the kernel: its words to the page's console, then the page starts the kernel again, as the device's reset does after its panic screen.
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    // Formatted without the heap: a panic may be the heap's own.
+    struct Line([u8; 1 << 10], usize);
+    impl core::fmt::Write for Line {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            // WHY: the line is fixed and a message can be longer; what does not fit is dropped, as the device's panic screen drops what runs past its glass.
+            let n = s.len().min(self.0.len() - self.1);
+            self.0[self.1..self.1 + n].copy_from_slice(&s.as_bytes()[..n]);
+            self.1 += n;
+            Ok(())
+        }
+    }
+    let mut l = Line([0; 1 << 10], 0);
+    let _ = core::fmt::Write::write_fmt(&mut l, format_args!("ferros: PANIC: {info}\n"));
+    platform::pstore(&l.0[..l.1]);
+    platform::reboot()
+}

@@ -59,7 +59,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(ferros_usb_capsule)");
     let usb_capsule = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../target/akita-usb.capsule.vsf");
     println!("cargo:rerun-if-changed={}", usb_capsule.display());
-    if usb_capsule.exists() {
+    if usb_capsule.exists() && !demo {
         println!("cargo:rustc-cfg=ferros_usb_capsule");
     }
     // FERROS_PRODUCTION: no "Ready?" gate (straight to ferros), no development doors, no way into Android (docs/BOOT.md "Production: straight to ferros", "Production: pure ferros, no Android").

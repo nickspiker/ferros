@@ -14,7 +14,7 @@
 pub const FRAME: usize = 1 << 21;
 
 /// husky's frame ranges, [start, end), each 2 MiB aligned.
-#[cfg(not(shim_handoff))]
+#[cfg(all(not(shim_handoff), not(ferros_demo)))]
 const HUSKY: [(usize, usize); 6] = [
     // The page pool (cachemap POOL): the window's top 16 MiB, ferros's own since 2026-10-26; memblock: plain memory (G#8000_0000-G#8AFF_FFFF, no reservation).
     crate::cachemap::POOL,
@@ -31,7 +31,7 @@ const HUSKY: [(usize, usize); 6] = [
 ];
 
 /// akita's frame ranges: the two pools ferros has run its processes from, then its high bank where memblock reserves nothing (2026-11-12; memblock: plain memory under both pools too).
-#[cfg(not(shim_handoff))]
+#[cfg(all(not(shim_handoff), not(ferros_demo)))]
 const AKITA: [(usize, usize); 6] = [
     crate::cachemap::POOL,
     // memblock: plain memory (G#9740_0000-G#B61F_FFFF on akita too, BOARDS.md "Memory map").
@@ -58,6 +58,7 @@ const LOW: [(usize, usize); 1] = [crate::cachemap::POOL];
 
 /// This board's frame ranges. A `FERROS_FRAMES_HIGH=0` build keeps either board to the two old pools and the surfaces' old carve-out: the escape if its high bank ever misbehaves, as `FERROS_X3=0` is the X3's.
 /// The map is the same after a jump (the kernel maps every frame of it by its own address, so the tripwire reaches the high bank); what a jump changes is which frames are held (`held_after_jump`).
+#[cfg(not(ferros_demo))]
 pub fn map() -> &'static [(usize, usize)] {
     if option_env!("FERROS_FRAMES_HIGH") == Some("0") {
         &LOW
@@ -71,8 +72,19 @@ pub fn map() -> &'static [(usize, usize)] {
 /// This board's DRAM, every bank [start, end) in address order: memblock's memory as the proofs at the top of this file read it ("Early memory node ranges"): husky's 12 GiB (G#8000_0000-G#FFFF_FFFF and G#8_8000_0000-G#A_FFFF_FFFF), akita's 8 GiB (G#8000_0000-G#FFFF_FFFF and G#8_8000_0000-G#9_FFFF_FFFF).
 /// The census's cells (census.rs, docs/DEVICE-PAGE.md): one a 2 MiB frame of these in this order, the pool's frames and the rest alike.
 /// Nothing is read or written by this list: what the kernel reads is decided by its own map, block by block (cachemap `own_normal`).
+#[cfg(not(ferros_demo))]
 pub fn dram() -> &'static [(usize, usize)] {
     if crate::board::akita() { &[(0x8000_0000, 0x1_0000_0000), (0x8_8000_0000, 0xA_0000_0000)] } else { &[(0x8000_0000, 0x1_0000_0000), (0x8_8000_0000, 0xB_0000_0000)] }
+}
+
+/// The demo build's map: the page's one pool, and its memory from nothing to the pool's end (page/cachemap.rs).
+#[cfg(ferros_demo)]
+pub fn map() -> &'static [(usize, usize)] {
+    &[crate::cachemap::POOL]
+}
+#[cfg(ferros_demo)]
+pub fn dram() -> &'static [(usize, usize)] {
+    &[(0, crate::cachemap::POOL.1)]
 }
 
 /// A `FERROS_FRAMES_JUMP_HOLD=1` build holds the frames outside the old pools (`LOW`) after a jump from Android (or a ferros restart, jump style): in the map and mapped, never given to an arc until `diag frames release`, so the tripwire (`trip_arm`, `trip_check`) can watch Android's memory for writes before any process lives there.

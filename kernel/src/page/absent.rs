@@ -26,6 +26,8 @@ macro_rules! page_part {
 page_part!(touch, dpu_power);
 
 pub mod panel_power {
+    /// The panel's supply as last read, for the facts: 2, on.
+    pub static VCI: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(2);
     pub fn power(_up: bool) -> bool {
         true
     }
@@ -158,8 +160,47 @@ pub mod acpm {
     }
 }
 
-/// The buffer on the glass, for the kernel's own words on it (glass.rs): the page's is not handed to the kernel yet, so there is none and a notice goes to the console alone.
+/// The glass. The device's file adopts the panel from its display engine's registers; the page's glass is a buffer of the one memory (cachemap `DISPLAY_FB`) whose size the page says and which the page shows when told.
 pub mod display {
+    #[link(wasm_import_module = "glass")]
+    unsafe extern "C" {
+        /// The page's glass in pixels: 0 its width, 1 its height.
+        #[link_name = "size"]
+        safe fn host_size(which: u32) -> u32;
+        /// The buffer at `fb` (u32 G#00RRGGBB pixels, `stride` a row) is a whole frame: the page shows it.
+        #[link_name = "present"]
+        safe fn host_present(fb: usize, width: u32, rows: u32, stride: u32);
+    }
+
+    /// The kernel's own painting surface (the boot ring's, checklist.rs): u32 G#00RRGGBB pixels the kernel writes directly.
+    #[derive(Clone, Copy)]
+    pub struct Panel {
+        pub fb: usize,
+        pub width: usize,
+        pub rows: usize,
+        pub stride: usize,
+    }
+
+    impl Panel {
+        pub fn present_nowait(&self) {
+            host_present(self.fb, self.width as u32, self.rows as u32, self.stride as u32);
+        }
+    }
+
+    /// The page's glass as a panel, the same one at every call.
+    pub fn adopt_once(_cntfrq: u64, _rep: &mut alloc::vec::Vec<u8>) -> Option<Panel> {
+        let (width, rows) = (host_size(0) as usize, host_size(1) as usize);
+        // WHY: the buffer is the display window's 32 MiB (cachemap `DISPLAY_FB`); a glass whose pixels would not fit in it gets no panel, and the boot draws nothing, instead of painting past the window.
+        let fb = crate::cachemap::DISPLAY_FB;
+        (width != 0 && rows != 0 && width * rows * 4 <= fb.1 - fb.0).then_some(Panel { fb: fb.0, width, rows, stride: width })
+    }
+
+    /// The display engine is the page: on whenever there is a page.
+    pub fn dpu_on() -> bool {
+        true
+    }
+
+    /// The buffer the glass console writes when nothing else can (glass.rs): not handed over yet, so a notice goes to the console alone.
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum Pixels {
         Bgrx8,
@@ -188,6 +229,16 @@ pub mod display {
     }
 }
 
+/// The "Ready?" gate the device shows before it boots: a page is opened on purpose, so there is no gate, and its record says so (4: no gate).
+pub mod ready {
+    pub static GATE_TELEMETRY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static GATE_HOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(4);
+    pub static mut GATE_PRESENT: Option<alloc::vec::Vec<u8>> = None;
+    pub static GATE_END_FRAMES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    /// Nothing of a gate is on the glass to erase.
+    pub fn erase(_p: &crate::display::Panel) {}
+}
+
 /// The kernel's own restart thru the seed: no seed under a page, said in words to whoever asks.
 pub mod restart {
     pub fn seed_refusal() -> Option<&'static str> {
@@ -199,5 +250,22 @@ pub mod restart {
 pub mod install {
     pub fn device_log_document(_n: u32) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
         Err(alloc::string::String::from("the demo build hands over no device log"))
+    }
+    /// The door's state: shut, always. A demo's programs come with its page.
+    pub struct State;
+    impl State {
+        pub fn read(_store: &mut Option<crate::vault_boot::ShimStore>) -> State {
+            State
+        }
+        pub fn open(&self) -> bool {
+            false
+        }
+    }
+}
+
+/// The modem's file also reads the bootloader's boot text; a page has no bootloader, so no key of it is ever found.
+pub mod modem {
+    pub fn bootconfig_value(_text: &[u8], _key: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+        None
     }
 }
