@@ -163,6 +163,7 @@ mod keys;
 mod oracle;
 // Processes: EL0 in an arc, capabilities, the syscall boundary.
 #[cfg(feature = "pixel8")]
+mod machine;
 mod process;
 // Device threads and the kernel lock: the measures and the switches (KERNEL.md "Device threads").
 #[cfg(feature = "pixel8")]

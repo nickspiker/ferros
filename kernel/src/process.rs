@@ -355,9 +355,9 @@ fn unlocked<R>(work: impl FnOnce() -> R) -> R {
     let c = core();
     let let_go = crate::platform::cntpct();
     unlock();
-    unsafe { core::arch::asm!("msr daifclr, #2") };
+    crate::machine::irq_open();
     let r = work();
-    unsafe { core::arch::asm!("msr daifset, #2") };
+    crate::machine::irq_shut();
     lock();
     crate::devsched::WHAT.store(what, Relaxed);
     let old = ASKS_OLD.load(Relaxed);
@@ -383,7 +383,7 @@ fn unlocked<R>(work: impl FnOnce() -> R) -> R {
         let why = if line { 3 } else if held { 2 } else { 1 };
         SELF_PARK[c].store(why, Relaxed);
         // SGI 3 to this core, as `make_room` sends it.
-        unsafe { core::arch::asm!("dsb sy", "msr S3_0_C12_C11_5, {v}", "isb", v = in(reg) ((c as u64) << 16) | (3u64 << 24) | 1) };
+        crate::machine::poke(c);
     }
     r
 }
@@ -432,8 +432,7 @@ pub static STALE: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atom
 static SELF_PARK: [core::sync::atomic::AtomicU8; 16] = [const { core::sync::atomic::AtomicU8::new(0) }; 16];
 /// This core's index: MPIDR Aff1 (husky: 0-3 the A510s, 4-7 the A715s, 8 the X3).
 pub fn core() -> usize {
-    let mpidr: u64;
-    unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr) };
+    let mpidr = crate::machine::core_name();
     ((mpidr >> 8) & 0xF) as usize
 }
 /// The thread each core is running at EL0, if any.
@@ -548,10 +547,10 @@ fn runnable_sync() {
 /// Wake every other core: `sev` for one in `wfe` (the kernel's core, on the event stream) and SGI 1 to all others for the workers in `wfi` (smp.rs idle loop). ICC_SGI1R_EL1 with IRM (bit 40) = every core but this one.
 pub fn kick(mask: u16) {
     unsafe {
-        core::arch::asm!("sev");
+        crate::machine::wake();
         // Only when a worker may run it: the render thread, pinned to the X3, sat in the queue whenever the X3 was busy, and every kick for it woke four cores to find nothing (2026-10-23).
         if mask & ((MASK_WORKERS | MASK_LITTLE) & !kernel_mask()) != 0 || mask & cores_up() == 0 {
-            core::arch::asm!("msr S3_0_C12_C11_5, {v}", "isb", v = in(reg) (1u64 << 40) | (1u64 << 24));
+            crate::machine::poke_others();
         }
     }
 }
@@ -737,7 +736,7 @@ fn make_room(t: usize, line: usize, landed: usize) {
         crate::devsched::LAT[line][9].fetch_add(1, Relaxed);
         tr(TR_YIELD_ASK, t, c as u64);
         // SGI 3 to core c, as `hold` sends it.
-        unsafe { core::arch::asm!("dsb sy", "msr S3_0_C12_C11_5, {v}", "isb", v = in(reg) ((c as u64) << 16) | (3u64 << 24) | 1) };
+        crate::machine::poke(c);
         return;
     }
 }
@@ -827,7 +826,7 @@ fn make_way(t: usize) {
     WAY_ASKS[c].fetch_add(1, Relaxed);
     tr(TR_YIELD_ASK, t, c as u64);
     // SGI 3 to core c, as `make_room` and `hold` send it.
-    unsafe { core::arch::asm!("dsb sy", "msr S3_0_C12_C11_5, {v}", "isb", v = in(reg) ((c as u64) << 16) | (3u64 << 24) | 1) };
+    crate::machine::poke(c);
 }
 
 /// The core a line its thread `x` now waits on is routed to (SYS_IRQ_WAIT, the thread on this core): the kernel's core, as since 2026-11-13, unless devsched `follow` or `core` is on; then the one core `x` may run on when it has one (its pin, or the dedicated core), else this core when `x` may run here (where it waits from, so it likely runs here next), else the kernel's.
@@ -1597,8 +1596,7 @@ fn tr(ev: u8, who: usize, detail: u64) {
         return;
     }
     let kk = k();
-    let now: u64;
-    unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) now) };
+    let now = crate::machine::ticks();
     unsafe { (*TRACE_RING.0.get())[kk.trace_at] = (now, ev, who as u8, detail as u16, core() as u8) };
     kk.trace_at = (kk.trace_at + 1) % TRACE;
 }
@@ -1607,8 +1605,7 @@ fn tr(ev: u8, who: usize, detail: u64) {
 pub fn threads_report(out: &mut Vec<u8>) {
     lock();
     let kk = k();
-    let now: u64;
-    unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) now) };
+    let now = crate::machine::ticks();
     let f = crate::platform::cntfrq();
     for (i, t) in kk.threads.iter().enumerate() {
         let Some(t) = t else { continue };
@@ -2133,7 +2130,7 @@ fn on_demand_note(ep: usize) {
     let d = k().endpoints[ep].on_demand;
     if d != 0 && !has_receiver(ep) {
         ON_DEMAND_WANT.fetch_or(1 << (d - 1), core::sync::atomic::Ordering::AcqRel);
-        unsafe { core::arch::asm!("sev") };
+        crate::machine::wake();
     }
 }
 
@@ -2232,7 +2229,7 @@ fn crash_answer(name: &[u8], value: u64) {
         if name == GPU_EP {
             GPU_RESTART.store(true, core::sync::atomic::Ordering::Release);
         }
-        unsafe { core::arch::asm!("sev") };
+        crate::machine::wake();
     }
 }
 
@@ -4384,12 +4381,12 @@ fn cam_lines(epoch: u64, view: bool, off: u64, len: u64) -> u64 {
     unlocked(|| {
         let t0 = crate::platform::cntpct();
         let mut x = a & !63;
-        unsafe { core::arch::asm!("dsb sy") };
+        crate::machine::settle();
         while x < a + len {
-            unsafe { core::arch::asm!("dc civac, {x}", x = in(reg) x) };
+            crate::machine::line_out(x);
             x += 64;
         }
-        unsafe { core::arch::asm!("dsb sy") };
+        crate::machine::settle();
         crate::platform::cntpct() - t0
     })
 }
@@ -5409,7 +5406,7 @@ fn vault_ended(p: &Process, value: u64) {
         VAULT_END.store(end as u8, core::sync::atomic::Ordering::Release);
         crate::flashlog::line(&alloc::format!("vault process ended (exit G#{value:016X}) after it served: started again, the store calls waiting for it meanwhile"));
         VAULT_WANTED.store(true, core::sync::atomic::Ordering::Release);
-        unsafe { core::arch::asm!("sev") };
+        crate::machine::wake();
     } else {
         crate::flashlog::line(&alloc::format!("vault process ended (exit G#{value:016X}) before it served: not started again, its store calls refused"));
         VAULT_STATE.store(VAULT_GONE, core::sync::atomic::Ordering::Release);
@@ -6041,7 +6038,7 @@ fn approve_syscall(p: &Process, f: &Frame) -> u64 {
             let _ = unlock(2, None);
             APPROVE_RESTART.store(true, Release);
             crate::flashlog::line("lock: asked on the Security page; the identity locked, the attest screen comes up");
-            unsafe { core::arch::asm!("sev") };
+            crate::machine::wake();
             0
         }
         17 if settings || unlock_right => APPROVAL.load(Acquire),
@@ -6169,7 +6166,7 @@ pub fn approve_ask(req: ahau_core::approve::Request) -> Result<(), &'static str>
     APPROVE_RESTART.store(true, Release);
     crate::flashlog::line(&alloc::format!("approve: asked (kind A#{}, A#{}); nothing locked, the person stays present; the approve's screen comes up over what is on the glass", req.kind, req.arg));
     // The service loop starts the attest screen again (`approve_restart_take`).
-    unsafe { core::arch::asm!("sev") };
+    crate::machine::wake();
     Ok(())
 }
 
@@ -6503,7 +6500,7 @@ fn kernel_answered(r: Result<Vec<u8>, ()>) {
     if c.0 {
         c.1 = Some(r);
     }
-    unsafe { core::arch::asm!("sev") };
+    crate::machine::wake();
 }
 
 /// The kernel's own call to the vault process: `msg`, a stamp (`vault_stamp`, `vault_stamp_list`). False when no vault process serves or a call is already in flight; the message is wiped then.
@@ -7172,12 +7169,11 @@ pub extern "C" fn ferros_el0_trap(f: &mut Frame) -> u64 {
     crate::prof::leave();
     if r == 0 {
         // Back to EL0 with a slice timer still running: a tick that fired during this syscall was taken at EL2 (.Lirq_tick clears the timer and returns), and without this the thread would run on untimed until its next syscall (2026-10-23).
-        let ctl: u64;
-        unsafe { core::arch::asm!("mrs {}, cnthp_ctl_el2", out(reg) ctl) };
+        let ctl = crate::machine::slice_ctl();
         if ctl & 1 == 0 {
             TICK_REARMS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             let ticks = crate::platform::cntfrq() / 1000;
-            unsafe { core::arch::asm!("msr cnthp_tval_el2, {t}", "mov {c}, #1", "msr cnthp_ctl_el2, {c}", "isb", t = in(reg) ticks, c = out(reg) _) };
+            crate::machine::slice_arm(ticks);
         }
         // The frame the trap returns through (this thread's or the one it switched to) must have interrupts open.
         frame_check(f);
@@ -7380,8 +7376,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
                             crate::killswitch::enable_spi_to(intid, irq_route(t, intid));
                         }
                         let deadline = f.x[1];
-                        let t_now: u64;
-                        unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) t_now) };
+                        let t_now = crate::machine::ticks();
                         if deadline != 0 && deadline <= t_now {
                             f.x[0] = 2;
                             0
@@ -7423,8 +7418,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
             Some(addr) => {
                 let now = unsafe { core::ptr::read_volatile(addr as *const u64) };
                 let deadline = f.x[2];
-                let t_now: u64;
-                unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) t_now) };
+                let t_now = crate::machine::ticks();
                 if now != f.x[1] {
                     f.x[0] = 1;
                     0
@@ -8115,8 +8109,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
                     }
                     // A transfer is moving: the clock policy's activity (ptlink.rs MOVING_AT).
                     2 => {
-                        let t: u64;
-                        unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) t) };
+                        let t = crate::machine::ticks();
                         crate::ptlink::MOVING_AT.store(t, core::sync::atomic::Ordering::Relaxed);
                         0
                     }
@@ -8594,7 +8587,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
                             o.why = b[33];
                             o.flags = flags;
                             // The service loop answers a host's held read now, not at its next event.
-                            unsafe { core::arch::asm!("sev") };
+                            crate::machine::wake();
                             0
                         }
                         None => NOTHING,
@@ -9223,8 +9216,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
             0
         }
         SYS_SLEEP => {
-            let now: u64;
-            unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) now) };
+            let now = crate::machine::ticks();
             if kk.endpoints.iter().any(|e| e.poller == Some(cur) && !e.queue.is_empty()) {
                 // A call already waiting on an endpoint this thread polls: back at once with 1, as `wake_server` would have woken it, and as `irq_wait` answers 2 (2026-11-11). A call that came between the server's last poll and this sleep waited out the whole sleep (up to 1 ms an exchange for the WiFi driver).
                 f.x[0] = 1;
@@ -10055,7 +10047,7 @@ fn hold(pi: usize, arc: Option<(usize, u64, u64)>, mv: bool) {
     for (c, t) in unsafe { *(&raw const CURRENT) }.iter().enumerate() {
         if c != me && t.is_some_and(|t| kk.threads.get(t).and_then(|x| x.as_ref()).is_some_and(|x| x.proc == pi)) {
             // SGI 3 to core c (ICC_SGI1R_EL1: INTID bits 24-27, Aff1 bits 16-23, target list bit 0 = Aff0 0), as `diag core` sends SGI 2.
-            unsafe { core::arch::asm!("dsb sy", "msr S3_0_C12_C11_5, {v}", "isb", v = in(reg) ((c as u64) << 16) | (3u64 << 24) | 1) };
+            crate::machine::poke(c);
         }
     }
     hold_try(pi);
@@ -10366,7 +10358,7 @@ fn claims_publish() {
     GPS_CLAIMS.store(v, core::sync::atomic::Ordering::Release);
     bell_ring(BELL_CLAIMS, v);
     uses_publish();
-    unsafe { core::arch::asm!("sev") };
+    crate::machine::wake();
 }
 
 /// The indicators' word (`USES`, fact 90) from the claims and the log, its change count moved when either part moved; the display reads it with the facts.
@@ -10839,8 +10831,9 @@ pub extern "C" fn ferros_el0_preempt(f: &mut Frame) -> u64 {
     lock();
     let mut held = None;
     // A yield asked of this core for a device thread (devsched `first`, `make_room`), not the slice's end (the tick handler stops the slice timer): the thread keeps its place at the front, behind the urgent thread `pick_runnable` takes first, rather than waiting a queue's turn for a device's microseconds. Any other preemption (the slice's end, an interrupt taken at EL0, a hold) goes to the back as before: a thread put at the front for every interrupt would take a fresh slice ahead of the queue each time.
+    // The macro's form and not `slice_ctl()`: read into a value and moved, this one function's blocks come out in another order (2026-12-18, the kernel's `.text` compared), which wants a run on a device before it is taken; written straight into `ctl` the code is the same bytes as before the names.
     let ctl: u64;
-    unsafe { core::arch::asm!("mrs {}, cnthp_ctl_el2", out(reg) ctl) };
+    crate::machine::slice_ctl_into!(ctl);
     let c = core();
     // What parked the thread: the interrupt `.Lirq` took here (written there with the interrupts masked, as they still are), and why `unlocked` asked this core (SGI 3 to itself), if it did.
     // WHY the mask: the trace's detail keeps the INTID in ten bits; ICC_IAR1_EL1's INTID field is wider, but this GIC answers only INTIDs under 1024 here (no LPIs), and 1020 to 1023 return from `.Lirq` without parking anything.
@@ -10900,8 +10893,7 @@ pub extern "C" fn ferros_el0_preempt(f: &mut Frame) -> u64 {
             }
             // A yield asked of it, or a stale ask taken straight back, is not the slice's end: the core goes on with the slice it was in (`carry`), so a thread displaced and put back by device interrupts does not start a fresh slice at each one.
             if CARRY.load(core::sync::atomic::Ordering::Relaxed) && ctl & 1 != 0 && (keep || stale) {
-                let end: u64;
-                unsafe { core::arch::asm!("mrs {}, cnthp_cval_el2", out(reg) end) };
+                let end = crate::machine::slice_end();
                 SLICE_END[c].store(end, core::sync::atomic::Ordering::Relaxed);
                 RULES_SEEN[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
@@ -10935,11 +10927,11 @@ fn arm_slice() {
     // The slice a yield interrupted here, if it has time left (`carry`): what runs next has its rest, not a fresh one. Past its end, a fresh one.
     let end = SLICE_END[core()].swap(0, core::sync::atomic::Ordering::Relaxed);
     let ticks = crate::schedrule::slice_left(end, crate::platform::cntpct(), slice_ticks());
-    unsafe { core::arch::asm!("msr cnthp_tval_el2, {t}", "mov {c}, #1", "msr cnthp_ctl_el2, {c}", "isb", t = in(reg) ticks, c = out(reg) _) };
+    crate::machine::slice_arm(ticks);
 }
 
 fn disarm_slice() {
-    unsafe { core::arch::asm!("msr cnthp_ctl_el2, xzr", "isb") };
+    crate::machine::slice_off();
 }
 
 /// Give the next runnable process one time slice (called from the service loop). Returns false if nothing was runnable. Its console output collects until `take_console`.
@@ -10960,8 +10952,7 @@ fn timer_woken(t: usize, d: u64) {
 fn wake_sleepers() {
     let kk = k();
     unsafe { core::ptr::write_volatile(&raw mut __irq_any, 0) };
-    let now: u64;
-    unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) now) };
+    let now = crate::machine::ticks();
     for (i, p) in kk.threads.iter_mut().enumerate() {
         if let Some(p) = p {
             if let State::Sleeping(d) = p.state {
@@ -11603,7 +11594,7 @@ fn kist_request(p: &Process, req: &[u8], replace: bool, stop: bool) -> u64 {
     }
     *slot = Some(KistLaunch { name, capsule: capsule[..].try_into().unwrap(), codes });
     QUEUED.fetch_or(QUEUED_LAUNCH, core::sync::atomic::Ordering::Relaxed);
-    unsafe { core::arch::asm!("sev") };
+    crate::machine::wake();
     0
 }
 
@@ -12136,7 +12127,7 @@ fn stow_request(p: &Process, pi: usize, req: &[u8], native_ok: bool) -> u64 {
     let warrant = (req.len() > 72).then(|| req[72..].to_vec());
     *slot = Some(KistStow { capsule: req[..32].try_into().unwrap(), native_ok, warrant, proc: pi, epoch: p.epoch, word });
     QUEUED.fetch_or(QUEUED_STOW, core::sync::atomic::Ordering::Relaxed);
-    unsafe { core::arch::asm!("sev") };
+    crate::machine::wake();
     0
 }
 
