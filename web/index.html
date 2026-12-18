@@ -2,7 +2,7 @@
 <!--
   You read source. Of course you do :)
   This page runs no script, sets no cookie, fetches no font and nothing from anyone else's computer.
-  It has one picture, the mark, and one thing to touch: the circle.
+  It has one picture, the mark, and one thing to touch: the circle that asks "Ready?".
   The circle is a plain link to /alumina/os/, where ferros's own display, touch and deck programs
   run in your browser as WebAssembly. That page runs scripts and names every one of them.
   The page that says how all of it works is /how/.
@@ -79,11 +79,17 @@
          color: var(--dim);
       }
 
-      /* The one thing to touch. It says nothing about itself. */
+      /* The one thing to touch, and the one word the device itself says before it starts. */
       .puck {
-         display: block;
+         display: flex;
+         align-items: center;
+         justify-content: center;
          width: calc(22 * var(--u));
          aspect-ratio: 1;
+         font-family: var(--mono);
+         font-size: calc(3 * var(--u));
+         color: var(--ink);
+         text-decoration: none;
          border-radius: 50%;
          margin: calc(10 * var(--u)) auto calc(5 * var(--u));
          background: radial-gradient(circle, #2c3743 0%, #1b242e 60%, #111820 100%);
@@ -154,7 +160,7 @@
 
       <section>
          <h2><span>What if it never asked?</span></h2>
-         <a class="puck" href="/alumina/os/" aria-label="ferros, running in your browser"></a>
+         <a class="puck" href="/alumina/os/">Ready?</a>
          <p class="quiet">This is not a recording.</p>
       </section>
 
