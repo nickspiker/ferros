@@ -1104,7 +1104,7 @@ pub extern "C" fn boot(end: u32, regions: u32, regions_end: u32) {
     KEND.store(end as usize, Ordering::Release);
     unsafe { ALLOC.init(base, top, 0) };
     *T0.lock() = unsafe { host::now_us() };
-    *K.lock() = Some(Kernel { procs: Vec::new(), threads: Vec::new(), endpoints: Vec::new(), regions: Vec::new(), devices: Vec::new(), lines: Vec::new(), wrote: Vec::new(), surfaces: None, slots: Vec::new(), slot_bells: Vec::new(), front: 0, base: (0, true), lang: (0, true), unkept: false, apart: Vec::new(), watched: Vec::new(), facts: [0; FACTS], region_next: regions as usize, region_end: regions_end as usize, serial: 0, unanswered: Vec::new() });
+    *K.lock() = Some(Kernel { procs: Vec::new(), threads: Vec::new(), endpoints: Vec::new(), regions: Vec::new(), devices: Vec::new(), lines: Vec::new(), wrote: Vec::new(), surfaces: None, slots: Vec::new(), slot_bells: Vec::new(), front: 0, base: (12, true), lang: (0, true), unkept: false, apart: Vec::new(), watched: Vec::new(), facts: [0; FACTS], region_next: regions as usize, region_end: regions_end as usize, serial: 0, unanswered: Vec::new() });
 }
 
 /// What of the memory has been written since `boot`, for the page to clear before it starts the kernel again (host/kernel.js `cold`): where the kernel's own heap ends, and for each region and process a word that holds where its written part ends (`mark`).
@@ -1205,6 +1205,8 @@ pub extern "C" fn host_thread() -> u32 {
         // The preferences every process starts with: all zero but the language's own switch (preference 38), since the page has no identity to follow and a device that followed one could set neither its language nor its base.
         let mut page = [0; 0x60];
         page[0x10 + 6] = 1;
+        // The base in effect (preference 0, crates/sys `PREF_BASE`) is DMS, tatau's house base, as a device's is until its settings say otherwise (kernel/src/base.rs `STATE`).
+        page[0x20] = 12;
         k.procs.push(Proc { name: Vec::from(&b"page"[..]), grants: Vec::new(), input: Vec::new(), page, alive: true, line: Vec::new(), replies: Vec::new(), image: 0, image_end: 0, end: 0, holds: 0, top: 0, mark: mark(0) });
         let t = thread(k, k.procs.len() - 1);
         k.threads[t].host = true;
