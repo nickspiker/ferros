@@ -116,6 +116,13 @@ export async function boot(base, say) {
 
     return {
         memory,
+        // The killswitch: every thread of every process ended at once, with no word to any of them. Nothing runs after it; the page starts again to run anything.
+        kill() {
+            for (const p of procs.values()) {
+                for (const w of p.workers) w.terminate();
+                p.workers = [];
+            }
+        },
         endpoint: (name) => named(name, k.endpoint),
         // A region of `bytes`, with `reserve` bytes of addresses kept for it when it may grow in place (a GPU block).
         region: (name, bytes, reserve = bytes) => named(name, (p, n) => k.region(p, n, bytes, reserve)),

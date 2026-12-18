@@ -3,20 +3,56 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>ferros in a page</title>
-<body style="margin: 0; background: #000; color: #9a9">
-<canvas id="glass" style="display: block; margin: auto; max-width: 100vw; max-height: 100dvh"></canvas>
-<button id="wintest" style="margin: 1em">window test</button>
-<pre id="console" style="margin: 1em; font-size: 0.7em; white-space: pre-wrap; overflow-wrap: anywhere"></pre>
+<!--
+  The scripts this page runs, all of them its own and none from anywhere else:
+  the one in this file, which plays the device's hardware (its display unit, its panel, its touch controller) and starts ferros's programs;
+  kernel.js, the page's kernel over kernel.wasm, which answers the calls ferros's programs make of a kernel;
+  proc.js, one thread of one program, each in a worker of its own;
+  gpu.js, the GPU service over the browser's WebGPU, and diff.js, its workers that find what changed in memory;
+  plan.js, the memory's map, written by the build.
+  display.wasm, map.wasm and touch.wasm are ferros's own display server, deck and touch server, built from the device's sources.
+-->
+<style>
+    @property --done { syntax: "<number>"; inherits: false; initial-value: 0; }
+    body { margin: 0; background: #000; color: #9a9; font-family: sans-serif; }
+    #glass { display: block; margin: auto; max-width: 100vw; max-height: 100dvh; }
+    /* The loading screen: one circle that fills as the page fetches ferros and starts it, gone at the first frame. */
+    #loading { position: fixed; inset: 0; display: grid; place-items: center; background: #000; transition: opacity 0.5s; }
+    #pie { width: 30vmin; height: 30vmin; border-radius: 50%; background: conic-gradient(#9a9 calc(var(--done) * 1turn), #232 0); transition: --done 0.4s; }
+    #failed { position: fixed; inset: auto 0 10vmin 0; margin: 0 6vmin; text-align: center; font-size: 4vmin; }
+    /* The killswitch: no word on it, and at the page's right edge as a device's side key is, clear of everything on the glass. */
+    #kill { position: fixed; right: 0; top: 30dvh; width: 5vmin; height: 16vmin; border-radius: 2.5vmin 0 0 2.5vmin; border: 0.8vmin solid #c22; border-right: 0; background: #400; padding: 0; }
+    #kill.off { background: #000; border-color: #555; }
+    #console { margin: 1em; font-size: 0.7em; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .dev { display: none; }
+</style>
+<canvas id="glass"></canvas>
+<div id="loading"><div id="pie"></div></div>
+<p id="failed"></p>
+<button id="kill" type="button" aria-label="killswitch" hidden></button>
+<button id="wintest" class="dev" style="margin: 1em">window test</button>
+<pre id="console" class="dev"></pre>
 <script type="module">
     // The page that tries the kernel: the console's lines as they come, the processes started as init starts them on the device.
     import { boot, ENDPOINT, REGION, DEVICE, LINE, SWITCH, SURFACE, SEND, RECV } from "./kernel.js";
     import { gpu } from "./gpu.js";
     const out = document.getElementById("console");
     const say = (line) => { out.textContent += line + "\n"; console.log(line); };
-    // Anything the page itself stops on is said where the processes' lines are.
-    addEventListener("error", (e) => say("page: " + e.message));
-    addEventListener("unhandledrejection", (e) => say("page: " + (e.reason?.stack ?? e.reason)));
+    // The console's lines and the window test are for whoever works on the page: shown when its address carries one of their words.
+    if (/console|trace|check|jobs/.test(location.hash)) for (const e of document.querySelectorAll(".dev")) e.style.display = "block";
+    // The loading screen's circle: how many of the start's steps are done, and gone once the glass has its first frame.
+    const STEPS = 6;
+    let steps = 0, shown = false;
+    const step = () => document.getElementById("pie").style.setProperty("--done", ++steps / STEPS);
+    // Anything the page itself stops on is said where the processes' lines are, and before the first frame on the loading screen too, in words.
+    const stopped = (words) => {
+        say("page: " + words);
+        if (!shown) document.getElementById("failed").textContent = "ferros could not start here: " + String(words).split("\n")[0];
+    };
+    addEventListener("error", (e) => stopped(e.message));
+    addEventListener("unhandledrejection", (e) => stopped(e.reason?.stack ?? e.reason));
     const os = await boot("./", say);
+    step();
     const display = os.endpoint("display"), touch = os.endpoint("touch");
     const MiB = 1 << 20;
     // The device as its facts say it (crates/sys `facts`): husky, its display unit powered, a cold start.
@@ -42,14 +78,26 @@
     const fb = os.region("display-fb", 32 * MiB), phases = os.region("display-phases", 64 * MiB), block = os.region("display-block", 2 * MiB, 512 * MiB);
     const blocks = new Map();
     const service = await gpu(os, { base: "./", canvas: document.getElementById("glass"), say, blocks, phases, surfaces, layers: [fb] });
+    step();
     const grants = [[1, ENDPOINT, display, RECV], [15, REGION, surfaces, 3], [8, REGION, fb, 3], [14, REGION, phases, 3], [17, REGION, os.region("display-sprites", 64 * MiB), 3], [18, REGION, os.region("display-canvas", 32 * MiB), 3], [16, LINE, frame, 3], [23, SWITCH, 0, 3], [24, SWITCH, 1, 3], [25, SWITCH, 2, 3], [27, ENDPOINT, os.endpoint("gpu"), SEND], [28, REGION, block, 3]];
     for (const [slot, device] of Object.values(dpu)) grants.push([slot, DEVICE, device, 3]);
     blocks.set(await os.spawn("display", grants), block);
+    step();
     // The panel: at each of the page's frames, when the display has armed one (DECON's trigger on and not masked, main.rs `arm`), the frame starts: the layer's reader's address is what the glass shows, the frame-start bit is pending and its line raised.
+    let killed = false;
     const tick = () => {
+        if (killed) return;
         const trigger = os.get(dpu.decon[1], 0x30);
         if ((trigger & 1) === 1 && (trigger & 16) === 0) {
             service.show(os.get(dpu.dma0[1], 0x40), 1344, 2992);
+            if (!shown) {
+                // The first frame: the loading screen goes and the killswitch comes.
+                shown = true;
+                step();
+                document.getElementById("loading").style.opacity = 0;
+                document.getElementById("loading").style.pointerEvents = "none";
+                document.getElementById("kill").hidden = false;
+            }
             os.set(dpu.decon[1], 0x70, os.get(dpu.decon[1], 0x70) | 1 << 12);
             os.raise(frame);
         }
@@ -57,9 +105,20 @@
     };
     requestAnimationFrame(tick);
     // The device's touch server, with no controller behind its port (its bring-up finds none and it serves all the same): the page's pointers reach it as an injector's contacts do (payloads/touch op 3), so every reader gets them as it gets a finger's.
+    step();
     await os.spawn("touch", [[1, ENDPOINT, touch, RECV], [2, DEVICE, os.device("usi2-spi", 1 << 16), 3], [3, DEVICE, os.device("gpio-gpn0", 1 << 16), 3], [4, LINE, os.line("touch-int"), 3], [5, SWITCH, 3, 3]]);
     // The map holds the Settings right (crates/sys `CALLER_SETTINGS`), as init grants it on the device.
     os.holds(await os.spawn("map", [[1, ENDPOINT, display, SEND], [2, ENDPOINT, touch, SEND]]), 1 << 8);
+    step();
+    // The killswitch: everything ferros runs here ends at once and the glass goes dark; pressed again, the page starts over from nothing, as a device does from cold.
+    const kill = document.getElementById("kill");
+    kill.onclick = () => {
+        if (killed) return location.reload();
+        killed = true;
+        os.kill();
+        kill.classList.add("off");
+        document.getElementById("glass").style.visibility = "hidden";
+    };
     // The window test (payloads/wintest): an app as the device starts one, its console, the display, touch and a surface of its own.
     document.getElementById("wintest").onclick = () => os.spawn("wintest", [[1, ENDPOINT, display, SEND], [2, ENDPOINT, touch, SEND], [3, SURFACE]], new Uint8Array([0, 0]));
     // For whoever tries the page from its console.
