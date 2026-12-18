@@ -263,7 +263,8 @@ pub fn close() {
     SPAN_US.store(us, Relaxed);
     unsafe {
         core::ptr::write_volatile(SPAN_AT as *mut u64, SPAN_TAG << 32 | (us as u32) as u64);
-        core::arch::asm!("dc civac, {a}", "dsb sy", a = in(reg) SPAN_AT as u64);
+        crate::machine::line_out(SPAN_AT as usize);
+        crate::machine::settle();
     }
     if CIRCLE.load(Relaxed) == 0 {
         CIRCLE.store(ticks, Relaxed);
@@ -640,7 +641,8 @@ pub fn door(e: crate::doorwords::Event) {
     if s.station == crate::doorwords::Station::Installed {
         unsafe {
             core::ptr::write_volatile(INSTALLED_AT as *mut u64, INSTALLED_TAG);
-            core::arch::asm!("dc civac, {a}", "dsb sy", a = in(reg) INSTALLED_AT as u64);
+            crate::machine::line_out(INSTALLED_AT as usize);
+        crate::machine::settle();
         }
     }
     let s = *s;
@@ -653,7 +655,8 @@ pub fn installed_take() -> bool {
         let yes = core::ptr::read_volatile(INSTALLED_AT as *const u64) == INSTALLED_TAG;
         if yes {
             core::ptr::write_volatile(INSTALLED_AT as *mut u64, 0);
-            core::arch::asm!("dc civac, {a}", "dsb sy", a = in(reg) INSTALLED_AT as u64);
+            crate::machine::line_out(INSTALLED_AT as usize);
+        crate::machine::settle();
         }
         yes
     }

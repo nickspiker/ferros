@@ -330,7 +330,7 @@ pub fn resolve() -> Result<String, String> {
         crate::flashlog::line(&alloc::format!("update: read against the vault: {}", s.words));
         if s.whole() {
             s.phase = CHECKING;
-            unsafe { core::arch::asm!("sev") };
+            crate::machine::wake();
         }
         Ok(s.words.clone())
     })
@@ -368,7 +368,7 @@ pub fn program_piece(blake3: &[u8; 32], at: u64, bytes: &[u8]) -> Result<u64, &'
         s.words = alloc::format!("{}; taking them", s.count_words());
         if s.whole() {
             s.phase = CHECKING;
-            unsafe { core::arch::asm!("sev") };
+            crate::machine::wake();
         }
     }
     Ok(n)
@@ -410,7 +410,7 @@ pub fn piece(at: u64, bytes: &[u8]) -> Result<u64, &'static str> {
     if s.got == s.offer.size {
         if s.whole() {
             s.phase = CHECKING;
-            unsafe { core::arch::asm!("sev") };
+            crate::machine::wake();
         } else {
             s.words = alloc::format!("the boot image whole; {}: waiting for the rest", s.count_words());
         }
@@ -447,7 +447,7 @@ pub fn approved(arg: u64) -> bool {
             PROGRESS.blocks.store(s.offer.size / BLOCK as u64, Release);
             PROGRESS.step.store(P_PROGRAMS as u64, Release);
             crate::process::update_bell();
-            unsafe { core::arch::asm!("sev") };
+            crate::machine::wake();
             true
         }
         _ => {
@@ -471,7 +471,7 @@ pub fn in_the_slot() -> bool {
 pub fn restart() -> bool {
     if stage().as_ref().is_some_and(|s| s.phase == DONE) {
         RESTART.store(true, core::sync::atomic::Ordering::Release);
-        unsafe { core::arch::asm!("sev") };
+        crate::machine::wake();
         true
     } else {
         false

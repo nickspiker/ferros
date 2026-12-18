@@ -270,7 +270,7 @@ pub fn status(store: &mut Option<crate::vault_boot::ShimStore>) -> (bool, alloc:
             if first {
                 crate::flashlog::line("one vault: a host's `kernel status` answered over the cable: the host's proof is in (development builds)");
                 // The service loop woken for proving.rs `step`, as a proof's report wakes it.
-                unsafe { core::arch::asm!("sev") };
+                crate::machine::wake();
             }
             (true, alloc::format!("one vault: {holds}; {me}"))
         }

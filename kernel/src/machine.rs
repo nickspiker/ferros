@@ -92,3 +92,43 @@ pub fn slice_arm(ticks: u64) {
 pub fn slice_off() {
     unsafe { core::arch::asm!("msr cnthp_ctl_el2, xzr", "isb") };
 }
+
+/// Interrupts held off on this core, and what they were before, for `irq_back`.
+#[inline(always)]
+pub fn irq_hold() -> u64 {
+    let daif: u64;
+    unsafe { core::arch::asm!("mrs {}, daif", "msr daifset, #2", out(reg) daif) };
+    daif
+}
+
+/// Interrupts on this core as `irq_hold` found them.
+#[inline(always)]
+pub fn irq_back(daif: u64) {
+    unsafe { core::arch::asm!("msr daif, {}", in(reg) daif) };
+}
+
+/// The counter's event stream as set (`cnthctl_el2`, whole): which counter bit wakes a core waiting for an event.
+#[inline(always)]
+pub fn stream_ctl() -> u64 {
+    let v: u64;
+    unsafe { core::arch::asm!("mrs {}, cnthctl_el2", out(reg) v) };
+    v
+}
+
+/// The counter's event stream set.
+#[inline(always)]
+pub fn stream_set(v: u64) {
+    unsafe { core::arch::asm!("msr cnthctl_el2, {}", "isb", in(reg) v) };
+}
+
+/// This core asleep until an interrupt, or `ticks` from now at the latest (`wfi` under the slice timer, the timer off after).
+#[inline(always)]
+pub fn nap(ticks: u64) {
+    unsafe { core::arch::asm!("msr cnthp_tval_el2, {t}", "mov {c}, #1", "msr cnthp_ctl_el2, {c}", "isb", "wfi", "msr cnthp_ctl_el2, xzr", "isb", t = in(reg) ticks, c = out(reg) _) };
+}
+
+/// This core asleep until an event (a `wake`, the event stream, an interrupt), or `ticks` from now at the latest (`wfe` under the slice timer, the timer off after).
+#[inline(always)]
+pub fn doze(ticks: u64) {
+    unsafe { core::arch::asm!("msr cnthp_tval_el2, {t}", "mov {c}, #1", "msr cnthp_ctl_el2, {c}", "isb", "wfe", "msr cnthp_ctl_el2, xzr", "isb", t = in(reg) ticks, c = out(reg) _) };
+}

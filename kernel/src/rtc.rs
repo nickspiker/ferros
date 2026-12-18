@@ -238,9 +238,9 @@ pub fn eagle_seconds() -> Option<i64> {
 fn publish(a: &Anchor, processes: bool) {
     let generation = anchor::next_generation(ANCHOR[anchor::AUX].load(Ordering::Relaxed));
     let daif: u64;
-    unsafe { core::arch::asm!("mrs {}, daif", "msr daifset, #2", out(reg) daif) };
+    daif = crate::machine::irq_hold();
     anchor::write(|i, v| ANCHOR[i].store(v, Ordering::Relaxed), a, generation);
-    unsafe { core::arch::asm!("msr daif, {}", in(reg) daif) };
+    crate::machine::irq_back(daif);
     if processes {
         crate::process::set_anchor(a, generation);
     }

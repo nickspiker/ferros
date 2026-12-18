@@ -83,7 +83,7 @@ fn fail(what: u8, ended: bool, detail: u64) {
         FAIL_DETAIL.store(detail, Ordering::Release);
         FAIL.store(1 << 8 | (ended as u32) << 4 | what as u32, Ordering::Release);
     }
-    unsafe { core::arch::asm!("sev") };
+    crate::machine::wake();
 }
 
 /// SYS_PROVED from the process that owes proof `what` (process.rs has checked who calls): `ok` its proof, else its failure with `detail`. Under the kernel lock.
@@ -97,7 +97,7 @@ pub fn report(what: u8, ok: bool, detail: u64) {
             }
             // The service loop woken for `step` when either waits on the proofs: the boot slot's mark, or the one vault's.
             if proving() || crate::onevault::owes() {
-                unsafe { core::arch::asm!("sev") };
+                crate::machine::wake();
             }
         }
         return;

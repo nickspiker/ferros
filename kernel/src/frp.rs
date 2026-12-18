@@ -29,7 +29,7 @@ pub fn flag() -> Option<bool> {
 /// The approve settled a change (under the kernel lock): kept for the service loop, which writes it on its next pass.
 pub fn want(on: bool) {
     WANT.store(1 + on as u8, Ordering::Release);
-    unsafe { core::arch::asm!("sev") };
+    crate::machine::wake();
 }
 
 /// The whole partition: (its LU, its first LBA, its bytes).

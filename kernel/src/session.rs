@@ -56,7 +56,7 @@ pub fn state() -> &'static mut State {
 
 fn wake_service() {
     // The service loop sleeps on events: this ends its wait, as an update's steps do (update.rs).
-    unsafe { core::arch::asm!("sev") };
+    crate::machine::wake();
 }
 
 impl State {

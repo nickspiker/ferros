@@ -709,7 +709,7 @@ fn kist_next(job: &mut KistJob) -> Option<Result<KistDone, KistFault>> {
                 job.read = true;
                 kist_tell(job, crate::process::STOW_CHECKING, 0);
                 // The checker on the next pass, so the stower shows the stage before the work: the loop goes round at once (no wait for an event).
-                unsafe { core::arch::asm!("sev") };
+                crate::machine::wake();
                 None
             }
         };
@@ -734,7 +734,7 @@ fn stow_step(job: &mut KistJob) -> Option<Result<KistDone, KistFault>> {
             Ok(c) => {
                 job.checked = Some(c);
                 kist_tell(job, crate::process::STOW_SEALING, 0);
-                unsafe { core::arch::asm!("sev") };
+                crate::machine::wake();
                 return None;
             }
             Err(c) => c,
@@ -965,7 +965,8 @@ fn recovery_once_reset() -> u64 {
     unsafe {
         let p = 0xFD60_0FF0usize as *mut u64;
         core::ptr::write_volatile(p, 0x5245_434F_5645_5231);
-        core::arch::asm!("dc civac, {a}", "dsb sy", a = in(reg) p as u64);
+        crate::machine::line_out(p as usize);
+        crate::machine::settle();
     }
     platform::crumb(0xC7);
     platform::reboot_to_mode(platform::REBOOT_MODE_RECOVERY)
@@ -3061,7 +3062,7 @@ fn clock_profile(want: u8) {
     unsafe {
         // Unless kept (above), the tier's table set MIF and the DSU: the memory side's lift is off until `clock_policy` asks it again.
         SHARED_LIFTED = keep_shared;
-        core::arch::asm!("mrs {}, cnthctl_el2", out(reg) v);
+        v = crate::machine::stream_ctl();
         CLOCK_STATE = want;
         CLOCK_SWITCHES += 1;
         platform::note(6, (CLOCK_STATE as u64) << 56 | v);
@@ -3490,9 +3491,9 @@ pub fn run(mut b: Boot) -> ! {
     // Without it the loop pinned one core at full speed for as long as ferros was up, and with nothing else running that core was most of the device's heat (owner, 2026-10-21: "why's it so hot? 1 core, always on?").
     unsafe {
         let mut v: u64;
-        core::arch::asm!("mrs {}, cnthctl_el2", out(reg) v);
+        v = crate::machine::stream_ctl();
         v = (v & !(0xF << 4 | 1 << 3)) | 1 << 2 | 15 << 4;
-        core::arch::asm!("msr cnthctl_el2, {}", "isb", in(reg) v);
+        crate::machine::stream_set(v);
     }
     // Ticks spent asleep in the idle loop, and since when, for DIAG's IDLE_PCT.
     let mut asleep: u64 = 0;
@@ -4171,7 +4172,7 @@ pub fn run(mut b: Boot) -> ! {
             keys_settled = true;
         }
         // The killswitch needs IRQs unmasked whenever the kernel isn't deliberately masking them (only the RELOAD handover does): re-assert it every pass, so no path back from a process or a fault can leave it disarmed.
-        unsafe { core::arch::asm!("msr daifclr, #2") };
+        crate::machine::irq_open();
         // The keys as their pins read this pass (chord.rs): either volume key's edge and the power key's press are interrupts, which wake this loop.
         let keys = crate::chord::Keys { power: crate::killswitch::power_held(), vol_up: crate::killswitch::vol_up_held(), vol_down: crate::killswitch::vol_down_held() };
         // The power key turns the screen off and on (owner, 2026-10-22): a preference every process sees at once (process.rs PREF_SCREEN_OFF); the display server darkens the panel. The wake policy (proximity) comes later.
@@ -4390,15 +4391,15 @@ pub fn run(mut b: Boot) -> ! {
                 }
             }
             // `wfi` with the EL2 timer at the deadline, IRQs masked from the look to the `wfi` so an interrupt in between ends it at once. No event stream: `wfi` does not wake for it.
-            unsafe { core::arch::asm!("msr daifset, #2") };
+            crate::machine::irq_shut();
             let busy = unsafe { read_volatile(&raw const crate::process::__irq_any) } != 0 || crate::process::RUNNABLE_N.load(core::sync::atomic::Ordering::Acquire) != 0;
             if !busy {
                 // WHY: the deadline can be behind the counter by now (a thread's, lowered while this pass ran); a wait of zero is still a timer that fires at once, but the subtraction must not wrap.
                 let wait = next.saturating_sub(cntpct());
-                unsafe { core::arch::asm!("msr cnthp_tval_el2, {t}", "mov {c}, #1", "msr cnthp_ctl_el2, {c}", "isb", "wfi", "msr cnthp_ctl_el2, xzr", "isb", t = in(reg) wait, c = out(reg) _) };
+                crate::machine::nap(wait);
                 crate::idle::SHALLOW.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
-            unsafe { core::arch::asm!("msr daifclr, #2") };
+            crate::machine::irq_open();
             let slept = cntpct().wrapping_sub(t);
             platform::crumb(0xB6);
             asleep += slept;
@@ -4422,7 +4423,7 @@ pub fn run(mut b: Boot) -> ! {
                 let next = crate::process::NEXT_WAKE.load(core::sync::atomic::Ordering::Acquire);
                 let w = cntpct();
                 let backstop = next.saturating_sub(w).clamp(cntfrq() / 20_000, cntfrq() / 500);
-                unsafe { core::arch::asm!("msr cnthp_tval_el2, {t}", "mov {c}, #1", "msr cnthp_ctl_el2, {c}", "isb", "wfe", "msr cnthp_ctl_el2, xzr", "isb", t = in(reg) backstop, c = out(reg) _) };
+                crate::machine::doze(backstop);
                 if cntpct().wrapping_sub(w) > cntfrq() / 500 * 3 / 4 {
                     BACKSTOP_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 }
@@ -5216,7 +5217,7 @@ pub fn run(mut b: Boot) -> ! {
                         }
                     }
                     let mpidr: u64;
-                    unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr) };
+                    mpidr = crate::machine::core_name();
                     resp.extend_from_slice(alloc::format!("kernel core MPIDR G#{mpidr:X}, clock ~A#{} MHz\n", measure()).as_bytes());
                     for (i, name) in crate::acpm::DVFS_DOMAINS.iter().enumerate() {
                         match crate::acpm::dvfs_get(i as u32) {
@@ -6017,9 +6018,9 @@ pub fn run(mut b: Boot) -> ! {
                     let n = n.clamp(8, 15);
                     unsafe {
                         let mut v: u64;
-                        core::arch::asm!("mrs {}, cnthctl_el2", out(reg) v);
+                        v = crate::machine::stream_ctl();
                         v = (v & !(0xF << 4)) | (n & 0xF) << 4;
-                        core::arch::asm!("msr cnthctl_el2, {}", "isb", in(reg) v);
+                        crate::machine::stream_set(v);
                     }
                     resp.extend_from_slice(alloc::format!("event stream on counter bit {n}: every {} us\n", (2u64 << n) * 1_000_000 / cntfrq()).as_bytes());
                     queue_pt_response(&mut pt_out_data, &resp);
@@ -6081,7 +6082,7 @@ pub fn run(mut b: Boot) -> ! {
                             unsafe { core::arch::asm!("dc cvac, {a}", a = in(reg) a as u64) };
                             a += 64;
                         }
-                        unsafe { core::arch::asm!("dsb sy") };
+                        crate::machine::settle();
                         *pass = cntpct().wrapping_sub(t0) * 1_000_000 / cntfrq();
                     }
                     resp.extend_from_slice(alloc::format!("canvas {} MiB cleaned: {} us as the display left it, {} us again (clean lines)\n", (hi - lo) >> 20, us[0], us[1]).as_bytes());
@@ -6657,10 +6658,10 @@ pub fn run(mut b: Boot) -> ! {
                         let open_input = args.get(2).copied().unwrap_or(0) == 2;
                         let wait = |ticks: u64| {
                             let t0: u64;
-                            unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) t0) };
+                            t0 = crate::machine::ticks();
                             loop {
                                 let t: u64;
-                                unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) t) };
+                                t = crate::machine::ticks();
                                 if t.wrapping_sub(t0) >= ticks {
                                     break;
                                 }
@@ -6775,7 +6776,7 @@ pub fn run(mut b: Boot) -> ! {
                 } else {
                     unsafe {
                         write_volatile(addr as usize as *mut u32, val);
-                        core::arch::asm!("dsb sy");
+                        crate::machine::settle();
                         (0, read_volatile(addr as usize as *const u32))
                     }
                 };
@@ -6874,7 +6875,7 @@ pub fn run(mut b: Boot) -> ! {
                     crate::smp::stop_all();
                     unsafe {
                         // The copy overwrites the vector table: no interrupt may land mid-copy. The new image re-arms the killswitch first thing.
-                        core::arch::asm!("msr daifset, #2");
+                        crate::machine::irq_shut();
                         // Copy the stub (cacheable) first, then hand over with every dirty line written back and the MMU off: the stub and the next image run MMU-off, as from ABL.
                         let dctl = read_volatile((DWC3 + 0xC704) as *const u32);
                         write_volatile((DWC3 + 0xC704) as *mut u32, dctl & !(1 << 31));

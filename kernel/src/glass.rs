@@ -98,7 +98,7 @@ fn show(text: &[u8], keep: Keep, colours: &Colours) -> bool {
     let Some(g) = Glass::new(s.width, s.height) else { return false };
     let mut out = Out::new(s, colours);
     ferros_glass::draw(&g, text, keep, &mut out);
-    unsafe { core::arch::asm!("dsb sy") };
+    crate::machine::settle();
     s.arm();
     true
 }

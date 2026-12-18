@@ -90,7 +90,7 @@ impl UfsDevice {
             let p = (self.hci_base + NEXUS_TYPE) as *mut u32;
             let t = core::ptr::read_volatile(p);
             core::ptr::write_volatile(p, t | 1);
-            core::arch::asm!("dsb sy");
+            crate::machine::settle();
         }
     }
 
