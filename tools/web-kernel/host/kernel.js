@@ -118,6 +118,14 @@ export async function boot(base, say) {
 
     return {
         memory,
+        // The device's body round a glass `w` by `h` of glass radius `radius`, `rim` wider on every side (src/lib.rs `body`): two bytes a pixel, the edge's coverage and the hairline's α.
+        body(w, h, rim, radius) {
+            const n = (w + 2 * rim) * (h + 2 * rim) * 2, at = k.kalloc(n, 1);
+            k.body(w, h, rim, radius, at);
+            const px = new Uint8Array(memory.buffer, at, n).slice();
+            k.kfree(at, n, 1);
+            return px;
+        },
         // A program fetched and compiled ahead of its start.
         preload: (name) => load(name),
         // The killswitch: every thread of every process ended at once, with no word to any of them. Nothing runs after it; the page starts again to run anything.

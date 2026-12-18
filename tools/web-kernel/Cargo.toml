@@ -11,6 +11,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 ferros_heap = { path = "../../crates/heap" }
+# The device's body round the glass (`body`): fluor's own corner walk, as the display walks the glass's edge with it.
+fluor = { path = "../../../fluor", default-features = false, features = ["host-bare"] }
 
 [workspace]
 

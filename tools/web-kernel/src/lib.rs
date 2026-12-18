@@ -1330,6 +1330,29 @@ pub extern "C" fn handle_store64(slot: u32, off: u64, v: u64) {
     unsafe { (handle_at(slot, off) as *mut u64).write_unaligned(v) }
 }
 
+/// The device's body round a glass `w` by `h` whose corners have glass radius `radius` (payloads/display main.rs `GLASS_RADIUS`), `rim` pixels wider on every side: two bytes a pixel into `out`, the edge's coverage and the hairline's α, each a 256th.
+/// The glass's own corners carried out by the rim, as tools/web-deck chrome/paint.rs `body` carries them (owner, 2026-12-16: "Body too, yes, ideally with our own curve drawing code since I want the device to have a continuous derivitive so just like the inset trim"): each corner the trim's superellipse with the rim added to its radius, at the trim's exponent, walked by the fluor walk the trim is walked by.
+#[unsafe(no_mangle)]
+pub extern "C" fn body(w: u32, h: u32, rim: u32, radius: f32, out: *mut u8) {
+    use fluor::paint::edge::{compute_squircle_crossings, glass_corner_params, walk_window_edges, EdgeSide};
+    let (bw, bh) = (w + 2 * rim, h + 2 * rim);
+    let (rs, rb, n) = glass_corner_params(radius, w as f32, h as f32);
+    let (ss, cs) = compute_squircle_crossings(rs + rim as f32, n);
+    let (sb, cb) = compute_squircle_crossings(rb + rim as f32, n);
+    // SAFETY: the page lends two bytes a pixel of the body (host/kernel.js `body`).
+    let px = unsafe { core::slice::from_raw_parts_mut(out as *mut [u8; 2], (bw * bh) as usize) };
+    px.fill([0xFF, 0]);
+    let px = core::cell::RefCell::new(px);
+    let mut on_clip = |i: usize, cov: u32| px.borrow_mut()[i][0] = (cov >> 8) as u8;
+    // A pixel the walk reports twice carries both hairline alphas, one under the other, as the trim's does.
+    let mut on_hair = |i: usize, _side: EdgeSide, a: u32| {
+        let u = px.borrow()[i][1] as u32;
+        let a = a >> 8;
+        px.borrow_mut()[i][1] = (u + a - ((u * a + 0xFF) >> 8)) as u8;
+    };
+    walk_window_edges(bw, bh, sb, &cb, ss, &cs, &mut on_clip, &mut on_hair);
+}
+
 /// The hardware of this name with `bytes` of registers, all zero, made at its first asking.
 #[unsafe(no_mangle)]
 pub extern "C" fn device(name: *const u8, len: u32, bytes: u32) -> u32 {

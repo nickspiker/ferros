@@ -86,7 +86,7 @@
     const surfaces = os.surfaces(4);
     const fb = os.region("display-fb", 32 * MiB), phases = os.region("display-phases", 64 * MiB), block = os.region("display-block", 2 * MiB, 512 * MiB);
     const blocks = new Map();
-    const service = await gpu(os, { base: "./", canvas: document.getElementById("glass"), say, blocks, phases, surfaces, rim: 32, layers: [fb] });
+    const service = await gpu(os, { base: "./", canvas: document.getElementById("glass"), say, blocks, phases, surfaces, rim: 32, radius: 80.5, layers: [fb] });
     step();
     const grants = [[1, ENDPOINT, display, RECV], [15, REGION, surfaces, 3], [8, REGION, fb, 3], [14, REGION, phases, 3], [17, REGION, os.region("display-sprites", 64 * MiB), 3], [18, REGION, os.region("display-canvas", 32 * MiB), 3], [16, LINE, frame, 3], [23, SWITCH, 0, 3], [24, SWITCH, 1, 3], [25, SWITCH, 2, 3], [27, ENDPOINT, os.endpoint("gpu"), SEND], [28, REGION, block, 3]];
     for (const [slot, device] of Object.values(dpu)) grants.push([slot, DEVICE, device, 3]);

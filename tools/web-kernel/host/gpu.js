@@ -115,31 +115,31 @@ const PRESENT = `
 @vertex fn v(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(f32((i << 1u) & 2u) * 2.0 - 1.0, 1.0 - f32(i & 2u) * 2.0, 0.0, 1.0);
 }
-// The device from the front: the glass in a rim of its body, the body's corners a superellipse of the fourth power, its edge a logistic step a pixel wide; outside the body nothing, and the page shows.
+// The device from the front: the glass in a rim of its body. The body is fluor's walk of the glass's own corners a rim larger (kernel.js \`body\`): B holds its edge's coverage and its hairline's α a pixel.
+// Front to back: the hairline, the body's fill under it, both held to the coverage; outside the body nothing, and the page shows.
 // A pixel as the display packs it for the panel (payloads/display main.rs \`pack10\`): blue from bit 22, green from 12, red from 2, ten bits each.
+@group(0) @binding(2) var B: texture_2d<f32>;
 @fragment fn f(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let rim = f32(V.w >> 8u);
     let glass = vec2<f32>(f32(V.y), f32(V.z));
-    let half = glass * 0.5 + rim;
-    let r = rim * 7.0;
-    let c = max(abs(p.xy - half) - (half - r), vec2<f32>(0.0)) / r;
-    let edge = (pow(c.x * c.x * c.x * c.x + c.y * c.y * c.y * c.y, 0.25) - 1.0) * r;
-    let a = 1.0 / (1.0 + exp(4.0 * edge));
     let g = p.xy - rim;
-    var colour = vec3<f32>(0.035, 0.035, 0.04);
+    let e = textureLoad(B, vec2<u32>(p.xy), 0);
+    // The body's two greys as the panel's codes: the old page's fill and hairline (tools/web-deck web.rs BODY_GREY, BODY_LINE; g2t codes 1024 and 3072 of 65536, squared for light, to the panel's power of 1 over 2.185).
+    let line = vec4<f32>(vec3<f32>(0.061), 1.0) * e.g;
+    var colour = line + vec4<f32>(vec3<f32>(0.022), 1.0) * (1.0 - line.a);
     if (g.x >= 0.0 && g.y >= 0.0 && g.x < glass.x && g.y < glass.y) {
-        colour = vec3<f32>(0.0);
+        colour = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         if ((V.w & 1u) == 1u) {
             let w = P[V.x + u32(g.y) * V.y + u32(g.x)];
-            colour = vec3<f32>(f32((w >> 2u) & 1023u), f32((w >> 12u) & 1023u), f32(w >> 22u)) / 1023.0;
+            colour = vec4<f32>(vec3<f32>(f32((w >> 2u) & 1023u), f32((w >> 12u) & 1023u), f32(w >> 22u)) / 1023.0, 1.0);
         }
     }
-    return vec4<f32>(colour * a, a);
+    return colour * e.r;
 }`;
 
 // The service on `os` (kernel.js `boot`), its shaders under `base`: `blocks` says each client's GPU block by its process (the region's number), `phases` is the display's phases' region.
 // Returns `show(address, width, height)`: the frame at that address of the page's memory (in the phases, or any region given in `layers`) drawn on `canvas`, inside `rim` pixels of the device's body.
-export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, rim = 0, layers = [] }) {
+export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, rim = 0, radius = 0, layers = [] }) {
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw new Error("this browser gives no WebGPU adapter");
     const device = await adapter.requestDevice({ requiredLimits: { maxBufferSize: adapter.limits.maxBufferSize, maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize } });
@@ -391,14 +391,21 @@ export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, rim
             draw(mirror, at, width, height);
         },
     };
+    let bodied = null;
     // The device drawn: the frame at `at` of `mirror` on its glass, or the glass dark with no mirror; `rim` pixels of body on every side.
     function draw(mirror, at, width, height) {
         {
             const [cw, ch] = [width + 2 * rim, height + 2 * rim];
-            if (canvas.width !== cw || canvas.height !== ch) [canvas.width, canvas.height] = [cw, ch];
+            if (canvas.width !== cw || canvas.height !== ch) {
+                [canvas.width, canvas.height] = [cw, ch];
+                // The body for this glass, walked once a size.
+                const px = os.body(width, height, rim, radius);
+                bodied = device.createTexture({ size: [cw, ch], format: "rg8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+                device.queue.writeTexture({ texture: bodied }, px, { bytesPerRow: cw * 2 }, [cw, ch]);
+            }
             device.queue.writeBuffer(view, 0, new Uint32Array([at >>> 2, width, height, rim << 8 | (mirror ? 1 : 0)]));
             mirror ??= glass;
-            const bound = device.createBindGroup({ layout: present.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: mirror.buffer } }, { binding: 1, resource: { buffer: view } }] });
+            const bound = device.createBindGroup({ layout: present.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: mirror.buffer } }, { binding: 1, resource: { buffer: view } }, { binding: 2, resource: bodied.createView() }] });
             const encoder = device.createCommandEncoder();
             const pass = encoder.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" }] });
             pass.setPipeline(present);
