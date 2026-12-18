@@ -34,7 +34,7 @@
 <pre id="console" class="dev"></pre>
 <script type="module">
     // The page that tries the kernel: the console's lines as they come, the processes started as init starts them on the device.
-    import { boot, ENDPOINT, REGION, DEVICE, LINE, SWITCH, SURFACE, SEND, RECV } from "./kernel.js";
+    import { boot, ENDPOINT, REGION, DEVICE, LINE, SWITCH, SETTINGS, SURFACE, SEND, RECV } from "./kernel.js";
     import { gpu } from "./gpu.js";
     const out = document.getElementById("console");
     const say = (line) => { out.textContent += line + "\n"; console.log(line); };
@@ -108,7 +108,7 @@
     step();
     await os.spawn("touch", [[1, ENDPOINT, touch, RECV], [2, DEVICE, os.device("usi2-spi", 1 << 16), 3], [3, DEVICE, os.device("gpio-gpn0", 1 << 16), 3], [4, LINE, os.line("touch-int"), 3], [5, SWITCH, 3, 3]]);
     // The map holds the Settings right (crates/sys `CALLER_SETTINGS`), as init grants it on the device.
-    os.holds(await os.spawn("map", [[1, ENDPOINT, display, SEND], [2, ENDPOINT, touch, SEND]]), 1 << 8);
+    os.holds(await os.spawn("map", [[1, ENDPOINT, display, SEND], [2, ENDPOINT, touch, SEND], [3, SETTINGS, 0, SEND]]), 1 << 8);
     step();
     // The killswitch: everything ferros runs here ends at once and the glass goes dark; pressed again, the page starts over from nothing, as a device does from cold.
     const kill = document.getElementById("kill");

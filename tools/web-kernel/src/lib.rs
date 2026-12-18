@@ -66,6 +66,9 @@ mod nr {
     pub const DMA: u64 = 7;
     pub const PET: u64 = 28;
     pub const BELL: u64 = 38;
+    pub const SET_PREF: u64 = 11;
+    pub const LANG: u64 = 36;
+    pub const BASE: u64 = 48;
     pub const ARC: u64 = 40;
     pub const CALLER: u64 = 42;
     /// The page's own: GPU memory a process wrote (crates/sys gpu `PAGE_WROTE`).
@@ -116,6 +119,8 @@ const T_REGION: u8 = 4;
 const T_DEVICE: u8 = 5;
 const T_LINE: u8 = 6;
 const T_SWITCH: u8 = 7;
+/// The Settings right (the device's `Object::Settings`): its holder changes the device's preferences.
+const T_SETTINGS: u8 = 8;
 /// What its holder may do with an endpoint.
 pub const RIGHT_SEND: u8 = 1;
 pub const RIGHT_RECV: u8 = 2;
@@ -246,6 +251,11 @@ struct Kernel {
     /// The apps' surfaces: the region they lie in (`surfaces`), and its slots.
     surfaces: Option<usize>,
     slots: Vec<Surface>,
+    /// The number base and the language as the device's kernel keeps them (kernel base.rs, lang.rs): this device's own, and whether it goes by its own and not the identity's. No identity's service runs in the page, so the identity has neither.
+    base: (u8, bool),
+    lang: (u16, bool),
+    /// Said once: a preference is applied and not kept.
+    unkept: bool,
     /// The words registered for the slots' bell (`BELL_SLOTS`), and the display's word for the app in front (`BELL_FRONT`), which is read and never written.
     slot_bells: Vec<u32>,
     front: u32,
@@ -773,6 +783,85 @@ fn sys_bell(source: u64, woff: u64) -> u64 {
     })
 }
 
+/// Preference `index` into every process's preferences (process.rs `set_pref`; crates/sys `PREFS`, `PREFS_HI`): each reads it on its next frame.
+fn pref_put(k: &mut Kernel, index: usize, value: u8) {
+    // The two blocks: 0 to 31 from G#FC0, 32 to 47 from G#FB0, in the page kept from G#FA0.
+    let at = if index < 32 { 0x20 + index } else { 0x10 + (index & 15) };
+    for p in k.procs.iter_mut() {
+        p.page[at] = value;
+    }
+}
+
+/// Whether this thread's process holds the Settings right by the token at `toff` (process.rs: `Object::Settings` with the send right).
+fn settings(toff: u64) -> bool {
+    matches!(parse(&utoken(toff)), Some((T_SETTINGS, r, _)) if r & RIGHT_SEND != 0)
+}
+
+/// A preference applied and not kept, said once: the page has no vault yet, where the device keeps the settings document, and the device's kernel refuses a set it cannot keep.
+fn unkept(k: &mut Kernel) {
+    if !k.unkept {
+        k.unkept = true;
+        say(b"kernel: a setting is applied and not kept: the page has no vault yet, so it is gone when the page starts again\n");
+    }
+}
+
+/// A preference set by a Settings holder (process.rs SYS_SET_PREF): `index` in the low byte, bit 8 a slider under a finger (applied, never kept).
+/// The device's check of the value against what the preference takes (`pref_valid`) is not made here: the map is the one holder, and sends what its pages offer.
+fn sys_set_pref(toff: u64, index: u64, value: u64) -> u64 {
+    // WHY the tests: the index is the caller's, and one past the two blocks (48) or with bits above the live flag is refused as the device refuses it.
+    if !settings(toff) || index >> 9 != 0 || index & 0xFF >= 48 {
+        return ERR;
+    }
+    with(|k| {
+        if index & 0xFF == 0 {
+            // The number base is the device's own choice (base.rs `set_device`).
+            k.base.0 = value as u8;
+        }
+        pref_put(k, (index & 0xFF) as usize, value as u8);
+        if index >> 8 == 0 {
+            unkept(k);
+        }
+        0
+    })
+}
+
+/// The number base (process.rs SYS_BASE): 0 this device's own, 1 whether it goes by its own, 3 the state's word (base.rs `word`: in effect, the device's, the identity's, own).
+fn sys_base(op: u64, a: u64, b: u64) -> u64 {
+    match op {
+        0 | 1 if !settings(a) => ERR,
+        0 => sys_set_pref(a, 0, b),
+        1 => with(|k| {
+            k.base.1 = b == 1;
+            unkept(k);
+            0
+        }),
+        3 => with(|k| k.base.0 as u64 | (k.base.0 as u64) << 8 | (k.base.1 as u64) << 24),
+        _ => ERR,
+    }
+}
+
+/// The language (process.rs SYS_LANG, kernel lang.rs): 0 this device's own, a code under 26 cubed, 1 whether it goes by its own; the state into every process's preferences (lang.rs `publish`).
+fn sys_lang(op: u64, a: u64, b: u64) -> u64 {
+    // WHY the tests: the code is the caller's (lang.rs `valid`), and the calls are a Settings holder's.
+    if op > 1 || !settings(a) || (op == 0 && b >= 26 * 26 * 26) {
+        return ERR;
+    }
+    with(|k| {
+        if op == 0 {
+            k.lang.0 = b as u16;
+        } else {
+            k.lang.1 = b == 1;
+        }
+        let d = k.lang.0.to_le_bytes();
+        // In effect: the device's, there being no identity's. Preferences 32 and 33 in effect, 34 and 35 the device's, 36 and 37 the identity's, 38 own.
+        for (index, v) in [(32, d[0]), (33, d[1]), (34, d[0]), (35, d[1]), (36, 0), (37, 0), (38, k.lang.1 as u8)] {
+            pref_put(k, index, v);
+        }
+        unkept(k);
+        0
+    })
+}
+
 fn sys_exit(code: u64) -> ! {
     let me = CUR.get();
     let p = with(|k| {
@@ -875,6 +964,9 @@ pub extern "C" fn syscall(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, _
             0
         }),
         nr::IRQ_WAIT => sys_irq_wait(a0, a1),
+        nr::SET_PREF => sys_set_pref(a0, a1, a2),
+        nr::BASE => sys_base(a0, a1, a2),
+        nr::LANG => sys_lang(a0, a1, a2),
         // The other bells' sources have nothing behind them in the page yet, and are said unanswered as any call is.
         nr::BELL if a0 == BELL_SLOTS || a0 == BELL_FRONT => sys_bell(a0, a1),
         // A line is masked from its raise to its holder's wait, which is this kernel's `pending`: the ack has nothing left to do.
@@ -965,7 +1057,7 @@ pub extern "C" fn boot(end: u32, regions: u32, regions_end: u32) {
     KEND.store(end as usize, Ordering::Release);
     unsafe { ALLOC.init(base, top, 0) };
     *T0.lock() = unsafe { host::now_us() };
-    *K.lock() = Some(Kernel { procs: Vec::new(), threads: Vec::new(), endpoints: Vec::new(), regions: Vec::new(), devices: Vec::new(), lines: Vec::new(), wrote: Vec::new(), surfaces: None, slots: Vec::new(), slot_bells: Vec::new(), front: 0, apart: Vec::new(), watched: Vec::new(), facts: [0; FACTS], region_next: regions as usize, region_end: regions_end as usize, serial: 0, unanswered: Vec::new() });
+    *K.lock() = Some(Kernel { procs: Vec::new(), threads: Vec::new(), endpoints: Vec::new(), regions: Vec::new(), devices: Vec::new(), lines: Vec::new(), wrote: Vec::new(), surfaces: None, slots: Vec::new(), slot_bells: Vec::new(), front: 0, base: (0, true), lang: (0, true), unkept: false, apart: Vec::new(), watched: Vec::new(), facts: [0; FACTS], region_next: regions as usize, region_end: regions_end as usize, serial: 0, unanswered: Vec::new() });
 }
 
 /// Kernel memory for the page: a worker's stack, its thread block, a name on its way in.
@@ -1039,7 +1131,10 @@ pub extern "C" fn host_reply(tid: u32, msg: *const u8, len: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn host_thread() -> u32 {
     with(|k| {
-        k.procs.push(Proc { name: Vec::from(&b"page"[..]), grants: Vec::new(), input: Vec::new(), page: [0; 0x60], alive: true, line: Vec::new(), replies: Vec::new(), image: 0, image_end: 0, end: 0, holds: 0, top: 0 });
+        // The preferences every process starts with: all zero but the language's own switch (preference 38), since the page has no identity to follow and a device that followed one could set neither its language nor its base.
+        let mut page = [0; 0x60];
+        page[0x10 + 6] = 1;
+        k.procs.push(Proc { name: Vec::from(&b"page"[..]), grants: Vec::new(), input: Vec::new(), page, alive: true, line: Vec::new(), replies: Vec::new(), image: 0, image_end: 0, end: 0, holds: 0, top: 0 });
         let t = thread(k, k.procs.len() - 1);
         k.threads[t].host = true;
         t as u32
@@ -1294,7 +1389,9 @@ pub extern "C" fn fact(i: u32, low: u32, high: u32) {
 pub extern "C" fn proc_new(name: *const u8, len: u32, image: u32, image_end: u32, end: u32) -> u32 {
     let name = name_of(name, len);
     with(|k| {
-        k.procs.push(Proc { name, grants: alloc::vec![token(T_CONSOLE, RIGHT_SEND, 0)], input: Vec::new(), page: [0; 0x60], alive: true, line: Vec::new(), replies: Vec::new(), image: image as usize, image_end: image_end as usize, end: end as usize, holds: 0, top: 0 });
+        // The preferences in effect are every process's: a new one starts with what the others hold.
+        let page = k.procs.first().map_or([0; 0x60], |p| p.page);
+        k.procs.push(Proc { name, grants: alloc::vec![token(T_CONSOLE, RIGHT_SEND, 0)], input: Vec::new(), page, alive: true, line: Vec::new(), replies: Vec::new(), image: image as usize, image_end: image_end as usize, end: end as usize, holds: 0, top: 0 });
         k.procs.len() as u32 - 1
     })
 }

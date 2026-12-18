@@ -38,7 +38,7 @@ function pagesOf(bytes) {
 // A worker's stack in the kernel's part of the memory.
 const STACK = 1 << 17;
 // What a grant names (src/lib.rs `T_ENDPOINT`, `T_REGION`, `T_DEVICE`, `T_LINE`, `T_SWITCH`).
-export const ENDPOINT = 2, REGION = 4, DEVICE = 5, LINE = 6, SWITCH = 7;
+export const ENDPOINT = 2, REGION = 4, DEVICE = 5, LINE = 6, SWITCH = 7, SETTINGS = 8;
 // A grant's kind for the page alone: a surface of the process's own, given at its start as the device's kernel gives an app one (src/lib.rs `surface`).
 export const SURFACE = 0x100;
 export const SEND = 1, RECV = 2;
