@@ -1,5 +1,5 @@
-//! The signed release manifest (docs/FLASHER.md "Distribution"): one VSF document, Ed25519-signed with the ferros key, naming every published file by its BLAKE3.
-//! The tool fetches it first, checks the signature against the key it was built with, and checks every file it later downloads against the manifest's hash before writing anything.
+//! The signed release manifest (docs/FLASHER.md "Distribution"): one VSF document, signed with the ferros key's three eggs (Ed25519, FN-DSA-512 in Spirix arithmetic, SLH-DSA; owner, 2026-12-17: "make sure the sig is not one egg"), naming every published file by its BLAKE3.
+//! The tool fetches it first, checks every egg against the bundle it was built with (ferros_kist::update `signed_by`, the device's own rule), and checks every file it later downloads against the manifest's hash before writing anything.
 //! Files live on the host under their own hash (`<base>/<blake3 hex>`), so a host can swap nothing without the manifest changing, and the manifest cannot change without the key.
 //! The owner, 2026-11-24: hosted images are production builds only, with every Android path compiled out; the manifest's `channel` says which a release is.
 //! Board values (docs/FLASHER.md "Board values", 2026-12-09): the files a driver reads from the vault that no production device can be handed (the laser ranger's firmware and buffers, `cam.tof.*`), one `value` section each (`board`, `name` the full vault name, `size`, `hash`), in the same signed document as everything else and hosted under their BLAKE3 as the artefacts are. A section of its own, not an artefact's role, so a tool or a kernel from before them reads the rest of the release as it always did. They come from a directory outside the repository at publish time (`values_dir`; publish.sh), never from the repository, and only under the scopes ferros_kist::system `VALUE_SCOPES` names.
@@ -7,8 +7,10 @@
 
 use vsf::{VsfBuilder, VsfHeader, VsfSection, VsfType};
 
-/// The key a release must be signed with: the ferros key (keys/ferros.pub), the one the kernel pins for native capsules (ferros_kist::native `FERROS_KEY`).
-pub const FERROS_PUB: [u8; 32] = ferros_kist::native::FERROS_KEY;
+/// The keys a release must be signed with: the ferros key's three public halves, as the kernel pins them (ferros_kist::native `FERROS_BUNDLE`). The reason when this build pins none, and so takes no release.
+pub fn ferros_bundle() -> Result<fgtw::pq::KeyBundle, String> {
+    ferros_kist::native::ferros_bundle().ok_or_else(|| "this build pins no bundle for the ferros key (ferros_kist::native FERROS_BUNDLE is not set yet), so it takes no release".to_string())
+}
 
 /// A release's capsule as a production kernel takes it (ferros_kist::native; owner, 2026-12-04): masked code is stored and then sealed thru the door; native code is stored only when the ferros key signed it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +47,7 @@ pub fn get(base: &str, name: &str) -> Result<Vec<u8>, String> {
 
 /// The release at `base`, checked against the ferros key.
 pub fn fetch(base: &str) -> Result<Release, String> {
-    Release::verify(&get(base, "release.vsf")?, &FERROS_PUB)
+    Release::read(&get(base, "release.vsf")?)
 }
 
 /// One of the release's files, checked against its BLAKE3 before it is handed over.
@@ -248,7 +250,7 @@ fn a(s: &str) -> VsfType {
 }
 
 impl Release {
-    /// The unsigned document, with the signer's key in the header and its signature slot zeroed for `sign_file`.
+    /// The unsigned document, with the signer's Ed25519 key in the header and a zeroed slot for each of the release's eggs (`vsf::verification::sign_file_with` fills them).
     pub fn document(&self, signer: &[u8; 32]) -> Result<Vec<u8>, String> {
         let mut s = VsfSection::new(RELEASE);
         s.add_field("channel", a(&self.channel));
@@ -259,7 +261,7 @@ impl Release {
         let mut b = VsfBuilder::new()
             .creation_time_oscillations(self.made)
             .add_section_direct(s)
-            .signature_ed25519(*signer, [0; 64]);
+            .signed_only_eggs(VsfType::ke(signer.to_vec()), &fgtw::pq::reserve_eggs(ferros_kist::update::RELEASE_MASK));
         for f in &self.artefacts {
             let mut s = VsfSection::new(ARTEFACT);
             s.set_uint("role", f.role as u64);
@@ -302,26 +304,24 @@ impl Release {
         b.build()
     }
 
-    /// The signed document (the publisher's side; the seed comes from keys/, never from this repo).
+    /// The signed document, every egg of `signer`'s (the publisher's side; the seed comes from keys/, never from this repo).
+    /// Checked here as a reader checks it before it is handed back: a signer whose eggs its own bundle does not pass publishes nothing.
     #[cfg(feature = "publish")]
-    pub fn sign(&self, seed: &[u8; 32]) -> Result<Vec<u8>, String> {
-        let public = ed25519_dalek::SigningKey::from_bytes(seed)
-            .verifying_key()
-            .to_bytes();
-        vsf::verification::sign_file(self.document(&public)?, seed)
+    pub fn sign(&self, signer: &crate::eggs::Signer) -> Result<Vec<u8>, String> {
+        let doc = vsf::verification::sign_file_with(self.document(&signer.public())?, |hash| signer.eggs(hash))?;
+        ferros_kist::update::signed_by(&doc, &signer.bundle()).map_err(|e| format!("the release just signed does not pass its own check: {e}"))?;
+        Ok(doc)
     }
 
-    /// A release read from its document, only if it is signed by `key` and the signature holds.
-    pub fn verify(doc: &[u8], key: &[u8; 32]) -> Result<Release, String> {
+    /// A release read from its document, only if it passes the ferros key's bundle ([`ferros_bundle`]).
+    pub fn read(doc: &[u8]) -> Result<Release, String> {
+        Release::verify(doc, &ferros_bundle()?)
+    }
+
+    /// A release read from its document, only if it carries every egg of `bundle`'s and each holds (ferros_kist::update `signed_by`, the rule the device applies).
+    pub fn verify(doc: &[u8], bundle: &fgtw::pq::KeyBundle) -> Result<Release, String> {
+        ferros_kist::update::signed_by(doc, bundle)?;
         let (h, end) = VsfHeader::decode_strict(doc)?;
-        match &h.signer_pubkey {
-            Some(VsfType::ke(k)) if k.as_slice() == key => {}
-            Some(_) => return Err("the release is signed by another key".into()),
-            None => return Err("the release is not signed".into()),
-        }
-        if !vsf::verification::verify_file_signature(doc)? {
-            return Err("the release's signature does not hold".into());
-        }
         let sections = h.sections(doc, end)?;
         let r = sections
             .iter()
@@ -460,9 +460,11 @@ mod tests {
         }
     }
 
-    fn keys() -> ([u8; 32], [u8; 32]) {
-        let seed = [42u8; 32];
-        (seed, ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes())
+    /// A test key's signer and its public bundle, as the ferros key has them.
+    fn keys() -> (crate::eggs::Signer, fgtw::pq::KeyBundle) {
+        let signer = crate::eggs::Signer::derive(&[42u8; 32], "FERROS_FLASH_RELEASE_TEST");
+        let bundle = signer.bundle();
+        (signer, bundle)
     }
 
     /// The kernel's own value (2026-12-17): the time zones named for every board, signed and read back, and found for each board.
@@ -521,8 +523,8 @@ mod tests {
         let mut rel = VsfSection::new(RELEASE);
         rel.add_field("channel", a("production"));
         rel.add_field("commit", VsfType::hs(vec![0xAB; 20]));
-        let doc = VsfBuilder::new().add_section_direct(rel).signature_ed25519(public, [0; 64]).add_section_direct(s).build().unwrap();
-        let doc = vsf::verification::sign_file(doc, &seed).unwrap();
+        let doc = VsfBuilder::new().add_section_direct(rel).signed_only_eggs(VsfType::ke(seed.public().to_vec()), &fgtw::pq::reserve_eggs(ferros_kist::update::RELEASE_MASK)).add_section_direct(s).build().unwrap();
+        let doc = vsf::verification::sign_file_with(doc, |hash| seed.eggs(hash)).unwrap();
         let e = Release::verify(&doc, &public).unwrap_err();
         assert!(e.contains("fgtw.identity_seed is outside the scopes a release may write"), "{e}");
     }
@@ -552,10 +554,7 @@ mod tests {
 
     #[test]
     fn signed_round_trip() {
-        let seed = [42u8; 32];
-        let public = ed25519_dalek::SigningKey::from_bytes(&seed)
-            .verifying_key()
-            .to_bytes();
+        let (seed, public) = keys();
         let r = sample();
         let doc = r.sign(&seed).unwrap();
         let back = Release::verify(&doc, &public).unwrap();
@@ -582,12 +581,10 @@ mod tests {
 
     #[test]
     fn another_key_or_a_changed_byte_is_refused() {
-        let seed = [42u8; 32];
-        let public = ed25519_dalek::SigningKey::from_bytes(&seed)
-            .verifying_key()
-            .to_bytes();
+        let (seed, public) = keys();
         let doc = sample().sign(&seed).unwrap();
-        assert!(Release::verify(&doc, &FERROS_PUB).is_err());
+        // The ferros key's own bundle (or none pinned): a test key's release is never taken.
+        assert!(Release::read(&doc).is_err());
         // A changed byte anywhere past the header (an artefact's hash, say) breaks the signature.
         let mut bad = doc.clone();
         let last = bad.len() - 2;

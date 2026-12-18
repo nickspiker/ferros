@@ -8,6 +8,8 @@ pub mod board;
 pub mod devlog;
 pub mod door;
 pub mod driver;
+#[cfg(feature = "publish")]
+pub mod eggs;
 pub mod factory;
 pub mod fastboot;
 pub mod install;

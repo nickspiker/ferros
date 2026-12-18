@@ -19,6 +19,25 @@ pub const FERROS_KEY: [u8; 32] = [
     0x3b, 0x47, 0x2b, 0x69, 0x72, 0x36, 0x9e, 0x17, 0x9f, 0x7d, 0xfe, 0x0e, 0x7b, 0xb9, 0xeb, 0xbf, 0x6d, 0xe0, 0xe8, 0xd4, 0x1b, 0xfd, 0x78, 0xbb, 0xce, 0xa4, 0x63, 0x24, 0xed, 0x3c, 0xb8, 0x0d,
 ];
 
+/// The ferros key's public bundle (`fgtw::pq::KeyBundle::to_bytes`), the three keys a release's eggs are checked against (`update::signed_by`; owner, 2026-12-17: "keep the single blake but make sure the sig is not one egg"): Ed25519 ([`FERROS_KEY`]), FN-DSA-512 signed in Spirix arithmetic (vsf's scheme 3) and SLH-DSA.
+/// The two post-quantum halves are derived from the same seed in keys/ferros.key.vsf under its label (tools/flash eggs.rs), so the key file holds nothing new.
+/// Not pinned yet: deriving the halves reads the ferros key, which waits on the owner's word (`ferros-flash release bundle <key>` prints these bytes).
+/// Until it is, [`ferros_bundle`] is `None` and a build takes no release at all, with the reason said; it never falls back to the Ed25519 half alone.
+pub const FERROS_BUNDLE: &[u8] = &[];
+
+/// [`FERROS_BUNDLE`] read, `None` while it is not pinned.
+/// A pinned bundle that does not decode, holds another Ed25519 key than [`FERROS_KEY`] or lacks a scheme is our own mistake in this file, so it panics here (`the_pin_is_the_ferros_key` holds it before any build ships).
+#[cfg(feature = "native")]
+pub fn ferros_bundle() -> Option<fgtw::pq::KeyBundle> {
+    use fgtw::fleet::scheme::MASK_SPIRIX;
+    if FERROS_BUNDLE.is_empty() {
+        return None;
+    }
+    let b = fgtw::pq::KeyBundle::from_bytes_within(FERROS_BUNDLE, MASK_SPIRIX).expect("the pinned ferros bundle decodes");
+    assert!(b.ed25519() == FERROS_KEY && b.mask() == MASK_SPIRIX, "the pinned ferros bundle is the ferros key's three halves");
+    Some(b)
+}
+
 /// What a stored value is, read from its header alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -183,6 +202,12 @@ mod tests {
     use super::*;
     use alloc::vec::Vec;
     use vsf::file_format::VsfSection;
+
+    /// The pinned bundle is the ferros key's three halves, or is not set: `ferros_bundle` panics on any other.
+    #[test]
+    fn the_pin_is_the_ferros_key() {
+        assert_eq!(ferros_bundle().is_none(), FERROS_BUNDLE.is_empty());
+    }
 
     /// A native capsule as ferros-bridge `capsule` builds one: section `aarch64` with its `code`, signed with `seed`'s Ed25519 key over the whole file.
     fn capsule(seed: &[u8; 32], extra: Option<VsfSection>) -> Vec<u8> {

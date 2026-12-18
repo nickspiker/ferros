@@ -17,7 +17,7 @@
 //! Every command that talks to a device keeps a run log (runlog.rs) from its first step, and a panic is logged before the tool ends.
 
 use ferros_flash::board::Board;
-use ferros_flash::release::{Release, FERROS_PUB};
+use ferros_flash::release::Release;
 use ferros_flash::runlog::{self, Ev, RunLog};
 use ferros_flash::Gpt;
 use std::io::{BufRead, Write};
@@ -833,7 +833,7 @@ fn hex(b: &[u8]) -> String {
 fn release_cmd(a: &[String]) {
     match a.get(2).map(String::as_str) {
         Some("verify") if a.len() >= 4 => {
-            let r = Release::verify(&read(&a[3]), &FERROS_PUB).unwrap_or_else(|e| die(e));
+            let r = Release::read(&read(&a[3])).unwrap_or_else(|e| die(e));
             let ordinal = if r.ordinal.is_some() { ferros_flash::update::version(&r) } else { "none (published before the field)".into() };
             println!("channel {}, commit {}, ordinal {ordinal}", r.channel, hex(&r.commit));
             for f in &r.artefacts {
@@ -868,7 +868,9 @@ fn release_cmd(a: &[String]) {
         }
         #[cfg(feature = "publish")]
         Some("make") => publish::make(&a[3..]),
-        _ => die("release verify <release.vsf> | release next-ordinal <base> | release make (built with --features publish)"),
+        #[cfg(feature = "publish")]
+        Some("bundle") if a.len() >= 4 => publish::bundle(&a[3]),
+        _ => die("release verify <release.vsf> | release next-ordinal <base> | release make | release bundle <key.vsf> (the last two built with --features publish)"),
     }
 }
 
@@ -1015,8 +1017,17 @@ mod publish {
                 values.push(v);
             }
         }
-        let (_label, mut seed) =
-            ferros_kist::secret::read(&read(&key)).unwrap_or_else(|e| die(format!("{key}: {e}")));
+        let signer = signer(&key);
+        // The ferros key signs only what every build will take: its three public halves must be the ones pinned (ferros_kist::native `FERROS_BUNDLE`), or the release would be refused everywhere.
+        if signer.public() == ferros_kist::native::FERROS_KEY {
+            match ferros_kist::native::ferros_bundle() {
+                Some(pinned) if pinned == signer.bundle() => {}
+                Some(_) => die(format!("{key}: the ferros key's three public halves are not the ones this build pins (ferros_kist::native FERROS_BUNDLE): nothing signed")),
+                None => die(format!("{key}: this build pins no bundle for the ferros key yet (ferros_kist::native FERROS_BUNDLE; `release bundle {key}` prints it): nothing signed")),
+            }
+        } else {
+            println!("{key}: not the ferros key, so no installer and no device takes this release (a test's or a bench's)");
+        }
         let r = Release {
             channel,
             made: vsf::eagle_time_oscillations(),
@@ -1026,11 +1037,27 @@ mod publish {
             bases,
             values,
         };
-        let doc = r.sign(&seed);
-        seed.fill(0);
-        let doc = doc.unwrap_or_else(|e| die(e));
+        let doc = r.sign(&signer).unwrap_or_else(|e| die(e));
         std::fs::write(&out, &doc).unwrap_or_else(|e| die(format!("{out}: {e}")));
-        println!("{out}: signed, A#{} files, A#{} board values", r.artefacts.len(), r.values.len());
+        println!("{out}: signed with three eggs (Ed25519, FN-DSA-512 in Spirix arithmetic, SLH-DSA), A#{} files, A#{} board values", r.artefacts.len(), r.values.len());
+    }
+
+    /// The release key in `key` (ferros_kist::secret: a label and a seed), its three halves derived; the seed's copy here is zeroed once they are.
+    fn signer(key: &str) -> ferros_flash::eggs::Signer {
+        let (label, mut seed) = ferros_kist::secret::read(&read(key)).unwrap_or_else(|e| die(format!("{key}: {e}")));
+        let signer = ferros_flash::eggs::Signer::derive(&seed, &label);
+        seed.fill(0);
+        signer
+    }
+
+    /// `release bundle <key.vsf>`: the key's three public halves as the bytes a build pins (ferros_kist::native `FERROS_BUNDLE`, `fgtw::pq::KeyBundle::to_bytes`), printed as that constant's rows. Public keys only; nothing is signed.
+    pub fn bundle(key: &str) {
+        let b = signer(key).bundle().to_bytes();
+        println!("pub const FERROS_BUNDLE: &[u8] = &[");
+        for row in b.chunks(1 << 5) {
+            println!("    {}", row.iter().map(|x| format!("0x{x:02x},")).collect::<Vec<_>>().join(" "));
+        }
+        println!("];");
     }
 }
 

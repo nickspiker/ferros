@@ -14,7 +14,8 @@ default = ["usb"]
 # The fastboot transport on a real phone (usb.rs); off, the library is the host-tested protocol alone.
 usb = ["dep:nusb", "dep:tokio", "dep:futures-core", "dep:ferros-link"]
 # Signing a release (the publisher's side, keys from keys/, never in the tool people download).
-publish = ["vsf/crypto", "dep:ed25519-dalek"]
+# Three eggs a release (eggs.rs): fgtw's signer for the Ed25519 and SLH-DSA halves, the Spirix lattice signer, and the generator both are seeded thru.
+publish = ["vsf/crypto", "dep:ed25519-dalek", "fgtw/sign", "dep:fn-dsa-spirix", "dep:rand_chacha"]
 
 [dependencies]
 blake3 = "1"
@@ -33,6 +34,12 @@ lz4_flex = "0.11"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 # The ferros key and its rule for native capsules (`native`: the installer checks every capsule before it sends one, as the device does at the store and every launch); and the signing key's one reader (keys/ferros.key.vsf), for `release make`.
 ferros_kist = { path = "../../crates/kist", features = ["native"] }
+# A release's three eggs checked (release.rs `verify`, thru ferros_kist::update `signed_by`): the key bundle's type and the egg slots' lengths. Verify only; `publish` adds its signer.
+fgtw = { path = "../../../fgtw", default-features = false }
+# FN-DSA-512 signed in Spirix arithmetic (vsf's scheme 3), the release's lattice egg: Pornin's fn-dsa with its floating point on Spirix's constant-time type, no IEEE-754 (the fork's `flr_spirix`). The publisher's side only.
+fn-dsa-spirix = { package = "fn-dsa", path = "../../../fn-dsa-spirix/fn-dsa", features = ["flr_spirix"], optional = true }
+# The seeded generator the lattice key and its signing randomness come from, named by algorithm as fgtw names it (0.3: rand_core 0.6, which fn-dsa takes).
+rand_chacha = { version = "0.3", default-features = false, optional = true }
 tatau = { path = "../../../tatau" }
 # ADB's auth (adb.rs): RSA-2048 is what adbd verifies with (PKCS#1 v1.5 over the token); the key kept as VSF (`kgr` + `kvr`), as tools/mkimg keeps the AVB key.
 rsa = "0.9"

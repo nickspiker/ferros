@@ -34,4 +34,5 @@ bundle = ["dep:fgtw"]
 # The kist directory (kists.fgtw.org/kists.vsf): its schema, built by tools/kistcat and read by the device's stower.
 directory = ["bundle"]
 # The ferros key's signature over a native capsule checked whole (`native::check`): vsf's Ed25519 verify, no_std. The kernel, the installer and the publish.
-native = ["vsf/crypto-verify"]
+# And the release's three eggs checked against the ferros key's pinned bundle (`update::signed_by`, owner 2026-12-18): fgtw's verify-only base, no_std + alloc, no float.
+native = ["vsf/crypto-verify", "dep:fgtw"]

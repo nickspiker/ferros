@@ -11,8 +11,9 @@ use std::process::Command;
 
 const SEED: [u8; 32] = [0x3C; 32];
 
-fn public() -> [u8; 32] {
-    ed25519_dalek::SigningKey::from_bytes(&SEED).verifying_key().to_bytes()
+/// The test key's three public halves, derived as `release make` derives them from the key file (its seed under its label).
+fn public() -> fgtw::pq::KeyBundle {
+    ferros_flash::eggs::Signer::derive(&SEED, ferros_kist::secret::FERROS_LABEL).bundle()
 }
 
 /// A fresh directory for one test, with a test signing key in it as `release make` reads one (ferros_kist::secret).
@@ -106,7 +107,7 @@ fn published_verified_installed_and_a_tampered_one_refused() {
     let out = dir.join("out");
     let doc = std::fs::read(out.join("release.vsf")).unwrap();
     let release = Release::verify(&doc, &public()).unwrap();
-    assert!(Release::verify(&doc, &ferros_flash::release::FERROS_PUB).is_err());
+    assert!(Release::read(&doc).is_err());
     let named: Vec<(&str, &str, u64)> = release.values.iter().map(|v| (v.board.as_str(), v.name.as_str(), v.size)).collect();
     assert_eq!(named, [("husky", "cam.tof.config", 972), ("husky", "cam.tof.fw", 86016), ("husky", "cam.tof.nvm", 40), ("husky", "cam.tof.xtalk", 776)]);
     for v in &release.values {

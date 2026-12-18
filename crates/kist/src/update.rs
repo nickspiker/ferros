@@ -1,6 +1,6 @@
 //! The A/B updater's checks (docs/FLASHER.md "Updating while locked" (a); the owner, 2026-12-06: "Updates with the locked bootloader, we got that handled? OTA would be nice"): what the kernel checks before it writes the boot slot not running, one code for the kernel, the installer and the bridge.
 //!
-//! - **The release** (tools/flash release.rs, the published shape): one VSF document Ed25519-signed with the ferros key, its signer `ke` in the header; section `release` (`channel`, `commit` the git SHA-1 as `hs`); one `artefact` section a file (`role`, `name`, `board`, `size`, `hash` the BLAKE3 as `hb`). The boot image is the artefact of role 2 for the board, exactly one.
+//! - **The release** (tools/flash release.rs, the published shape): one VSF document signed with the ferros key's three eggs ([`signed_by`]), its signer `ke` in the header; section `release` (`channel`, `commit` the git SHA-1 as `hs`); one `artefact` section a file (`role`, `name`, `board`, `size`, `hash` the BLAKE3 as `hb`). The boot image is the artefact of role 2 for the board, exactly one.
 //! - **The image**: the whole boot partition as published, the AVB footer in its last 64 bytes (libavb `AvbFooter`: magic "AVBf", the vbmeta's offset at byte 20 and its size at 28, big-endian), the vbmeta there (libavb `AvbVBMetaImageHeader`: magic "AVB0", the rollback index at byte 112, big-endian u64, the rollback index location at byte 124, big-endian u32). Its length is the release's size and the partition's, its BLAKE3 the release's.
 //! - **The rollback index**: never below what the bootloader stored. That store is not readable from ferros (most likely the secure element's AVB app on these Titan M2 Pixels, reached only thru GSA's mailbox, which ferros does not speak; not proven), so the check is against a bound proven from what is readable: the running boot image's own index. A locked bootloader boots an image only when its index is at least the stored one, so the running image's index is at least the stored one, and an image at or above the running one is at or above the stored one. An unlocked bootloader enforces no index, and the same check holds the update to no downgrade. The running image's index unreadable is a refusal, never a guess.
 //! - **The programs** (docs/FLASHER.md "The programs ride with the kernel", 2026-12-07): the release's capsules for the board (role 3, `name` the process's vault name, `size`, `hash` the BLAKE3), every one of them handed over with the image and bound to its kernel (`system`). The boot artefact must name `built`, the commit its kernel stamps, which the set is bound to; a release with no capsule for the board is refused, so an update of the kernel alone is no longer taken.
@@ -77,26 +77,44 @@ pub fn approve_id(image: &[u8; 32], set: &[u8; 32]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-/// The release checked against the ferros key (`native::FERROS_KEY`) and read for `board`'s boot image (`husky`, `akita`). A production build takes only the production channel.
+/// Every scheme a release carries an egg of, and a reader holds it to (owner, 2026-12-17: "keep the single blake but make sure the sig is not one egg"; "same three eggs but the Spirix version"): Ed25519, FN-DSA-512 signed in Spirix arithmetic (vsf's scheme 3, `gn`), and SLH-DSA.
+/// One curve, one lattice and one hash: a release is forged only by breaking all three.
+#[cfg(feature = "native")]
+pub const RELEASE_MASK: fgtw::fleet::scheme::Mask = fgtw::fleet::scheme::MASK_SPIRIX;
+
+/// The release checked against the ferros key's bundle (`native::ferros_bundle`) and read for `board`'s boot image (`husky`, `akita`). A production build takes only the production channel.
 #[cfg(feature = "native")]
 pub fn release(doc: &[u8], board: &str, production: bool) -> Result<Offer, &'static str> {
-    release_for(doc, board, production, &crate::native::FERROS_KEY)
+    let bundle = crate::native::ferros_bundle().ok_or("this build pins no bundle for the ferros key (native::FERROS_BUNDLE is not set yet), so it takes no release")?;
+    release_for(doc, board, production, &bundle)
 }
 
-/// `release` with `key` as the one trusted (the tests stand a key of their own in for the ferros key, whose seed they never hold).
+/// The rule for a release's signature, the one every reader applies (the kernel, the installer, the bridge): the header's key is `bundle`'s Ed25519 key, and an egg of every scheme in [`RELEASE_MASK`] verifies against `bundle` over the file's hash.
+/// A release signed once (one `ge`, the form before 2026-12-18) carries no egg list and is refused here, never read (owner, 2026-09-24, of old forms: a reader left alive is a hatch).
 #[cfg(feature = "native")]
-pub fn release_for(doc: &[u8], board: &str, production: bool, key: &[u8; 32]) -> Result<Offer, &'static str> {
-    use vsf::file_format::VsfHeader;
+pub fn signed_by(doc: &[u8], bundle: &fgtw::pq::KeyBundle) -> Result<(), &'static str> {
     use vsf::types::VsfType;
+    let (h, _) = vsf::file_format::VsfHeader::decode_strict(doc).map_err(|_| "the release's header does not decode")?;
+    if !matches!(h.signature, Some(VsfType::gm(_))) {
+        return Err("the release carries no egg list: one signed once (the form before 2026-12-18), or not signed, is not read");
+    }
+    // vsf checks the Ed25519 egg against the header's key over the file's hash (the whole slot zeroed) and hands back every egg and that hash.
+    let (signer, eggs, hash) = vsf::verification::header_eggs(doc).map_err(|_| "the release's Ed25519 egg does not verify over its bytes")?;
+    if signer != bundle.ed25519() {
+        return Err("the release is signed by another key than the ferros key");
+    }
+    if !fgtw::pq::verify_eggs(&eggs, bundle, &hash, RELEASE_MASK) {
+        return Err("the release's eggs do not all verify: it must carry an Ed25519, an FN-DSA-512 (Spirix) and an SLH-DSA signature, every one the ferros key's, and no other");
+    }
+    Ok(())
+}
+
+/// `release` with `bundle` as the one trusted (the tests stand a key of their own in for the ferros key, whose seed they never hold).
+#[cfg(feature = "native")]
+pub fn release_for(doc: &[u8], board: &str, production: bool, bundle: &fgtw::pq::KeyBundle) -> Result<Offer, &'static str> {
+    use vsf::file_format::VsfHeader;
+    signed_by(doc, bundle)?;
     let (h, end) = VsfHeader::decode_strict(doc).map_err(|_| "the release's header does not decode")?;
-    match &h.signer_pubkey {
-        Some(VsfType::ke(k)) if k.as_slice() == key => {}
-        Some(_) => return Err("the release is signed by another key than the ferros key"),
-        None => return Err("the release is not signed"),
-    }
-    if vsf::verification::verify_file_signature(doc) != Ok(true) {
-        return Err("the release's signature does not verify over its bytes");
-    }
     let sections = h.sections(doc, end).map_err(|_| "the release's sections do not decode")?;
     let r = sections.iter().find(|s| s.name == "release").ok_or("the release has no `release` section")?;
     let commit: [u8; 20] = r.bytes("commit").and_then(|b| b.try_into().ok()).ok_or("the release has no 20-byte `commit`")?;
@@ -235,8 +253,39 @@ mod tests {
     const COMMIT: [u8; 20] = [0xC0; 20];
     const BUILT: [u8; 20] = [0xB1; 20];
 
-    fn key() -> [u8; 32] {
-        ed25519_dalek::SigningKey::from_bytes(&TEST_SEED).verifying_key().to_bytes()
+    /// A test key's three halves, as the ferros key has them.
+    /// The lattice half is fgtw's Falcon key told as scheme 3, and its egg a Falcon egg told as scheme 3: the verifier is one for both, and this key signs nothing but these tests, so the two arithmetics never meet under it (tools/flash signs a real release with the Spirix signer).
+    fn signer(seed: &[u8; 32]) -> fgtw::pq::SigningBundle {
+        fgtw::pq::SigningBundle::developer(seed, "FERROS_KIST_UPDATE_TEST")
+    }
+
+    fn key_of(seed: &[u8; 32]) -> fgtw::pq::KeyBundle {
+        use fgtw::fleet::scheme;
+        use fgtw::pq::FleetSigner;
+        let b = signer(seed).bundle().unwrap();
+        let half = |s: u8| b.pubkey(s).unwrap().to_vec();
+        fgtw::pq::KeyBundle::new_within(alloc::vec![(scheme::ED25519, half(scheme::ED25519)), (scheme::FN_DSA_512_SPIRIX, half(scheme::FALCON512)), (scheme::SPHINCS_PLUS, half(scheme::SPHINCS_PLUS))], RELEASE_MASK).unwrap()
+    }
+
+    fn key() -> fgtw::pq::KeyBundle {
+        key_of(&TEST_SEED)
+    }
+
+    /// `doc`, built with the release's egg slots, signed with every egg of `seed`'s test key.
+    fn sign(doc: Vec<u8>, seed: &[u8; 32]) -> Vec<u8> {
+        use fgtw::fleet::scheme;
+        use fgtw::pq::FleetSigner;
+        vsf::verification::sign_file_with(doc, |hash| {
+            let mut eggs = signer(seed).eggs(hash, scheme::MASK_ALL);
+            for e in &mut eggs {
+                if e.scheme == scheme::FALCON512 {
+                    e.scheme = scheme::FN_DSA_512_SPIRIX;
+                }
+            }
+            eggs.sort_by_key(|e| e.scheme);
+            eggs
+        })
+        .unwrap()
     }
 
     fn a(s: &str) -> VsfType {
@@ -258,7 +307,7 @@ mod tests {
         let mut s = VsfSection::new("release");
         s.add_field("channel", a(channel));
         s.add_field("commit", VsfType::hs(COMMIT.to_vec()));
-        let mut b = vsf::VsfBuilder::new().add_section_direct(s).signature_ed25519(public, [0; 64]);
+        let mut b = vsf::VsfBuilder::new().add_section_direct(s).signed_only_eggs(VsfType::ke(public.to_vec()), &fgtw::pq::reserve_eggs(RELEASE_MASK));
         let art = |role: u64, name: &str, board: &str, bytes: &[u8]| {
             let mut s = VsfSection::new("artefact");
             s.set_uint("role", role);
@@ -289,7 +338,7 @@ mod tests {
             s.add_field("hash", VsfType::hb(blake3::hash(bytes).as_bytes().to_vec()));
             b = b.add_section_direct(s);
         }
-        vsf::verification::sign_file(b.build().unwrap(), seed).unwrap()
+        sign(b.build().unwrap(), seed)
     }
 
     /// The programs `release_doc` names for husky, as the offer reads them.
@@ -329,22 +378,73 @@ mod tests {
         assert_eq!(release_for(&doc, "shiba", true, &key()), Err("the release has no boot image for this board"));
     }
 
-    /// Another key, the ferros key claimed over another's signature, a changed byte, a development release on a production build, two images for a board: each refused.
+    /// Another key, a changed byte, a development release on a production build, two images for a board: each refused.
     #[test]
     fn releases_refused() {
         let img = image(4, 7, 1, 0x11);
         let doc = release_doc(&TEST_SEED, "production", &[(ROLE_BOOT, "husky", &img)]);
-        assert_eq!(release(&doc, "husky", true), Err("the release is signed by another key than the ferros key"));
+        // The ferros key itself: a test key's release is another key's once the bundle is pinned, and no release at all is taken before.
+        let pinned = if crate::native::FERROS_BUNDLE.is_empty() { "this build pins no bundle for the ferros key (native::FERROS_BUNDLE is not set yet), so it takes no release" } else { "the release is signed by another key than the ferros key" };
+        assert_eq!(release(&doc, "husky", true), Err(pinned));
+        assert_eq!(release_for(&doc, "husky", true, &key_of(&[8; 32])), Err("the release is signed by another key than the ferros key"));
         let mut bad = doc.clone();
         let at = bad.len() - 3;
         bad[at] ^= 1;
-        assert_eq!(release_for(&bad, "husky", true, &key()), Err("the release's signature does not verify over its bytes"));
+        assert_eq!(release_for(&bad, "husky", true, &key()), Err("the release's Ed25519 egg does not verify over its bytes"));
         let dev = release_doc(&TEST_SEED, "development", &[(ROLE_BOOT, "husky", &img)]);
         assert_eq!(release_for(&dev, "husky", true, &key()), Err("a release not of the production channel: a production build takes only those"));
         assert_eq!(release_for(&dev, "husky", false, &key()).unwrap().production, false);
         let two = release_doc(&TEST_SEED, "production", &[(ROLE_BOOT, "husky", &img), (ROLE_BOOT, "husky", &img)]);
         assert_eq!(release_for(&two, "husky", true, &key()), Err("the release names two boot images for this board"));
         assert_eq!(release_for(b"not a release", "husky", true, &key()), Err("the release's header does not decode"));
+    }
+
+    /// A small document with the egg slots of `mask`, its eggs made by `eggs` from the file's hash.
+    fn egg_doc(mask: fgtw::fleet::scheme::Mask, eggs: impl FnOnce(&[u8; 32]) -> Vec<vsf::eggs::Egg>) -> Vec<u8> {
+        let public = ed25519_dalek::SigningKey::from_bytes(&TEST_SEED).verifying_key().to_bytes();
+        let mut s = VsfSection::new("release");
+        s.add_field("channel", a("production"));
+        let doc = vsf::VsfBuilder::new().add_section_direct(s).signed_only_eggs(VsfType::ke(public.to_vec()), &fgtw::pq::reserve_eggs(mask)).build().unwrap();
+        vsf::verification::sign_file_with(doc, eggs).unwrap()
+    }
+
+    /// The three eggs (owner, 2026-12-17: "make sure the sig is not one egg"): all three of the key's pass; one signed once, one short an egg, one whose lattice egg is the IEEE scheme's, one whose lattice or hash-based egg is another key's, each refused.
+    #[test]
+    fn every_egg_or_no_release() {
+        use fgtw::fleet::scheme;
+        use fgtw::pq::FleetSigner;
+        // What `sign` makes: the key's own three.
+        let three = |seed: &[u8; 32], hash: &[u8; 32]| {
+            let mut eggs = signer(seed).eggs(hash, scheme::MASK_ALL);
+            eggs.iter_mut().filter(|e| e.scheme == scheme::FALCON512).for_each(|e| e.scheme = scheme::FN_DSA_512_SPIRIX);
+            eggs.sort_by_key(|e| e.scheme);
+            eggs
+        };
+        assert_eq!(signed_by(&egg_doc(RELEASE_MASK, |h| three(&TEST_SEED, h)), &key()), Ok(()));
+        // Signed once, as every release was before 2026-12-18: its Ed25519 signature is good, and it is not read.
+        let public = ed25519_dalek::SigningKey::from_bytes(&TEST_SEED).verifying_key().to_bytes();
+        let mut s = VsfSection::new("release");
+        s.add_field("channel", a("production"));
+        let once = vsf::verification::sign_file(vsf::VsfBuilder::new().add_section_direct(s).signature_ed25519(public, [0; 64]).build().unwrap(), &TEST_SEED).unwrap();
+        assert_eq!(vsf::verification::verify_file_signature(&once), Ok(true));
+        assert_eq!(signed_by(&once, &key()), Err("the release carries no egg list: one signed once (the form before 2026-12-18), or not signed, is not read"));
+        let short = "the release's eggs do not all verify: it must carry an Ed25519, an FN-DSA-512 (Spirix) and an SLH-DSA signature, every one the ferros key's, and no other";
+        // Two of the three, each good: the lattice egg left out, then the hash-based one.
+        for mask in [(1 << scheme::ED25519) | (1 << scheme::SPHINCS_PLUS), (1 << scheme::ED25519) | (1 << scheme::FN_DSA_512_SPIRIX)] {
+            let doc = egg_doc(mask, |h| three(&TEST_SEED, h).into_iter().filter(|e| scheme::covers(mask, 1 << e.scheme)).collect());
+            assert_eq!(signed_by(&doc, &key()), Err(short), "mask {mask}");
+        }
+        // The lattice egg told as the IEEE scheme (vsf's 1): the bundle holds no key of that scheme.
+        let ieee = egg_doc(scheme::MASK_ALL, |h| signer(&TEST_SEED).eggs(h, scheme::MASK_ALL));
+        assert_eq!(signed_by(&ieee, &key()), Err(short));
+        // The key's own Ed25519 egg beside another key's lattice egg, then another key's hash-based one.
+        for theirs in [scheme::FN_DSA_512_SPIRIX, scheme::SPHINCS_PLUS] {
+            let doc = egg_doc(RELEASE_MASK, |h| {
+                let other = three(&[8; 32], h);
+                three(&TEST_SEED, h).into_iter().zip(other).map(|(ours, other)| if ours.scheme == theirs { other } else { ours }).collect()
+            });
+            assert_eq!(signed_by(&doc, &key()), Err(short), "scheme {theirs}");
+        }
     }
 
     /// The programs' refusals (2026-12-07): none for the board (an update of the kernel alone), a name twice, the same capsule under two names, a name that is not a vault name, a boot image naming no `built`. And the approve's subject moves with the image and with any program.

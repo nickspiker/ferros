@@ -1,7 +1,7 @@
 //! The signed release, fetched once at the start: checked against the ferros key before anything in it is trusted, and the mark (logo.vsf, role `logo`) taken from it, checked against its BLAKE3.
 //! `base` is https://get.ferros.org, or a directory a staged release sits in (tools/flash/publish.sh's output), so the window can be tried against a release before it is published.
 
-use ferros_flash::release::{FERROS_PUB, Release, Role};
+use ferros_flash::release::{Release, Role};
 
 /// What the fetch found.
 pub struct Fetched {
@@ -69,7 +69,7 @@ fn get(base: &str, name: &str) -> Result<Vec<u8>, String> {
 /// The release and its mark.
 pub fn release(base: &str) -> Result<Fetched, String> {
     let doc = get(base, "release.vsf")?;
-    let release = Release::verify(&doc, &FERROS_PUB)?;
+    let release = Release::read(&doc)?;
     let logo = match release.find(Role::Logo, "", "") {
         Some(art) => {
             let bytes = get(base, &art.file_name())?;

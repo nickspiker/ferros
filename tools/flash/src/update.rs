@@ -52,14 +52,14 @@ pub fn fetch(base: &str, board: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
 
 /// The board's boot image for a release document already fetched (the window holds the one it showed, so the image is that release's and no other): the document checked against the ferros key again, the image fetched by its BLAKE3 as the capsules are and checked against it.
 pub fn image_for(base: &str, doc: &[u8], board: &str) -> Result<Vec<u8>, String> {
-    let r = release::Release::verify(doc, &release::FERROS_PUB)?;
+    let r = release::Release::read(doc)?;
     let a = r.find(Role::Boot, board, "").ok_or_else(|| format!("the release has no boot image for {board}"))?;
     release::file(base, a)
 }
 
 /// The release's programs fetched one at a time by their BLAKE3 from `base` (a URL, or a staged directory), as the capsules station fetches them: `send`'s source of the ones the device asks for.
 pub fn programs_from<'a>(base: &'a str, doc: &[u8]) -> Result<impl FnMut(&Capsule) -> Result<Vec<u8>, String> + 'a, String> {
-    let r = release::Release::verify(doc, &release::FERROS_PUB)?;
+    let r = release::Release::read(doc)?;
     Ok(move |c: &Capsule| {
         // A board value is asked for by its BLAKE3 as a program is, and fetched from the same host under it.
         if let Some(v) = r.values.iter().find(|v| v.blake3 == c.blake3 && v.name == c.name) {
@@ -89,11 +89,11 @@ pub struct Sent {
 /// The release, its programs and its boot image handed to the device behind `door` (running ferros, on `board`): checked here, offered, the programs the device asks for fetched (`program(capsule)`: its bytes) and sent a piece at a time, then the image, `progress(what, bytes sent, bytes in all)` as each goes; the device's check read, then its approve asked on the attest screen.
 /// The state after the ask: READY, the approve waiting on the device; the person types their handle there, and the device keeps the programs, writes, reads back and switches (`status` reads how it went).
 pub fn send(door: &mut dyn Door, doc: &[u8], image: &[u8], board: &str, program: &mut dyn FnMut(&Capsule) -> Result<Vec<u8>, String>, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<Sent, Stop> {
-    send_for(door, doc, image, board, program, progress, &release::FERROS_PUB)
+    send_for(door, doc, image, board, program, progress, &release::ferros_bundle().map_err(Stop::Here)?)
 }
 
-/// `send` with `key` as the one trusted here (the tests stand a key of their own in for the ferros key).
-fn send_for(door: &mut dyn Door, doc: &[u8], image: &[u8], board: &str, program: &mut dyn FnMut(&Capsule) -> Result<Vec<u8>, String>, progress: &mut dyn FnMut(&str, u64, u64), key: &[u8; 32]) -> Result<Sent, Stop> {
+/// `send` with `key` as the bundle trusted here (the tests stand a key of their own in for the ferros key).
+fn send_for(door: &mut dyn Door, doc: &[u8], image: &[u8], board: &str, program: &mut dyn FnMut(&Capsule) -> Result<Vec<u8>, String>, progress: &mut dyn FnMut(&str, u64, u64), key: &fgtw::pq::KeyBundle) -> Result<Sent, Stop> {
     let o = ferros_kist::update::release_for(doc, board, false, key).map_err(|e| Stop::Here(e.into()))?;
     if image.len() as u64 != o.size || blake3::hash(image).as_bytes() != &o.blake3 {
         return Err(Stop::Here("the image is not the release's boot image for this board (its length or its BLAKE3)".into()));
@@ -639,8 +639,13 @@ mod tests {
 
     const SEED: [u8; 32] = [21; 32];
 
-    fn key() -> [u8; 32] {
-        ed25519_dalek::SigningKey::from_bytes(&SEED).verifying_key().to_bytes()
+    /// A test key's signer, as the ferros key has one.
+    fn signer(seed: &[u8; 32]) -> crate::eggs::Signer {
+        crate::eggs::Signer::derive(seed, "FERROS_FLASH_UPDATE_TEST")
+    }
+
+    fn key() -> fgtw::pq::KeyBundle {
+        signer(&SEED).bundle()
     }
 
     /// A boot partition image as avb-footer lays one out: `blocks` 4 KiB blocks, a vbmeta two blocks from the end (rollback index 7, location 1), the footer in the last 64 bytes.
@@ -676,7 +681,7 @@ mod tests {
         for (n, b) in progs() {
             artefacts.push(Artefact { role: Role::Capsule, name: n.into(), board: "husky".into(), platform: String::new(), size: b.len() as u64, blake3: *blake3::hash(&b).as_bytes(), built: None });
         }
-        Release { channel: "production".into(), made: vsf::eagle_time_oscillations(), commit: [0x5A; 20], ordinal: Some(2), artefacts, bases: vec![], values }.sign(seed).unwrap()
+        Release { channel: "production".into(), made: vsf::eagle_time_oscillations(), commit: [0x5A; 20], ordinal: Some(2), artefacts, bases: vec![], values }.sign(&signer(seed)).unwrap()
     }
 
     /// The programs' source a test hands `send`: by BLAKE3 from `progs`, counting each fetch.
@@ -902,8 +907,9 @@ mod tests {
         let other = release_doc(&img, &[22; 32]);
         assert!(matches!(send_for(&mut d, &other, &img, "husky", &mut |_| Err("no".into()), &mut |_, _, _| {}, &key()), Err(Stop::Here(s)) if s.contains("another key")));
         assert!(matches!(send_for(&mut d, &doc, &img, "akita", &mut |_| Err("no".into()), &mut |_, _, _| {}, &key()), Err(Stop::Here(s)) if s.contains("no boot image for this board")));
-        // The real key: this test's release is not the ferros key's.
-        assert!(matches!(send(&mut d, &doc, &img, "husky", &mut |_| Err("no".into()), &mut |_, _, _| {}), Err(Stop::Here(s)) if s.contains("another key")));
+        // The real key: this test's release is not the ferros key's, and before that key's bundle is pinned no release is taken at all.
+        let want = if ferros_kist::native::FERROS_BUNDLE.is_empty() { "pins no bundle for the ferros key" } else { "another key" };
+        assert!(matches!(send(&mut d, &doc, &img, "husky", &mut |_| Err("no".into()), &mut |_, _, _| {}), Err(Stop::Here(s)) if s.contains(want)));
         assert!(!d.offered);
     }
 
@@ -975,7 +981,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("release.vsf"), release_doc(&img, &SEED)).unwrap();
         let e = fetch(dir.to_str().unwrap(), "husky").unwrap_err();
-        assert!(e.contains("another key"), "{e}");
+        // Before the ferros key's bundle is pinned no release is taken at all; once it is, this one is another key's.
+        let want = if ferros_kist::native::FERROS_BUNDLE.is_empty() { "pins no bundle for the ferros key" } else { "another key" };
+        assert!(e.contains(want), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
