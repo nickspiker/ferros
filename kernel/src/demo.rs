@@ -33,3 +33,7 @@ mod text;
 mod ufs_device;
 mod vault_boot;
 mod sensorlink;
+#[path = "page/platform.rs"]
+mod platform;
+#[path = "page/board.rs"]
+mod board;
