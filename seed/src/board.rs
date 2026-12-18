@@ -96,8 +96,8 @@ pub const ENTRY: usize = REPORT_BLOCK + 0x80;
 pub const ENTRY_WORDS: usize = 16;
 
 // The stage word's address is built by a `movz` and one `movk`, and the crash words are stored at -16 from it: both hold only for an address below 2^32 with the crash words right under the stage word.
-const _: () = assert!(STAGE >> 32 == 0 && SERROR >> 32 == 0 && CRASH + 16 == STAGE && TIMES + 8 * TIMES_WORDS == SERROR);
+const _: () = assert!(STAGE as u64 >> 32 == 0 && SERROR as u64 >> 32 == 0 && CRASH + 16 == STAGE && TIMES + 8 * TIMES_WORDS == SERROR);
 // The entry words follow the stage word in the same page, which is the one page of its block the seed's map makes reachable (map.rs `REPORT`).
 const _: () = assert!(ENTRY == STAGE + 8 && (ENTRY + 8 * ENTRY_WORDS - 1) >> 12 == STAGE >> 12);
 // The crash vector's loop builds `GPA4_DAT` from two 16-bit halves and reads `GPA6_DAT` at an offset from it.
-const _: () = assert!(GPA4_DAT >> 32 == 0 && GPA6_DAT > GPA4_DAT && GPA6_DAT - GPA4_DAT < 0x1000);
+const _: () = assert!(GPA4_DAT as u64 >> 32 == 0 && GPA6_DAT > GPA4_DAT && GPA6_DAT - GPA4_DAT < 0x1000);
