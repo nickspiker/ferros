@@ -2,7 +2,7 @@
 //!
 //! - `kistcat entry --key <developer key .vsf> --capsule <capsule.vsf> --about TEXT --host <base URL>... --out <entry.vsf>`: the developer's signed entry for a capsule (KIST-DISTRIBUTION.md 1.0; owner, 2026-11-24: "One entry format, yes."), its `web` the capsule's path under each host (`<base>/capsules/<blake3>.vsf`), its channel the capsule's own (its signed declaration's `channel`, docs/KISTS.md "The development channel": no flag here can say otherwise). The capsule is checked first as the device's stower checks it (every egg against the bundle it carries, or Photon's release bundle), the key must be the capsule's own developer's, and the entry is verified and checked against the capsule's declaration before it is written. Prints the wrangler commands that publish both. Uploads nothing.
 //! - `kistcat kist ... --entry <out> --about TEXT --host <base URL>...`: the entry written beside the capsule, in the same run, with the same key.
-//! - `kistcat build --unsigned --out <dir> [--web <web/index.html>] --entry <entry.vsf>...`: `<dir>/kists.vsf` (each kist's entry carried byte for byte, KIST-DISTRIBUTION.md 1.1), `<dir>/index.html` (the page for kists.fgtw.org) and, with `--web`, the list on ferros.org between its markers, then the wrangler commands that publish them. `--key <secret>` in place of `--unsigned` signs the whole with the project key (open question 14 recommends dropping that signature). An entry that does not verify stops the build.
+//! - `kistcat build --unsigned --out <dir> [--web <web/how/index.html>] --entry <entry.vsf>...`: `<dir>/kists.vsf` (each kist's entry carried byte for byte, KIST-DISTRIBUTION.md 1.1), `<dir>/index.html` (the page for kists.fgtw.org) and, with `--web`, the list on ferros.org between its markers, then the wrangler commands that publish them. `--key <secret>` in place of `--unsigned` signs the whole with the project key (open question 14 recommends dropping that signature). An entry that does not verify stops the build.
 //! - `kistcat publish <entry.vsf>... [--to <http URL>]`: each entry appended to fgtw.org's list as its developer signed it (KIST-DISTRIBUTION.md 1.6: `POST http://kists.fgtw.org/append`), checked here first as the device checks it; the answer (taken, or refused and why) printed per entry. No account, no approval: the record's own signatures are the whole of it.
 //! - `kistcat verify <kists.vsf> [--key <secret>]`: every entry verified alone, and with `--key` the directory's own signature.
 //! - `kistcat warrant --key <the ferros key .vsf> --out <dir> <capsule.vsf>...`: the ferros key's warrant for each native kist (ferros_kist::native; the owner's interim choice of 2026-12-07: "For now let's make it work, which means we sign it with the key."), a small document the ferros key signs naming the capsule's BLAKE3, so a production build stows and launches that exact capsule unmasked and unchecked until std apps build masked. The capsule is not changed: its developer's signature stays, the person's list keeps naming it, and its warrant goes on kists.fgtw.org at `capsules/<blake3>.warrant.vsf`, where a restore looks for it. Each capsule is checked first as the device checks it (every egg against the bundle it carries, a native kist), the warrant checked by the device's rule after it is signed, and the wrangler command that publishes it printed.
@@ -26,7 +26,7 @@ fn fail(msg: impl std::fmt::Display) -> ! {
 }
 
 fn usage() -> ! {
-    eprintln!("usage:\n  kistcat entry --key <developer key .vsf> --capsule <capsule.vsf> --about TEXT --host <http base URL>... --out <entry.vsf>\n  kistcat build (--key <secret .key.vsf> | --unsigned) --out <dir> [--web <web/index.html>] --entry <entry.vsf>...\n  kistcat publish <entry.vsf>... [--to <http URL>]\n  kistcat verify <kists.vsf> [--key <secret .key.vsf>]\n  kistcat warrant --key <the ferros key .vsf> --out <dir> <capsule.vsf>...\n  kistcat kist --key <developer key .vsf> --masked <image.bin> --text-len N --name NAME --option HEX64 --version 0.1.0 [--want RIGHT REASON]... [--makes KIND REASON]... [--opens KIND REASON]... [--record <public record .vsf>] [--icon <icon .vsf>] [--fixed K] [--bti] [--development] --out <capsule.vsf> [--entry <entry.vsf> --about TEXT --host <http base URL>...]\n  kistcat devkey new --secret <file> --label LABEL --name NAME [--contact C] [--web W] [--kind K] --record <file>\n  kistcat devkey show <record>\n  kistcat devkey convert --raw <old key file> --label LABEL --secret <new .key.vsf>   (the ferros key: --label FERROS_PROJECT)");
+    eprintln!("usage:\n  kistcat entry --key <developer key .vsf> --capsule <capsule.vsf> --about TEXT --host <http base URL>... --out <entry.vsf>\n  kistcat build (--key <secret .key.vsf> | --unsigned) --out <dir> [--web <web/how/index.html>] --entry <entry.vsf>...\n  kistcat publish <entry.vsf>... [--to <http URL>]\n  kistcat verify <kists.vsf> [--key <secret .key.vsf>]\n  kistcat warrant --key <the ferros key .vsf> --out <dir> <capsule.vsf>...\n  kistcat kist --key <developer key .vsf> --masked <image.bin> --text-len N --name NAME --option HEX64 --version 0.1.0 [--want RIGHT REASON]... [--makes KIND REASON]... [--opens KIND REASON]... [--record <public record .vsf>] [--icon <icon .vsf>] [--fixed K] [--bti] [--development] --out <capsule.vsf> [--entry <entry.vsf> --about TEXT --host <http base URL>...]\n  kistcat devkey new --secret <file> --label LABEL --name NAME [--contact C] [--web W] [--kind K] --record <file>\n  kistcat devkey show <record>\n  kistcat devkey convert --raw <old key file> --label LABEL --secret <new .key.vsf>   (the ferros key: --label FERROS_PROJECT)");
     exit(2)
 }
 
@@ -444,7 +444,7 @@ fn table(d: &Directory) -> String {
     t
 }
 
-/// The style both pages share: ferros.org's tokens and measures (web/index.html), relative units only.
+/// The style both pages share: ferros.org's tokens and measures (web/how/index.html), relative units only.
 const STYLE: &str = r#"      :root {
          --ru: 1vw;
       }
@@ -593,7 +593,7 @@ const STYLE: &str = r#"      :root {
 
 "#;
 
-/// The list's own rules, the same on both pages (web/index.html carries a copy).
+/// The list's own rules, the same on both pages (web/how/index.html carries a copy).
 const KISTS_STYLE: &str = r#"      /* The kist list (tools/kistcat): name, developer, version, what it is. */
       .kists {
          width: 100%;

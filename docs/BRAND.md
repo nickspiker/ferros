@@ -69,6 +69,6 @@ The log offer, on the welcome (the owner, 2026-11-28): a box, unticked, "Send th
 ## Where it lives
 
 - The installer: tools/flash-gui (the screens), tools/flash (the engine), docs/FLASHER.md (the lifecycle).
-- ferros.org: web/index.html; the Install section carries the same thesis lines.
+- ferros.org: web/how/index.html; the Install section carries the same thesis lines.
 - Photon's first run and wateo.net reuse the lines above as they are written here, and take their look from the same rules.
 - The owner's words behind this file: "Claude memories/brand_thesis.md".

@@ -1,0 +1,652 @@
+<!DOCTYPE html>
+<!--
+  You read source. Of course you do :)
+  This page has one script, at the bottom of this file: the copy button
+  beside the install command. It reads nothing and sends nothing.
+  No cookies, no trackers,
+  no fonts fetched, no favicon fetched from anyone else's computer,
+  no analytics, no consent banner because there is nothing to consent to.
+  Everything it claims is checkable in the repository it links to.
+-->
+<html lang="en">
+<head>
+   <meta charset="utf-8">
+   <meta name="viewport" content="width=device-width, initial-scale=1">
+   <title>ferros</title>
+   <meta name="description" content="ferros: a mobile operating system distilled to what an operating system is. Rust, no C, no passwords, no phone numbers. Boots in under a second. Runs today on a Pixel 8 Pro and a Pixel 8a.">
+   <style>
+      :root {
+         --ru: 1vw;
+         /* relative units: the one scaling base, no pixels anywhere */
+      }
+
+      @media (min-aspect-ratio: 1/1) {
+         :root {
+            --ru: 1vh;
+         }
+      }
+
+      :root {
+         --bg: #0a0e13;
+         --ink: #e1e8f0;
+         --dim: #8b949e;
+         --faint: #55606b;
+         --line: #30363d;
+         --zero: #32ff00;
+         --warn: #ffb347;
+         --mono: ui-monospace, 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, monospace;
+      }
+
+      * {
+         margin: 0;
+         padding: 0;
+         box-sizing: border-box;
+      }
+
+      body {
+         background: var(--bg);
+         color: var(--ink);
+         font-family: Charter, 'Bitstream Charter', Georgia, serif;
+         font-size: calc(2.2 * var(--ru));
+         line-height: 1.75;
+      }
+
+      main {
+         width: min(calc(94 * var(--ru)), 72ch);
+         margin: 0 auto;
+         padding: calc(8 * var(--ru)) calc(2 * var(--ru)) calc(12 * var(--ru));
+         text-align: center;
+      }
+
+      /* The one number that matters: seconds from the bootloader to the screen. */
+      .one {
+         font-family: var(--mono);
+         font-size: calc(24 * var(--ru));
+         font-weight: 400;
+         line-height: 1;
+         color: var(--zero);
+         text-shadow: 0 0 calc(1 * var(--ru)) rgba(50, 255, 0, 0.6),
+            0 0 calc(4 * var(--ru)) rgba(50, 255, 0, 0.4),
+            0 0 calc(12 * var(--ru)) rgba(50, 255, 0, 0.25);
+         margin-top: calc(6 * var(--ru));
+      }
+
+      nav {
+         font-family: var(--mono);
+         font-size: calc(1.8 * var(--ru));
+         margin-bottom: calc(4 * var(--ru));
+      }
+
+      nav a {
+         color: var(--dim);
+         text-decoration: none;
+      }
+
+      nav a:hover {
+         color: var(--zero);
+      }
+
+      h1 {
+         font-family: var(--mono);
+         font-weight: 400;
+         font-size: calc(5 * var(--ru));
+         letter-spacing: 0.02em;
+      }
+
+      h1 span {
+         color: var(--zero);
+         text-shadow: 0 0 calc(2 * var(--ru)) rgba(50, 255, 0, 0.35);
+      }
+
+      h2 {
+         font-family: var(--mono);
+         font-weight: 400;
+         font-size: calc(1.9 * var(--ru));
+         letter-spacing: 0.14em;
+         text-transform: uppercase;
+         color: var(--dim);
+         margin: calc(5 * var(--ru)) 0 calc(1.5 * var(--ru));
+         border-bottom: calc(0.1 * var(--ru)) solid var(--line);
+         padding-bottom: calc(0.6 * var(--ru));
+      }
+
+      p {
+         margin: calc(1.5 * var(--ru)) 0;
+      }
+
+      strong {
+         font-weight: 600;
+         color: #fff;
+      }
+
+      a {
+         color: var(--ink);
+         text-decoration: underline;
+         text-decoration-color: var(--faint);
+         text-underline-offset: calc(0.4 * var(--ru));
+      }
+
+      a:hover {
+         text-decoration-color: var(--zero);
+      }
+
+      ol,
+      ul {
+         margin: calc(1.5 * var(--ru)) auto;
+         width: min(100%, 60ch);
+         text-align: left;
+         padding-left: calc(3 * var(--ru));
+      }
+
+      li {
+         margin: calc(1 * var(--ru)) 0;
+      }
+
+      dl {
+         text-align: left;
+         width: min(100%, 60ch);
+         margin: 0 auto;
+      }
+
+      dl dt {
+         font-family: var(--mono);
+         font-size: calc(1.9 * var(--ru));
+         color: var(--ink);
+         margin-top: calc(2 * var(--ru));
+      }
+
+      dl dd {
+         margin-left: 0;
+         color: var(--dim);
+      }
+
+      footer {
+         margin-top: calc(6 * var(--ru));
+         padding-top: calc(2 * var(--ru));
+         border-top: calc(0.1 * var(--ru)) solid var(--line);
+         color: var(--faint);
+         font-size: calc(1.9 * var(--ru));
+      }
+
+      footer code {
+         font-family: var(--mono);
+         font-size: calc(1.7 * var(--ru));
+         color: var(--dim);
+      }
+
+      /* The ledger: the claims this page makes about itself and about ferros, each auditable. */
+      .ledger {
+         width: 100%;
+         border-collapse: collapse;
+         margin: calc(4 * var(--ru)) 0 calc(1.5 * var(--ru));
+         font-family: var(--mono);
+         font-size: calc(1.9 * var(--ru));
+      }
+
+      .ledger td {
+         padding: calc(0.9 * var(--ru)) 0;
+         border-bottom: calc(0.1 * var(--ru)) solid var(--line);
+         color: var(--dim);
+         text-align: left;
+      }
+
+      .ledger td:last-child {
+         text-align: right;
+         color: var(--zero);
+         font-size: calc(2.6 * var(--ru));
+         text-shadow: 0 0 calc(1.5 * var(--ru)) rgba(50, 255, 0, 0.4);
+      }
+
+      .audit-note {
+         font-family: var(--mono);
+         font-size: calc(1.7 * var(--ru));
+         color: var(--faint);
+      }
+
+      .thesis {
+         font-size: calc(2.8 * var(--ru));
+         line-height: 1.6;
+         margin: calc(3 * var(--ru)) 0;
+      }
+
+      .warn {
+         color: var(--warn);
+      }
+
+      .doors {
+         list-style: none;
+         margin: calc(2 * var(--ru)) auto;
+         padding: 0;
+         width: min(100%, 44ch);
+         text-align: center;
+      }
+
+      .doors li {
+         margin: calc(2 * var(--ru)) 0;
+      }
+
+      .doors a {
+         font-family: var(--mono);
+         font-size: calc(2.1 * var(--ru));
+         color: var(--zero);
+         text-decoration: none;
+         border: calc(0.1 * var(--ru)) solid var(--line);
+         padding: calc(1 * var(--ru)) calc(1.6 * var(--ru));
+         display: block;
+      }
+
+      .doors a:hover {
+         border-color: var(--zero);
+      }
+
+      .doors .who {
+         display: block;
+         color: var(--dim);
+         font-family: Charter, Georgia, serif;
+         font-size: calc(2 * var(--ru));
+         margin-top: calc(0.4 * var(--ru));
+      }
+
+      .tiers {
+         width: 100%;
+         border-collapse: collapse;
+         margin: calc(2 * var(--ru)) 0;
+         font-family: var(--mono);
+         font-size: calc(1.8 * var(--ru));
+         color: var(--dim);
+      }
+
+      .tiers td {
+         padding: calc(0.7 * var(--ru)) 0;
+         border-bottom: calc(0.1 * var(--ru)) solid var(--line);
+         text-align: left;
+      }
+
+      .tiers td + td {
+         text-align: right;
+      }
+
+      /* The mark, half the column wide, centred over the title (owner, 2026-11-10). */
+      .logo {
+         display: block;
+         width: 50%;
+         height: auto;
+         aspect-ratio: 1 / 1;
+         margin: calc(2 * var(--ru)) auto calc(1 * var(--ru));
+      }
+
+      /* The screens, captured on the device (16-bit VSF RGB) and shown here as 8-bit sRGB: two to a row on a narrow screen, three on a wide one, each its panel's own shape. */
+      .shots {
+         display: grid;
+         grid-template-columns: repeat(auto-fill, minmax(calc(26 * var(--ru)), 1fr));
+         gap: calc(2 * var(--ru));
+         margin: calc(2 * var(--ru)) 0;
+      }
+
+      .shots figure {
+         margin: 0;
+      }
+
+      /* Each shot carries the glass's own edge and camera hole as its alpha (the device's mask, antialiased as the panel gets it), so the page rounds nothing. */
+      .shots img {
+         display: block;
+         width: 100%;
+         height: auto;
+         aspect-ratio: 1344 / 2992;
+      }
+
+      .shots figcaption {
+         margin-top: calc(0.8 * var(--ru));
+         font-size: calc(1.7 * var(--ru));
+         color: var(--dim);
+      }
+
+      /* The kist list (tools/kistcat): name, developer, version, what it is. The same rules as kists.fgtw.org's page. */
+      .kists {
+         width: 100%;
+         border-collapse: collapse;
+         margin: calc(2 * var(--ru)) 0;
+         font-size: calc(1.9 * var(--ru));
+         text-align: left;
+      }
+
+      .kists th {
+         font-family: var(--mono);
+         font-weight: 400;
+         font-size: calc(1.6 * var(--ru));
+         letter-spacing: 0.1em;
+         text-transform: uppercase;
+         color: var(--faint);
+         padding: calc(0.7 * var(--ru)) calc(1 * var(--ru)) calc(0.7 * var(--ru)) 0;
+         border-bottom: calc(0.1 * var(--ru)) solid var(--line);
+      }
+
+      .kists td {
+         padding: calc(0.9 * var(--ru)) calc(1 * var(--ru)) calc(0.9 * var(--ru)) 0;
+         border-bottom: calc(0.1 * var(--ru)) solid var(--line);
+         color: var(--dim);
+         vertical-align: top;
+      }
+
+      .kists td:first-child {
+         color: var(--ink);
+      }
+
+      .kists .mono {
+         font-family: var(--mono);
+         font-size: calc(1.7 * var(--ru));
+         white-space: nowrap;
+      }
+
+      /* The install: one command a platform, the live one first; a platform not yet tested is shown, greyed, until it is. */
+      .install {
+         text-align: left;
+         width: min(100%, 60ch);
+         margin: calc(2 * var(--ru)) auto;
+      }
+
+      .install h3 {
+         font-family: var(--mono);
+         font-weight: 400;
+         font-size: calc(2 * var(--ru));
+         color: var(--zero);
+         margin-top: calc(3 * var(--ru));
+      }
+
+      .install .cmd {
+         display: block;
+         font-family: var(--mono);
+         font-size: calc(1.7 * var(--ru));
+         color: var(--ink);
+         border: calc(0.1 * var(--ru)) solid var(--line);
+         padding: calc(1 * var(--ru)) calc(1.6 * var(--ru));
+         margin: calc(1 * var(--ru)) 0;
+         white-space: pre-wrap;
+         overflow-wrap: anywhere;
+         user-select: all;
+      }
+
+      .install .later {
+         color: var(--faint);
+      }
+
+      .install .later h3,
+      .install .later .cmd {
+         color: var(--faint);
+      }
+
+      .install .later .cmd {
+         user-select: none;
+      }
+
+      /* The copy button, made by the page's one script: without scripts there is none, and the command still selects whole at a click. */
+      .install .copy {
+         display: block;
+         margin: 0 0 calc(2 * var(--ru)) auto;
+         font-family: var(--mono);
+         font-size: calc(1.6 * var(--ru));
+         color: var(--ink);
+         background: none;
+         border: calc(0.1 * var(--ru)) solid var(--line);
+         padding: calc(0.4 * var(--ru)) calc(1.6 * var(--ru));
+         cursor: pointer;
+      }
+
+      .install .tag {
+         font-family: var(--mono);
+         font-size: calc(1.6 * var(--ru));
+         color: var(--faint);
+         letter-spacing: 0.1em;
+         text-transform: uppercase;
+      }
+   </style>
+</head>
+<body>
+   <main>
+      <nav>
+         <a href="https://passless.org/">passless.org</a> · <a href="https://passless.org/photon/">photon</a> · <a href="https://github.com/nickspiker/ferros">source</a> · <a href="#install">install</a>
+      </nav>
+
+      <img class="logo" src="/logo.svg" alt="The ferros mark">
+      <h1>ferros<span>.org</span></h1>
+
+      <p class="thesis">
+         Imagine a device that is dead the moment you say so,<br>
+         and alive again before you blink.
+      </p>
+      <p class="thesis">
+         Imagine nothing about you on it<br>
+         until you say who you are.
+      </p>
+      <p class="thesis">
+         Imagine an operating system<br>
+         with the inherited assumptions taken out,<br>
+         until only the operating system is left.
+      </p>
+      <p class="thesis">Now stop imagining.</p>
+
+      <p class="audit-note">View source.</p>
+
+      <table class="ledger">
+         <tr><td>Scripts running on this page</td><td>1</td></tr>
+         <tr><td>Cookies, trackers, fonts fetched</td><td>0</td></tr>
+         <tr><td>Lines of C in the kernel</td><td>0</td></tr>
+         <tr><td>Passwords, accounts, phone numbers</td><td>0</td></tr>
+         <tr><td>Companies between you and your device</td><td>0</td></tr>
+      </table>
+      <p class="audit-note">The first two from this file. The rest from the repository.</p>
+      <p class="audit-note">The one script is the copy button beside the install command: the last lines of this file.</p>
+
+      <p class="one">&lt;1</p>
+      <p><strong>Under one second</strong> from the bootloader to the deck, from cold, every time.</p>
+
+      <h2 id="install">Install</h2>
+      <div class="install">
+         <p>For a <strong>Pixel 8a</strong> or a <strong>Pixel 8 Pro</strong>, nothing else. ferros replaces Android on it entirely: pure ferros, no Android beside it.</p>
+
+         <h3>Windows <span class="tag">live</span></h3>
+         <p>In PowerShell, two lines: the first downloads the installer, the second runs it.</p>
+         <code class="cmd">irm https://get.ferros.org/install.ps1 -OutFile $env:TEMP\ferros-install.ps1
+powershell -ExecutionPolicy Bypass -File $env:TEMP\ferros-install.ps1</code>
+         <p>It downloads the installer tool, checks it against the hash of this release, installs it for you alone (no administrator), and starts the guide. With the phone in its bootloader (power off, then hold power and volume down) and on the cable, the guide finds the phone (if Windows has no driver for it, it offers to install Google's own USB driver, fetched from Google, with one administrator prompt; no Android tools needed), names it, reads whether its bootloader is locked, shows you the plan, and stops. This first build writes nothing to the phone.</p>
+         <p class="warn">The tool is not yet code-signed for Windows, so Windows may warn that it comes from an unknown publisher. The installer checks the download against this release's hash before it runs it; the phone's images, when the tool flashes them, come in a release signed with the ferros key and are checked against it first.</p>
+
+         <div class="later">
+            <h3>macOS and Linux <span class="tag">not yet</span></h3>
+            <p>One installer for both, here once we have tested it:</p>
+            <code class="cmd">curl -sSfL https://get.ferros.org/install.sh | sh</code>
+         </div>
+
+         <h3>Logs</h3>
+         <p>Every run writes a log on your computer: what the tool did and what the phone answered, never a handle, a key, a location or your files. Nothing is sent anywhere unless you tick the box on the first screen; then it goes to fgtw.org, only when something fails or the whole run as you choose, the device's serial replaced by a 32-bit hash, kept for 32 days. If something goes wrong, sending it is the most useful thing you can do.</p>
+      </div>
+
+      <h2>What runs today</h2>
+      <p>On a Pixel 8 Pro, from a cold boot, with no Linux underneath (and on a Pixel 8a too, all of it but the cameras and satellite positioning, so far):</p>
+      <ul>
+         <li>Its own kernel, in Rust from the first instruction after four short hand-written entry stubs (the image headers the bootloader parses and the first jumps, with the MMU off and no stack). All drivers run outside the kernel with capabilities.</li>
+         <li>A store of its own on the flash. No file system was ported; every write is a commit.</li>
+         <li>The display at full resolution, with its own true 16-bit spectral pipeline, no 1931 CIE anywhere. Gradients look real nice! Oh, and touch. You can touch it and it does things.</li>
+         <li>The cameras: the camera takes pictures, so that's fun.</li>
+         <li>WiFi, cellular data (LTE and 5G), satellite positioning (a fix from the chip's own engine; assisted GPS in the works), the sensors, NFC, Bluetooth and USB, NEVER POTS, calls, SMS, MMS or 911!</li>
+         <li>Keys that live in isolated CPU registers and never touch RAM.</li>
+         <li><strong>passless</strong> identity: you type your handle, and nothing of yours is visible until you do.</li>
+         <li>The killswitch: both volume keys, held together, and the power is cut below the software. Nothing polls; the key presses are the interrupt. BOOP!</li>
+      </ul>
+      <p>
+         Android is on the same device, from the same boot image, behind a gate and under a thin hypervisor that ferros owns. <br>Why?<br>To stop android from fucking with the device without your permission.<br>
+         A storage firewall under Android stops it writing the boot chain or ferros's store, whatever it has been told to update.<br>
+         Running it is your choice, never the default: opt in after you attest, the firewall and the gate on whenever it is installed, and ferros zeroes its own memory before handing over. Apps come to ferros as APKs compiled on the device; Android stays for whoever wants it, unsupported and unforbidden.
+      </p>
+
+      <h2>What it looks like</h2>
+      <p>Captured on a Pixel 8 Pro, straight from the display's 16-bit canvas, shown here in 8-bit sRGB.</p>
+      <div class="shots">
+         <figure>
+            <img src="/shots/unbound-half.avif" srcset="/shots/unbound-half.avif 672w, /shots/unbound.avif 1344w" sizes="(min-aspect-ratio: 1/1) 30vh, 46vw" alt="The attest screen on a device nobody has attested on: the ferros mark, the words This device is unbound, type your handle to bind, an empty entry, an attest button and the honeycomb keyboard." loading="lazy">
+            <figcaption>Nobody here yet. Nothing of anyone's is on it until a handle is typed.</figcaption>
+         </figure>
+         <figure>
+            <img src="/shots/attest-half.avif" srcset="/shots/attest-half.avif 672w, /shots/attest.avif 1344w" sizes="(min-aspect-ratio: 1/1) 30vh, 46vw" alt="The attest screen with a handle typed, lightkeeper, an r lit on the honeycomb keyboard as it is pressed, and the attest button." loading="lazy">
+            <figcaption>Attest: your handle, typed on the honeycomb. (An example handle.)</figcaption>
+         </figure>
+         <figure>
+            <img src="/shots/home-half.avif" srcset="/shots/home-half.avif 672w, /shots/home.avif 1344w" sizes="(min-aspect-ratio: 1/1) 30vh, 46vw" alt="The deck: circles on a fractal wallpaper, a map's circle, a clock drawn as rings, the system's own circle, and the radios' circles along the top edge." loading="lazy">
+            <figcaption>The deck: a circle for each app you stowed, where you put it. The clock is drawn live by the display.</figcaption>
+         </figure>
+         <figure>
+            <img src="/shots/appearance-half.avif" srcset="/shots/appearance-half.avif 672w, /shots/appearance.avif 1344w" sizes="(min-aspect-ratio: 1/1) 30vh, 46vw" alt="Settings, appearance: four themes as swatches, a brightness slider, a scale slider and a switch for names under circles." loading="lazy">
+            <figcaption>Appearance: themes, brightness, scale.</figcaption>
+         </figure>
+         <figure>
+            <img src="/shots/units-half.avif" srcset="/shots/units-half.avif 672w, /shots/units.avif 1344w" sizes="(min-aspect-ratio: 1/1) 30vh, 46vw" alt="Settings, units: two seconds and a mebibyte written in each of four number bases, dozenal magnitude, dozenal linear, arabic and hexadecimal." loading="lazy">
+            <figcaption>Units: every number in the base you choose.</figcaption>
+         </figure>
+         <figure>
+            <img src="/shots/cellular-half.avif" srcset="/shots/cellular-half.avif 672w, /shots/cellular.avif 1344w" sizes="(min-aspect-ratio: 1/1) 30vh, 46vw" alt="Settings, cellular: connected on LTE, the signal's measures, the link's counters, and the carrier's names and addresses." loading="lazy">
+            <figcaption>Cellular: the link's own numbers, no bars.</figcaption>
+         </figure>
+      </div>
+
+      <h2>What it will never be</h2>
+      <p class="warn">
+         <strong>This is not a phone!</strong>
+         No phone number. No SMS. No calls to the telephone network, and no 911.
+         It is a data device, like a tablet. If you need to be able to call for help, carry a phone, or run a voice app with a registered address: that is the app's provider's business, never ferros's.
+      </p>
+      <p>
+         This is an invariant of <a href="https://fgtw.org/">FGTW</a>, not a missing feature: data only, no PSTN, ever.
+         The moment anything dials a phone number, every regime the whole thing is built to avoid comes back.
+         Messages, voice and video go over <a href="https://passless.org/photon/">Photon</a>, between people, not numbers.
+      </p>
+
+      <h2>The killswitch</h2>
+      <p>
+         Both volume keys, held together. The press is an interrupt; the handler cuts the rails thru the power-management IC directly.
+         The keys are in on-die flip-flops that stop existing when the core voltage drops.
+      </p>
+      <p>
+         Nothing is written on the way down and nothing is checked on the way up: the store is never in a half-written state, so the next boot is just a boot.
+         The same is true of a dead battery, which is why it is normal operation.
+      </p>
+
+      <h2>Where it fits</h2>
+      <p>
+         ferros is the device half of <a href="https://fgtw.org/">FGTW</a>: a member-governed, at-cost, data-only network where service is granted to a human, a handle, never to a SIM or a device.
+         The carrier underneath is a wholesale pipe. The identity above it belongs to the person and to nobody else.
+         Year 4 of 42. The end state is not a product; it is a world where owning your own identity is ambient, like TLS.
+      </p>
+      <h2>How it is built</h2>
+      <ul>
+         <li>Rust all the way down on the device: the hypervisor, the kernel, the runtime, every driver and the shell, with no C anywhere in them. <code>unsafe</code> only at audited hardware boundaries. The code that touches a secret is chainlifted: written in safe Rust, compiled once to assembly, the listing refused if any register is ever stored to the stack, read line by line and frozen, and the frozen listing is what the kernel links. The compiler is the draftsman; the audited listing is the artefact. The keys in CPU registers are built this way. Two honest exceptions: a std app such as Photon links a few C crates (BLAKE3's NEON kernels, the post-quantum suites) built freestanding, and the radios and the sensor hub run their vendors' firmware on their own cores, loaded by ferros as data it does not trust.</li>
+         <li>One format for every file, every wire and every record (VSF). No JSON, no text parsers waiting to be fooled.</li>
+         <li>Every secret is a relationship across independent media, never a property of one of them. Seize any one and you hold nothing.</li>
+         <li>Inspired by <a href="https://gitlab.redox-os.org/redox-os/redox">Redox OS</a>, which showed what Rust could do; ferros shares no code with it.</li>
+         <li>Open source, MIT. The kernel, the drivers, the store, the design documents, the bring-up notes, all of it, in one repository, with the commit log as the record.</li>
+      </ul>
+
+      <h2>Written from scratch for ferros</h2>
+      <p>Nothing here was ported. Each of these is its own crate, open, and built because what existed carried the assumptions ferros exists to remove:</p>
+      <dl>
+         <dt>VSF</dt>
+         <dd>The one format: every file, every wire, every record. Self-describing, typed, hashed. No JSON, no text parsers.</dd>
+         <dt>Manifestus</dt>
+         <dd>The store: mirrored 4 KiB block devices, a generation ring, copy-on-write hash tries. Every block guards itself; the guards verify each other. No file system was ported.</dd>
+         <dt>Photon Transport</dt>
+         <dd>One transport for every medium: USB today, a single wire on PIPE, the air later. Chunked, each chunk hashed.</dd>
+         <dt>fluor</dt>
+         <dd>The compositor: centre-origin coordinates, every curve derived and continuous, scaled by the harmonic mean of the screen. No pixels in the source.</dd>
+         <dt>tapuwae</dt>
+         <dd>A mark you can recognise, from a hash: a Julia set placed on the Mandelbrot skyline, lit as a disc. The attest screen and every default avatar.</dd>
+         <dt>honeycomb</dt>
+         <dd>The keyboard: a hexagonal grid you write across in one stroke.</dd>
+         <dt>tatau</dt>
+         <dd>Every number a person reads, in the base they chose: dozenal, hexadecimal or decimal. No floats, no allocation.</dd>
+         <dt>tohu, ihi, fgtw, CLUTCH</dt>
+         <dd>Device identity, the identity primitives, the fleet and its scoped keys, the post-quantum key exchange: the stack under passless and Photon, shared with every TOKEN app.</dd>
+         <dt>The kernel and its crates</dt>
+         <dd>The sandbox checker that proves a program cannot reach outside its arc, the append-only ledger, the heap, the display and compression paths, the hypervisor that keeps Android in its place.</dd>
+      </dl>
+      <h2>Designed, being built</h2>
+      <ul>
+         <li>Android apps compiled on the device at install and sealed to its hardware, never translated at run time, never redistributed.</li>
+         <li>Every remaining driver out of the kernel, until what is left is a kernel and nothing else.</li>
+         <li><strong>Glyph</strong>, the device ferros is for: hermetic, no ports, no openings, a sapphire slab for a face, one physical control (the killswitch), nothing in it replaceable, built for a twelve-year life. Designed for the parts of 2032, not 2026.</li>
+      </ul>
+
+      <h2>Kists</h2>
+      <p>A kist is an app for ferros: one file, signed by its developer and checked by your device when it stows it. Anyone may list one and nobody needs an account to stow one. The list vouches for nothing; your device checks every kist itself. No fees, no ads, no stars. The whole list, searchable: <a href="http://kists.fgtw.org/">kists.fgtw.org</a>.</p>
+      <!-- kists: begin (tools/kistcat writes the list from tools/kistcat/kists.sh; change it there, not here) -->
+<p class="audit-note">G#1 kists from G#1 developers, listed 2026-11-11.</p>
+<table class="kists" id="list">
+<thead><tr><th>Name</th><th>Developer</th><th>Version</th><th>What it is</th></tr></thead>
+<tbody>
+<tr><td>Clock</td><td class="mono" title="G#BB0CCCBD784B497942307D20236097C1CEDE09B58275F742657888C2A4D2DD37">Nick Spiker</td><td class="mono">G#0</td><td>The time, drawn live as rings in its own circle on the deck</td></tr>
+</tbody>
+</table>
+<!-- kists: end -->
+
+      <h2>Doors</h2>
+      <ul class="doors">
+         <li><a href="https://github.com/nickspiker/ferros">The repository →<span class="who">The kernel, the drivers, the design documents, the day-by-day record.</span></a></li>
+         <li><a href="https://fgtw.org/">FGTW →<span class="who">The network ferros is built for, and the plan around it: the runway, the invariants, the membership.</span></a></li>
+         <li><a href="https://passless.org/">passless →<span class="who">The identity ferros is built around: no password, no account, no company in the middle.</span></a></li>
+         <li><a href="https://passless.org/photon/">Photon →<span class="who">The messenger. The first passless application, and the first ferros one.</span></a></li>
+      </ul>
+
+      <h2>Status</h2>
+      <dl>
+         <dt>Working today</dt>
+         <dd>Everything under "What runs today" on the Pixel 8 Pro, since the autumn of 2026: display, touch, all cores, the GPU, cameras, data-only cellular. Both boot slots carry the same signed image. On a Pixel 8a since November: the same, but for its cameras and satellite positioning.</dd>
+         <dt>Being worked on</dt>
+         <dd>The radios after a jump from a running Android (the jump itself lands). The last gaps in the storage firewall. The drivers still in the kernel. The window stack: bands, spans and blend modes are in, the corners' controls are decided on paper.</dd>
+         <dt>Public release</dt>
+         <dd>Expected by 2027-01-01. Until then: development builds on the Pixel 8 Pro and the Pixel 8a, from the repository.</dd>
+         <dt>Not started</dt>
+         <dd>Carrier voice, by design, never. Glyph's hardware (years nine to twelve of the plan).</dd>
+         <dt>Last updated</dt>
+         <dd>2026-11-24</dd>
+      </dl>
+
+      <h2>Questions</h2>
+      <dl>
+         <dt>Can I run it on my device?</dt>
+         <dd>If it is a Pixel 8a or a Pixel 8 Pro: the installer above, the first steps of it today, and the whole of it as it is built. Development builds are flashed from the repository (<code>tools/husky-cold.sh</code> on the Pro, <code>tools/akita-hv.sh</code> on the 8a). A public release is expected by 2027-01-01. Other devices come after; bringing one up is months of work each.</dd>
+         <dt>No passwords?</dt>
+         <dd>One handle, yours. You give it to people so they can find you; you never give it to a machine that keeps it, and no server holds anything to compare it against. The things you carry today are the easy ones to steal: a social security number, a card number, an address, a password. Each is a copy, and whoever holds the copy is you, from anywhere, for as long as nobody notices. The handle is not a copy. Knowing it gets you nothing; it derives you only on a device of yours, and a device of yours is something you can see, hold and cut off. A stolen password fails quietly, everywhere, for months. A stolen device fails loudly, once, and you cut it off.</dd>
+         <dt>What if I lose my device?</dt>
+         <dd>You lose a device. The identity was never on it, and a device with no handle typed into it is a sealed box. If a thief has both, they are you on that one device until you notice, and you notice: every device you own rings when the fleet is touched. Press locate. Then, from any device you trust, cut the lost one out: its keys die, and it stays on the record as the one that was cut, so it can never come back as something new. A single device can raise the alarm; cutting takes a second device of yours, or the people you chose to hold your recovery. No company can do it for you, and no thief can do it to you.</dd>
+         <dt>What if a thief locks me out?</dt>
+         <dd>Then you know, which is the point: a lock rings every device you own, including the one in the thief's hand. A lock is the one thing any single device can do, and it is harmless: it freezes the fleet, it moves nothing. The thief cannot cut you out of your own fleet, because cutting takes a second device of yours or the people who hold your recovery, and the thief has one device and none of your people. So the lock-out lasts until your next call to them. Press locate while you are at it. If the thief was dumb enough to leave it on, you know where it is.</dd>
+         <dt>What if I forget the handle?</dt>
+         <dd>The people you chose restore you, together, past a threshold you set. Nobody else can, not even us. Every "forgot password" link you have ever clicked was a back door with a friendly name; this one has no door.</dd>
+         <dt>Why Rust?</dt>
+         <dd>Safety first? Oh, and it's real fast.</dd>
+         <dt>Why a new operating system?</dt>
+         <dd>Because every operating system you can get was built to keep its maker in the room: an account before it works, a store between you and your programs, a bootloader that answers to someone else, an identity a carrier mints. None of that is a setting you can turn off. ferros starts from what an operating system is, the thing that runs your programs on your hardware, and keeps only what that needs. The rest was never the operating system. The dictionary has two freedoms: sense 2, a privilege granted by one in authority, <em>the freedom to enter without showing his pass</em>; and sense 1 c, <em>liberation from the undue, arbitrary, or despotic power and control of another</em>. Every operating system you can get is sense 2. This one is 1 c.</dd>
+         <dt>What about apps?</dt>
+         <dd>Android apps, compiled on the device when installed and sealed to it. Not optional: nothing ships without them.</dd>
+         <dt>Is this vaporware?</dt>
+         <dd>It boots. The repository is public, and every claim on this page points at a commit so you tell me.</dd>
+      </dl>
+
+      <footer>
+         <p>Sovereignty is a choice. Make it.</p>
+         <p><code>ferros.org · passless.org · github.com/nickspiker/ferros</code></p>
+      </footer>
+   </main>
+   <!--
+     The page's one script. For each install command that is live, it makes a Copy button under it;
+     pressed, the button puts that command's text on your clipboard and says so. Nothing else.
+   -->
+   <script>
+      for (const cmd of document.querySelectorAll(".install > .cmd")) {
+         const b = document.createElement("button");
+         b.className = "copy";
+         b.textContent = "Copy";
+         b.onclick = () => navigator.clipboard.writeText(cmd.textContent).then(() => { b.textContent = "Copied"; }, () => { b.textContent = "Not copied: select it instead"; });
+         cmd.after(b);
+      }
+   </script>
+</body>
+</html>
