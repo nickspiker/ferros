@@ -130,3 +130,15 @@ pub fn nap(ticks: u64) {
 pub fn doze(ticks: u64) {
     unsafe { core::arch::asm!("msr cnthp_tval_el2, {t}", "mov {c}, #1", "msr cnthp_ctl_el2, {c}", "isb", "wfe", "msr cnthp_ctl_el2, xzr", "isb", t = in(reg) ticks, c = out(reg) _) };
 }
+
+/// The 64 bytes of the cache line holding address `x` zeroed and written back to memory (`dc zva`, `dc cvac`).
+#[inline(always)]
+pub fn line_zero(x: usize) {
+    unsafe { core::arch::asm!("dc zva, {x}", "dc cvac, {x}", x = in(reg) x) };
+}
+
+/// The cache line holding address `x` written back to memory and kept (`dc cvac`).
+#[inline(always)]
+pub fn line_back(x: usize) {
+    unsafe { core::arch::asm!("dc cvac, {x}", x = in(reg) x) };
+}

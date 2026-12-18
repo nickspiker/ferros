@@ -459,12 +459,12 @@ fn take_run_search(n: usize, below: usize, waiting: bool) -> Option<(usize, allo
 pub fn clean_invalidate(f: usize) {
     let a = pa(f);
     let mut x = a;
-    unsafe { core::arch::asm!("dsb sy") };
+    crate::machine::settle();
     while x < a + FRAME {
-        unsafe { core::arch::asm!("dc civac, {x}", x = in(reg) x) };
+        crate::machine::line_out(x);
         x += 64;
     }
-    unsafe { core::arch::asm!("dsb sy") };
+    crate::machine::settle();
 }
 
 /// A free frame for a move's copy (process.rs `arc_move`), now taken and not zeroed first: the copy fills it whole.
@@ -497,10 +497,10 @@ pub fn give(f: usize) {
 fn zero(a: usize) {
     let mut x = a;
     while x < a + FRAME {
-        unsafe { core::arch::asm!("dc zva, {x}", "dc cvac, {x}", x = in(reg) x) };
+        crate::machine::line_zero(x);
         x += 64;
     }
-    unsafe { core::arch::asm!("dsb sy") };
+    crate::machine::settle();
 }
 
 /// Every frame a process holds, zeroed and cleaned to DRAM before a reset (platform::scrub_memory, every other core stopped): the tables hold no process's bytes, and neither does a free frame: one given back was wiped (`give`) or is still marked used until it is (`RETURNING`), and so zeroed here, one never taken this boot holds what DRAM held before it (after a jump, Android's, until the background wipe passes it; held and armed frames likewise), never a ferros process's, since every take zeroes first. A reset before the wipe is done so leaves only Android's leftovers in the never-taken frames, which the power cycle that ends a jumped session decays (HV.md). Returns the bytes zeroed.
@@ -512,7 +512,7 @@ pub fn scrub() -> usize {
             let a = pa(f);
             let mut x = a;
             while x < a + FRAME {
-                unsafe { core::arch::asm!("dc zva, {x}", "dc cvac, {x}", x = in(reg) x) };
+                crate::machine::line_zero(x);
                 x += 64;
             }
             n += FRAME;
@@ -683,10 +683,10 @@ pub fn wipe_step() -> bool {
     let a = pa(f);
     let mut x = a;
     while x < a + FRAME {
-        unsafe { core::arch::asm!("dc zva, {x}", "dc cvac, {x}", x = in(reg) x) };
+        crate::machine::line_zero(x);
         x += 64;
     }
-    unsafe { core::arch::asm!("dsb sy") };
+    crate::machine::settle();
     crate::process::with_lock(|| {
         let p = pool();
         let (i, b) = (f / 64, 1u64 << (f % 64));
@@ -763,11 +763,11 @@ pub fn trip_check(f: usize, runs: &mut alloc::vec::Vec<TripRun>, most: usize, mo
         return None;
     }
     let a = pa(f);
-    unsafe { core::arch::asm!("dsb sy") };
+    crate::machine::settle();
     for l in 0..LINES {
-        unsafe { core::arch::asm!("dc civac, {x}", x = in(reg) a + l * 64) };
+        crate::machine::line_out(a + l * 64);
     }
-    unsafe { core::arch::asm!("dsb sy") };
+    crate::machine::settle();
     let mut changed = 0;
     for l in 0..LINES {
         let line = a + l * 64;
@@ -809,10 +809,10 @@ pub fn trip_off(f: usize) -> bool {
     let a = pa(f);
     let mut x = a;
     while x < a + FRAME {
-        unsafe { core::arch::asm!("dc zva, {x}", "dc cvac, {x}", x = in(reg) x) };
+        crate::machine::line_zero(x);
         x += 64;
     }
-    unsafe { core::arch::asm!("dsb sy") };
+    crate::machine::settle();
     p.armed[w] &= !b;
     p.clean[w] |= b;
     true
@@ -821,7 +821,7 @@ pub fn trip_off(f: usize) -> bool {
 /// `n` lines from `a` cleaned to the point of coherency (`dc cvac`), then a barrier: what the CPU wrote is in DRAM, where a device's write would land.
 fn clean_lines(a: usize, n: usize) {
     for l in 0..n {
-        unsafe { core::arch::asm!("dc cvac, {x}", x = in(reg) a + l * 64) };
+        crate::machine::line_back(a + l * 64);
     }
-    unsafe { core::arch::asm!("dsb sy") };
+    crate::machine::settle();
 }

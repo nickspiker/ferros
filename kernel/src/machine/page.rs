@@ -116,3 +116,12 @@ pub fn nap(ticks: u64) {
 pub fn doze(ticks: u64) {
     host_sleep(ticks)
 }
+
+/// The 64 bytes of the line holding address `x` zeroed: the device's one instruction does the same to its cache line, and its callers step by 64.
+#[inline(always)]
+pub fn line_zero(x: usize) {
+    unsafe { core::ptr::write_bytes((x & !63) as *mut u8, 0, 64) };
+}
+
+#[inline(always)]
+pub fn line_back(_x: usize) {}
