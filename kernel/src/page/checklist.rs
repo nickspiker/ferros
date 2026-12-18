@@ -23,3 +23,13 @@ pub enum Step {
 pub fn step(_s: Step) {}
 
 pub fn dot(_n: u32) {}
+
+/// The ring's items the wairua marks itself on.
+#[derive(Clone, Copy)]
+pub enum Item {
+    Wairua,
+}
+
+pub fn mark_interim(_i: Item) {}
+
+pub fn suffix(_i: Item, _s: &[u8]) {}

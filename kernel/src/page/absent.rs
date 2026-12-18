@@ -1,0 +1,203 @@
+//! The device's hardware a page does not have, by the names the kernel's logic files call it.
+//! Each is a file of its own on the device (a driver's power switch, a guard on a bus, the interrupt controller, the firmware's calls); here each is the few names asked for, answering as hardware that is not there.
+
+/// A power switch for a part the page has none of: asked for, it says no.
+macro_rules! no_part {
+    ($($m:ident),*) => {
+        $(pub mod $m {
+            pub fn power(_on: bool) -> bool {
+                false
+            }
+        })*
+    };
+}
+no_part!(gps, nfc, bt, amp, torch);
+
+/// The parts the page plays itself (the glass and its touch layer): their power is the page's, always on.
+macro_rules! page_part {
+    ($($m:ident),*) => {
+        $(pub mod $m {
+            pub fn power(_on: bool) -> bool {
+                true
+            }
+        })*
+    };
+}
+page_part!(touch, dpu_power);
+
+pub mod panel_power {
+    pub fn power(_up: bool) -> bool {
+        true
+    }
+    pub fn vddd(_up: bool) -> bool {
+        true
+    }
+}
+
+pub mod camera_power {
+    pub fn power(_on: bool) -> bool {
+        false
+    }
+    pub fn select(_module: u8) {}
+    /// The fence around the camera's memory: no camera, nothing fenced.
+    pub fn set_region(_pa: usize, _len: usize) -> u32 {
+        0
+    }
+}
+
+/// The memory fences in front of the device's GPU: the page's GPU service reads the one memory directly.
+pub mod s2mpu {
+    pub fn gpu_admit(_pa: usize, _on: bool) {}
+    pub fn gpu_admit_ro(_pa: usize) {}
+    pub fn gpu_sync() {}
+    pub fn is_fence(_base: usize) -> bool {
+        false
+    }
+}
+
+/// The guard on the PCIe links' registers: no link.
+pub mod pcie_guard {
+    pub fn link_of(_addr: usize) -> Option<u64> {
+        None
+    }
+    pub fn begin(_c: usize, _addr: usize) -> bool {
+        true
+    }
+    pub fn end(_c: usize) {}
+}
+
+/// The interrupt controller: nothing interrupts a worker, so nothing is routed, enabled or pending, and the power key is the page's own button.
+pub mod killswitch {
+    pub fn route_spi(_intid: u32, _core: usize) {}
+    pub fn enable_spi_to(_intid: u32, _core: usize) {}
+    pub fn enable_ppi(_intid: u32) {}
+    pub fn enable_sgi(_intid: u32) {}
+    pub fn unmask_spi_if(_intid: u32, _on: u32) {}
+    pub fn spi_pending(_intid: u32) -> bool {
+        false
+    }
+    pub fn power_held() -> bool {
+        false
+    }
+}
+
+/// The cores that came up beside the kernel's own, as a mask: the page's workers are not counted here yet.
+pub mod smp {
+    pub static UP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+}
+
+/// The firmware's calls: no firmware under a page, and every word of the answer is zero.
+pub mod ffa {
+    pub fn smc8(_a: [u64; 8]) -> [u64; 8] {
+        [0; 8]
+    }
+}
+
+/// The profiler samples by a timer's interrupt: never on, on a page.
+pub mod prof {
+    #[derive(Clone, Copy)]
+    pub struct Ctx {
+        pub thread: usize,
+        pub epoch: u64,
+        pub base: usize,
+        pub lo: usize,
+        pub hi: usize,
+    }
+    pub fn on() -> bool {
+        false
+    }
+    pub fn running(_c: usize, _ctx: Option<Ctx>) {}
+    pub fn unseen(_t: usize, _epoch: u64) -> bool {
+        false
+    }
+    pub fn seen(_t: usize, _epoch: u64, _base: usize, _process: &[u8], _name: alloc::vec::Vec<u8>) {}
+    pub fn enter(_nr: u64, _elr: u64, _fp: u64, _lr: u64) {}
+    pub fn leave() {}
+}
+
+/// The cable's transport over USB: no cable on a page, so nothing moves and nothing is taken.
+pub mod ptlink {
+    pub static MOVING_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub fn busy() -> bool {
+        false
+    }
+    pub fn power(_on: bool) -> bool {
+        false
+    }
+    pub fn submit(_len: usize, _act: bool, _fill: impl FnOnce(&mut [u8])) -> bool {
+        false
+    }
+    pub fn take(_offset: usize, _cap: usize, _put: impl FnOnce(&[u8])) -> Option<(usize, bool, bool)> {
+        None
+    }
+}
+
+/// The service loop's sleep: the names its clock code reads.
+pub mod idle {
+    pub const TICK_SHIFT: u32 = 2;
+}
+
+/// The power controller's register calls, which the device's clock chip sits behind: the page's clock is the browser's, read as that chip's seven fields.
+pub mod acpm {
+    #[link(wasm_import_module = "platform")]
+    unsafe extern "C" {
+        /// The browser's clock, UTC, by field: 0 second, 1 minute, 2 hour, 3 day of the week, 4 day of the month, 5 month from 1, 6 years since 2000.
+        #[link_name = "civil"]
+        safe fn host_civil(field: u32) -> u32;
+    }
+    pub const MAIN: u32 = 0;
+    /// The clock chip's first field (rtc.rs `SEC`).
+    const SEC: u32 = 6;
+    pub fn read(_speedy: u32, _typ: u32, reg: u32) -> Result<u8, u32> {
+        // WHY the range: a register below the fields or past the seventh is the chip's control, which reads as nothing here.
+        Ok(if (SEC..SEC + 7).contains(&reg) { host_civil(reg - SEC) as u8 } else { 0 })
+    }
+    /// The browser's clock is not ferros's to set: a write is taken and changes nothing.
+    pub fn write(_speedy: u32, _typ: u32, _reg: u32, _val: u8) -> Result<(), u32> {
+        Ok(())
+    }
+}
+
+/// The buffer on the glass, for the kernel's own words on it (glass.rs): the page's is not handed to the kernel yet, so there is none and a notice goes to the console alone.
+pub mod display {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Pixels {
+        Bgrx8,
+        Xrgb8,
+        Bgra10,
+    }
+    #[derive(Clone, Copy)]
+    pub struct Scanned {
+        pub iova: u64,
+        pub width: usize,
+        pub height: usize,
+        pub stride: usize,
+        pub pixels: Pixels,
+    }
+    impl Scanned {
+        pub fn phys(&self, iova: u64) -> Option<u64> {
+            Some(iova)
+        }
+        pub fn translates(&self) -> bool {
+            false
+        }
+        pub fn arm(&self) {}
+    }
+    pub fn scanned() -> Option<Scanned> {
+        None
+    }
+}
+
+/// The kernel's own restart thru the seed: no seed under a page, said in words to whoever asks.
+pub mod restart {
+    pub fn seed_refusal() -> Option<&'static str> {
+        Some("a page has no seed to jump to: the page starts the kernel again itself")
+    }
+}
+
+/// The install door: the one name of it the fleet session asks, the device's log as a document. The demo hands none over.
+pub mod install {
+    pub fn device_log_document(_n: u32) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
+        Err(alloc::string::String::from("the demo build hands over no device log"))
+    }
+}

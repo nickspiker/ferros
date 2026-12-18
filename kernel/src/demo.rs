@@ -26,7 +26,6 @@ mod update;
 mod session;
 mod proving;
 mod onevault;
-mod ptlink;
 mod frp;
 mod sources;
 mod text;
@@ -45,9 +44,6 @@ mod wairua;
 mod slot;
 mod partfs;
 mod irqarm;
-mod pcie_guard;
-mod restart;
-mod install;
 #[path = "page/ira.rs"]
 mod ira;
 #[path = "page/kohi.rs"]
@@ -56,3 +52,20 @@ mod kohi;
 mod thermal;
 #[path = "page/checklist.rs"]
 mod checklist;
+#[path = "page/cachemap.rs"]
+mod cachemap;
+#[path = "page/absent.rs"]
+mod absent;
+use absent::{acpm, install, restart, amp, bt, camera_power, display, dpu_power, ffa, gps, idle, killswitch, nfc, panel_power, pcie_guard, prof, ptlink, s2mpu, smp, torch, touch};
+
+/// The kernel's heap, the device's own allocator (main.rs `KERNEL_HEAP`): its first region is given at the page's start, and it grows by frames as on the device (kheap.rs).
+#[global_allocator]
+pub(crate) static KERNEL_HEAP: ferros_heap::kernel::LockedTlsf = ferros_heap::kernel::LockedTlsf::empty();
+
+/// The kernel heap's largest free block in bytes; `usize::MAX` when the heap is busy on another core (main.rs `heap_largest_free`).
+pub fn heap_largest_free() -> usize {
+    KERNEL_HEAP.report().map_or(usize::MAX, |r| r.largest)
+}
+
+/// The core showing the kernel's own words on the glass (main.rs `GLASS_CORE`): 0, none.
+pub static GLASS_CORE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

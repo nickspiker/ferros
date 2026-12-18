@@ -3856,7 +3856,11 @@ const CAM_FRAMES: usize = (crate::cachemap::CAM_VA.1 - crate::cachemap::CAM_VA.0
 /// Frames the camera's run may never take from the pool: as a GPU block's (`BLOCK_RESERVE`), so the next process's first frame and a running one's growth still find one.
 const CAM_RESERVE: usize = 1 << 5;
 /// The top of the low 4 GiB: a run asked to lie under it (SYS_DMA x1 = 3, x3 bit 0) for a device whose high address bits may not reach DRAM.
+#[cfg(target_pointer_width = "64")]
 const LOW_4GIB: usize = 1 << 32;
+// A 32-bit memory (the demo build) lies under it whole.
+#[cfg(not(target_pointer_width = "64"))]
+const LOW_4GIB: usize = usize::MAX;
 
 /// SYS_DMA x1 = 3 on the `camera` region: the caller takes `n` frames side by side (frames.rs `take_run_unzeroed`; under 4 GiB when `low`), zeroed, cleaned out of the caches (the front end writes them by DMA, the driver reads them non-cacheable), mapped in the camera's window from its start, and fenced (camera_power.rs `set_region`). Answers the run's physical start, which the driver writes into its job (ferros_cam job). A caller already holding a run of at least `n` frames gets its start again. ERR, with why on the console: another process holds it, past the window, the pool without such a run.
 /// Called under the kernel lock (a syscall's), which it lets go while the frames are zeroed and cleaned (2026-11-18, `unlocked`: 4.8 ms of it at a camera open, `diag lock`): they are taken from the pool first, so no one else can be given them, and the region is reserved for the caller with no frames yet, so no other process takes it meanwhile and the caller's own end frees nothing of it (`cam_free` passes a region of no frames by); they are mapped and fenced once the lock is back, and given back then if the caller ended meanwhile. `p` is not used after the lock is let go.
@@ -4016,6 +4020,8 @@ struct GpuCam {
 /// Under the kernel lock.
 static mut GPU_CAM: GpuCam = GpuCam { admitted: (0, 0), mapped: 0, stale: 0, drain: (0, 0) };
 // ferros_sys::gpu `CAMERA_VIEW_WINDOW` and `CAMERA_VIEW_BYTES` name the view's window to the GPU service, which reads a stamp's camera frames by them.
+// The device's window: a page has no camera, and its window is its own (page/cachemap.rs).
+#[cfg(not(ferros_demo))]
 const _: () = assert!(crate::cachemap::CAM_VIEW_VA.0 == 0x51_2000_0000 && crate::cachemap::CAM_VIEW_VA.1 - crate::cachemap::CAM_VIEW_VA.0 == 512 << 20, "ferros_sys::gpu's camera view window");
 
 /// The admitted camera frames shut out of the GPU's fence. Under the lock.

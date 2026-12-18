@@ -60,3 +60,15 @@ pub fn jumped() -> bool {
 pub fn from_android() -> bool {
     false
 }
+
+/// The panic screen's pet: no watchdog.
+pub fn pet_for_panic() {}
+
+/// The firmware's register call (a register the device's fences keep from the kernel): no such register on a page.
+pub fn priv_reg(_addr: u64, _write: bool, _val: u32) -> u64 {
+    0
+}
+
+/// Each core's last steps, for the device's stall report (irqarm.rs): the names stand, and nothing on a page writes them.
+pub const CORE_CRUMB_N: usize = 8;
+pub static CORE_CRUMBS: [[core::sync::atomic::AtomicU64; 2 * CORE_CRUMB_N + 1]; 16] = [const { [const { core::sync::atomic::AtomicU64::new(0) }; 2 * CORE_CRUMB_N + 1] }; 16];
