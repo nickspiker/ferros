@@ -52,6 +52,10 @@ pub mod fb;
 pub mod dtb;
 #[cfg(target_arch = "aarch64")]
 pub mod ufs;
+// A browser page (the kernel's demo build): the same name over the page's own file.
+#[cfg(target_arch = "wasm32")]
+#[path = "ufs_page.rs"]
+pub mod ufs;
 #[cfg(target_arch = "aarch64")]
 pub mod ufs_cal;
 #[cfg(target_arch = "aarch64")]

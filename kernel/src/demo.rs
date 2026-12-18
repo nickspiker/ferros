@@ -37,3 +37,22 @@ mod sensorlink;
 mod platform;
 #[path = "page/board.rs"]
 mod board;
+#[path = "page/keys.rs"]
+mod keys;
+mod rtc;
+mod glass;
+mod wairua;
+mod slot;
+mod partfs;
+mod irqarm;
+mod pcie_guard;
+mod restart;
+mod install;
+#[path = "page/ira.rs"]
+mod ira;
+#[path = "page/kohi.rs"]
+mod kohi;
+#[path = "page/thermal.rs"]
+mod thermal;
+#[path = "page/checklist.rs"]
+mod checklist;
