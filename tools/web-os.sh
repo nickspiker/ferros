@@ -38,14 +38,18 @@ cp "$here/tools/web-kernel/target/wasm32-unknown-unknown/release/ferros_web_kern
     echo "    },"
     echo "};"
 } > "$out/plan.js"
+# The display and the map are production builds (FERROS_PRODUCTION, docs/FLASHER.md "Production images"): no orange outside the glass's edge, no development pages or ops.
+# The touch server is not: the page's pointers reach it thru its injection op, which a production build does not have, there being no touch controller behind its port to play instead; the window test is a development program.
+declare -A production=([display]=1 [map]=1)
 for p in "${!place[@]}"; do
     set -- ${place[$p]}
+    if [ -n "${production[$p]}" ]; then export FERROS_PRODUCTION=1; else unset FERROS_PRODUCTION; fi
     RUSTFLAGS="$flags" cargo +nightly rustc $std --manifest-path "$here/Cargo.toml" -p "ferros-payload-$p" --bin "$p" --target wasm32-unknown-unknown --release --target-dir "$here/target/web" -- -C link-arg=--global-base=$((($1 + 1) << 20))
     cp "$here/target/web/wasm32-unknown-unknown/release/$p.wasm" "$out/$p.wasm"
 done
 cp "$here/tools/web-kernel/host/"* "$out/"
 # `--site`: the same files into the site's source, the page as its index, for a deploy of web/ (web/README.md); built, not kept (.gitignore).
-# Under the hidden page's path, which nothing on the site names (tools/web-deck.sh says why), with the two headers a shared memory needs (web/_headers).
+# Under /alumina/os, with the two headers a shared memory needs (web/_headers).
 if [ "$want" = "--site" ]; then
     site="$here/web/alumina/os"
     rm -rf "$site"

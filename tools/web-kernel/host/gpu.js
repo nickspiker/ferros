@@ -110,19 +110,36 @@ class Mirror {
 
 const PRESENT = `
 @group(0) @binding(0) var<storage, read> P: array<u32>;
+// [the frame's first word, the glass's width, its height, bit 0 the panel lit and from bit 8 the rim's width].
 @group(0) @binding(1) var<uniform> V: vec4<u32>;
 @vertex fn v(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(f32((i << 1u) & 2u) * 2.0 - 1.0, 1.0 - f32(i & 2u) * 2.0, 0.0, 1.0);
 }
+// The device from the front: the glass in a rim of its body, the body's corners a superellipse of the fourth power, its edge a logistic step a pixel wide; outside the body nothing, and the page shows.
 // A pixel as the display packs it for the panel (payloads/display main.rs \`pack10\`): blue from bit 22, green from 12, red from 2, ten bits each.
 @fragment fn f(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    let w = P[V.x + u32(p.y) * V.y + u32(p.x)];
-    return vec4<f32>(f32((w >> 2u) & 1023u), f32((w >> 12u) & 1023u), f32(w >> 22u), 1023.0) / 1023.0;
+    let rim = f32(V.w >> 8u);
+    let glass = vec2<f32>(f32(V.y), f32(V.z));
+    let half = glass * 0.5 + rim;
+    let r = rim * 7.0;
+    let c = max(abs(p.xy - half) - (half - r), vec2<f32>(0.0)) / r;
+    let edge = (pow(c.x * c.x * c.x * c.x + c.y * c.y * c.y * c.y, 0.25) - 1.0) * r;
+    let a = 1.0 / (1.0 + exp(4.0 * edge));
+    let g = p.xy - rim;
+    var colour = vec3<f32>(0.035, 0.035, 0.04);
+    if (g.x >= 0.0 && g.y >= 0.0 && g.x < glass.x && g.y < glass.y) {
+        colour = vec3<f32>(0.0);
+        if ((V.w & 1u) == 1u) {
+            let w = P[V.x + u32(g.y) * V.y + u32(g.x)];
+            colour = vec3<f32>(f32((w >> 2u) & 1023u), f32((w >> 12u) & 1023u), f32(w >> 22u)) / 1023.0;
+        }
+    }
+    return vec4<f32>(colour * a, a);
 }`;
 
 // The service on `os` (kernel.js `boot`), its shaders under `base`: `blocks` says each client's GPU block by its process (the region's number), `phases` is the display's phases' region.
-// Returns `show(address, width, height)`: the frame at that address of the page's memory (in the phases, or any region given in `layers`) drawn on `canvas`.
-export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, layers = [] }) {
+// Returns `show(address, width, height)`: the frame at that address of the page's memory (in the phases, or any region given in `layers`) drawn on `canvas`, inside `rim` pixels of the device's body.
+export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, rim = 0, layers = [] }) {
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw new Error("this browser gives no WebGPU adapter");
     const device = await adapter.requestDevice({ requiredLimits: { maxBufferSize: adapter.limits.maxBufferSize, maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize } });
@@ -343,7 +360,7 @@ export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, lay
     // The glass: the frame at an address, drawn on the canvas.
     const context = canvas.getContext("webgpu");
     const format = navigator.gpu.getPreferredCanvasFormat();
-    context.configure({ device, format, alphaMode: "opaque" });
+    context.configure({ device, format, alphaMode: "premultiplied" });
     const module = device.createShaderModule({ code: PRESENT });
     const present = device.createRenderPipeline({ layout: "auto", vertex: { module, entryPoint: "v" }, fragment: { module, entryPoint: "f", targets: [{ format }] } });
     const view = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -352,6 +369,8 @@ export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, lay
         // The GPU's copies, for whoever looks into them from the page's console.
         mirrors: { arena, glass, apps },
         jobs: () => [...clients.values()].reduce((n, c) => n + c.jobs, 0),
+        // The device with its glass dark: before it is powered, and after the killswitch.
+        dark: (width, height) => draw(null, 0, width, height),
         show(address, width, height) {
             const p = os.regionAt(phases);
             let mirror = null, at = 0;
@@ -372,10 +391,13 @@ export async function gpu(os, { base, canvas, say, blocks, phases, surfaces, lay
             draw(mirror, at, width, height);
         },
     };
+    // The device drawn: the frame at `at` of `mirror` on its glass, or the glass dark with no mirror; `rim` pixels of body on every side.
     function draw(mirror, at, width, height) {
         {
-            if (canvas.width !== width || canvas.height !== height) [canvas.width, canvas.height] = [width, height];
-            device.queue.writeBuffer(view, 0, new Uint32Array([at >>> 2, width, height, 0]));
+            const [cw, ch] = [width + 2 * rim, height + 2 * rim];
+            if (canvas.width !== cw || canvas.height !== ch) [canvas.width, canvas.height] = [cw, ch];
+            device.queue.writeBuffer(view, 0, new Uint32Array([at >>> 2, width, height, rim << 8 | (mirror ? 1 : 0)]));
+            mirror ??= glass;
             const bound = device.createBindGroup({ layout: present.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: mirror.buffer } }, { binding: 1, resource: { buffer: view } }] });
             const encoder = device.createCommandEncoder();
             const pass = encoder.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" }] });

@@ -44,9 +44,11 @@ export const SURFACE = 0x100;
 export const SEND = 1, RECV = 2;
 
 export async function boot(base, say) {
-    const load = async (name) => {
-        const bytes = await (await fetch(base + name + ".wasm")).arrayBuffer();
-        return { module: await WebAssembly.compile(bytes), end: pagesOf(bytes) * 65536 };
+    // A module fetched and compiled once, whoever asks and however often.
+    const loaded = new Map();
+    const load = (name) => {
+        if (!loaded.has(name)) loaded.set(name, fetch(base + name + ".wasm").then((r) => r.arrayBuffer()).then(async (bytes) => ({ module: await WebAssembly.compile(bytes), end: pagesOf(bytes) * 65536 })));
+        return loaded.get(name);
     };
     const kernel = await load("kernel");
     // The whole map from the start: the browser keeps the addresses and gives pages as they are first written.
@@ -116,6 +118,8 @@ export async function boot(base, say) {
 
     return {
         memory,
+        // A program fetched and compiled ahead of its start.
+        preload: (name) => load(name),
         // The killswitch: every thread of every process ended at once, with no word to any of them. Nothing runs after it; the page starts again to run anything.
         kill() {
             for (const p of procs.values()) {
