@@ -84,3 +84,8 @@ done
 } > "$out/programs.js"
 cp "$here"/tools/web-kernel/host/os*.js "$here/tools/web-kernel/host/diff.js" "$here/tools/web-kernel/host/os.html" "$out/"
 ls -l "$out" "$out/programs"
+# The site's page, ferros.org/alumina/ (web/alumina/index.html, kept): everything built here beside it, less the test page, in place of what was there. None of it is kept (.gitignore), so a deploy of web/ runs this first.
+site="$here/web/alumina"
+rm -rf "$site/programs" "$site/kernels"
+cp -r "$out/programs" "$out/kernels" "$site/"
+cp "$out/ferros_demo.wasm" "$out/programs.js" "$out"/os*.js "$out/diff.js" "$site/"

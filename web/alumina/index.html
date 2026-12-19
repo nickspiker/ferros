@@ -3,35 +3,39 @@
   You read source. Of course you do :)
   Unlike the front page, this page runs scripts, and here is every one of them:
 
-    ferros_web_deck_bg.wasm   The demo itself: tools/web-deck in the repository, Rust compiled to WebAssembly.
-                              It draws the pucks with the same code the device's pucks draw with,
-                              packs the deck with the same code the device packs it with,
-                              and composes the canvas on your GPU thru WebGPU.
-    ferros_web_deck.js        Written by wasm-bindgen, not by hand: the calls the WebAssembly makes
-                              into the browser (the canvas, WebGPU, the pointer, the clock).
-    worker.js                 A few lines, written by hand: start the same WebAssembly again on a second thread,
-                              which draws the attest mark's fine pass and holds the vault.
-    the lines at the bottom   Load the first two files above and start them.
+    ferros_demo.wasm     ferros's kernel: kernel/src in the repository, the same files a device's kernel is built from,
+                         built for WebAssembly over stand-ins for a device's hardware (kernel/src/page).
+    programs/*.vsf       The device's own programs, each built for WebAssembly from the source its device build has
+                         and signed as a capsule: init, the display server, the touch server, the map (the deck),
+                         the wallpaper's maker, the stower, the vault, the identity service, and eleven pucks with their icons.
+                         Two are the page's own: gpu (the kernel's GPU endpoint handed to your browser's GPU)
+                         and pointer (your pointer or fingers handed to the touch server).
+    kernels/*.wgsl       The display's and the wallpaper's GPU kernels, each translated to a WebGPU shader by the build.
+    os.js                Written by hand: makes the one memory, starts a worker for each core and thread, plays the panel.
+    os-imports.js        Written by hand: what the kernel asks of its machine (the clock, the flash, the console).
+    os-worker.js         Written by hand: one core or one thread of a program, in a worker.
+    os-gpu.js, diff.js   Written by hand: the GPU. It keeps a copy of what the programs wrote on your GPU and runs their kernels there.
+    programs.js          Written by the build: the list of the programs above.
+    the lines at the bottom   Start os.js and say what went wrong when something does.
 
   It fetches nothing from anyone else's computer, sets no cookie and sends nothing anywhere.
-  It reads your clock and your clock's offset from UTC, and nothing else about you.
-  It keeps one thing in your browser, and only once you present a handle: the demo device's vault,
-  two files (vault.0, vault.1) in this site's private storage, sealed under the handle you typed.
-  The handle itself is kept nowhere. "Start over" under the device removes both files.
-  Build it yourself: tools/web-deck.sh.
+  It reads your clock and nothing else about you. It keeps nothing: the device's flash is this page's memory,
+  and closing the page ends it. The person on the device is a demonstration's, the same for everyone; no one mints or attests here.
+  Add #log to the address to read the kernel's console.
+  Build it yourself: tools/web-demo.sh.
 -->
 <html lang="en">
 <head>
    <meta charset="utf-8">
    <meta name="viewport" content="width=device-width, initial-scale=1">
    <meta name="robots" content="noindex, nofollow">
-   <title>ferros: the deck</title>
-   <meta name="description" content="A ferros deck in your browser: the device's own pucks, drawn by the device's own code.">
+   <title>ferros in a page</title>
+   <meta name="description" content="ferros in your browser: the device's own kernel and programs, built for a page.">
    <!-- What a link to this page shows where it is pasted: the page itself never loads the picture. It is a JPEG, the one file here that is not a house format, because that is what link previews read (owner, 2026-12-16: "size/code to fit as needed"). -->
    <meta property="og:type" content="website">
    <meta property="og:url" content="https://ferros.org/alumina/">
    <meta property="og:title" content="ferros">
-   <meta property="og:description" content="A deck in your browser, drawn by the device's own code.">
+   <meta property="og:description" content="The device's own kernel and programs, running in your browser.">
    <meta property="og:image" content="https://ferros.org/alumina/preview.jpeg">
    <meta property="og:image:type" content="image/jpeg">
    <meta property="og:image:width" content="1200">
@@ -78,7 +82,6 @@
          margin: 0 auto;
          padding: calc(3 * var(--ru)) calc(2 * var(--ru)) calc(12 * var(--ru));
          text-align: center;
-         /* A column whose things are centred each on its own: the device may be wider than the text's measure on a narrow window, and stays in the middle of it. */
          display: flex;
          flex-direction: column;
          align-items: center;
@@ -94,50 +97,36 @@
          color: var(--ink);
       }
 
-      /* The Glyph from the front (docs/GLYPH.md): a sapphire face in a flush rubber rim, no port, no button, no opening, as tall as the window allows.
-         The canvas is the whole device: the glass 1344 of its 1408 columns and twice as tall as wide, 2688 rows, the rim the 32 on every side, 1.5 mm on a 6 inch face; so the body is 1408 by 2752.
-         No curve here is CSS's: the glass's corners are ferros's own trim, and the body round it is drawn by the same code (two large corners, two small, every one a superellipse); outside the body the canvas is empty and the page shows. */
-      #deck {
+      /* The glass: the Pixel 8 Pro's panel, 1344 by 2992, as tall as the window allows. */
+      #glass {
          display: block;
-         height: min(80vh, calc(92vw * 2752 / 1408));
+         height: min(80vh, calc(92vw * 2992 / 1344));
          flex: none;
-         aspect-ratio: 1408 / 2752;
+         aspect-ratio: 1344 / 2992;
          touch-action: none;
          user-select: none;
          -webkit-user-select: none;
          -webkit-touch-callout: none;
       }
 
-      /* The two controls over the device: the Glyph's one physical control, and the page's way back to a device no one has used. */
-      #controls {
-         display: flex;
-         justify-content: center;
-         gap: calc(2 * var(--ru));
-         margin: calc(2 * var(--ru)) 0;
-      }
-
-      #controls button {
-         font: inherit;
-         font-family: var(--mono);
-         font-size: calc(1.8 * var(--ru));
-         color: inherit;
-         background: none;
-         border: calc(0.15 * var(--ru)) solid var(--line);
-         border-radius: calc(3 * var(--ru));
-         padding: calc(0.8 * var(--ru)) calc(2.4 * var(--ru));
-         cursor: pointer;
-      }
-
       .fine,
-      #deck-says {
+      #says {
          font-family: var(--mono);
          font-size: calc(1.8 * var(--ru));
          color: var(--dim);
          margin: calc(2 * var(--ru)) 0;
       }
 
-      p {
-         margin: calc(2 * var(--ru)) 0;
+      /* The kernel's console, shown when the address has #log. */
+      #console {
+         display: none;
+         width: 100%;
+         text-align: left;
+         font-family: var(--mono);
+         font-size: calc(1.4 * var(--ru));
+         color: var(--faint);
+         white-space: pre-wrap;
+         overflow-wrap: anywhere;
       }
    </style>
 </head>
@@ -147,21 +136,30 @@
          <a href="/">ferros.org</a>
       </nav>
 
-      <p id="controls"><button id="kill" type="button">Power on</button><button id="wipe" type="button">Start over</button></p>
-      <canvas id="deck"></canvas>
-      <p id="deck-says"></p>
-      <p class="fine">Power on, then present any handle. Nothing leaves this page; what you arrange is kept in this browser, sealed under that handle.</p>
+      <canvas id="glass"></canvas>
+      <p id="says">Fetching the kernel and its programs, about 27 MB.</p>
+      <p class="fine">This is ferros itself, built for a page: its kernel, its display server, its deck and its pucks, composed on your GPU. Tap a circle. Nothing leaves this page and nothing is kept.</p>
+      <pre id="console"></pre>
    </main>
 
    <script type="module">
-      // The site hands a .js file out with a four hour lifetime in your browser, and checks the WebAssembly beside it every time: after a new build the two would not fit. So the JavaScript is asked for under a name no browser has kept, here and in the worker (worker.js reads the same mark).
-      const fresh = "?" + crypto.randomUUID();
-      globalThis.ferrosFresh = fresh;
-      const says = document.getElementById("deck-says");
-      if (!navigator.gpu) says.textContent = "This browser has no WebGPU, which the deck is composed on. Chrome, Edge and Safari have it; Firefox has it on some systems.";
-      else import("./ferros_web_deck.js" + fresh).then(m => m.default()).catch(e => { says.textContent = String(e); });
+      const says = document.getElementById("says"), canvas = document.getElementById("glass"), out = document.getElementById("console");
+      // The glass: the device's own (the Pro's panel), in pixels.
+      const glass = [1344, 2992];
+      canvas.width = glass[0];
+      canvas.height = glass[1];
+      const log = location.hash.includes("log");
+      if (log) out.style.display = "block";
+      // The kernel's console: read with #log. A line the page itself says (no GPU, a worker's error, a restart asked) is shown under the glass either way, and the first frame clears the line.
+      const say = (text) => {
+         if (log) out.textContent += text;
+         if (text.startsWith("page: the display's first frame")) says.textContent = "";
+         else if (text.startsWith("page: ")) says.textContent = text.slice(6);
+      };
+      if (!navigator.gpu) says.textContent = "This browser has no WebGPU, which ferros's display composes on. Chrome and Edge have it; Safari and Firefox have it on some systems.";
+      else import("./os.js").then((m) => m.start("./", canvas, glass, say)).then((os) => { globalThis.ferros = os; }).catch((e) => { says.textContent = String(e.message || e); });
       // Safari's own two finger zoom of the page, which it starts whatever touch-action says: the glass's two fingers are the deck's.
-      for (const n of ["gesturestart", "gesturechange", "gestureend"]) document.getElementById("deck").addEventListener(n, e => e.preventDefault());
+      for (const n of ["gesturestart", "gesturechange", "gestureend"]) canvas.addEventListener(n, (e) => e.preventDefault());
    </script>
 </body>
 </html>

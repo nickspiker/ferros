@@ -36,6 +36,10 @@ toka/tests/apk/pad/build/
 toka/tests/apk/keep/build/
 toka/tests/apk/iface/build/
 
-# The demo page: built by tools/web-deck.sh, not kept.
-web/alumina/ferros_web_deck.js
-web/alumina/ferros_web_deck_bg.wasm
+# The OS in a page: built by tools/web-demo.sh into web/alumina, not kept (the page itself, index.html, and its link picture are).
+web/alumina/ferros_demo.wasm
+web/alumina/programs/
+web/alumina/programs.js
+web/alumina/kernels/
+web/alumina/os*.js
+web/alumina/diff.js
