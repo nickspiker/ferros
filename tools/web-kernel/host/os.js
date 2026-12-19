@@ -17,13 +17,18 @@ const FRAME_START = 275;
 // `rim` and `body`: the body round the glass on the canvas (os-gpu.js `presenter`). `disk`: the device's flash from an earlier start (what comes back has it), for a device that had its power cut and not its flash wiped; none, a new one.
 export async function start(base, canvas, glass, say, { rim = 0, body, disk = newDisk() } = {}) {
     if (!crossOriginIsolated) throw new Error("this page was not served cross-origin isolated, so the browser gives it no shared memory");
+    // How long each part of a start takes, for the console: the milliseconds since the last part.
+    let then = performance.now();
+    const took = (what) => { const now = performance.now(); say("start: " + what + " " + (now - then).toFixed(0) + " ms\n"); then = now; };
     const kmod = await WebAssembly.compileStreaming(fetch(base + "ferros_demo.wasm"));
+    took("the kernel fetched and compiled");
     let memory;
     try {
         memory = new WebAssembly.Memory({ initial: PAGES, maximum: PAGES, shared: true });
     } catch (e) {
         throw new Error("this browser refused the one memory of " + (PAGES >> 4) + " MiB that ferros runs in: " + e.message);
     }
+    took("the one memory made");
     // The capsules, for the kernel's boot to put in its vault (kernel/src/demo.rs `boot`), as a device's install stores them.
     const programs = {};
     await Promise.all(names.map(async (n) => {
@@ -31,11 +36,13 @@ export async function start(base, canvas, glass, say, { rim = 0, body, disk = ne
         if (r.ok) programs[n] = new Uint8Array(await r.arrayBuffer());
         else say("page: no capsule for " + n + "\n");
     }));
+    took("the programs fetched");
     const workers = new Set();
     // The page's own instance of the kernel, on the block after the cores': to give a thread's block back to the kernel heap once its worker has ended, and for the page's hardware (the GPU, the panel) to wake what waits on it.
     const own = new WebAssembly.Instance(kmod, imports(memory, disk, glass, (m) => { if (m.log !== undefined) say(m.log); })).exports;
     own.__stack_pointer.value = CORE_BLOCKS + (CORES + 1) * BLOCK;
     own.core_enter(CORES);
+    took("the page's own kernel instance");
     // The registers, a word at a device address.
     const reg = new Uint32Array(memory.buffer);
     const get = (at) => Atomics.load(reg, at >>> 2), set = (at, v) => Atomics.store(reg, at >>> 2, v);
@@ -53,10 +60,14 @@ export async function start(base, canvas, glass, say, { rim = 0, body, disk = ne
     } catch (e) {
         say("page: no GPU: " + e.message + "\n");
     }
+    took("the GPU");
+    const firsts = { log: true, present: true, shown: true };
     const worker = (init) => {
         const w = new Worker(base + "os-worker.js", { type: "module" });
         workers.add(w);
         w.onmessage = ({ data }) => {
+            if (firsts.log && data.log !== undefined) { firsts.log = false; took("the kernel's first word"); }
+            if (firsts.present && data.present) { firsts.present = false; took("the kernel's first painting"); }
             if (data.log !== undefined) say(data.log);
             else if (data.thread !== undefined) worker({ block: data.thread });
             else if (data.pointer !== undefined) ring = data.pointer;
@@ -64,7 +75,8 @@ export async function start(base, canvas, glass, say, { rim = 0, body, disk = ne
             else if (data.present) {
                 // The kernel's own painting (its boot ring), eight bits a channel.
                 const [fb, width, rows] = data.present;
-                service?.show(fb, width, rows, false);
+                const shown = service?.show(fb, width, rows, false);
+                if (firsts.shown) { firsts.shown = false; Promise.resolve(shown).then(() => took("that painting on the glass")); }
             } else if (data.done !== undefined) {
                 w.terminate();
                 workers.delete(w);
@@ -75,6 +87,7 @@ export async function start(base, canvas, glass, say, { rim = 0, body, disk = ne
         w.postMessage({ kmod, memory, disk, glass, ...init });
     };
     for (let c = 0; c < CORES; c++) worker({ core: c, block: CORE_BLOCKS + c * BLOCK, heap: HEAP, programs: c === 0 ? programs : undefined });
+    took("the cores' workers asked for");
     // The pointers: each finger or mouse on the glass written into the ring of the program that hands them to the touch server (tools/web-kernel/pointer main.rs `Ring`), and that program woken.
     // An event's word: the phase (0 enter, 1 move, 2 leave), the finger from bit 8, x from bit 16 and y from bit 32 in the panel's pixels. A pointer takes the lowest finger free, of the eight an injector may hold.
     const fingers = new Map();
@@ -122,6 +135,7 @@ export async function start(base, canvas, glass, say, { rim = 0, body, disk = ne
         if ((trigger & 1) === 1 && (trigger & 16) === 0) {
             const layer = get(DMA0 + 0x40);
             if (layer !== 0) {
+                if (frames === 0) took("the display's first frame");
                 if (frames++ === 0) say("page: the display's first frame is on the glass\n");
                 service?.show(layer, glass[0], glass[1], (get(DECON + 0x20) >>> 20 & 1) === 1);
             }
