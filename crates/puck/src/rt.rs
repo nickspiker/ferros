@@ -272,7 +272,7 @@ fn stripe_take(job: u64, little: bool) {
             continue;
         }
         // SAFETY: the swap succeeded on the job's own word with a row left in it, so the job has not ended (its claim word is closed only after every row is finished): `f` is the job's function, published before its claim word and alive until `stripes` returns, which waits for this row.
-        let f: &(dyn Fn(usize, usize) + Sync) = unsafe { core::mem::transmute::<[u64; 2], &(dyn Fn(usize, usize) + Sync)>(f) };
+        let f: &(dyn Fn(usize, usize) + Sync) = unsafe { core::mem::transmute::<[usize; 2], &(dyn Fn(usize, usize) + Sync)>([f[0] as usize, f[1] as usize]) };
         let y = stripe_row(k, n);
         f(y, y + 1);
         if little {
@@ -330,7 +330,7 @@ pub fn stripes(n: usize, f: &(dyn Fn(usize, usize) + Sync)) {
     assert!(n < 0xFFFF, "stripes: {n} rows, more than the claim word holds");
     let job = STRIPE_JOB.load(Ordering::Acquire) + 1;
     // SAFETY: a `&dyn Fn` is two words, its data and its vtable; the workers turn them back into the same reference only while this call waits (`stripe_take`).
-    let words = unsafe { core::mem::transmute::<&(dyn Fn(usize, usize) + Sync), [u64; 2]>(f) };
+    let words = unsafe { core::mem::transmute::<&(dyn Fn(usize, usize) + Sync), [usize; 2]>(f) }.map(|w| w as u64);
     STRIPE_N.store(n as u64, Ordering::Release);
     STRIPE_F[0].store(words[0], Ordering::Release);
     STRIPE_F[1].store(words[1], Ordering::Release);

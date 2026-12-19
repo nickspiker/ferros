@@ -3288,7 +3288,8 @@ pub static DMA: &[Dma] = &[
     Dma { name: "surfaces", base: crate::cachemap::SURF_VA.0, size: crate::cachemap::SURF_VA.1 - crate::cachemap::SURF_VA.0 },
     // Each slot alone: what an app holds. Given out by `NewSurface`, its frames taken then from the pool and given back when its process ends (`surface_take`, `surfaces_free`). Must stay consecutive and in order: `surface0() + k` is slot k. Never granted by name (`resolve`), only given.
     surface_slot(0), surface_slot(1), surface_slot(2), surface_slot(3), surface_slot(4), surface_slot(5), surface_slot(6), surface_slot(7),
-    surface_slot(8), surface_slot(9), surface_slot(10), surface_slot(11), surface_slot(12), surface_slot(13), surface_slot(14), surface_slot(15),
+    // A demo has the eight above alone (page/cachemap.rs `SURFACE_SLOTS`).
+    #[cfg(not(ferros_demo))] surface_slot(8), #[cfg(not(ferros_demo))] surface_slot(9), #[cfg(not(ferros_demo))] surface_slot(10), #[cfg(not(ferros_demo))] surface_slot(11), #[cfg(not(ferros_demo))] surface_slot(12), #[cfg(not(ferros_demo))] surface_slot(13), #[cfg(not(ferros_demo))] surface_slot(14), #[cfg(not(ferros_demo))] surface_slot(15),
     // The camera driver's region (cachemap CAM_VA, docs/CAMERA.md "The driver"): one run of frames side by side, taken from the pool when the driver asks (SYS_DMA x1 = 3, `cam_ask`), non-cacheable, the front end's S2MPUs fenced to exactly them (s2mpu.rs `fence_cam`), wiped back into the pool when the driver ends (`cam_free`); its size the frames it holds (`region`).
     Dma { name: "camera", base: crate::cachemap::CAM_VA.0, size: crate::cachemap::CAM_VA.1 - crate::cachemap::CAM_VA.0 },
     // The camera's view (cachemap CAM_VIEW_VA, docs/CAMERA.md "The view"): the frames of the driver's image ring, read-only, given by the driver to the kist that opened the camera (SYS_DMA x1 = 4, `cam_view_give`) and taken back at its close or when either ends (`cam_view_drop`); its size the frames it shows (`region`). Never granted by name nor passed on, only given; never a syscall buffer (`dma_span`).
@@ -3615,7 +3616,7 @@ const fn surface_slot(k: usize) -> Dma {
 
 /// The surfaces a spawn can give out at once (cachemap SURFACE_SLOTS), and where the first slot is in `DMA`.
 pub const SURFACE_SLOTS: usize = crate::cachemap::SURFACE_SLOTS;
-const _: () = assert!(SURFACE_SLOTS == 16, "the DMA table lists sixteen surface slots");
+const _: () = assert!(SURFACE_SLOTS == if cfg!(ferros_demo) { 8 } else { 16 }, "the DMA table lists sixteen surface slots, a demo's eight");
 fn surface0() -> usize {
     DMA.iter().position(|r| r.name == "surface").unwrap()
 }

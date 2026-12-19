@@ -804,6 +804,12 @@ pub mod gpu {
     pub fn apart(at: *const u8, bytes: usize) {
         super::svc(PAGE_WROTE, super::off(at), bytes as u64, 1, 0, 0);
     }
+    /// A kernel compiled as the program runs, for a page: its shader's text handed to the page's GPU under the recording's key (valhall::ssa `Compiled::wgsl` and the second word of its `page`), which the page finds it by when the kernel's page form is loaded or run.
+    /// A kernel recorded at build time needs none of this: its build writes the text beside the page (payloads/display build.rs `loaded`).
+    #[cfg(target_arch = "wasm32")]
+    pub fn shader(key: u64, text: &[u8]) {
+        super::svc(PAGE_WROTE, super::off(text.as_ptr()), text.len() as u64, 2, key, 0);
+    }
 
     /// The reply's status bytes past [status][µs u32] when the job reached outside the client's memory (status `OUTSIDE`): [the GPU address u64][the GPU MMU's fault status u32].
     pub const OUTSIDE: u8 = 4;

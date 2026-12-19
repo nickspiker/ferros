@@ -37,44 +37,44 @@ pub const AOC_HEAPS: (usize, usize) = (0, 0);
 pub const DISPLAY_FB: (usize, usize) = (0x0880_0000, 0x0A80_0000);
 pub const DISPLAY_HEAP: (usize, usize) = (0x0A80_0000, 0x0C80_0000);
 pub const DISPLAY_CANVAS: (usize, usize) = (0x0C80_0000, 0x0E80_0000);
-pub const DISPLAY_PHASES: (usize, usize) = (0xA000_0000, 0xA400_0000);
-pub const DISPLAY_SPRITES: (usize, usize) = (0xA400_0000, 0xA800_0000);
+pub const DISPLAY_PHASES: (usize, usize) = (0x9000_0000, 0x9400_0000);
+pub const DISPLAY_SPRITES: (usize, usize) = (0x9400_0000, 0x9800_0000);
 
 /// The devices' registers on the boards lie from 256 to 512 MiB: no window is there, and what a program reads or writes of a register is that word of the page's memory, which the page plays.
 pub const REGISTERS: (usize, usize) = (0x1000_0000, 0x2000_0000);
 
 /// The mailboxes: a frame each. The readers' view of one is the same place, since a page cannot show one frame at two addresses.
 pub const MBOXES: usize = ferros_mailbox::NAMES.len();
-pub const MBOX_VA: (usize, usize) = (0xA900_0000, 0xA900_0000 + MBOXES * MIB2);
+pub const MBOX_VA: (usize, usize) = (0x9900_0000, 0x9900_0000 + MBOXES * MIB2);
 pub const MBOX_VIEW_VA: (usize, usize) = MBOX_VA;
 const _: () = assert!(MBOX_VA.1 <= ARC_VA.0, "the mailboxes end before the programs' windows begin");
 
-/// The surfaces: the device's sixteen slots of 32 MiB.
+/// The surfaces: slots of the device's 32 MiB, eight of them where a device has sixteen (process.rs `DMA` lists as many), so the programs' windows have the addresses the other eight would take.
 pub const SURFACE_SIZE: usize = 32 << 20;
 pub const SURFACE_PORCH: usize = 64;
-pub const SURFACE_SLOTS: usize = 16;
+pub const SURFACE_SLOTS: usize = 8;
 pub const SURF_VA: (usize, usize) = (0x2000_0000, 0x2000_0000 + SURFACE_SLOTS * SURFACE_SIZE);
 
 /// The pucks: the device's sixteen slots, each half the device's 64 MiB of addresses so the GPU blocks fit after them. A square that asks past its slot is refused more, as on a device.
 pub const PUCK_SIZE: usize = 32 << 20;
 pub const PUCK_SLOTS: usize = 16;
-pub const PUCK_VA: (usize, usize) = (0x4000_0000, 0x4000_0000 + PUCK_SLOTS * PUCK_SIZE);
+pub const PUCK_VA: (usize, usize) = (0x3000_0000, 0x3000_0000 + PUCK_SLOTS * PUCK_SIZE);
 
 /// The GPU blocks: a block's addresses are the device's most (crates/sys `GPU_BLOCK_MOST`), since the display's block at the device's raster grows to that; so two of them, where a device has sixteen (process.rs `DMA` lists as many). The display holds one.
 pub const GPU_BLOCK_MOST: usize = 512 << 20;
 pub const GPU_BLOCK_SLOTS: usize = 2;
-pub const GPUB_VA: (usize, usize) = (0x6000_0000, 0x6000_0000 + GPU_BLOCK_SLOTS * GPU_BLOCK_MOST);
-const _: () = assert!(PUCK_VA.1 <= GPUB_VA.0 && GPUB_VA.1 <= DISPLAY_PHASES.0, "the pucks, the GPU blocks and the display's larger windows follow one another");
+pub const GPUB_VA: (usize, usize) = (0x5000_0000, 0x5000_0000 + GPU_BLOCK_SLOTS * GPU_BLOCK_MOST);
+const _: () = assert!(SURF_VA.1 <= PUCK_VA.0 && PUCK_VA.1 <= GPUB_VA.0 && GPUB_VA.1 <= DISPLAY_PHASES.0, "the pucks, the GPU blocks and the display's larger windows follow one another");
 
 /// The camera: no camera on a page; the windows stand, small, for what is sized by them.
-pub const CAM_VA: (usize, usize) = (0xA800_0000, 0xA820_0000);
-pub const CAM_VIEW_VA: (usize, usize) = (0xA820_0000, 0xA840_0000);
+pub const CAM_VA: (usize, usize) = (0x9800_0000, 0x9820_0000);
+pub const CAM_VIEW_VA: (usize, usize) = (0x9820_0000, 0x9840_0000);
 
 /// The programs' own windows (process.rs `arcs`).
-pub const ARC_VA: (usize, usize) = (0xB000_0000, 0xF000_0000);
+pub const ARC_VA: (usize, usize) = (0xA000_0000, 0xF000_0000);
 
 /// The shared regions: none yet on a page.
-pub const SHARE_VA: (usize, usize) = (0xA840_0000, 0xA840_0000);
+pub const SHARE_VA: (usize, usize) = (0x9840_0000, 0x9840_0000);
 pub const SHARE_POOL_MOST: usize = GIB;
 pub const SHARE_POOLS: usize = 0;
 

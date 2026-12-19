@@ -18,8 +18,8 @@ cargo build -q -p ferros-bridge
 mkdir -p "$out/programs" "$here/target/web-demo/images"
 cp "$here/target/demo/wasm32-unknown-unknown/release/ferros_demo.wasm" "$out/"
 # The programs, each with its heap ceiling's log2: a page's memory is 32 bits wide and every program's window lies in one GiB of it, so "what the device holds" is cut to this (tools/page-image).
-declare -A heap=([init]=24 [display]=27 [touch]=24 [map]=26)
-order="init display touch map"
+declare -A heap=([init]=24 [display]=27 [touch]=24 [map]=25 [wallgen]=28 [kists]=25)
+order="init display touch map wallgen kists"
 # The display is a production build (FERROS_PRODUCTION, docs/FLASHER.md "Production images"): no orange outside the glass's edge, no development pages or ops.
 # The touch server is not: the page's pointers reach it thru its injection op, which a production build does not have, there being no touch controller behind its port to play instead.
 declare -A production=([display]=1)

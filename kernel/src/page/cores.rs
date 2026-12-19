@@ -381,6 +381,13 @@ pub extern "C" fn syscall(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a
     h.frame.x[8] = n;
     // The page's own call (crates/sys gpu `PAGE_WROTE`, a number no device's kernel is asked): GPU memory this program wrote (x2 0) or names apart (1), kept for the page's GPU, which reads no memory of the page's and is sent what was named (`wrote_take`).
     if n == PAGE_WROTE {
+        // x2 2: a kernel's shader, its text at x0 for x1 bytes under the key x3 (crates/sys gpu `shader`): copied, and kept until the page's GPU has taken it (`shader_at`).
+        if a2 == 2 {
+            // SAFETY: the text is the calling program's own bytes, in the one memory, read while it waits in this call.
+            let text = unsafe { core::slice::from_raw_parts((arc_base() as u64).wrapping_add(a0) as u32 as usize as *const u8, a1 as usize) }.to_vec();
+            SHADERS.with(|v| v.push((a3, text)));
+            return 0;
+        }
         let list = if a2 == 1 { &APART } else { &WROTE };
         list.with(|v| v.push(((arc_base() as u64).wrapping_add(a0) as u32, a1 as u32)));
         return 0;
@@ -510,6 +517,23 @@ const PAGE_WROTE: u64 = 1 << 16;
 /// The GPU memory programs said they wrote, and what they named apart, since the page's GPU last took each list: (address, bytes).
 static WROTE: Spin<alloc::vec::Vec<(u32, u32)>> = Spin::new(alloc::vec::Vec::new());
 static APART: Spin<alloc::vec::Vec<(u32, u32)>> = Spin::new(alloc::vec::Vec::new());
+
+/// The shaders programs handed over for kernels they compiled as they ran, each under its recording's key, until the page's GPU takes it.
+static SHADERS: Spin<alloc::vec::Vec<(u64, alloc::vec::Vec<u8>)>> = Spin::new(alloc::vec::Vec::new());
+
+/// Where the shader kept under `key` lies (0: none), and its bytes: the page's GPU reads the text where it is, then drops it.
+#[unsafe(no_mangle)]
+pub extern "C" fn shader_at(key: u64) -> usize {
+    SHADERS.with(|v| v.iter().find(|s| s.0 == key).map_or(0, |s| s.1.as_ptr() as usize))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn shader_len(key: u64) -> usize {
+    SHADERS.with(|v| v.iter().find(|s| s.0 == key).map_or(0, |s| s.1.len()))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn shader_drop(key: u64) {
+    SHADERS.with(|v| v.retain(|s| s.0 != key));
+}
 
 /// The page's GPU takes the ranges programs said they wrote (`apart` 0) or named apart (1), oldest first, into `out` as (address, bytes) pairs, at most `pairs` of them: how many it was given. It asks again until it is given none.
 #[unsafe(no_mangle)]

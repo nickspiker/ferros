@@ -106,6 +106,18 @@ class Mirror {
         }
         return total;
     }
+    // The GPU's copy read back whole into the page's memory and into the copy compares are made against, so what a job wrote is a process's to read and is not sent again.
+    async back() {
+        const out = this.device.createBuffer({ size: this.bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        const encoder = this.device.createCommandEncoder();
+        encoder.copyBufferToBuffer(this.buffer, 0, out, 0, this.bytes);
+        this.device.queue.submit([encoder.finish()]);
+        await out.mapAsync(GPUMapMode.READ);
+        const got = new Uint8Array(out.getMappedRange());
+        new Uint8Array(this.memory.buffer, this.base, this.bytes).set(got);
+        if (this.sent) new Uint8Array(this.sent).set(got);
+        out.destroy();
+    }
     // Every word the processes changed since the last call, sent: the ranges sent, as [first word, words] pairs.
     async sync() {
         this.fresh = false;
@@ -184,6 +196,16 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
     const GPUB = [W(0), W(1)], SURF = { base: W(4), bytes: 4 * W(8) }, FB = { base: W(6), bytes: W(7) - W(6) };
     // What processes said they wrote since the last asking (cores.rs `wrote_take`): [address, bytes] pairs, oldest first; `apart` 1 the ranges named apart instead.
     const TAKE = 1 << 12, taken = k.page_list() >>> 0;
+    // What was named and not yet compared, and the pairs of it that lie in one mirror's range, taken out: each client's block has its own copy on the GPU, and a job compares only its own.
+    const owed = [];
+    const take = (mirror) => {
+        const mine = [];
+        for (let i = 0; i < owed.length;) {
+            if (owed[i] + owed[i + 1] > mirror.base && owed[i] < mirror.base + mirror.bytes) mine.push(...owed.splice(i, 2));
+            else i += 2;
+        }
+        return mine;
+    };
     const wrote = (apart = 0) => {
         const all = [];
         for (let n; (n = k.wrote_take(taken, TAKE, apart)) > 0;) all.push(...new Uint32Array(memory.buffer, taken, 2 * n));
@@ -191,7 +213,7 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
     };
     const words = (addr, n) => new BigUint64Array(memory.buffer, addr, n);
     const comparers = new Comparers(base);
-    const arena = new Mirror(device, memory, comparers), glass = new Mirror(device, memory, comparers);
+    const glass = new Mirror(device, memory, comparers);
     const apps = new Mirror(device, memory, comparers);
     // The display's phases as its stamp last named them, and the display's own buffer's copy; `life` is one kernel's, the page starting again for another.
     let phases = { base: W(2), bytes: 0 };
@@ -236,46 +258,52 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
     const said = new Set();
     const once = (line) => { if (!said.has(line)) { said.add(line); say(line); } };
 
-    // One job of client `c`, number `n`: its status.
+    // One job of client `c`'s queue, number `n`: its status.
     const run = async (c, n) => {
         if (c.life !== life) return S_REFUSED;
-        const block = c.block;
         const rec = words(c.ring + HEADER + RECORD * Number(n & BigInt(c.depth - 1)), 80);
         const head = rec[KERNEL];
         const kernel = c.kernels[Number(head & 0xFFFFFFFFn)];
         const uniforms = Number((head & ~TOP) >> 32n);
         const gx = Number(rec[GRID] & 0xFFFFFFFFn), gy = Number(rec[GRID] >> 32n);
-        const groups = gx * gy;
-        if (!kernel || uniforms > 64 || groups === 0) return S_REFUSED;
-        if (kernel.barred && groups > 65535) {
-            once("gpu: a job of " + groups + " workgroups for a kernel with a barrier, which the page runs in one row of at most 65535: refused");
-            return S_REFUSED;
-        }
+        if (!kernel || uniforms > 64) return S_REFUSED;
         // Said: a queue's first four jobs, and each kernel's first.
         const first = !kernel.ran;
         kernel.ran = true;
         if (c.jobs < 4 || first || location.hash.includes("jobs")) say("gpu: job " + n + ": kernel " + Number(head & 0xFFFFFFFFn) + ", " + gx + " by " + gy + " workgroups of " + (1 << kernel.wg) + ", " + uniforms + " uniforms");
+        return job(c, kernel, gx, gy, Array.from({ length: uniforms }, (_, u) => rec[UNIFORMS + u]), head & TOP ? rec[RESOURCES] : 0n);
+    };
+
+    // A kernel run for client `c` over `gx` by `gy` workgroups with these uniforms, and its resource table's word (0: none): its status. A queue's job, or a run by a call.
+    // `whole`: the block compared whole first, for a caller that names nothing it wrote (a run by a call).
+    const job = async (c, kernel, gx, gy, uniforms, resources, whole = false) => {
+        const block = c.block, arena = c.arena;
+        const groups = gx * gy;
+        if (groups === 0) return S_REFUSED;
+        if (kernel.barred && groups > 65535) {
+            once("gpu: a job of " + groups + " workgroups for a kernel with a barrier, which the page runs in one row of at most 65535: refused");
+            return S_REFUSED;
+        }
         const row = kernel.barred ? groups : Math.min(groups, ROW);
         const j = new Uint32Array(J_WORDS);
         j[0] = groups << kernel.wg;
         j[1] = row << kernel.wg;
-        if (head & TOP) {
-            j[2] = Number(rec[RESOURCES] & 0xFFFFFFFFn);
-            j[3] = Number(rec[RESOURCES] >> 32n);
-        }
+        j[2] = Number(resources & 0xFFFFFFFFn);
+        j[3] = Number(resources >> 32n);
         const p = phases;
         const sf = SURF;
         j.set([ARENA[0], ARENA[1], block.bytes, 0, PHASES[0], PHASES[1], p.bytes, 0, SURFACES[0], SURFACES[1], sf.bytes, 0], 4);
-        for (let u = 0; u < uniforms; u++) {
-            j[32 + 2 * u] = Number(rec[UNIFORMS + u] & 0xFFFFFFFFn);
-            j[33 + 2 * u] = Number(rec[UNIFORMS + u] >> 32n);
+        for (let u = 0; u < uniforms.length; u++) {
+            j[32 + 2 * u] = Number(uniforms[u] & 0xFFFFFFFFn);
+            j[33 + 2 * u] = Number(uniforms[u] >> 32n);
         }
         arena.fit(block.base, block.bytes);
         glass.fit(p.base, p.bytes);
         const t0 = performance.now();
-        const pairs = wrote();
+        owed.push(...wrote());
+        const pairs = take(arena);
         let sent;
-        if (arena.fresh) {
+        if (arena.fresh || whole) {
             // The GPU's copy is new (the block's first job, or the block grew): everything in it sent, whatever was named.
             await arena.sync();
             sent = arena.last;
@@ -289,7 +317,7 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
         // The apps' surfaces: what the display named of them for this job (payloads/display gpu.rs `compose`).
         apps.fit(sf.base, sf.bytes);
         if (apps.fresh) await apps.sync();
-        else sent += await apps.named(pairs);
+        else sent += await apps.named(take(apps));
         // The phases are the GPU's alone once the display has said so; before that they are compared whole.
         if (!phasesCached) await glass.sync();
         c.sync = [performance.now() - t0, sent];
@@ -341,26 +369,58 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
         c.pumping = false;
     };
 
-    const load = async (c, at, answer) => {
-        const reply = (bytes) => { if (c.life === life) answer(bytes); };
+    // The kernel whose page form lies at `at` of client `c`'s block, compiled for the browser's GPU: null, and said, when it is refused.
+    // Its shader is the one the program handed the kernel under its key (a kernel compiled as the program runs: kernel/src/page/cores.rs `shader_at`), else the file its build wrote under that key. One compile a key.
+    const compiled = new Map();
+    const compile = async (c, at) => {
         const [w0, key, w2] = words(c.block.base + at, 3);
         if ((w0 & 0xFFFFFFFFn) !== MARK) {
             say("gpu: a kernel that is not in the page's form (Valhall words, which no browser's GPU runs): refused");
-            return reply(new Uint8Array([1]));
+            return null;
         }
         const name = key.toString(16).toUpperCase().padStart(16, "0");
-        try {
-            const t0 = performance.now();
-            const code = await (await fetch(base + "kernels/" + name + ".wgsl")).text();
-            const module = device.createShaderModule({ code });
-            const pipeline = await device.createComputePipelineAsync({ layout: pipelineLayout, compute: { module, entryPoint: "main" } });
-            say("gpu: kernel " + name + " compiled for the browser's GPU in " + Math.round(performance.now() - t0) + " ms");
-            const handle = c.kernels.push({ pipeline, wg: Number(w0 >> 32n), barred: (w2 >> 32n & 1n) === 1n }) - 1;
-            reply(new Uint8Array([0, handle & 255, handle >> 8 & 255, handle >> 16 & 255, handle >>> 24, 8]));
-        } catch (e) {
-            say("gpu: kernel " + name + " refused: " + e.message);
-            reply(new Uint8Array([1]));
+        let pipeline = compiled.get(key);
+        if (!pipeline) {
+            try {
+                const t0 = performance.now();
+                const [text, bytes] = [k.shader_at(key) >>> 0, k.shader_len(key) >>> 0];
+                const code = bytes ? new TextDecoder().decode(new Uint8Array(memory.buffer, text, bytes).slice()) : await (await fetch(base + "kernels/" + name + ".wgsl")).text();
+                if (bytes) k.shader_drop(key);
+                const module = device.createShaderModule({ code });
+                pipeline = await device.createComputePipelineAsync({ layout: pipelineLayout, compute: { module, entryPoint: "main" } });
+                compiled.set(key, pipeline);
+                if (compiled.size <= 16) say("gpu: kernel " + name + " compiled for the browser's GPU in " + Math.round(performance.now() - t0) + " ms");
+            } catch (e) {
+                say("gpu: kernel " + name + " refused: " + e.message);
+                return null;
+            }
         }
+        return { pipeline, wg: Number(w0 >> 32n), barred: (w2 >> 32n & 1n) === 1n };
+    };
+
+    const load = async (c, at, answer) => {
+        const kernel = await compile(c, at);
+        if (c.life !== life) return;
+        if (!kernel) return answer(new Uint8Array([1]));
+        const handle = c.kernels.push(kernel) - 1;
+        answer(new Uint8Array([0, handle & 255, handle >> 8 & 255, handle >> 16 & 255, handle >>> 24, 8]));
+    };
+
+    // A run by a call (crates/gpuq request `run_head`): the kernel at a place in the client's block compiled, run over its grid with the uniforms the request carries, and the whole block read back into the page's memory, since the caller reads what its kernel wrote; its reply the status and the run's microseconds.
+    const called = async (c, m, answer) => {
+        const v = new DataView(m.buffer, m.byteOffset, m.byteLength);
+        const n = m[27];
+        const kernel = m.length >= 28 + 8 * n ? await compile(c, Number(v.getBigUint64(3, true))) : null;
+        if (c.life !== life) return;
+        if (!kernel) return answer(new Uint8Array([1]));
+        const t0 = performance.now();
+        const status = await job(c, kernel, v.getUint32(19, true), v.getUint32(23, true), Array.from({ length: n }, (_, u) => v.getBigUint64(28 + 8 * u, true)), 0n, true);
+        if (c.life !== life) return;
+        if (status !== S_DONE) return answer(new Uint8Array([1]));
+        await c.arena.back();
+        if (c.life !== life) return;
+        const us = Math.round((performance.now() - t0) * 1000);
+        answer(new Uint8Array([0, us & 255, us >> 8 & 255, us >> 16 & 255, us >>> 24]));
     };
 
     // A call (kind 0, its request at `at`: the message's address and length, the reply's address and room, the answer word), a queue's doorbell (1, its ring at `at`), or a queue's client gone (2).
@@ -390,7 +450,7 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
         if (s.phases) phases = s.phases;
         const m = s.own;
         let c = clients.get(s.epoch);
-        if (!c) clients.set(s.epoch, c = { life, block, kernels: [], ring: 0, depth: 1, done: 0n, pumping: false, jobs: 0 });
+        if (!c) clients.set(s.epoch, c = { life, block, arena: new Mirror(device, memory, comparers), kernels: [], ring: 0, depth: 1, done: 0n, pumping: false, jobs: 0 });
         // The block as this stamp has it: it grows in place as its holder asks.
         c.block = block;
         const u32 = (i) => new DataView(m.buffer, m.byteOffset, m.byteLength).getUint32(i, true);
@@ -411,6 +471,9 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
             // A kernel loaded (crates/gpuq request `OP_KERNEL`): its place in the block from byte 3.
             case 9:
                 return load(c, u32(3), reply);
+            // A run by a call.
+            case 10:
+                return called(c, m, reply);
             // The view named, or the memory told again: taken; every puck slot's frames are the page's to read whole, 32 of them.
             case 5: {
                 const r = new Uint8Array(18).fill(32);
@@ -442,7 +505,7 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
         device,
         handle,
         // The GPU's copies, for whoever looks into them from the page's console.
-        mirrors: { arena, glass, apps },
+        mirrors: { glass, apps, blocks: () => [...clients.values()].map((c) => c.arena) },
         jobs: () => [...clients.values()].reduce((n, c) => n + c.jobs, 0),
         // The device with its glass dark: before it is powered, and after the killswitch.
         dark: (width, height) => { shown = ++shows; draw(null, 0, width, height); },

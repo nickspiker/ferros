@@ -25,25 +25,7 @@ use ferros_sys::{call, cap, freq, now, ERR};
 const HEAP_CEILING: usize = ferros_sys::HEAP_DEVICE;
 
 
-core::arch::global_asm!(
-    r#"
-    .section .text.entry, "ax"
-    .globl _entry
-    .type _entry, %function
-_entry:
-    b {main}
-    .4byte 1
-    .ascii "ferrosRT"
-    .quad __ferros_tail
-    .quad 0
-    .quad 0
-    .quad 0
-    .quad {heap}
-    .size _entry, . - _entry
-"#,
-    main = sym wall_main,
-    heap = const HEAP_CEILING
-);
+ferros_sys::entry!(wall_main, grows HEAP_CEILING);
 
 unsafe extern "C" {
     /// The end of .bss (payload.ld): the heap starts there, in the zeroed tail the kernel maps after it.
@@ -113,17 +95,25 @@ struct Gpu {
 impl Gpu {
     /// One kernel run by the service: its words into the code area, `groups` workgroups of 16, its uniforms `addrs` then its constants. Ends wallgen, said, when the service does not run it (none receiving: after a jump; or a job that did not finish): there is no other path (owner, 2026-11-11: "Black until we bring the GPU up").
     fn run(&mut self, what: &str, k: &wallpaper::gpu::Compiled, addrs: &[u64], groups: u32) {
-        if k.words.len() > CODE_WORDS {
-            say!("wallgen: the {} kernel is {} words, more than the GPU service's {}; no wallpaper", what, k.words.len(), CODE_WORDS);
+        // What the service loads: the kernel's Valhall words; on a page (docs/TOKA.md, the demo build) the page's three in their place, and the shader's text handed to the page's GPU under its key.
+        #[cfg(not(target_arch = "wasm32"))]
+        let words = &k.words;
+        #[cfg(target_arch = "wasm32")]
+        let words = {
+            ferros_sys::gpu::shader(k.page[1], k.wgsl.as_bytes());
+            &k.page
+        };
+        if words.len() > CODE_WORDS {
+            say!("wallgen: the {} kernel is {} words, more than the GPU service's {}; no wallpaper", what, words.len(), CODE_WORDS);
             ferros_sys::exit(1);
         }
         // SAFETY: the code area lies inside wallgen's region of the arena (checked against REGION when it was placed), which no other process writes while wallgen runs; the service reads it only during the call below.
-        let code = unsafe { core::slice::from_raw_parts_mut((self.arena + self.code) as *mut u64, k.words.len()) };
-        code.copy_from_slice(&k.words);
+        let code = unsafe { core::slice::from_raw_parts_mut((self.arena + self.code) as *mut u64, words.len()) };
+        code.copy_from_slice(&words);
         // A run (ferros_gpuq::request `run_head`: the preload word with bit 15 for 64 registers, the code's place and its word count whole, the grid, the uniforms' count), then its uniforms, then [n u8]["wallgen"][n u8][the kernel's name], as payloads/gpu takes a run (the names say whose job a failure was).
         let mut msg = [0u8; ferros_sys::gpu::request::RUN_HEAD + 8 * 16 + 2 + 32];
         let nu = addrs.len() + k.consts.len();
-        ferros_sys::gpu::request::run_head(&ferros_sys::gpu::request::Code { preload: 0x1000u16 | if k.regs64 { 0x8000 } else { 0 }, at: self.code as u64, words: k.words.len() as u64 }, (groups, 1), nu as u8, &mut msg);
+        ferros_sys::gpu::request::run_head(&ferros_sys::gpu::request::Code { preload: 0x1000u16 | if k.regs64 { 0x8000 } else { 0 }, at: self.code as u64, words: words.len() as u64 }, (groups, 1), nu as u8, &mut msg);
         for (i, a) in addrs.iter().chain(k.consts.iter()).enumerate() {
             msg[ferros_sys::gpu::request::RUN_HEAD + 8 * i..ferros_sys::gpu::request::RUN_HEAD + 8 + 8 * i].copy_from_slice(&a.to_le_bytes());
         }
