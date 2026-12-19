@@ -4431,6 +4431,10 @@ fn raw_dot(width: usize, height: usize, x0: usize, y0: usize) {
     }
 }
 fn glass_radius() -> f32 {
+    // A page's glass is the Glyph's (docs/GLYPH.md), its corner radius a fourteenth of its width as the page before this one had it (tools/web-deck chrome/layout.rs `GLASS_PART`); the page walks its body from the same figure (web/alumina/index.html).
+    #[cfg(target_arch = "wasm32")]
+    return ferros_sys::page_glass().0 as f32 * (1. / 14.);
+    #[cfg(not(target_arch = "wasm32"))]
     if ferros_sys::akita() { GLASS_RADIUS_AKITA } else { GLASS_RADIUS }
 }
 /// Whether this is a development build.

@@ -82,10 +82,13 @@ done
     for p in $order; do echo "    \"$p\","; done
     echo "];"
 } > "$out/programs.js"
+# The device's body round the glass (tools/web-kernel/body): a module the page calls itself, with its own memory, so built plainly.
+cargo build -q --release --target wasm32-unknown-unknown --manifest-path "$here/tools/web-kernel/body/Cargo.toml"
+cp "$here/tools/web-kernel/body/target/wasm32-unknown-unknown/release/page_body.wasm" "$out/body.wasm"
 cp "$here"/tools/web-kernel/host/os*.js "$here/tools/web-kernel/host/diff.js" "$here/tools/web-kernel/host/os.html" "$out/"
 ls -l "$out" "$out/programs"
 # The site's page, ferros.org/alumina/ (web/alumina/index.html, kept): everything built here beside it, less the test page, in place of what was there. None of it is kept (.gitignore), so a deploy of web/ runs this first.
 site="$here/web/alumina"
 rm -rf "$site/programs" "$site/kernels"
 cp -r "$out/programs" "$out/kernels" "$site/"
-cp "$out/ferros_demo.wasm" "$out/programs.js" "$out"/os*.js "$out/diff.js" "$site/"
+cp "$out/ferros_demo.wasm" "$out/body.wasm" "$out/programs.js" "$out"/os*.js "$out/diff.js" "$site/"

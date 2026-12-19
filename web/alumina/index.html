@@ -14,12 +14,16 @@
     os.js                Written by hand: makes the one memory, starts a worker for each core and thread, plays the panel.
     os-imports.js        Written by hand: what the kernel asks of its machine (the clock, the flash, the console).
     os-worker.js         Written by hand: one core or one thread of a program, in a worker.
-    os-gpu.js, diff.js   Written by hand: the GPU. It keeps a copy of what the programs wrote on your GPU and runs their kernels there.
+    os-gpu.js, diff.js   Written by hand: the GPU. It keeps a copy of what the programs wrote on your GPU and runs their kernels there,
+                         and draws the device: the glass, and the body round it.
+    body.wasm            The body's curve: tools/web-kernel/body in the repository, the corner walk the display draws the glass's edge with,
+                         built for WebAssembly.
     programs.js          Written by the build: the list of the programs above.
-    the lines at the bottom   Start os.js and say what went wrong when something does.
+    the lines at the bottom   Size the device to your window a pixel for a pixel, run the two controls over it,
+                         start os.js and say what went wrong when something does.
 
   It fetches nothing from anyone else's computer, sets no cookie and sends nothing anywhere.
-  It reads your clock and nothing else about you. It keeps nothing: the device's flash is this page's memory,
+  It reads your clock and your window's size, and nothing else about you. It keeps nothing: the device's flash is this page's memory,
   and closing the page ends it. The person on the device is a demonstration's, the same for everyone; no one mints or attests here.
   Add #log to the address to read the kernel's console.
   Build it yourself: tools/web-demo.sh.
@@ -27,7 +31,7 @@
 <html lang="en">
 <head>
    <meta charset="utf-8">
-   <meta name="viewport" content="width=device-width, initial-scale=1">
+   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
    <meta name="robots" content="noindex, nofollow">
    <title>ferros in a page</title>
    <meta name="description" content="ferros in your browser: the device's own kernel and programs, built for a page.">
@@ -44,12 +48,14 @@
    <style>
       :root {
          --ru: 1vw;
-         /* relative units: the one scaling base, no pixels anywhere */
+         /* relative units: the one scaling base, no pixels anywhere; the words twice the size on a window taller than wide, where a unit is a hundredth of the short side */
+         --words: calc(3.6 * var(--ru));
       }
 
       @media (min-aspect-ratio: 1/1) {
          :root {
             --ru: 1vh;
+            --words: calc(1.8 * var(--ru));
          }
       }
 
@@ -59,7 +65,6 @@
          --dim: #8b949e;
          --faint: #55606b;
          --line: #30363d;
-         --zero: #32ff00;
          --mono: ui-monospace, 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, monospace;
       }
 
@@ -69,62 +74,98 @@
          box-sizing: border-box;
       }
 
+      /* The page is the window and no more: nothing to scroll to, no bounce at its edges, and no finger moves or zooms it (the glass's fingers are the deck's). */
+      html,
+      body {
+         height: 100%;
+         overflow: hidden;
+         overscroll-behavior: none;
+         touch-action: none;
+         -webkit-text-size-adjust: none;
+         text-size-adjust: none;
+      }
+
       body {
          background: var(--bg);
          color: var(--ink);
-         font-family: Charter, 'Bitstream Charter', Georgia, serif;
-         font-size: calc(2.2 * var(--ru));
-         line-height: 1.75;
+         font-family: var(--mono);
+         font-size: var(--words);
+         line-height: 1.5;
       }
 
       main {
-         width: min(calc(94 * var(--ru)), 72ch);
-         margin: 0 auto;
-         padding: calc(3 * var(--ru)) calc(2 * var(--ru)) calc(12 * var(--ru));
-         text-align: center;
+         height: 100dvh;
+         padding: calc(2 * var(--ru));
          display: flex;
          flex-direction: column;
          align-items: center;
-      }
-
-      nav {
-         font-family: var(--mono);
-         font-size: calc(1.8 * var(--ru));
-         margin-bottom: calc(3 * var(--ru));
+         text-align: center;
       }
 
       a {
          color: var(--ink);
       }
 
-      /* The glass: the Pixel 8 Pro's panel, 1344 by 2992, as tall as the window allows. */
+      /* The two controls over the device: the Glyph's one physical control, and the page's way back to a device no one has used. */
+      #controls {
+         flex: none;
+         display: flex;
+         justify-content: center;
+         align-items: center;
+         gap: calc(2 * var(--ru));
+      }
+
+      #controls button {
+         font: inherit;
+         color: inherit;
+         background: none;
+         border: calc(0.15 * var(--ru)) solid var(--line);
+         border-radius: calc(3 * var(--ru));
+         padding: calc(0.8 * var(--ru)) calc(2.4 * var(--ru));
+         cursor: pointer;
+      }
+
+      /* What the page says, in two lines' room whether it says anything or not, so the device under it never moves. */
+      #says {
+         flex: none;
+         height: 3em;
+         width: 100%;
+         overflow: hidden;
+         color: var(--dim);
+         margin: calc(1 * var(--ru)) 0;
+      }
+
+      /* The room the device has: what the window leaves under the controls. The script fits the device to it, a pixel of the device a pixel of the screen. */
+      #stage {
+         flex: 1;
+         min-height: 0;
+         width: 100%;
+         position: relative;
+      }
+
+      /* The device from the front: a sapphire face twice as tall as wide in a flush rubber rim (docs/GLYPH.md), drawn by the page's GPU pass; outside the body's curve the canvas is empty and the page shows. */
       #glass {
          display: block;
-         height: min(80vh, calc(92vw * 2992 / 1344));
-         flex: none;
-         aspect-ratio: 1344 / 2992;
-         touch-action: none;
+         position: absolute;
          user-select: none;
          -webkit-user-select: none;
          -webkit-touch-callout: none;
       }
 
-      .fine,
-      #says {
-         font-family: var(--mono);
-         font-size: calc(1.8 * var(--ru));
-         color: var(--dim);
-         margin: calc(2 * var(--ru)) 0;
-      }
-
-      /* The kernel's console, shown when the address has #log. */
+      /* The kernel's console, shown when the address has #log: down the window's right side, in front of the page, scrolled by itself. */
       #console {
          display: none;
-         width: 100%;
+         position: fixed;
+         top: 0;
+         right: 0;
+         bottom: 0;
+         width: 40vw;
+         overflow: auto;
+         touch-action: pan-y;
          text-align: left;
-         font-family: var(--mono);
-         font-size: calc(1.4 * var(--ru));
+         font-size: calc(0.7 * var(--words));
          color: var(--faint);
+         background: var(--bg);
          white-space: pre-wrap;
          overflow-wrap: anywhere;
       }
@@ -132,34 +173,123 @@
 </head>
 <body>
    <main>
-      <nav>
-         <a href="/">ferros.org</a>
-      </nav>
-
-      <canvas id="glass"></canvas>
-      <p id="says">Fetching the kernel and its programs, about 27 MB.</p>
-      <p class="fine">This is ferros itself, built for a page: its kernel, its display server, its deck and its pucks, composed on your GPU. Tap a circle. Nothing leaves this page and nothing is kept.</p>
+      <p id="controls"><a href="/">ferros.org</a><button id="kill" type="button">Power on</button><button id="wipe" type="button">Start over</button></p>
+      <p id="says"></p>
+      <div id="stage"><canvas id="glass"></canvas></div>
       <pre id="console"></pre>
    </main>
 
    <script type="module">
-      const says = document.getElementById("says"), canvas = document.getElementById("glass"), out = document.getElementById("console");
-      // The glass: the device's own (the Pro's panel), in pixels.
-      const glass = [1344, 2992];
-      canvas.width = glass[0];
-      canvas.height = glass[1];
+      import { start } from "./os.js";
+      import { face } from "./os-gpu.js";
+      const says = document.getElementById("says"), canvas = document.getElementById("glass"), out = document.getElementById("console"), stage = document.getElementById("stage");
+      const kill = document.getElementById("kill"), wipe = document.getElementById("wipe");
       const log = location.hash.includes("log");
       if (log) out.style.display = "block";
-      // The kernel's console: read with #log. A line the page itself says (no GPU, a worker's error, a restart asked) is shown under the glass either way, and the first frame clears the line.
+      // The kernel's console: read with #log. A line the page itself says (no GPU, a worker's error, a restart asked) is shown over the device either way, and the first frame clears the line.
       const say = (text) => {
          if (log) out.textContent += text;
          if (text.startsWith("page: the display's first frame")) says.textContent = "";
          else if (text.startsWith("page: ")) says.textContent = text.slice(6);
       };
+      const OFF = "Power on starts ferros itself, built for a page: its kernel, its display server, its deck and its pucks. Nothing leaves this page.";
+
+      // The body's rim along the glass's straight edges: a 44th of the body's width (32 of 1408 columns, 1.5 mm on a 6 inch face, docs/GLYPH.md). The glass is twice as tall as wide.
+      const RIM_PART = 44;
+      // The widest glass the page's memory is laid out for: the Pixel 8 Pro's 1344 columns (kernel/src/page/cachemap.rs), until that map is worked out from the glass.
+      const WIDEST = 1344;
+      // The largest device the stage holds, in the screen's own pixels: the body's width and height, its rim, the glass's width and height, and where the body's corner lands on the screen's pixel grid.
+      // The glass's width is even (the display's two slices a line).
+      const fit = () => {
+         const box = stage.getBoundingClientRect(), d = devicePixelRatio;
+         const top = Math.ceil(box.top * d), room = [Math.floor(box.width * d), Math.floor(box.bottom * d) - top];
+         for (let across = room[0]; across > RIM_PART; across--) {
+            const rim = Math.floor(across / RIM_PART), w = across - 2 * rim, down = 2 * w + 2 * rim;
+            if (w % 2 === 0 && w <= WIDEST && down <= room[1]) return { across, down, rim, w, h: 2 * w, left: Math.round(box.left * d + (room[0] - across) / 2), top };
+         }
+         return null;
+      };
+      // The device on the page. `made` is the device as it was last made (powered: the size its glass has for as long as it has power).
+      // Unpowered, or in a window the size it was powered in, a pixel of the canvas is a pixel of the screen. In a window that changed since, the powered device is scaled to fit, and is a pixel for a pixel again from its next power on.
+      let made = null, dark = null;
+      const place = () => {
+         const now = fit();
+         if (!now) return;
+         const box = stage.getBoundingClientRect(), d = devicePixelRatio;
+         if (state === "off") {
+            made = now;
+            dark?.(now.w, now.h, now.rim);
+         }
+         const scale = now.across / made.across;
+         canvas.style.width = made.across * scale / d + "px";
+         canvas.style.height = made.down * scale / d + "px";
+         canvas.style.left = now.left / d - box.left + "px";
+         canvas.style.top = now.top / d - box.top + "px";
+      };
+
+      // The body's curve (tools/web-kernel/body): four bytes a pixel for a glass `w` by `h` in a rim `rim` wide, its glass's corner radius a fourteenth of its width as the display has it on a page (payloads/display main.rs `glass_radius`).
+      let walk = null;
+      const body = (w, h, rim) => {
+         const at = walk.body(w, h, rim, w / 14);
+         return new Uint8Array(walk.memory.buffer, at, (w + 2 * rim) * (h + 2 * rim) * 4).slice();
+      };
+
+      let state = "off", os = null, disk, first = null;
+      const off = (words) => {
+         state = "off";
+         kill.textContent = "Power on";
+         says.textContent = words;
+         place();
+      };
+      // The power control: on a device that is off, the power on; on one that has power, the killswitch (docs/GLYPH.md "Killswitch": a power cut with no firmware in the loop).
+      kill.onclick = async () => {
+         if (state === "starting" || !made) return;
+         if (state === "on") {
+            os.stop();
+            return off("The killswitch cut the power. Power on starts it cold, with what its flash holds.");
+         }
+         state = "starting";
+         says.textContent = "Fetching the kernel and its programs, about 27 MB.";
+         const was = os;
+         try {
+            os = await start("./", canvas, [made.w, made.h], say, { rim: made.rim, body, disk });
+         } catch (e) {
+            return off(String(e.message || e));
+         }
+         // The GPU device that drew the device unpowered, the page's own or the last power's, goes now that this power's has the canvas.
+         if (os.service) {
+            was?.service?.device.destroy();
+            first?.end();
+            first = null;
+            dark = os.service.dark;
+         }
+         disk = os.disk;
+         globalThis.ferros = os;
+         state = "on";
+         kill.textContent = "Killswitch";
+      };
+      // Start over: the power cut and the flash gone with it, a device no one has used.
+      wipe.onclick = () => {
+         if (state === "starting") return;
+         if (state === "on") os.stop();
+         disk = undefined;
+         off(OFF);
+      };
+
       if (!navigator.gpu) says.textContent = "This browser has no WebGPU, which ferros's display composes on. Chrome and Edge have it; Safari and Firefox have it on some systems.";
-      else import("./os.js").then((m) => m.start("./", canvas, glass, say)).then((os) => { globalThis.ferros = os; }).catch((e) => { says.textContent = String(e.message || e); });
-      // Safari's own two finger zoom of the page, which it starts whatever touch-action says: the glass's two fingers are the deck's.
-      for (const n of ["gesturestart", "gesturechange", "gestureend"]) canvas.addEventListener(n, (e) => e.preventDefault());
+      else try {
+         walk = (await WebAssembly.instantiateStreaming(fetch("./body.wasm"))).instance.exports;
+         first = await face(canvas, { body });
+         dark = first.dark;
+         says.textContent = OFF;
+         new ResizeObserver(place).observe(stage);
+         place();
+      } catch (e) {
+         says.textContent = String(e.message || e);
+      }
+      // The browser's own zoom of the page: Safari's two finger zoom, which it starts whatever touch-action says, and a wheel with the control key held. The glass's two fingers are the deck's.
+      for (const n of ["gesturestart", "gesturechange", "gestureend"]) document.addEventListener(n, (e) => e.preventDefault());
+      addEventListener("wheel", (e) => { if (e.ctrlKey) e.preventDefault(); }, { passive: false });
    </script>
 </body>
 </html>

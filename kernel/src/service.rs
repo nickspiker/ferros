@@ -2230,6 +2230,11 @@ fn facts() -> [u64; crate::process::FACT_COUNT] {
         v[7] = keys;
     }
     v[9] = crate::rtc::TZ.load(Relaxed) as u64;
+    // 8 on a page: its glass's size (page/absent.rs `glass`), which no register a device has says. On a device 8 stays retired and unknown.
+    #[cfg(ferros_demo)]
+    {
+        v[8] = crate::display::glass();
+    }
     // 10 and 86: the hottest thermal zone's temperature and which zone it is (thermal.rs: 0 BIG, 1 MID, 2 LITTLE, 3 G3D, 4 ISP, 5 TPU, 6 AUR); 11 whether ferros's thermal policy holds a domain under the clock policy's rate.
     if let Some((zone, c)) = crate::thermal::hottest() {
         v[10] = c as u64;

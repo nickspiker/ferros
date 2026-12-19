@@ -137,7 +137,8 @@ const PRESENT = `
 @vertex fn v(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(f32((i << 1u) & 2u) * 2.0 - 1.0, 1.0 - f32(i & 2u) * 2.0, 0.0, 1.0);
 }
-// The device from the front: the glass in a rim of its body. The body is fluor's walk of the glass's own corners a rim larger (kernel.js \`body\`): B holds its edge's coverage and its hairline's α a pixel.
+// The device from the front: the glass in a rim of its body. The body is fluor's walk of the glass's own corners a rim larger (tools/web-kernel/body): B holds its edge's coverage, its hairline's α and the glass's own edge's coverage a pixel.
+// A pixel of the glass's box outside the glass's own curve is the body's: the display masks it black, as a panel's dead corner is, and here the rubber shows round the sapphire's corner instead.
 // Front to back: the hairline, the body's fill under it, both held to the coverage; outside the body nothing, and the page shows.
 // A pixel as the display packs it for the panel (payloads/display main.rs \`pack10\`): blue from bit 22, green from 12, red from 2, ten bits each.
 @group(0) @binding(2) var B: texture_2d<f32>;
@@ -149,7 +150,7 @@ const PRESENT = `
     // The body's two greys as the panel's codes: the old page's fill and hairline (tools/web-deck web.rs BODY_GREY, BODY_LINE; g2t codes 1024 and 3072 of 65536, squared for light, to the panel's power of 1 over 2.185).
     let line = vec4<f32>(vec3<f32>(0.061), 1.0) * e.g;
     var colour = line + vec4<f32>(vec3<f32>(0.022), 1.0) * (1.0 - line.a);
-    if (g.x >= 0.0 && g.y >= 0.0 && g.x < glass.x && g.y < glass.y) {
+    if (g.x >= 0.0 && g.y >= 0.0 && g.x < glass.x && g.y < glass.y && e.b > 0.0) {
         colour = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         if ((V.w & 1u) == 1u) {
             let w = P[V.x + u32(g.y) * V.y + u32(g.x)];
@@ -193,7 +194,8 @@ function stamped(m) {
 // The GPU over the page's own kernel instance `k` (os.js) and the one memory, its shaders under `base`.
 // `handle(kind, at)`: a word from the GPU service's program (tools/web-kernel/gpu main.rs `page_gpu`).
 // `show(address, width, height, ten)`: the frame at that address of the page's memory (in the phases or the display's own buffer) drawn on `canvas`; `ten` when its pixels are the panel's ten bits a channel, else eight.
-export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
+// `rim` and `body`: the device's body round the glass (`presenter`).
+export async function gpu(k, memory, { base, canvas, say, rim = 0, body }) {
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw new Error("this browser gives no WebGPU adapter");
     const device = await adapter.requestDevice({ requiredLimits: { maxBufferSize: adapter.limits.maxBufferSize, maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize } });
@@ -531,13 +533,7 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
     };
 
     // The glass: the frame at an address, drawn on the canvas.
-    const context = canvas.getContext("webgpu");
-    // Sixteen-bit floats in the extended range, so light above the screen's white is kept for a screen that shows it; Display P3, the nearest a browser has to the panel's own primaries.
-    const format = "rgba16float";
-    context.configure({ device, format, alphaMode: "premultiplied", colorSpace: "display-p3", toneMapping: { mode: "extended" } });
-    const module = device.createShaderModule({ code: PRESENT });
-    const present = device.createRenderPipeline({ layout: "auto", vertex: { module, entryPoint: "v" }, fragment: { module, entryPoint: "f", targets: [{ format }] } });
-    const view = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const draw = presenter(device, canvas, { rim, body });
     const service = {
         device,
         handle,
@@ -545,7 +541,7 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
         mirrors: { glass, apps, blocks: () => [...clients.values()].map((c) => c.arena) },
         jobs: () => [...clients.values()].reduce((n, c) => n + c.jobs, 0),
         // The device with its glass dark: before it is powered, and after the killswitch.
-        dark: (width, height) => { shown = ++shows; draw(null, 0, width, height); },
+        dark: (width, height, edge = rim) => { shown = ++shows; draw(null, 0, width, height, true, edge); },
         show(address, width, height, ten = true) {
             const p = phases;
             let mirror = null, at = 0;
@@ -567,37 +563,58 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
             if (mirror !== glass || !phasesCached) return mirror.sync().then(() => {
                 if (now !== life || mine < shown) return;
                 shown = mine;
-                draw(mirror, at, width, height, ten);
+                draw(mirror.buffer, at, width, height, ten);
             });
             shown = mine;
-            draw(mirror, at, width, height, ten);
+            draw(mirror.buffer, at, width, height, ten);
         },
     };
-    let bodied = null, shows = 0, shown = 0;
-    // The device drawn: the frame at `at` of `mirror` on its glass, or the glass dark with no mirror; `rim` pixels of body on every side.
-    function draw(mirror, at, width, height, ten = true) {
-        {
-            const [cw, ch] = [width + 2 * rim, height + 2 * rim];
-            if (!bodied || canvas.width !== cw || canvas.height !== ch) {
-                if (canvas.width !== cw || canvas.height !== ch) [canvas.width, canvas.height] = [cw, ch];
-                // The body for this glass, walked once a size.
-                // No body is walked yet for this page (the device's rim round its glass, fluor's corners): every pixel is glass, whole.
-                const px = new Uint8Array(cw * ch * 2);
-                for (let i = 0; i < px.length; i += 2) px[i] = 255;
-                bodied = device.createTexture({ size: [cw, ch], format: "rg8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-                device.queue.writeTexture({ texture: bodied }, px, { bytesPerRow: cw * 2 }, [cw, ch]);
-            }
-            device.queue.writeBuffer(view, 0, new Uint32Array([at >>> 2, width, height, rim << 8 | (ten ? 2 : 0) | (mirror ? 1 : 0)]));
-            mirror ??= glass;
-            const bound = device.createBindGroup({ layout: present.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: mirror.buffer } }, { binding: 1, resource: { buffer: view } }, { binding: 2, resource: bodied.createView() }] });
-            const encoder = device.createCommandEncoder();
-            const pass = encoder.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" }] });
-            pass.setPipeline(present);
-            pass.setBindGroup(0, bound);
-            pass.draw(3);
-            pass.end();
-            device.queue.submit([encoder.finish()]);
-        }
-    }
+    let shows = 0, shown = 0;
     return service;
+}
+
+// The device drawn on `canvas` by `device`: what comes back draws the frame at byte `at` of `buffer` on its glass, or the glass dark with no buffer, `rim` pixels of body on every side.
+// `body(width, height, rim)`: the body for that glass, four bytes a pixel (tools/web-kernel/body); with none every pixel is glass, whole.
+export function presenter(device, canvas, { rim = 0, body }) {
+    const context = canvas.getContext("webgpu");
+    // Sixteen-bit floats in the extended range, so light above the screen's white is kept for a screen that shows it; Display P3, the nearest a browser has to the panel's own primaries.
+    const format = "rgba16float";
+    context.configure({ device, format, alphaMode: "premultiplied", colorSpace: "display-p3", toneMapping: { mode: "extended" } });
+    const module = device.createShaderModule({ code: PRESENT });
+    const present = device.createRenderPipeline({ layout: "auto", vertex: { module, entryPoint: "v" }, fragment: { module, entryPoint: "f", targets: [{ format }] } });
+    const view = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    // What a dark glass reads: nothing, and the pass binds something.
+    const none = device.createBuffer({ size: 4, usage: GPUBufferUsage.STORAGE });
+    let bodied = null, size = [0, 0];
+    // `edge`: the rim for this frame, where the device is drawn at another size than it was made for (unpowered, in a window that changed).
+    return (buffer, at, width, height, ten = true, edge = rim) => {
+        const [cw, ch] = [width + 2 * edge, height + 2 * edge];
+        if (!bodied || size[0] !== cw || size[1] !== ch) {
+            if (canvas.width !== cw || canvas.height !== ch) [canvas.width, canvas.height] = [cw, ch];
+            // The body for this glass, walked once a size.
+            const px = body ? body(width, height, edge) : new Uint8Array(cw * ch * 4).fill(255);
+            bodied?.destroy();
+            bodied = device.createTexture({ size: [cw, ch], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+            device.queue.writeTexture({ texture: bodied }, px, { bytesPerRow: cw * 4 }, [cw, ch]);
+            size = [cw, ch];
+        }
+        device.queue.writeBuffer(view, 0, new Uint32Array([at >>> 2, width, height, edge << 8 | (ten ? 2 : 0) | (buffer ? 1 : 0)]));
+        const bound = device.createBindGroup({ layout: present.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: buffer ?? none } }, { binding: 1, resource: { buffer: view } }, { binding: 2, resource: bodied.createView() }] });
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" }] });
+        pass.setPipeline(present);
+        pass.setBindGroup(0, bound);
+        pass.draw(3);
+        pass.end();
+        device.queue.submit([encoder.finish()]);
+    };
+}
+
+// The device unpowered, drawn by a GPU device of the page's own, before any kernel has one: `dark(width, height, rim)` draws it with its glass dark, `end()` lets the GPU device go.
+export async function face(canvas, { body }) {
+    const adapter = await navigator.gpu?.requestAdapter();
+    if (!adapter) throw new Error("this browser gives no WebGPU adapter");
+    const device = await adapter.requestDevice();
+    const draw = presenter(device, canvas, { body });
+    return { dark: (width, height, edge) => draw(null, 0, width, height, true, edge), end: () => device.destroy() };
 }

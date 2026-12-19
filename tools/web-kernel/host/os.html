@@ -13,7 +13,8 @@
     import { start } from "./os.js";
     const out = document.getElementById("console"), canvas = document.getElementById("glass");
     // The glass: the device's own (the Pro's panel), in pixels.
-    const glass = [1344, 2992];
+    const q = new URLSearchParams(location.search).get("glass");
+    const glass = q ? q.split("x").map(Number) : [1344, 2992];
     canvas.width = glass[0];
     canvas.height = glass[1];
     const say = (text) => {

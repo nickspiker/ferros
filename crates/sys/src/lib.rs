@@ -1595,13 +1595,38 @@ pub fn komodo() -> bool {
     b == 3
 }
 
+/// A page's glass in pixels, width then height (the demo build: SYS_FACTS 8 on a page, kernel/src/page/absent.rs `glass`): the page picks its raster, where a device's panel has one.
+/// Read once: the glass is the same for the page's whole visit.
+#[cfg(target_arch = "wasm32")]
+pub fn page_glass() -> (usize, usize) {
+    static GLASS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let mut g = GLASS.load(Ordering::Relaxed);
+    if g == 0 {
+        g = facts().0[8];
+        GLASS.store(g, Ordering::Relaxed);
+    }
+    ((g & 0xFFFF_FFFF) as usize, (g >> 32) as usize)
+}
+
+/// A page's glass against husky's 1344 columns: the panel's facts below are husky's, measured in its pixels, and a page's glass is husky's at another size.
+#[cfg(target_arch = "wasm32")]
+fn page_scale() -> f32 {
+    page_glass().0 as f32 * (1. / 1344.)
+}
+
 /// This panel's cutout bottom (`CUTOUT_BOTTOM`, `CUTOUT_BOTTOM_AKITA`).
 pub fn cutout_bottom() -> f32 {
+    #[cfg(target_arch = "wasm32")]
+    return CUTOUT_BOTTOM * page_scale();
+    #[cfg(not(target_arch = "wasm32"))]
     if akita() { CUTOUT_BOTTOM_AKITA } else { CUTOUT_BOTTOM }
 }
 
 /// This panel's camera hole (`CUTOUT_HOLE`, `CUTOUT_HOLE_AKITA`): centre x, centre y, radius.
 pub fn cutout_hole() -> (f32, f32, f32) {
+    #[cfg(target_arch = "wasm32")]
+    return (CUTOUT_HOLE.0 * page_scale(), CUTOUT_HOLE.1 * page_scale(), CUTOUT_HOLE.2 * page_scale());
+    #[cfg(not(target_arch = "wasm32"))]
     if akita() { CUTOUT_HOLE_AKITA } else { CUTOUT_HOLE }
 }
 

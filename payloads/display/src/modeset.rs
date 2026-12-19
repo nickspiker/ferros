@@ -141,6 +141,12 @@ fn raster() -> Raster {
     // akita's AK3B at ABL's raster (its underrun word is ABL's: `akita_check`).
     // komodo's KM4 the same way: ABL's raster, its slices 34 rows where husky's are 187.
     let cfg = if ferros_sys::akita() { ferros_dsc::AKITA } else if ferros_sys::komodo() { ferros_dsc::KOMODO } else { ferros_dsc::HUSKY_WQHD };
+    // A page's panel is the page's glass (ferros_sys `page_glass`), two slices a line as husky's; the slices' other figures go to registers no panel reads.
+    #[cfg(target_arch = "wasm32")]
+    let cfg = {
+        let (w, h) = ferros_sys::page_glass();
+        ferros_dsc::Config { pic_width: w as u16, pic_height: h as u16, slice_width: (w / 2) as u16, ..cfg }
+    };
     let sw = cfg.slice_width as u32;
     let comp = sw / 3;
     let threshold = (sw.div_ceil(3) + 3) / 4 * 4 * 2;

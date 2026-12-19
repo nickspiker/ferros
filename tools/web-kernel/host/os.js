@@ -13,8 +13,9 @@ const DECON = 0x19470000, WINCON = 0x194A0000, DMA0 = 0x19900000, GPP0 = 0x10840
 // DECON's frame start, the display server's frame clock (process.rs `IRQ_DECON0_FRAME_START`).
 const FRAME_START = 275;
 
-// `canvas`: the glass, `glass` its size in pixels. `say`: a line of the kernel's console.
-export async function start(base, canvas, glass, say) {
+// `canvas`: the device from the front, `glass` its glass's size in pixels. `say`: a line of the kernel's console.
+// `rim` and `body`: the body round the glass on the canvas (os-gpu.js `presenter`). `disk`: the device's flash from an earlier start (what comes back has it), for a device that had its power cut and not its flash wiped; none, a new one.
+export async function start(base, canvas, glass, say, { rim = 0, body, disk = newDisk() } = {}) {
     if (!crossOriginIsolated) throw new Error("this page was not served cross-origin isolated, so the browser gives it no shared memory");
     const kmod = await WebAssembly.compileStreaming(fetch(base + "ferros_demo.wasm"));
     let memory;
@@ -23,7 +24,6 @@ export async function start(base, canvas, glass, say) {
     } catch (e) {
         throw new Error("this browser refused the one memory of " + (PAGES >> 4) + " MiB that ferros runs in: " + e.message);
     }
-    const disk = newDisk();
     // The capsules, for the kernel's boot to put in its vault (kernel/src/demo.rs `boot`), as a device's install stores them.
     const programs = {};
     await Promise.all(names.map(async (n) => {
@@ -49,7 +49,7 @@ export async function start(base, canvas, glass, say) {
     // The GPU: the browser's, or none, and then the glass shows nothing the GPU composes.
     let service = null, ring = 0;
     try {
-        service = await gpu(own, memory, { base, canvas, say: (line) => say(line + "\n") });
+        service = await gpu(own, memory, { base, canvas, rim, body, say: (line) => say(line + "\n") });
     } catch (e) {
         say("page: no GPU: " + e.message + "\n");
     }
@@ -78,9 +78,17 @@ export async function start(base, canvas, glass, say) {
     // The pointers: each finger or mouse on the glass written into the ring of the program that hands them to the touch server (tools/web-kernel/pointer main.rs `Ring`), and that program woken.
     // An event's word: the phase (0 enter, 1 move, 2 leave), the finger from bit 8, x from bit 16 and y from bit 32 in the panel's pixels. A pointer takes the lowest finger free, of the eight an injector may hold.
     const fingers = new Map();
+    // A pointer's place in the glass's pixels: the canvas is the body, the glass `rim` pixels in.
+    const place = (e) => {
+        const box = canvas.getBoundingClientRect();
+        return [Math.floor((e.clientX - box.left) * canvas.width / box.width) - rim, Math.floor((e.clientY - box.top) * canvas.height / box.height) - rim];
+    };
     const point = (e, phase) => {
         let finger = fingers.get(e.pointerId);
         if (phase === 0 && finger === undefined) {
+            // A press on the body is no finger on the glass.
+            const [gx, gy] = place(e);
+            if (gx < 0 || gy < 0 || gx >= glass[0] || gy >= glass[1]) return;
             for (finger = 0; finger < 8 && [...fingers.values()].includes(finger); finger++);
             if (finger === 8) return;
             fingers.set(e.pointerId, finger);
@@ -88,10 +96,10 @@ export async function start(base, canvas, glass, say) {
         } else if (finger === undefined || phase === 0) return;
         if (phase === 2) fingers.delete(e.pointerId);
         if (ring === 0) return;
-        const box = canvas.getBoundingClientRect();
-        // WHY the cuts: a captured pointer moves past the canvas's edge, and the glass ends there.
-        const x = Math.min(Math.max(Math.floor((e.clientX - box.left) * glass[0] / box.width), 0), glass[0] - 1);
-        const y = Math.min(Math.max(Math.floor((e.clientY - box.top) * glass[1] / box.height), 0), glass[1] - 1);
+        // WHY the cuts: a captured pointer moves past the glass's edge, onto the body and off the canvas, and the glass ends there.
+        const [gx, gy] = place(e);
+        const x = Math.min(Math.max(gx, 0), glass[0] - 1);
+        const y = Math.min(Math.max(gy, 0), glass[1] - 1);
         const words = new BigUint64Array(memory.buffer, ring, 257);
         const n = Atomics.load(words, 0);
         Atomics.store(words, 1 + Number(n & 255n), BigInt(phase) | BigInt(finger) << 8n | BigInt(x) << 16n | BigInt(y) << 32n);
@@ -99,14 +107,17 @@ export async function start(base, canvas, glass, say) {
         own.wake_word(ring);
         e.preventDefault();
     };
-    canvas.addEventListener("pointerdown", (e) => point(e, 0));
-    canvas.addEventListener("pointermove", (e) => point(e, 1));
-    canvas.addEventListener("pointerup", (e) => point(e, 2));
-    canvas.addEventListener("pointercancel", (e) => point(e, 2));
+    // What the page listens to for this device, until its power is cut.
+    const power = new AbortController(), listen = { signal: power.signal };
+    canvas.addEventListener("pointerdown", (e) => point(e, 0), listen);
+    canvas.addEventListener("pointermove", (e) => point(e, 1), listen);
+    canvas.addEventListener("pointerup", (e) => point(e, 2), listen);
+    canvas.addEventListener("pointercancel", (e) => point(e, 2), listen);
     // The panel: at each of the page's frames, when the display has armed one (DECON's trigger on and not masked, payloads/display main.rs `arm`), the frame starts: what the layer's reader points at is on the glass, the frame-start bit is pending and its line raised.
     // The display arms frames before it has pointed the layer at one of its own, and the kernel's ring stays until then. The pixels are ten bits a channel once the display's modeset has said so (modeset.rs `GLOBAL_CON_TEN_BPC`).
     let frames = 0;
     const tick = () => {
+        if (power.signal.aborted) return;
         const trigger = get(DECON + 0x30);
         if ((trigger & 1) === 1 && (trigger & 16) === 0) {
             const layer = get(DMA0 + 0x40);
@@ -120,5 +131,14 @@ export async function start(base, canvas, glass, say) {
         requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
-    return { memory, own, service, stop() { for (const w of workers) w.terminate(); } };
+    return {
+        memory, own, service, disk,
+        // The killswitch: every core and thread ended at once with no word to any of it, and the glass dark. What the flash holds stays (`disk`).
+        stop() {
+            power.abort();
+            for (const w of workers) w.terminate();
+            workers.clear();
+            service?.dark(glass[0], glass[1]);
+        },
+    };
 }

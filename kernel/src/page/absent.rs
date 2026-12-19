@@ -349,6 +349,11 @@ pub mod display {
         pub stride: usize,
     }
 
+    /// The page's glass in pixels, its height from bit 32 and its width below: SYS_FACTS 8 on a page (service.rs `facts`), which a program built for one sizes the panel's facts by (ferros_sys `page_glass`).
+    pub fn glass() -> u64 {
+        (host_size(1) as u64) << 32 | host_size(0) as u64
+    }
+
     impl Panel {
         pub fn present_nowait(&self) {
             host_present(self.fb, self.width as u32, self.rows as u32, self.stride as u32);
