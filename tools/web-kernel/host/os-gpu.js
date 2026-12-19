@@ -475,8 +475,8 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
     function draw(mirror, at, width, height, ten = true) {
         {
             const [cw, ch] = [width + 2 * rim, height + 2 * rim];
-            if (canvas.width !== cw || canvas.height !== ch) {
-                [canvas.width, canvas.height] = [cw, ch];
+            if (!bodied || canvas.width !== cw || canvas.height !== ch) {
+                if (canvas.width !== cw || canvas.height !== ch) [canvas.width, canvas.height] = [cw, ch];
                 // The body for this glass, walked once a size.
                 // No body is walked yet for this page (the device's rim round its glass, fluor's corners): every pixel is glass, whole.
                 const px = new Uint8Array(cw * ch * 2);
