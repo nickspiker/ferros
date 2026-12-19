@@ -27,7 +27,12 @@ static REFUSED: AtomicUsize = AtomicUsize::new(0);
 static GROWING: [AtomicBool; 16] = [const { AtomicBool::new(false) }; 16];
 
 /// Free bytes the window keeps at its top when it gives back (two frames): a burst of small allocations past the fixed regions does not grow and trim it frame by frame.
+#[cfg(not(ferros_demo))]
 const CUSHION: usize = 2 * FRAME;
+/// A demo keeps sixteen, and has them from the window's opening (`open`): its heap's fixed part is 64 MiB (tools/web-kernel/host/os-imports.js `HEAP`), and an allocation made under the kernel lock cannot grow the window (`grow`), so it has only what is already mapped.
+/// Measured 2026-12-18 on a page: with the person's wallpaper passing thru (24 MiB) the fixed part held 48 of its 64 MiB with no free block over 617 KiB, the window stood at its two frames, and a kist's start asking 1 MiB under the lock ended the kernel, every run.
+#[cfg(ferros_demo)]
+const CUSHION: usize = 16 * FRAME;
 
 /// The window opened, from the service loop once the heap's second region has joined (main.rs `heap2_join`), so the window is the heap's last region and grows as one. Then the allocator's hook. Takes the kernel lock.
 pub fn open() {
@@ -53,6 +58,9 @@ pub fn open() {
             REACH.store(reach, Relaxed);
             BASE.store(base, Relaxed);
             crate::KERNEL_HEAP.set_grow(grow);
+            // A demo's cushion mapped now (`CUSHION`): `grow_held` maps a frame past what is asked.
+            #[cfg(ferros_demo)]
+            crate::process::with_lock(|| grow_held(CUSHION - FRAME));
             crate::platform::pstore(b"ferros: the kernel heap's window is open\n");
         }
         None => crate::flashlog::line("kernel heap: no window (no addresses or no frame for its tables); it stays at its fixed regions"),

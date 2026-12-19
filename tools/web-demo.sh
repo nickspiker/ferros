@@ -18,7 +18,7 @@ cargo build -q -p ferros-bridge
 mkdir -p "$out/programs" "$here/target/web-demo/images"
 cp "$here/target/demo/wasm32-unknown-unknown/release/ferros_demo.wasm" "$out/"
 # The programs, each with its window's log2, every address it has: a page's memory is 32 bits wide and every program's window is a power of two of the 1.25 GiB they share, so "what the device holds" is cut to this (tools/page-image).
-declare -A window=([init]=24 [display]=27 [touch]=24 [map]=25 [wallgen]=28 [kists]=25 [vault]=25 [fgtw]=25)
+declare -A window=([init]=24 [display]=28 [touch]=24 [map]=25 [wallgen]=28 [kists]=25 [vault]=25 [fgtw]=25)
 order="init display touch map wallgen kists vault fgtw"
 # The display is a production build (FERROS_PRODUCTION, docs/FLASHER.md "Production images"): no orange outside the glass's edge, no development pages or ops.
 # The touch server is not: the page's pointers reach it thru its injection op, which a production build does not have, there being no touch controller behind its port to play instead.
@@ -40,7 +40,8 @@ for p in gpu pointer; do
     FERROS_DEV_KEY="$key" "$here/target/debug/ferros-bridge" capsule "$here/target/web-demo/images/$p.bin" "$out/programs/$p.vsf"
 done
 order="$order gpu pointer"
-# ferros's own pucks as kists (tools/pucks-kist.sh makes a device's, masked and signed by the project key): here native, as a development build's stower takes them, signed with the demo key, each with its identity across versions (that script's options) and its icon. The kernel keeps each in `capsules.` and offers it to the stower (kernel/src/demo.rs `offer_next`).
+# ferros's own pucks as kists (tools/pucks-kist.sh makes a device's, masked and signed by the project key): here native, as a development build's stower takes them, signed with the demo key, each with its identity across versions (that script's options) and its icon. The kernel carries each into the vault process and offers it to the stower (kernel/src/service.rs `demo_kists`).
+cargo build -q --release --manifest-path "$here/std/icondec/Cargo.toml"
 pucks=(
     "Tide|puck_tide|7b261f33bc9346c951bdf8e82562629e0a213becee2e0a40fca416690a14fbb3|gps|the tide at the station nearest you"
     "Sun|puck_sun|8f495fd0e63cc61f67fc28a178ce6003d2ca223ac736546d1b70be2956c15b94|gps|sunrise and sunset where you are"
@@ -68,6 +69,11 @@ for p in "${pucks[@]}"; do
     if [ -f "$icon" ]; then icon_arg=(--icon "$icon"); fi
     FERROS_DEV_KEY="$key" "$here/target/debug/ferros-bridge" capsule "$here/target/web-demo/images/$bin.bin" "$out/programs/$bin.vsf" --kist "$name" --option "$option" --version 0 "${wants[@]}" "${icon_arg[@]}"
     order="$order $bin"
+    # Its icon as the device's decoder would hand it to the stower, decoded here by the same program built for this machine (docs/KISTS.md "The host's seed"): a page has no icon decoder, a std process, so its kernel stores this in `kists.` before the kist is offered.
+    if [ -f "$icon" ]; then
+        "$here/std/icondec/target/release/icondec" "$out/programs/$bin.vsf" "$out/programs/${bin}_icon.vsf"
+        order="$order ${bin}_icon"
+    fi
 done
 {
     echo "// The programs this page carries (tools/web-demo.sh writes this file)."

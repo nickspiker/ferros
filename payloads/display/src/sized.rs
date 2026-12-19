@@ -373,6 +373,7 @@ extern "C" fn worker(_: u64) -> ! {
             let px = unsafe { core::slice::from_raw_parts_mut((ROOM_AT as *mut Px).add(j.off), stride * j.d as usize) };
             let (bake, t0) = (crate::bake::generation(), ferros_sys::now());
             paint(px, stride, j.d as usize, j.at, j.c as i64, j.s as i64, j.what);
+            ferros_sys::gpu::wrote(px.as_ptr() as *const u8, core::mem::size_of_val(px));
             let ticks = ferros_sys::now() - t0;
             unsafe { WORKED = (WORKED.0 + 1, WORKED.1 + ticks, if ticks > WORKED.2 { ticks } else { WORKED.2 }) };
             STATE[i].store(if crate::bake::generation() == bake { DRAWN_NOW } else { IDLE }, Ordering::SeqCst);
@@ -629,6 +630,7 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
             // The circle in the buffer: as it lies in its square on the glass, or scaled with a side cut for want of room.
             let at = (want.0 * side as i64 / d as i64, want.1 * side as i64 / d as i64, want.2 * side as i64 / d as i64);
             paint(px, stride, side as usize, at, tc, ts, what);
+            ferros_sys::gpu::wrote(px.as_ptr() as *const u8, core::mem::size_of_val(px));
             unsafe { draw::CLIP = clip };
             *b = Buf { off, d: side, at, want, c: tc as i16, s: ts as i16, key, valid: true, on: NO_BASE, rooms: b.rooms, cur: b.cur };
             drawn = true;

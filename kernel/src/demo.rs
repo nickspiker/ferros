@@ -63,13 +63,20 @@ use absent::{aoc, coresight, odpm, pd, trusty, acpm, modem, ready, install, rest
 /// The kernel's heap, the device's own allocator (main.rs `KERNEL_HEAP`): its first region is given at the page's start, and it grows by frames as on the device (kheap.rs).
 /// The kists a demo's page may carry, by the names tools/web-demo.sh stores them under: ferros's own pucks (tools/pucks-kist.sh has the same list for a device).
 const KISTS: [&str; 11] = ["puck_tide", "puck_sun", "puck_moon", "puck_compass", "puck_gps", "puck_weather", "puck_thermo", "puck_battery", "puck_timer", "puck_depth", "puck_calendar"];
-/// The page's kists not yet offered to the stower, each capsule whole. The boot fills it; after that the service loop's alone.
-static mut KISTS_HELD: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+/// How many of the page's kists (`KISTS`) the service loop has taken.
+static KISTS_TAKEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// The next of the page's kists for the service loop to carry in and offer, as a host does over the cable (service.rs `demo_kists`): None once every one was taken.
-pub fn kist_next() -> Option<alloc::vec::Vec<u8>> {
-    // SAFETY: the service loop's alone once the boot has filled it.
-    unsafe { &mut *(&raw mut KISTS_HELD) }.pop()
+/// The next of the page's kists for the service loop to carry in and offer, as a host does over the cable (service.rs `demo_kists`): its capsule whole, and its icon as the host decoded it (tools/web-demo.sh, std/icondec's seed) when the page carries one. None once every one was taken.
+/// Each is asked of the page as its turn comes: all eleven held from the boot were 12 MiB of a kernel heap whose fixed part is 64 MiB, and a kist's start then found no free MiB for its read (2026-12-18).
+pub fn kist_next() -> Option<(alloc::vec::Vec<u8>, Option<alloc::vec::Vec<u8>>)> {
+    loop {
+        // WHY `get`: the count runs one past the list when every kist was taken, which is this function's None.
+        let name = KISTS.get(KISTS_TAKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed))?;
+        // A name the page does not carry is passed over.
+        if let Some(capsule) = platform::component(name) {
+            return Some((capsule, platform::component(&alloc::format!("{name}_icon"))));
+        }
+    }
 }
 
 #[global_allocator]
@@ -223,14 +230,6 @@ pub extern "C" fn boot(heap: usize, heap_len: usize) -> ! {
                 Err(e) => flashlog::line(&alloc::format!("the demo's identity did not unlock: {e:?}")),
             }
         }
-    }
-    // A demo's kists: each one the page carries, held until the service loop carries it into the vault process and offers it to the stower (`kist_next`, service.rs `demo_kists`).
-    {
-        // SAFETY: boot, one core: nothing else reads the list yet.
-        let kists = unsafe { &mut *(&raw mut KISTS_HELD) };
-        // Last named first, since the loop takes from the list's end.
-        kists.extend(KISTS.iter().rev().filter_map(|name| platform::component(name)));
-        platform::pstore(alloc::format!("ferros: A#{} kists from the page, to be offered to the stower\n", kists.len()).as_bytes());
     }
     checklist::step(checklist::Step::Settings);
     checklist::at("service start");

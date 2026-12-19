@@ -426,14 +426,46 @@ fn offer_part(params: &[u8]) -> Result<VaultJob, alloc::vec::Vec<u8>> {
     vault_job_call(&job, params).map(|()| job)
 }
 
+/// A demo's kist on its way in (`demo_kists`): the vault job under way and the part it writes, and while that is the kist's decoded icon, the capsule still to carry in after it.
+#[cfg(ferros_demo)]
+struct DemoPut {
+    job: VaultJob,
+    params: alloc::vec::Vec<u8>,
+    capsule: Option<alloc::vec::Vec<u8>>,
+}
+
 /// A demo's kists (demo.rs `kist_next`), one step a pass of the service loop: each carried into the vault process's `capsules.` whole as a host's offer carries one in over the cable (`offer_part`, `vault_job_step`), then offered to the stower (process.rs `offer_put`), which on a development build stows an offer that passes its checks with no tap.
+/// Before its capsule, a kist's icon as the host decoded it (std/icondec's seed, docs/KISTS.md "The host's seed") is stored in `kists.` under the icon's `hp`, as `ferros-bridge icon seed` stores one over the cable (`vault_job_start`'s write by address): a page has no icon decoder, a std process, and the stower takes an icon it finds decoded.
 /// One at a time: the next is carried in once the stower has ended the one before and the kernel's channel to the vault process is free (`busy`: a store job or a kist job of the loop's holds it).
 #[cfg(ferros_demo)]
-fn demo_kists(put: &mut Option<(VaultJob, alloc::vec::Vec<u8>)>, store: &mut Option<ShimStore>, busy: bool) {
-    if let Some((job, params)) = put.as_mut() {
-        let Some(resp) = vault_job_step(job, params, store) else { return };
-        let (capsule, len): ([u8; 32], u64) = (params[..32].try_into().unwrap(), (params.len() - 41) as u64);
-        *put = None;
+fn demo_kists(put: &mut Option<DemoPut>, store: &mut Option<ShimStore>, busy: bool) {
+    // A capsule's first part as the cable carries an offer: [capsule 32][offset u64 LE][more u8][bytes], the whole capsule in one.
+    let carry = |capsule: alloc::vec::Vec<u8>| -> Option<DemoPut> {
+        let mut params = alloc::vec::Vec::with_capacity(41 + capsule.len());
+        params.extend_from_slice(blake3::hash(&capsule).as_bytes());
+        params.extend_from_slice(&0u64.to_le_bytes());
+        params.push(0);
+        params.extend_from_slice(&capsule);
+        match offer_part(&params) {
+            Ok(job) => Some(DemoPut { job, params, capsule: None }),
+            Err(_) => {
+                crate::process::push_console(b"demo: a kist not carried in: the vault process did not take its first part\n");
+                None
+            }
+        }
+    };
+    if let Some(p) = put.as_mut() {
+        let Some(resp) = vault_job_step(&mut p.job, &p.params, store) else { return };
+        let done = put.take().unwrap();
+        // The icon is in (or was not kept, and the stower says so of its circle): the capsule after it.
+        if let Some(capsule) = done.capsule {
+            if resp.first() != Some(&0) {
+                crate::process::push_console(b"demo: a kist's decoded icon not kept by the vault process: its circle shows none\n");
+            }
+            *put = carry(capsule);
+            return;
+        }
+        let (capsule, len): ([u8; 32], u64) = (done.params[..32].try_into().unwrap(), (done.params.len() - 41) as u64);
         let said = match (resp.first(), crate::process::offer_put(capsule, len, None)) {
             (Some(&0), Ok(())) => alloc::format!("demo: a kist of A#{len} bytes carried in and offered to the stower\n"),
             (Some(&0), Err(why)) => alloc::format!("demo: a kist of A#{len} bytes carried in and not offered: {why}\n"),
@@ -445,17 +477,24 @@ fn demo_kists(put: &mut Option<(VaultJob, alloc::vec::Vec<u8>)>, store: &mut Opt
     if busy || crate::process::offer_open() || !crate::process::vault_serving() {
         return;
     }
-    let Some(capsule) = crate::kist_next() else { return };
-    // An offered part as the cable carries it: [capsule 32][offset u64 LE][more u8][bytes], the whole capsule in one.
-    let mut params = alloc::vec::Vec::with_capacity(41 + capsule.len());
-    params.extend_from_slice(blake3::hash(&capsule).as_bytes());
-    params.extend_from_slice(&0u64.to_le_bytes());
-    params.push(0);
-    params.extend_from_slice(&capsule);
-    match offer_part(&params) {
-        Ok(job) => *put = Some((job, params)),
-        Err(_) => crate::process::push_console(b"demo: a kist not carried in: the vault process did not take its first part\n"),
-    }
+    let Some((capsule, icon)) = crate::kist_next() else { return };
+    // The icon's write as the cable carries a store by address: [key length u16 BE, bit 14 set][`kists.` and the icon's `hp`][the decoded document].
+    let seed = icon.and_then(|doc| {
+        let hp = ferros_kist::icon_hp(&capsule).ok().flatten()?;
+        let mut params = alloc::vec::Vec::with_capacity(40 + doc.len());
+        params.extend_from_slice(&((6 + 32) as u16 | 1 << 14).to_be_bytes());
+        params.extend_from_slice(b"kists.");
+        params.extend_from_slice(hp.as_bytes());
+        params.extend_from_slice(&doc);
+        match vault_job_start(store, ferros_cable::Op::Write, &params) {
+            Some(Ok(job)) => Some((job, params)),
+            _ => None,
+        }
+    });
+    *put = match seed {
+        Some((job, params)) => Some(DemoPut { job, params, capsule: Some(capsule) }),
+        None => carry(capsule),
+    };
 }
 
 /// A PT answer of a status and its words ([status][words]), as the store and offer commands give them.
@@ -3429,9 +3468,9 @@ pub fn run(mut b: Boot) -> ! {
         crate::platform::BEFORE_RESET = Some(lock_before_reset);
     }
     let mut home_started = !matches!(b.kind, BootKind::Cold);
-    // A demo's kist being carried into the vault process (`demo_kists`): its job and the part it writes.
+    // A demo's kist being carried into the vault process (`demo_kists`).
     #[cfg(ferros_demo)]
-    let mut demo_put: Option<(VaultJob, alloc::vec::Vec<u8>)> = None;
+    let mut demo_put: Option<DemoPut> = None;
     let t_boot = cntpct();
     // The jumped session's 60 s note, written once (below, in the loop).
     #[cfg(not(any(ferros_production, ferros_demo)))]
