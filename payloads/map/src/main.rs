@@ -2840,7 +2840,14 @@ impl Map {
             self.send_pucks();
             return;
         }
+        // A deck the person has not moved, its camera still the fit of the circles it had (`deck_fit`, as a start with no view kept leaves it), is fitted to the circles it has now: a circle that comes is on the glass.
+        // Until 2026-12-18 the camera stayed, and on a deck of the settings circle alone, which fills the glass, every kist stowed landed off it (the demo build's page, whose kists are stowed after its map starts).
+        let fitted = self.view == View::Map && self.cam == self.deck_fit();
         self.place_circles(n, &was);
+        if fitted {
+            self.cam = self.deck_fit();
+            self.rest = self.cam;
+        }
         // A frame after the scene, as wherever else one is sent: the display draws nothing again from a frame older than its scene (its ops 12 and 13 empty the last deck frame, 2026-12-13), so without one the circle that came would wait for the next touch and the pucks' squares with it.
         if !self.app_front {
             self.draw();

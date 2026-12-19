@@ -19,6 +19,8 @@ const FRAME = 1 << 21;
 const ARENA = [0x80000000, 0], PHASES = [0, 2];
 // And the apps' surfaces (crates/sys gpu `SURFACES_VA` plus `SURFACES_WINDOW` less `SURFACES_PA`): slot k a surface's bytes times k from here.
 const SURFACES = [0, 0x50];
+// And the pucks' squares in the display's view (crates/sys gpu `PUCKS_VA`): slot j a slot's bytes times j from here.
+const PUCKS = [0x36000000, 0x50];
 // The job's record as a shader reads it (ssa/wgsl.rs): the windows from word 4, the uniforms from word 32.
 const J_WORDS = 32 + 128;
 // The most workgroups a dispatch row holds: a browser's limit is 65535 a dimension.
@@ -172,13 +174,20 @@ function stamped(m) {
     for (let i = 0; i < m[9]; i++, at += 16) regions.push({ base: word(at), bytes: word(at + 8) });
     // Bit 2: each region's frames follow, eight bytes a frame, which a page has no use for (an address is its place).
     if (flags & 4) at += 8 * regions.reduce((n, r) => n + Math.floor(r.bytes / FRAME), 0);
-    let phases = null;
+    let phases = null, pucks = null;
     // Bit 3, the display's view: [0][its number u64][the phases' base u64][their bytes u64][m][m × (slot, generation)][m × a surface's frames].
     if (flags & 8) {
         phases = { base: word(at + 9), bytes: word(at + 17) };
         at += 26 + m[at + 25] * (2 + 8 * 16);
+        pucks = [];
+        // Bit 5, the pucks it named that are shown: [q][q × (slot, generation, frames)], then each one's frames.
+        if (flags & 32) {
+            const q = m[at];
+            for (let j = 0; j < q; j++) pucks.push({ slot: m[at + 1 + 3 * j], frames: m[at + 3 + 3 * j] });
+            at += 1 + 3 * q + 8 * pucks.reduce((n, p) => n + p.frames, 0);
+        }
     }
-    return { epoch: v.getBigUint64(0, true), regions, phases, own: m.subarray(at) };
+    return { epoch: v.getBigUint64(0, true), regions, phases, pucks, own: m.subarray(at) };
 }
 
 // The GPU over the page's own kernel instance `k` (os.js) and the one memory, its shaders under `base`.
@@ -193,7 +202,7 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
     const os = { now: () => k.now() };
     // The windows of the memory a job may name (kernel/src/page/cores.rs `window`): the GPU blocks', the display's phases, the apps' surfaces, the display's own buffer.
     const W = (i) => k.window(i) >>> 0;
-    const GPUB = [W(0), W(1)], SURF = { base: W(4), bytes: 4 * W(8) }, FB = { base: W(6), bytes: W(7) - W(6) };
+    const GPUB = [W(0), W(1)], SURF = { base: W(4), bytes: 4 * W(8) }, FB = { base: W(6), bytes: W(7) - W(6) }, PUCK = { base: W(9), slot: W(10) };
     // What processes said they wrote since the last asking (cores.rs `wrote_take`): [address, bytes] pairs, oldest first; `apart` 1 the ranges named apart instead.
     const TAKE = 1 << 12, taken = k.page_list() >>> 0;
     // What was named and not yet compared, and the pairs of it that lie in one mirror's range, taken out: each client's block has its own copy on the GPU, and a job compares only its own.
@@ -215,6 +224,9 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
     const comparers = new Comparers(base);
     const glass = new Mirror(device, memory, comparers);
     const apps = new Mirror(device, memory, comparers);
+    // The pucks' squares: the slots the display's stamp last named as shown, each with the frames it holds, and their copy, as far as the last of those slots.
+    const squares = new Mirror(device, memory, comparers);
+    let pucks = [];
     // The display's phases as its stamp last named them, and the display's own buffer's copy; `life` is one kernel's, the page starting again for another.
     let phases = { base: W(2), bytes: 0 };
     const others = [{ region: FB, mirror: new Mirror(device, memory, comparers) }], life = 0;
@@ -292,7 +304,9 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
         j[3] = Number(resources >> 32n);
         const p = phases;
         const sf = SURF;
-        j.set([ARENA[0], ARENA[1], block.bytes, 0, PHASES[0], PHASES[1], p.bytes, 0, SURFACES[0], SURFACES[1], sf.bytes, 0], 4);
+        // The pucks' window reaches as far as the last slot named, which is all a job may read of it.
+        const reach = pucks.reduce((n, q) => Math.max(n, (q.slot + 1) * PUCK.slot), 0);
+        j.set([ARENA[0], ARENA[1], block.bytes, 0, PHASES[0], PHASES[1], p.bytes, 0, SURFACES[0], SURFACES[1], sf.bytes, 0, PUCKS[0], PUCKS[1], reach, 0], 4);
         for (let u = 0; u < uniforms.length; u++) {
             j[32 + 2 * u] = Number(uniforms[u] & 0xFFFFFFFFn);
             j[33 + 2 * u] = Number(uniforms[u] >> 32n);
@@ -318,12 +332,23 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
         apps.fit(sf.base, sf.bytes);
         if (apps.fresh) await apps.sync();
         else sent += await apps.named(take(apps));
+        // The pucks' squares: what each puck said it wrote (crates/puck rt.rs `show_filled`), or every named slot's frames when the copy is new (a slot farther out was named), since a new copy holds nothing.
+        // A slot holds a few frames of its 32 MiB, so the copy is compared by those and never whole.
+        if (reach > 0) {
+            squares.fit(PUCK.base, reach);
+            const named = take(squares);
+            if (squares.fresh) {
+                squares.fresh = false;
+                squares.sent = new SharedArrayBuffer(reach);
+                await squares.named(pucks.flatMap((q) => [PUCK.base + q.slot * PUCK.slot, q.frames * FRAME]));
+            } else sent += await squares.named(named);
+        }
         // The phases are the GPU's alone once the display has said so; before that they are compared whole.
         if (!phasesCached) await glass.sync();
         c.sync = [performance.now() - t0, sent];
         const record = device.createBuffer({ size: j.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
         device.queue.writeBuffer(record, 0, j);
-        const bound = device.createBindGroup({ layout, entries: [record, arena.buffer, glass.buffer, apps.buffer, none[1]].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+        const bound = device.createBindGroup({ layout, entries: [record, arena.buffer, glass.buffer, apps.buffer, reach > 0 ? squares.buffer : none[1]].map((buffer, binding) => ({ binding, resource: { buffer } })) });
         const encoder = device.createCommandEncoder();
         const pass = encoder.beginComputePass();
         pass.setPipeline(kernel.pipeline);
@@ -448,6 +473,7 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
             return reply(new Uint8Array([1]));
         }
         if (s.phases) phases = s.phases;
+        if (s.pucks) pucks = s.pucks;
         const m = s.own;
         let c = clients.get(s.epoch);
         if (!c) clients.set(s.epoch, c = { life, block, arena: new Mirror(device, memory, comparers), kernels: [], ring: 0, depth: 1, done: 0n, pumping: false, jobs: 0 });
@@ -474,9 +500,9 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
             // A run by a call.
             case 10:
                 return called(c, m, reply);
-            // The view named, or the memory told again: taken; every puck slot's frames are the page's to read whole, 32 of them.
+            // The view named, or the memory told again: taken; every puck slot's frames are the page's to read whole, as many as a slot has.
             case 5: {
-                const r = new Uint8Array(18).fill(32);
+                const r = new Uint8Array(18).fill(PUCK.slot / FRAME);
                 r[0] = r[1] = 0;
                 return reply(r);
             }

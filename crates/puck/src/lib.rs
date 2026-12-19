@@ -636,4 +636,10 @@ pub const fn square_bytes(d: u64) -> u64 {
 
 /// The most pixels a side of a square has: two of them must fit the slot's 64 MiB at 8 bytes a pixel past its 64-byte porch (ferros_sys PUCK_BYTES), so a circle shown larger than this is drawn from its square scaled.
 /// At the most, 2047 rows of 2048 pixels (`row`): two are 67076096 bytes, 32704 under the slot past its porch.
+#[cfg(not(target_arch = "wasm32"))]
 pub const SIDE_MAX: u16 = (1 << 11) - 1;
+/// On a page a slot is 32 MiB (ferros_sys `PUCK_BYTES`): 1448 rows of 1448 pixels, two of them 33547264 bytes, 7104 under the slot past its porch.
+#[cfg(target_arch = "wasm32")]
+pub const SIDE_MAX: u16 = 1448;
+#[cfg(feature = "sys")]
+const _: () = assert!(2 * square_bytes(SIDE_MAX as u64) + 64 <= ferros_sys::PUCK_BYTES as u64, "two squares of the largest side fit a slot past its porch");

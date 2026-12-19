@@ -470,6 +470,9 @@ pub fn show_filled(link: Link, v: &View, paint: impl FnOnce(&mut [u64], usize, (
     }
     // Into the slot thru its handle, past the porch: [off, off + bytes) lies inside the frames the slot holds (`held`, the kernel's answer), which nothing else writes, and clear of the square the display reads (`next_offset`).
     Square::write_words(PORCH + off, px);
+    // A page's GPU reads none of the page's memory and is sent what a program names (ferros_sys::gpu `wrote`, nothing on a device): the square, where its handle put it.
+    #[cfg(target_arch = "wasm32")]
+    ferros_sys::gpu::wrote((Square::pair().0 + PORCH + off) as usize as *const u8, bytes as usize);
     let mut m = [0u8; call::SHOW_BYTES + 1 + crate::fill::WEEK_SPIRAL_BYTES];
     m[0] = call::SHOW;
     m[1..5].copy_from_slice(&(off as u32).to_le_bytes());

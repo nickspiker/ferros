@@ -61,6 +61,17 @@ mod cores;
 use absent::{aoc, coresight, odpm, pd, trusty, acpm, modem, ready, install, restart, amp, bt, camera_power, display, dpu_power, ffa, gps, idle, killswitch, nfc, panel_power, pcie_guard, prof, ptlink, s2mpu, smp, torch, touch};
 
 /// The kernel's heap, the device's own allocator (main.rs `KERNEL_HEAP`): its first region is given at the page's start, and it grows by frames as on the device (kheap.rs).
+/// The kists a demo's page may carry, by the names tools/web-demo.sh stores them under: ferros's own pucks (tools/pucks-kist.sh has the same list for a device).
+const KISTS: [&str; 11] = ["puck_tide", "puck_sun", "puck_moon", "puck_compass", "puck_gps", "puck_weather", "puck_thermo", "puck_battery", "puck_timer", "puck_depth", "puck_calendar"];
+/// The page's kists not yet offered to the stower, each capsule whole. The boot fills it; after that the service loop's alone.
+static mut KISTS_HELD: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+
+/// The next of the page's kists for the service loop to carry in and offer, as a host does over the cable (service.rs `demo_kists`): None once every one was taken.
+pub fn kist_next() -> Option<alloc::vec::Vec<u8>> {
+    // SAFETY: the service loop's alone once the boot has filled it.
+    unsafe { &mut *(&raw mut KISTS_HELD) }.pop()
+}
+
 #[global_allocator]
 pub(crate) static KERNEL_HEAP: ferros_heap::kernel::LockedTlsf = ferros_heap::kernel::LockedTlsf::empty();
 
@@ -170,8 +181,8 @@ pub extern "C" fn boot(heap: usize, heap_len: usize) -> ! {
     platform::pstore(alloc::format!("ferros: vault probe: opened {} verified {} sealed {} stage {}\n", probe.opened, probe.verified, probe.sealed, probe.stage).as_bytes());
     // The programs the page carries, into the vault under their plain names, as a device's install stores them thru its door: each whose bytes the vault does not hold already. The kernel then starts them from the vault as it does on a device, by the same gate.
     if let Some(s) = store.as_mut() {
-        // And the page's own one a device has no name for: its pointers (tools/web-kernel/pointer).
-        for name in ferros_kist::system::NAMES.iter().chain(ferros_kist::system::VALUE_NAMES.iter()).chain(["pointer"].iter()) {
+        // And two that list does not name: the vault process (a device's is stored under its plain name over the cable) and the page's own pointers (tools/web-kernel/pointer).
+        for name in ferros_kist::system::NAMES.iter().chain(ferros_kist::system::VALUE_NAMES.iter()).chain(["vault", "pointer"].iter()) {
             let Some(capsule) = platform::component(name) else { continue };
             if s.value_blake3(name).ok().flatten() == Some(*blake3::hash(&capsule).as_bytes()) {
                 continue;
@@ -212,6 +223,14 @@ pub extern "C" fn boot(heap: usize, heap_len: usize) -> ! {
                 Err(e) => flashlog::line(&alloc::format!("the demo's identity did not unlock: {e:?}")),
             }
         }
+    }
+    // A demo's kists: each one the page carries, held until the service loop carries it into the vault process and offers it to the stower (`kist_next`, service.rs `demo_kists`).
+    {
+        // SAFETY: boot, one core: nothing else reads the list yet.
+        let kists = unsafe { &mut *(&raw mut KISTS_HELD) };
+        // Last named first, since the loop takes from the list's end.
+        kists.extend(KISTS.iter().rev().filter_map(|name| platform::component(name)));
+        platform::pstore(alloc::format!("ferros: A#{} kists from the page, to be offered to the stower\n", kists.len()).as_bytes());
     }
     checklist::step(checklist::Step::Settings);
     checklist::at("service start");

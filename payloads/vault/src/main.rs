@@ -34,25 +34,7 @@ struct Region<const N: usize>(UnsafeCell<[u8; N]>);
 unsafe impl<const N: usize> Sync for Region<N> {}
 static STACK: Region<STACK_BYTES> = Region(UnsafeCell::new([0; STACK_BYTES]));
 
-core::arch::global_asm!(
-    r#"
-    .section .text.entry, "ax"
-    .globl _entry
-    .type _entry, %function
-_entry:
-    b {main}
-    .4byte 1
-    .ascii "ferrosRT"
-    .quad __ferros_tail
-    .quad 0
-    .quad 0
-    .quad 0
-    .quad {heap}
-    .size _entry, . - _entry
-"#,
-    main = sym vault_main,
-    heap = const HEAP_CEILING
-);
+ferros_sys::entry!(vault_main, grows HEAP_CEILING);
 
 unsafe extern "C" {
     /// The end of .bss (payload.ld): the heap starts there, in the zeroed tail the kernel maps after it.

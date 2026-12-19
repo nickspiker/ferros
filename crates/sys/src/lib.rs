@@ -778,6 +778,7 @@ pub mod gpu {
     /// What binds is the window's: a square's side is at most ferros_puck `SIDE_MAX` (2^11 - 1), two squares of it 2 × 2047² × 8 = 67043344 bytes plus the 64-byte porch, under the slot's 67108864.
     /// A circle shown wider than that is drawn from the largest square scaled (display puck.rs `seen`), not refused; a puck asking past the slot is refused by the kernel with a console line (process.rs `puck_ask`); a seventeenth puck's spawn is refused (`puck_take`, "all sixteen are in use").
     pub const PUCK_FRAMES: usize = super::PUCK_BYTES / FRAME as usize;
+    #[cfg(not(target_arch = "wasm32"))]
     const _: () = assert!(2 * 2047 * 2047 * 8 + 64 <= super::PUCK_BYTES && PUCKS_VA + (super::PUCK_SLOTS * super::PUCK_BYTES) as u64 <= CALL_VA_FLOOR, "two squares of the largest side fit a slot, and the slots' GPU addresses stay under the service's own");
     /// The lowest GPU address the service keeps for itself (payloads/gpu serve.rs `CALL_VA`, 2^39): the client's view lies under it.
     const CALL_VA_FLOOR: u64 = 1 << 39;
@@ -2235,7 +2236,11 @@ pub const SURFACES_WINDOW: u64 = 0x50_0A00_0000;
 /// How many pucks may hold a square at once (2026-11-18, docs/PUCKS.md; the kernel's cachemap PUCK_SLOTS): slot j at `PUCKS_WINDOW + j * PUCK_BYTES`.
 pub const PUCK_SLOTS: usize = 16;
 /// One square slot's addresses (the kernel's PUCK_SIZE): its frames are only what its puck asked for (`puck_size`).
+#[cfg(not(target_arch = "wasm32"))]
 pub const PUCK_BYTES: usize = 64 << 20;
+/// A page's slot is half a device's (kernel/src/page/cachemap.rs `PUCK_SIZE`: its memory is 32 bits wide and sixteen slots of 64 MiB would be a GiB of it), so a square there is at most 1448 a side (ferros_puck `SIDE_MAX`).
+#[cfg(target_arch = "wasm32")]
+pub const PUCK_BYTES: usize = 32 << 20;
 /// The pucks' window, the kernel's cachemap PUCK_VA: where the display reads the squares (it holds the surfaces' window and runs native).
 pub const PUCKS_WINDOW: u64 = 0x50_4000_0000;
 

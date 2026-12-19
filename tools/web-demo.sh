@@ -17,9 +17,9 @@ cargo build -q --release --manifest-path "$here/tools/page-image/Cargo.toml"
 cargo build -q -p ferros-bridge
 mkdir -p "$out/programs" "$here/target/web-demo/images"
 cp "$here/target/demo/wasm32-unknown-unknown/release/ferros_demo.wasm" "$out/"
-# The programs, each with its heap ceiling's log2: a page's memory is 32 bits wide and every program's window lies in one GiB of it, so "what the device holds" is cut to this (tools/page-image).
-declare -A heap=([init]=24 [display]=27 [touch]=24 [map]=25 [wallgen]=28 [kists]=25)
-order="init display touch map wallgen kists"
+# The programs, each with its window's log2, every address it has: a page's memory is 32 bits wide and every program's window is a power of two of the 1.25 GiB they share, so "what the device holds" is cut to this (tools/page-image).
+declare -A window=([init]=24 [display]=27 [touch]=24 [map]=25 [wallgen]=28 [kists]=25 [vault]=25 [fgtw]=25)
+order="init display touch map wallgen kists vault fgtw"
 # The display is a production build (FERROS_PRODUCTION, docs/FLASHER.md "Production images"): no orange outside the glass's edge, no development pages or ops.
 # The touch server is not: the page's pointers reach it thru its injection op, which a production build does not have, there being no touch controller behind its port to play instead.
 declare -A production=([display]=1)
@@ -30,7 +30,7 @@ pie="$shared -C relocation-model=pic -C link-arg=--experimental-pic -C link-arg=
 for p in $order; do
     if [ -n "${production[$p]}" ]; then export FERROS_PRODUCTION=1; else unset FERROS_PRODUCTION; fi
     RUSTFLAGS="$pie" cargo +nightly rustc $std -p "ferros-payload-$p" --bin "$p" --target wasm32-unknown-unknown --release --target-dir "$here/target/web-demo"
-    "$here/tools/page-image/target/release/page-image" "$here/target/web-demo/wasm32-unknown-unknown/release/$p.wasm" "$here/target/web-demo/images/$p.bin" "${heap[$p]}"
+    "$here/tools/page-image/target/release/page-image" "$here/target/web-demo/wasm32-unknown-unknown/release/$p.wasm" "$here/target/web-demo/images/$p.bin" "${window[$p]}"
     FERROS_DEV_KEY="$key" "$here/target/debug/ferros-bridge" capsule "$here/target/web-demo/images/$p.bin" "$out/programs/$p.vsf"
 done
 # The page's own two programs (tools/web-kernel/gpu, tools/web-kernel/pointer), each stored under the name the kernel starts it by: the GPU service, between the kernel's `gpu` endpoint and the page's own GPU, and the pointers, from the page's fingers and mouse to the touch server.
@@ -40,6 +40,35 @@ for p in gpu pointer; do
     FERROS_DEV_KEY="$key" "$here/target/debug/ferros-bridge" capsule "$here/target/web-demo/images/$p.bin" "$out/programs/$p.vsf"
 done
 order="$order gpu pointer"
+# ferros's own pucks as kists (tools/pucks-kist.sh makes a device's, masked and signed by the project key): here native, as a development build's stower takes them, signed with the demo key, each with its identity across versions (that script's options) and its icon. The kernel keeps each in `capsules.` and offers it to the stower (kernel/src/demo.rs `offer_next`).
+pucks=(
+    "Tide|puck_tide|7b261f33bc9346c951bdf8e82562629e0a213becee2e0a40fca416690a14fbb3|gps|the tide at the station nearest you"
+    "Sun|puck_sun|8f495fd0e63cc61f67fc28a178ce6003d2ca223ac736546d1b70be2956c15b94|gps|sunrise and sunset where you are"
+    "Moon|puck_moon|b43570d83571f88f8c64e5195453f3c6b8dca61aac4c8bcb717e46115ced459b|gps|moonrise and moonset where you are"
+    "Compass|puck_compass|82b4ac98cf81bc82246b00ebb7198f48afce4555b71c878bb7ed71828b05da74|gps|true north where you are"
+    "GPS|puck_gps|a90c8ba8a5bb470f6c9f08495f31d0faf88f63a9ab997d83fbfad020576d8b5b|gps|the satellites and how well they place you, while you look"
+    "Weather|puck_weather|889a46078ac08d6a7905ee1bbf41866c1ed248cb5b769cf77e4aa718c86ded8c|gps|the weather where you are, to 10 km|udp|to ask fgtw.org for the forecast"
+    "Thermometer|puck_thermo|9103301d7ac9e379a867c3cf413e5a3ed016848712a6fb30993632b6b0518278"
+    "Battery|puck_battery|bc974417c04be4f3ee7a8ca423a2492529cea089c2860ad2d4de7be4fbecfa9e"
+    "Timer|puck_timer|8332ee5dc9f6cd5c529e4d73d3f10bc5770a49cd5b6b9969a2aebc5543fc0f65"
+    "Depth|puck_depth|43b4900c2a3df4159958a84925c4bdb03b26480904408671a0abd7f35e60dee3|camera|the distances its laser ranger measures, while you look"
+    "Calendar|puck_calendar|dc0b6618960a1828c6161e37e25242eaa610cefda02770f82467f897b6e8c318"
+)
+for p in "${pucks[@]}"; do
+    IFS='|' read -r name bin option rest <<< "$p"
+    RUSTFLAGS="$pie" cargo +nightly rustc $std -p ferros-payload-pucks --bin "$bin" --target wasm32-unknown-unknown --release --target-dir "$here/target/web-demo"
+    "$here/tools/page-image/target/release/page-image" "$here/target/web-demo/wasm32-unknown-unknown/release/$bin.wasm" "$here/target/web-demo/images/$bin.bin" 24
+    wants=(--want puck "its circle on the deck")
+    IFS='|' read -r -a extra <<< "$rest"
+    for ((i = 0; i < ${#extra[@]}; i += 2)); do
+        wants+=(--want "${extra[i]}" "${extra[i+1]}")
+    done
+    icon="$here/assets/pucks/$(echo "$name" | tr '[:upper:]' '[:lower:]').vsf"
+    icon_arg=()
+    if [ -f "$icon" ]; then icon_arg=(--icon "$icon"); fi
+    FERROS_DEV_KEY="$key" "$here/target/debug/ferros-bridge" capsule "$here/target/web-demo/images/$bin.bin" "$out/programs/$bin.vsf" --kist "$name" --option "$option" --version 0 "${wants[@]}" "${icon_arg[@]}"
+    order="$order $bin"
+done
 {
     echo "// The programs this page carries (tools/web-demo.sh writes this file)."
     echo "export const programs = ["

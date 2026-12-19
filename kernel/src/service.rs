@@ -426,6 +426,38 @@ fn offer_part(params: &[u8]) -> Result<VaultJob, alloc::vec::Vec<u8>> {
     vault_job_call(&job, params).map(|()| job)
 }
 
+/// A demo's kists (demo.rs `kist_next`), one step a pass of the service loop: each carried into the vault process's `capsules.` whole as a host's offer carries one in over the cable (`offer_part`, `vault_job_step`), then offered to the stower (process.rs `offer_put`), which on a development build stows an offer that passes its checks with no tap.
+/// One at a time: the next is carried in once the stower has ended the one before and the kernel's channel to the vault process is free (`busy`: a store job or a kist job of the loop's holds it).
+#[cfg(ferros_demo)]
+fn demo_kists(put: &mut Option<(VaultJob, alloc::vec::Vec<u8>)>, store: &mut Option<ShimStore>, busy: bool) {
+    if let Some((job, params)) = put.as_mut() {
+        let Some(resp) = vault_job_step(job, params, store) else { return };
+        let (capsule, len): ([u8; 32], u64) = (params[..32].try_into().unwrap(), (params.len() - 41) as u64);
+        *put = None;
+        let said = match (resp.first(), crate::process::offer_put(capsule, len, None)) {
+            (Some(&0), Ok(())) => alloc::format!("demo: a kist of A#{len} bytes carried in and offered to the stower\n"),
+            (Some(&0), Err(why)) => alloc::format!("demo: a kist of A#{len} bytes carried in and not offered: {why}\n"),
+            (status, _) => alloc::format!("demo: a kist of A#{len} bytes not kept by the vault process (status {status:?})\n"),
+        };
+        crate::process::push_console(said.as_bytes());
+        return;
+    }
+    if busy || crate::process::offer_open() || !crate::process::vault_serving() {
+        return;
+    }
+    let Some(capsule) = crate::kist_next() else { return };
+    // An offered part as the cable carries it: [capsule 32][offset u64 LE][more u8][bytes], the whole capsule in one.
+    let mut params = alloc::vec::Vec::with_capacity(41 + capsule.len());
+    params.extend_from_slice(blake3::hash(&capsule).as_bytes());
+    params.extend_from_slice(&0u64.to_le_bytes());
+    params.push(0);
+    params.extend_from_slice(&capsule);
+    match offer_part(&params) {
+        Ok(job) => *put = Some((job, params)),
+        Err(_) => crate::process::push_console(b"demo: a kist not carried in: the vault process did not take its first part\n"),
+    }
+}
+
 /// A PT answer of a status and its words ([status][words]), as the store and offer commands give them.
 fn held_status(status: u8, words: &str) -> alloc::vec::Vec<u8> {
     let mut r = alloc::vec![status];
@@ -3397,6 +3429,9 @@ pub fn run(mut b: Boot) -> ! {
         crate::platform::BEFORE_RESET = Some(lock_before_reset);
     }
     let mut home_started = !matches!(b.kind, BootKind::Cold);
+    // A demo's kist being carried into the vault process (`demo_kists`): its job and the part it writes.
+    #[cfg(ferros_demo)]
+    let mut demo_put: Option<(VaultJob, alloc::vec::Vec<u8>)> = None;
     let t_boot = cntpct();
     // The jumped session's 60 s note, written once (below, in the loop).
     #[cfg(not(any(ferros_production, ferros_demo)))]
@@ -4074,6 +4109,9 @@ pub fn run(mut b: Boot) -> ! {
         let vault_waits = (job_busy && !job_detached) || held_read.is_some() || offer_hold_waits || session_hold_waits;
         // A kist launch init asked for (KISTS.md): started once the kernel's channel is free (no bridge store command or offered part, no release under way), then a read a pass until the capsule is in its arc (`kist_step`).
         let bridge_holds_channel = vault_job.is_some();
+        // A demo's own put of a kist holds the channel as a bridge's does (`demo_kists`).
+        #[cfg(ferros_demo)]
+        let bridge_holds_channel = bridge_holds_channel || demo_put.is_some();
         if kist_job.is_none() && !bridge_holds_channel && !RELEASE_RESET.load(core::sync::atomic::Ordering::Acquire) {
             // A launch first (a person waiting at a circle), then a stow (the stower waits on its word).
             let why = crate::process::kist_take().map(KistWhy::Launch).or_else(|| crate::process::stow_take().map(KistWhy::Stow));
@@ -4485,9 +4523,12 @@ pub fn run(mut b: Boot) -> ! {
         if proc_restore.is_some() {
             continue;
         }
-        // A demo has no cable, so no command ever comes: its pass ends here, and the dispatch is left out of it.
+        // A demo has no cable, so no command ever comes: its pass ends here, and the dispatch is left out of it. What a host would offer over the cable, the page's kists, the demo carries in and offers itself (`demo_kists`).
         #[cfg(ferros_demo)]
-        continue;
+        {
+            demo_kists(&mut demo_put, &mut store, vault_job.is_some() || kist_job.is_some());
+            continue;
+        }
         #[cfg(not(ferros_demo))]
         {
         // The lock only when the inbox says it holds a command (set with it under the lock): every pass took it before 2026-11-19, up to 4,800 a second under a Lumis save.

@@ -584,9 +584,9 @@ pub extern "C" fn wake_word(addr: u32) -> u32 {
     crate::process::with_lock(|| crate::process::page_wake(addr as usize)) as u32
 }
 
-/// Where the page's memory keeps what its hardware reads, by number (page/cachemap.rs): 0 and 1 the GPU blocks' window, 2 and 3 the display's phases, 4 and 5 the apps' surfaces, 6 and 7 the display's own buffer, 8 a surface's bytes.
+/// Where the page's memory keeps what its hardware reads, by number (page/cachemap.rs): 0 and 1 the GPU blocks' window, 2 and 3 the display's phases, 4 and 5 the apps' surfaces, 6 and 7 the display's own buffer, 8 a surface's bytes, 9 the pucks' squares and 10 one slot's bytes.
 #[unsafe(no_mangle)]
 pub extern "C" fn window(which: u32) -> u32 {
-    use crate::cachemap::{DISPLAY_FB, DISPLAY_PHASES, GPUB_VA, SURFACE_SIZE, SURF_VA};
-    [GPUB_VA.0, GPUB_VA.1, DISPLAY_PHASES.0, DISPLAY_PHASES.1, SURF_VA.0, SURF_VA.1, DISPLAY_FB.0, DISPLAY_FB.1, SURFACE_SIZE].get(which as usize).map_or(0, |&v| v as u32)
+    use crate::cachemap::{DISPLAY_FB, DISPLAY_PHASES, GPUB_VA, PUCK_SIZE, PUCK_VA, SURFACE_SIZE, SURF_VA};
+    [GPUB_VA.0, GPUB_VA.1, DISPLAY_PHASES.0, DISPLAY_PHASES.1, SURF_VA.0, SURF_VA.1, DISPLAY_FB.0, DISPLAY_FB.1, SURFACE_SIZE, PUCK_VA.0, PUCK_SIZE].get(which as usize).map_or(0, |&v| v as u32)
 }

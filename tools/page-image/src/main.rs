@@ -3,15 +3,18 @@
 //! The header, by byte: 0 nothing (a device's branch to its entry); 4 the flags word (bit 0 a heap that grows, bits 8 to 13 its start's log2); 8 "ferrosRT"; 16 the zeroed tail before the heap, the module's data plus 16 as a device's .bss plus 16; 24 the module's length; 32 its data's length; 40 its table's length; 48 the heap's ceiling. Words 24 to 40 are spare on a device and read by the page alone.
 //! The module says its data and table lengths in its `dylink.0` section, and its heap's words in a section of its own, `ferros.image` (ferros_sys's WebAssembly `entry!`).
 //!
-//! page-image <module.wasm> <out.bin> [heap ceiling's log2]
-//! The ceiling given is the most the page's addresses have for this program's heap; the image's is the lesser of it and what the program declared. A page's memory is 32 bits wide and every program's window lies in one GiB of it (kernel/src/page/cachemap.rs `ARC_VA`), so a ceiling "what the device holds" is cut here to what its build script gives it.
+//! page-image <module.wasm> <out.bin> [window's log2]
+//! The window given is every address the page has for this program, its image, data, stack and heap together; the image's heap ceiling is the lesser of what that leaves and what the program declared. A page's memory is 32 bits wide and every program's window is a power of two of the 1.25 GiB they share (kernel/src/page/cachemap.rs `ARC_VA`, process.rs `arc_alloc_room`), so a ceiling "what the device holds" is cut here to what its build script gives it.
+//! The window and not the heap is what is given, since a heap of a whole power of two with an image beside it takes a window of twice that (the map and the device's fgtw found no window free with three such on the page, 2026-12-18).
 
 use std::process::exit;
 
 /// The header's length (process.rs `has_image_header`).
 const HEADER: usize = 56;
-/// A heap ceiling's log2 when none is given: 16 MiB.
-const CEILING_LOG2: u32 = 24;
+/// A window's log2 when none is given: 16 MiB.
+const WINDOW_LOG2: u32 = 24;
+/// What an arc holds besides its image, its zeroed tail and its heap (process.rs `arc_for`: the page before the code, the inline input, the stack and its guard, under 128 KiB together), as the one frame of 2 MiB an arc's size is rounded up to at the most.
+const REST: u64 = 1 << 21;
 
 fn fail(why: &str) -> ! {
     eprintln!("page-image: {why}");
@@ -60,13 +63,13 @@ impl<'a> Bytes<'a> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        fail("usage: page-image <module.wasm> <out.bin> [heap ceiling's log2]");
+        fail("usage: page-image <module.wasm> <out.bin> [window's log2]");
     }
     let module = std::fs::read(&args[1]).unwrap_or_else(|e| fail(&format!("{}: {e}", args[1])));
-    let given = args.get(3).map_or(CEILING_LOG2, |a| a.parse().unwrap_or_else(|_| fail("the heap ceiling's log2 is a number")));
-    // WHY the check: the ceiling is an address count of a 32-bit memory, under 2^32; a larger log2 is a mistake in the build script.
+    let given = args.get(3).map_or(WINDOW_LOG2, |a| a.parse().unwrap_or_else(|_| fail("the window's log2 is a number")));
+    // WHY the check: the window is an address count of a 32-bit memory, under 2^32; a larger log2 is a mistake in the build script.
     if given > 31 {
-        fail("the heap ceiling's log2 is at most 31: a page's memory is 32 bits wide");
+        fail("the window's log2 is at most 31: a page's memory is 32 bits wide");
     }
     let mut r = Bytes { b: &module, at: 0 };
     if r.take(8) != b"\0asm\x01\0\0\0" {
@@ -111,8 +114,12 @@ fn main() {
     }
     let pad = 1usize << align.max(4);
     let data = (data as u64).next_multiple_of(16);
+    let padded = (HEADER + module.len()).next_multiple_of(pad) as u64;
+    // The window's addresses the image, its zeroed tail and the arc's other parts leave for the heap.
+    // WHY checked: a module larger than the window given is a mistake in the build script, said here; unchecked, the subtraction wraps and the image declares a heap of nearly 2^64.
+    let Some(room) = (1u64 << given).checked_sub(padded + data + 16 + REST) else { fail("the window given is smaller than the module and its data") };
     // The lesser of what the program declared and what its page has addresses for. A program that declared no heap (its own static one) keeps none.
-    let ceiling = declared.min(1 << given);
+    let ceiling = declared.min(room);
     let mut out = vec![0u8; HEADER];
     out[4..8].copy_from_slice(&flags.to_le_bytes());
     out[8..16].copy_from_slice(b"ferrosRT");

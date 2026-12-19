@@ -176,25 +176,7 @@ pub(crate) fn wipe_slot<T>(slot: &mut Option<T>) {
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
-core::arch::global_asm!(
-    r#"
-    .section .text.entry, "ax"
-    .globl _entry
-    .type _entry, %function
-_entry:
-    b {main}
-    .4byte 1
-    .ascii "ferrosRT"
-    .quad __ferros_tail
-    .quad 0
-    .quad 0
-    .quad 0
-    .quad {heap}
-    .size _entry, . - _entry
-"#,
-    main = sym fgtw_main,
-    heap = const HEAP_CEILING
-);
+ferros_sys::entry!(fgtw_main, grows HEAP_CEILING);
 
 unsafe extern "C" {
     /// The end of .bss (payload.ld): the heap starts there, in the zeroed tail the kernel maps after it.
