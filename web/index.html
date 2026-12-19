@@ -19,9 +19,8 @@
    <meta property="og:description" content="Everything on your device is an app. Except one thing.">
    <style>
       :root {
-         /* The one scaling base, no pixels anywhere: the reader's own text size (the browser's, set for that display by its maker or by the reader) plus a part of the window's width.
-            Never the window's height: this page scrolls, and a browser changes its window's height under the reader (bars that come and go, an app's own frame around the page), which rescaled and rewrapped everything while it was being read (2026-12-19). */
-         --u: calc(0.4375rem + 0.25vw);
+         /* Relative units: the one scaling base, no pixels anywhere. One unit is a hundredth of the window's shorter side, so the page is one picture that every screen shows whole, larger or smaller. */
+         --ru: 1vw;
          --bg: #0a0e13;
          --ink: #e1e8f0;
          --dim: #8b949e;
@@ -30,62 +29,74 @@
          --mono: ui-monospace, 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, monospace;
       }
 
+      @media (min-aspect-ratio: 1/1) {
+         :root {
+            --ru: 1vh;
+         }
+      }
+
       * {
          margin: 0;
          padding: 0;
          box-sizing: border-box;
       }
 
+      html {
+         /* The units above set every size. A phone's browser otherwise enlarges some blocks of text on its own (turned on its side, or under a system text size) and leaves others. */
+         -webkit-text-size-adjust: 100%;
+         text-size-adjust: 100%;
+      }
+
       body {
          background: var(--bg);
          color: var(--ink);
          font-family: Charter, 'Bitstream Charter', Georgia, serif;
-         font-size: calc(2.2 * var(--u));
+         font-size: calc(4 * var(--ru));
          line-height: 1.75;
       }
 
-      /* The circle's glow reaches past a narrow window's sides; it is cut there, where it has faded to nothing, and the page never pans sideways or widens. */
-      html,
-      body {
-         /* `hidden` for a browser from before `clip`. */
-         overflow-x: hidden;
-         overflow-x: clip;
-      }
-
       main {
-         /* The column is thirty ems wide, and no wider than the window leaves room for. */
-         width: min(92vw, 30em);
+         width: calc(90 * var(--ru));
          margin: 0 auto;
-         padding: calc(14 * var(--u)) 0 calc(10 * var(--u));
+         padding: calc(24 * var(--ru)) 0 calc(16 * var(--ru));
          text-align: center;
       }
 
       section {
-         margin-bottom: calc(16 * var(--u));
+         margin-bottom: calc(28 * var(--ru));
       }
 
       h1,
       h2 {
          font-family: var(--mono);
          font-weight: 400;
-         font-size: calc(3.6 * var(--u));
+         font-size: calc(6 * var(--ru));
          line-height: 1.35;
          letter-spacing: 0.01em;
-         margin-bottom: calc(4 * var(--u));
-         text-wrap: balance;
+         margin-bottom: calc(7 * var(--ru));
       }
 
-      h1 span,
-      h2 span {
-         display: block;
+      /* Every line of the page is written out, one a span, so each breaks where it was meant to on every screen and under whatever face the device has (the page ships no font, and a device's own serif is wider or narrower than the next one's).
+         The lines sit centred in a column, so one that a wide face carries past the column's sides stays centred. */
+      h1,
+      h2,
+      p {
+         display: flex;
+         flex-direction: column;
+         align-items: center;
+      }
+
+      .l {
+         white-space: nowrap;
+      }
+
+      .z {
          color: var(--zero);
-         text-shadow: 0 0 calc(2 * var(--u)) rgba(50, 255, 0, 0.35);
+         text-shadow: 0 0 calc(4 * var(--ru)) rgba(50, 255, 0, 0.35);
       }
 
       p {
-         margin: calc(2 * var(--u)) 0;
-         /* No last line of one short word. */
-         text-wrap: pretty;
+         margin: calc(3.5 * var(--ru)) 0;
       }
 
       .said {
@@ -98,83 +109,78 @@
          display: flex;
          align-items: center;
          justify-content: center;
-         width: calc(22 * var(--u));
+         width: calc(40 * var(--ru));
          aspect-ratio: 1;
          font-family: var(--mono);
-         font-size: calc(3 * var(--u));
+         font-size: calc(5.5 * var(--ru));
          color: var(--ink);
          text-decoration: none;
          border-radius: 50%;
-         margin: calc(10 * var(--u)) auto calc(5 * var(--u));
+         margin: calc(18 * var(--ru)) auto calc(10 * var(--ru));
          background: radial-gradient(circle, #2c3743 0%, #1b242e 60%, #111820 100%);
       }
 
       /* The glow: a layer of its own behind the circle, green at a falling opacity, worked out at every pixel from its distance to the centre.
-         It was three blurred shadows, which one renderer drew in squares with a visible step where two met (2026-12-19); the stops are those shadows' own falloff, sampled. */
+         It was three blurred shadows, which one renderer drew in squares with a visible step where two met (2026-12-19); the stops are those shadows' own falloff, sampled.
+         It reaches 29 units past the circle: 98 across, inside the window's 100. */
       .puck::before {
          content: "";
          position: absolute;
-         inset: calc(-16 * var(--u));
+         inset: calc(-29 * var(--ru));
          border-radius: 50%;
          z-index: -1;
          pointer-events: none;
          background: radial-gradient(closest-side,
-               rgba(50, 255, 0, 0.51) 40.74%,
-               rgba(50, 255, 0, 0.4126) 41.67%,
-               rgba(50, 255, 0, 0.3291) 42.59%,
-               rgba(50, 255, 0, 0.2687) 43.52%,
-               rgba(50, 255, 0, 0.2292) 44.44%,
-               rgba(50, 255, 0, 0.1825) 46.3%,
-               rgba(50, 255, 0, 0.15) 48.15%,
-               rgba(50, 255, 0, 0.1233) 50%,
-               rgba(50, 255, 0, 0.1018) 51.85%,
-               rgba(50, 255, 0, 0.0716) 55.56%,
-               rgba(50, 255, 0, 0.0529) 59.26%,
-               rgba(50, 255, 0, 0.0402) 62.96%,
-               rgba(50, 255, 0, 0.0305) 66.67%,
-               rgba(50, 255, 0, 0.0228) 70.37%,
-               rgba(50, 255, 0, 0.0119) 77.78%,
-               rgba(50, 255, 0, 0.0057) 85.19%,
-               rgba(50, 255, 0, 0.0025) 92.59%,
+               rgba(50, 255, 0, 0.51) 40.82%,
+               rgba(50, 255, 0, 0.4126) 41.74%,
+               rgba(50, 255, 0, 0.3291) 42.67%,
+               rgba(50, 255, 0, 0.2687) 43.6%,
+               rgba(50, 255, 0, 0.2292) 44.53%,
+               rgba(50, 255, 0, 0.1825) 46.38%,
+               rgba(50, 255, 0, 0.15) 48.24%,
+               rgba(50, 255, 0, 0.1233) 50.09%,
+               rgba(50, 255, 0, 0.1018) 51.95%,
+               rgba(50, 255, 0, 0.0716) 55.66%,
+               rgba(50, 255, 0, 0.0529) 59.37%,
+               rgba(50, 255, 0, 0.0402) 63.08%,
+               rgba(50, 255, 0, 0.0305) 66.79%,
+               rgba(50, 255, 0, 0.0228) 70.5%,
+               rgba(50, 255, 0, 0.0119) 77.92%,
+               rgba(50, 255, 0, 0.0057) 85.34%,
+               rgba(50, 255, 0, 0.0025) 92.76%,
                rgba(50, 255, 0, 0) 100%);
       }
 
       .puck:focus-visible {
-         outline: calc(0.3 * var(--u)) solid var(--zero);
-         outline-offset: calc(1.2 * var(--u));
+         outline: calc(0.6 * var(--ru)) solid var(--zero);
+         outline-offset: calc(2.4 * var(--ru));
       }
 
       .promise {
          font-family: var(--mono);
-         font-size: calc(2 * var(--u));
-         text-wrap: balance;
+         font-size: calc(3.4 * var(--ru));
+         white-space: nowrap;
          margin-bottom: 0;
-      }
-
-      .quiet {
-         font-family: var(--mono);
-         font-size: calc(1.6 * var(--u));
-         color: var(--dim);
       }
 
       .logo {
          display: block;
-         width: calc(12 * var(--u));
+         width: calc(22 * var(--ru));
          height: auto;
-         margin: 0 auto calc(2 * var(--u));
+         margin: 0 auto calc(4 * var(--ru));
       }
 
       .name {
          font-family: var(--mono);
-         font-size: calc(4.4 * var(--u));
+         font-size: calc(8 * var(--ru));
          letter-spacing: 0.02em;
          line-height: 1;
       }
 
       footer {
-         margin-top: calc(18 * var(--u));
+         margin-top: calc(32 * var(--ru));
          font-family: var(--mono);
-         font-size: calc(1.5 * var(--u));
+         font-size: calc(2.8 * var(--ru));
          color: var(--faint);
       }
 
@@ -191,23 +197,23 @@
 <body>
    <main>
       <section>
-         <h1>Everything on your device is an app.<span>Except one thing.</span></h1>
-         <p>Underneath the apps there is one program that was running before you opened any of them.</p>
-         <p>It decides what happens when you touch the glass. It decides which app gets your camera, your microphone, your location, your messages. It sees everything, because everything goes thru it.</p>
-         <p>It is called the operating system. You have used one every day of your life and never picked it.</p>
-         <p class="said">For almost everyone on Earth, one of two companies made it, and they set its rules.</p>
+         <h1><span class="l">Everything on your</span> <span class="l">device is an app.</span> <span class="l z">Except one thing.</span></h1>
+         <p><span class="l">Underneath the apps there is</span> <span class="l">one program that was running</span> <span class="l">before you opened any of them.</span></p>
+         <p><span class="l">It decides what happens</span> <span class="l">when you touch the glass.</span> <span class="l">It decides which app gets your camera,</span> <span class="l">your microphone, your location,</span> <span class="l">your messages.</span> <span class="l">It sees everything,</span> <span class="l">because everything goes thru it.</span></p>
+         <p><span class="l">It is called the operating system.</span> <span class="l">You have used one every day of your life</span> <span class="l">and never picked it.</span></p>
+         <p class="said"><span class="l">For almost everyone on Earth,</span> <span class="l">one of two companies made it,</span> <span class="l">and they set its rules.</span></p>
       </section>
 
       <section>
-         <h2>You have met it once.</h2>
-         <p>The day you got a new device, it made you sit thru about five minutes of screens before it would let you in.</p>
-         <p class="said">Sign in. Make an account. Agree to this. Agree to that. Turn this on. Share that.</p>
-         <p>You tapped "I agree" on all of it without reading. Everyone does.</p>
-         <p>It was agree, or don't have a device.</p>
+         <h2><span class="l">You have met it once.</span></h2>
+         <p><span class="l">The day you got a new device,</span> <span class="l">it made you sit thru about five minutes</span> <span class="l">of screens before it would let you in.</span></p>
+         <p class="said"><span class="l">Sign in. Make an account.</span> <span class="l">Agree to this. Agree to that.</span> <span class="l">Turn this on. Share that.</span></p>
+         <p><span class="l">You tapped "I agree" on all of it</span> <span class="l">without reading. Everyone does.</span></p>
+         <p><span class="l">It was agree, or don't have a device.</span></p>
       </section>
 
       <section>
-         <h2><span>What if it never asked?</span></h2>
+         <h2><span class="l z">What if it</span> <span class="l z">never asked?</span></h2>
          <a class="puck" href="/alumina/">Ready?</a>
          <p class="promise">Not a demo. The full meal deal.</p>
       </section>
