@@ -2,3 +2,6 @@
   Cache-Control: no-cache
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Embedder-Policy: require-corp
+
+/fonts/*
+  Cache-Control: public, max-age=16777216

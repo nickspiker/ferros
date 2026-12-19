@@ -1,7 +1,8 @@
 <!DOCTYPE html>
 <!--
   You read source. Of course you do :)
-  This page runs no script, sets no cookie, fetches no font and nothing from anyone else's computer.
+  This page runs no script, sets no cookie, and fetches nothing from anyone else's computer.
+  Its two fonts come from ferros.org itself: IBM Plex Serif and IBM Plex Mono, IBM's own files, unchanged, in /fonts/ beside their license.
   It has one picture, the mark, and one thing to touch: the circle that asks "Ready?".
   The circle is a plain link to /alumina/, ferros itself in your browser as WebAssembly.
   That page runs scripts, and names every one of them in its own source.
@@ -17,7 +18,31 @@
    <meta property="og:url" content="https://ferros.org/">
    <meta property="og:title" content="ferros">
    <meta property="og:description" content="Everything on your device is an app. Except one thing.">
+   <link rel="preload" href="/fonts/IBMPlexSerif-Regular-Latin1.woff2" as="font" type="font/woff2" crossorigin>
+   <link rel="preload" href="/fonts/IBMPlexMono-Regular-Latin1.woff2" as="font" type="font/woff2" crossorigin>
    <style>
+      /* The page's two faces, served from here so its letters are the same on every device.
+         They are IBM's own files as IBM publishes them (the Latin 1 part of each, regular weight), under the SIL Open Font License beside them in /fonts/LICENSE.txt.
+         No local() source: a copy a device has installed can be another version with other widths.
+         The text waits for its face (block), and since every size is in relative units and every line is written out, nothing moves when it arrives. */
+      @font-face {
+         font-family: 'IBM Plex Serif';
+         font-style: normal;
+         font-weight: 400;
+         font-display: block;
+         src: url("/fonts/IBMPlexSerif-Regular-Latin1.woff2") format("woff2");
+         unicode-range: U+0020-007E, U+00A0-00FF, U+0131, U+0152-0153, U+02C6, U+02DA, U+02DC, U+2013-2014, U+2018-201A, U+201C-201E, U+2020-2022, U+2026, U+2030, U+2039-203A, U+2044, U+20AC, U+2122, U+2212, U+FB01-FB02;
+      }
+
+      @font-face {
+         font-family: 'IBM Plex Mono';
+         font-style: normal;
+         font-weight: 400;
+         font-display: block;
+         src: url("/fonts/IBMPlexMono-Regular-Latin1.woff2") format("woff2");
+         unicode-range: U+0020-007E, U+00A0-00FF, U+0131, U+0152-0153, U+02C6, U+02DA, U+02DC, U+2013-2014, U+2018-201A, U+201C-201E, U+2020-2022, U+2026, U+2030, U+2039-203A, U+2044, U+20AC, U+2122, U+2212, U+FB01-FB02;
+      }
+
       :root {
          /* Relative units: the one scaling base, no pixels anywhere. One unit is a hundredth of the window's shorter side, so the page is one picture that every screen shows whole, larger or smaller. */
          --ru: 1vw;
@@ -26,7 +51,7 @@
          --dim: #8b949e;
          --faint: #55606b;
          --zero: #32ff00;
-         --mono: ui-monospace, 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, monospace;
+         --mono: 'IBM Plex Mono', ui-monospace, 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, monospace;
       }
 
       @media (min-aspect-ratio: 1/1) {
@@ -50,7 +75,7 @@
       body {
          background: var(--bg);
          color: var(--ink);
-         font-family: Charter, 'Bitstream Charter', Georgia, serif;
+         font-family: 'IBM Plex Serif', Charter, 'Bitstream Charter', Georgia, serif;
          font-size: calc(4 * var(--ru));
          line-height: 1.75;
       }
@@ -76,7 +101,7 @@
          margin-bottom: calc(7 * var(--ru));
       }
 
-      /* Every line of the page is written out, one a span, so each breaks where it was meant to on every screen and under whatever face the device has (the page ships no font, and a device's own serif is wider or narrower than the next one's).
+      /* Every line of the page is written out, one a span, so each breaks where it was meant to on every screen, and still does under a device's own face if the page's fonts do not arrive (a device's own serif is wider or narrower than the next one's).
          The lines sit centred in a column, so one that a wide face carries past the column's sides stays centred. */
       h1,
       h2,
