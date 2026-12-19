@@ -58,7 +58,8 @@ pucks=(
 for p in "${pucks[@]}"; do
     IFS='|' read -r name bin option rest <<< "$p"
     RUSTFLAGS="$pie" cargo +nightly rustc $std -p ferros-payload-pucks --bin "$bin" --target wasm32-unknown-unknown --release --target-dir "$here/target/web-demo"
-    "$here/tools/page-image/target/release/page-image" "$here/target/web-demo/wasm32-unknown-unknown/release/$bin.wasm" "$here/target/web-demo/images/$bin.bin" 24
+    # A puck's window is 32 MiB: the scratch its largest square is drawn in (1448 a side on a page, 16 MiB) and its image.
+    "$here/tools/page-image/target/release/page-image" "$here/target/web-demo/wasm32-unknown-unknown/release/$bin.wasm" "$here/target/web-demo/images/$bin.bin" 25
     wants=(--want puck "its circle on the deck")
     IFS='|' read -r -a extra <<< "$rest"
     for ((i = 0; i < ${#extra[@]}; i += 2)); do

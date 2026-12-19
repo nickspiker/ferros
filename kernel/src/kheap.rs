@@ -41,9 +41,10 @@ pub fn open() {
     }
     #[cfg(not(ferros_demo))]
     let reach = crate::frames::map_bytes().next_power_of_two();
-    // A demo's addresses are 32 bits, and the power of two over its pool is all of them: its heap's window is 256 MiB of the addresses every window shares (page/cachemap.rs `ARC_VA`).
+    // A demo's addresses are 32 bits, and the power of two over its pool is all of them: its heap's window is 128 MiB of the addresses every window shares (page/cachemap.rs `ARC_VA`), beside the 64 MiB of its fixed part. The most seen in use is 48 MiB (2026-12-18, the wallpaper passing thru).
+    // Until then it was 256 MiB, and with the display's and wallgen's windows of as much each, eleven pucks had no room for windows a full square is drawn in.
     #[cfg(ferros_demo)]
-    let reach = 1 << 28;
+    let reach = 1 << 27;
     let opened = crate::process::with_lock(|| {
         let base = crate::process::window_take(reach)?;
         // The tables of the whole reach at once: one level-2 table a GiB (16 on the Pro, 64 KiB), so a growth never takes a frame for a table.
