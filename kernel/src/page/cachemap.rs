@@ -1,20 +1,26 @@
 //! The page's memory map: what the kernel's logic files ask of cachemap.rs, answered for a browser page.
 //! The device's file writes translation tables: a region's frames sit wherever the pool had them and the tables put them side by side at the region's address, read-only for one program and writable for another. A page has one memory and no tables: an address is the place itself.
-//! So here a place is mapped by being that place. Every name takes what the device's takes and keeps only a record of it (`MAP`, which frame the kernel said goes where), and the protections (read-only, no-execute, guard pages) are nothing, since a demo ships only its own programs (owner, 2026-12-18: "the rules are for production builds").
-//! What the kernel's region code must still do for a page, and does not yet: take the frame that is at the address it maps, so the record is always the identity. Until then a region whose frame is elsewhere says so on the console once.
+//! So here a frame is a count of 2 MiB and nothing more until a window takes it, and from then it is that window's place (`bound`; frames.rs `pa` answers with it). The kernel's own code is unchanged by this: it takes a frame, maps it, and whatever it later reads of the frame's address (a mailbox's words, the list of frames it tells the GPU service) is the place the bytes are.
+//! A place a frame leaves is marked (`DIRTY`) and zeroed when the next frame comes to it, which is what the device's wipe of a frame given back amounts to for whoever maps there next.
+//! One frame at a second place while it is still at its first (the blank frame under every surface slot nobody holds) is a place that reads as nothing: zeroed if marked, and no frame's.
+//! The protections (read-only, no-execute, guard pages) are nothing, since a demo ships only its own programs (owner, 2026-12-18: "the rules are for production builds").
 //!
 //! The windows are the device's names at addresses a 32-bit memory has room for. The device's own hardware windows (the modem's, the USB's, the audio processor's, the GPU's registers) are empty, as cachemap.rs already has them for a board without one.
+//! The memory, in order: the kernel's own part under 128 MiB (its image, its cores' stacks, its heap's start); the frames' table words; the display server's windows; a gap from 256 to 512 MiB where the devices' registers are on the boards, which a page plays as memory; then the surfaces, the pucks, the GPU blocks, the display's larger windows, the mailboxes, and the programs' own windows to the end.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const MIB2: usize = 1 << 21;
 const GIB: usize = 1 << 30;
 
-/// The frame pool: every 2 MiB frame from here up is the pool's, the windows below among them by address.
+/// The frame pool as a count: every 2 MiB from the kernel's part to the memory's end, whichever window comes to hold it.
 pub const POOL: (usize, usize) = (0x0800_0000, 0xF000_0000);
 pub const POOL_LAYERS: (usize, usize) = (0, 0);
 pub const POOL_BIG: (usize, usize) = (0, 0);
 pub const POOL_SURF: (usize, usize) = (0, 0);
+/// The frames' table words (frames.rs `table`): 4 KiB a frame, which the kernel zeroes as a frame is given back and nothing reads.
+pub const TABLES: (usize, usize) = (0x0800_0000, 0x0880_0000);
+const _: () = assert!((POOL.1 - POOL.0) / MIB2 * (1 << 12) <= TABLES.1 - TABLES.0, "the table words' place holds one for every frame");
 
 pub const MODEM_WINDOWS: [(usize, usize); 4] = [(0, 0); 4];
 pub const USB_DMA: (usize, usize) = (0, 0);
@@ -28,16 +34,20 @@ pub const AOC_CAPTURE: (usize, usize) = (0, 0);
 pub const AOC_HEAPS: (usize, usize) = (0, 0);
 
 /// The display server's own memory, the device's sizes.
-pub const DISPLAY_FB: (usize, usize) = (0x0800_0000, 0x0A00_0000);
-pub const DISPLAY_HEAP: (usize, usize) = (0x0A00_0000, 0x0C00_0000);
-pub const DISPLAY_PHASES: (usize, usize) = (0x0C00_0000, 0x1000_0000);
-pub const DISPLAY_SPRITES: (usize, usize) = (0x1000_0000, 0x1400_0000);
-pub const DISPLAY_CANVAS: (usize, usize) = (0x1400_0000, 0x1600_0000);
+pub const DISPLAY_FB: (usize, usize) = (0x0880_0000, 0x0A80_0000);
+pub const DISPLAY_HEAP: (usize, usize) = (0x0A80_0000, 0x0C80_0000);
+pub const DISPLAY_CANVAS: (usize, usize) = (0x0C80_0000, 0x0E80_0000);
+pub const DISPLAY_PHASES: (usize, usize) = (0xA000_0000, 0xA400_0000);
+pub const DISPLAY_SPRITES: (usize, usize) = (0xA400_0000, 0xA800_0000);
 
-/// The mailboxes: a frame each, and the view of each for its readers.
+/// The devices' registers on the boards lie from 256 to 512 MiB: no window is there, and what a program reads or writes of a register is that word of the page's memory, which the page plays.
+pub const REGISTERS: (usize, usize) = (0x1000_0000, 0x2000_0000);
+
+/// The mailboxes: a frame each. The readers' view of one is the same place, since a page cannot show one frame at two addresses.
 pub const MBOXES: usize = ferros_mailbox::NAMES.len();
-pub const MBOX_VA: (usize, usize) = (0x1600_0000, 0x1600_0000 + MBOXES * MIB2);
-pub const MBOX_VIEW_VA: (usize, usize) = (0x1800_0000, 0x1800_0000 + MBOXES * MIB2);
+pub const MBOX_VA: (usize, usize) = (0xA900_0000, 0xA900_0000 + MBOXES * MIB2);
+pub const MBOX_VIEW_VA: (usize, usize) = MBOX_VA;
+const _: () = assert!(MBOX_VA.1 <= ARC_VA.0, "the mailboxes end before the programs' windows begin");
 
 /// The surfaces: the device's sixteen slots of 32 MiB.
 pub const SURFACE_SIZE: usize = 32 << 20;
@@ -56,26 +66,70 @@ pub const GPU_BLOCK_SLOTS: usize = 16;
 pub const GPUB_VA: (usize, usize) = (0x8000_0000, 0x8000_0000 + GPU_BLOCK_SLOTS * GPU_BLOCK_MOST);
 
 /// The camera: no camera on a page; the windows stand, small, for what is sized by them.
-pub const CAM_VA: (usize, usize) = (0xA000_0000, 0xA020_0000);
-pub const CAM_VIEW_VA: (usize, usize) = (0xA020_0000, 0xA040_0000);
+pub const CAM_VA: (usize, usize) = (0xA800_0000, 0xA820_0000);
+pub const CAM_VIEW_VA: (usize, usize) = (0xA820_0000, 0xA840_0000);
 
 /// The programs' own windows (process.rs `arcs`).
 pub const ARC_VA: (usize, usize) = (0xB000_0000, 0xF000_0000);
 
-/// The shared regions: one pool and its view.
-pub const SHARE_VA: (usize, usize) = (0xA040_0000, 0xA040_0000);
+/// The shared regions: none yet on a page.
+pub const SHARE_VA: (usize, usize) = (0xA840_0000, 0xA840_0000);
 pub const SHARE_POOL_MOST: usize = GIB;
 pub const SHARE_POOLS: usize = 0;
 
-/// Which frame the kernel said goes at each 2 MiB place (0: none), and an arc's table word for each (0: none).
-static MAP: [AtomicUsize; 1 << 11] = [const { AtomicUsize::new(0) }; 1 << 11];
-static SLOT: [AtomicUsize; 1 << 11] = [const { AtomicUsize::new(0) }; 1 << 11];
-static ELSEWHERE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The places of the memory, 2 MiB each: 2^11 of them in a 32-bit memory.
+const PLACES: usize = 1 << 11;
+/// What is at each place: 0 nothing, `SHOWN` another place's frame shown here, else the frame there plus one.
+static MAP: [AtomicUsize; PLACES] = [const { AtomicUsize::new(0) }; PLACES];
+const SHOWN: usize = usize::MAX;
+/// Each frame's place, 0 while no window holds it.
+static BOUND: [AtomicUsize; PLACES] = [const { AtomicUsize::new(0) }; PLACES];
+/// An arc's table word for each place (0: none).
+static SLOT: [AtomicUsize; PLACES] = [const { AtomicUsize::new(0) }; PLACES];
+/// The places a frame has left, whose bytes are the last holder's until the next frame comes.
+static DIRTY: [AtomicBool; PLACES] = [const { AtomicBool::new(false) }; PLACES];
 
+/// Frame `f`'s place, 0 while no window holds it (frames.rs `pa`).
+pub fn bound(f: usize) -> usize {
+    BOUND[f].load(Ordering::Relaxed)
+}
+
+/// The frame at place `va`, if one is (frames.rs `of_pa`).
+pub fn frame_at(va: usize) -> Option<usize> {
+    match MAP[va / MIB2].load(Ordering::Relaxed) {
+        0 | SHOWN => None,
+        f => Some(f - 1),
+    }
+}
+
+/// The frame named `pa` (frames.rs `pa`: odd while it has no place, its place once it has) now at place `va`; 0 for none.
+/// Under the kernel lock, as every mapping is.
 fn put(va: usize, pa: usize) {
-    MAP[va / MIB2].store(pa, Ordering::Relaxed);
-    if pa != 0 && pa != va && !ELSEWHERE.swap(true, Ordering::Relaxed) {
-        crate::platform::pstore(b"ferros: page: a region's frame is not at the region's own address; a page cannot put it there\n");
+    let i = va / MIB2;
+    // The frame already there: nothing moves, and nothing is zeroed.
+    if pa == va {
+        return;
+    }
+    let old = MAP[i].swap(0, Ordering::Relaxed);
+    if old != 0 {
+        DIRTY[i].store(true, Ordering::Relaxed);
+        if old != SHOWN {
+            BOUND[old - 1].store(0, Ordering::Relaxed);
+        }
+    }
+    if pa == 0 {
+        return;
+    }
+    if DIRTY[i].swap(false, Ordering::Relaxed) {
+        // SAFETY: a whole place of the page's memory, which no frame holds now.
+        unsafe { core::ptr::write_bytes(va as *mut u8, 0, MIB2) };
+    }
+    if pa & 1 == 1 {
+        let f = (pa - POOL.0) / MIB2;
+        BOUND[f].store(va, Ordering::Relaxed);
+        MAP[i].store(f + 1, Ordering::Relaxed);
+    } else {
+        MAP[i].store(SHOWN, Ordering::Relaxed);
     }
 }
 
@@ -134,8 +188,10 @@ pub fn page_unguard(_va: usize, _attrs: u64) -> bool {
 
 pub fn set_arc_wx(_base: usize, _size: usize, _exec_start: usize, _exec_end: usize, _native: bool, _guarded: bool) {}
 
-/// A program's code is the page's own module, not bytes in memory: nothing to make executable.
-pub fn sync_code(_addr: usize, _len: usize) {}
+/// A program's code made ready to run: on a page the image is a module the page compiles, so where it lies is kept for the page's start of its threads (page/cores.rs `image_note`).
+pub fn sync_code(addr: usize, len: usize) {
+    crate::cores::image_note(addr, len);
+}
 
 pub fn sync_exec(_va: usize, _len: usize) {}
 
@@ -175,8 +231,9 @@ pub fn kheap_map(va: usize, pa: Option<usize>) {
     put(va, pa.unwrap_or(0));
 }
 
+/// The frame at `va` by the name frames.rs `of_pa` reads back, whether or not it is still there when asked.
 pub fn kheap_pa(va: usize) -> usize {
-    MAP[va / MIB2].load(Ordering::Relaxed)
+    frame_at(va).map_or(0, |f| POOL.0 + f * MIB2 + 1)
 }
 
 /// A frame lent to the page's GPU service and taken back: the one memory is the service's too.
@@ -187,7 +244,7 @@ pub fn own_normal(_pa: usize) -> bool {
     true
 }
 
-/// The kernel's own memory, for the census's classes: everything under the pool.
+/// The kernel's own memory, for the census's classes: everything under the frames.
 pub fn window() -> (usize, usize) {
     (0, POOL.0)
 }

@@ -164,6 +164,10 @@ pub fn vault_probe(link_up: bool, one: crate::onevault::Found) -> (VaultProbe, O
 /// Write the vault probe into the kernel's HARDCODED ramoops print slots (ferros_handoff.c ferros_ramoops_read; see husky_ferros_probe_boot memory).
 /// r[1]/0x08 `link_up=` := the wairua's fingerprint if KOHI has run, else 0 (differs each boot; never the wairua itself — this block is printed by Android's kernel); r[2]/0x10 bytes := opened|verified<<1|sealed<<2|wairua drawn<<3|link_up<<4, then stage, then ap_nz|asv_nz<<1|hpm_nz<<2; r[3]/0x18 `mbr_sig` := exit | dvfs<<8 (exit 0 = vault run done, G#Bx = USB service exit reason); r[4]/0x20 := ap_hw_tune[0..5]; r[5]/0x28 := sync exception count; r[20..24]/0xA0 `pattern-readback` := root_commit hash[0..16] — non-zero + stable across boots == the vault booted from the ira.
 // Not in a demo build: a page has no memory that outlives a reset to leave a report in.
+/// A demo has no block that outlives a reset to report into: its probe is on the page's console already (demo.rs `boot`).
+#[cfg(ferros_demo)]
+pub fn report_vault(_p: &VaultProbe, _exit: u8) {}
+
 #[cfg(not(ferros_demo))]
 pub fn report_vault(p: &VaultProbe, exit: u8) {
     let wairua = crate::wairua::peek().is_some_and(|s| s.0);

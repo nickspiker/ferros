@@ -431,14 +431,29 @@ pub static STALE: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atom
 /// Per core: why `unlocked` asked this core to park its own thread (1 a yield asked, 2 a hold, 3 a line taken here), for `ferros_el0_preempt`; 0 none.
 static SELF_PARK: [core::sync::atomic::AtomicU8; 16] = [const { core::sync::atomic::AtomicU8::new(0) }; 16];
 /// This core's index: MPIDR Aff1 (husky: 0-3 the A510s, 4-7 the A715s, 8 the X3).
+#[cfg(not(ferros_demo))]
 pub fn core() -> usize {
     let mpidr = crate::machine::core_name();
     ((mpidr >> 8) & 0xF) as usize
+}
+/// A demo's core: the turn this worker holds (page/cores.rs).
+#[cfg(ferros_demo)]
+pub fn core() -> usize {
+    crate::cores::core()
 }
 /// The thread each core is running at EL0, if any.
 static mut CURRENT: [Option<usize>; 16] = [None; 16];
 fn cur_get() -> Option<usize> {
     unsafe { (*(&raw const CURRENT))[core()] }
+}
+/// A demo's page moves a core's turn between its workers (page/cores.rs), and asks two things for it: the thread a trap or a slice left on this core, and whose a thread is (its process's epoch, its arc's base and size; under the kernel lock).
+#[cfg(ferros_demo)]
+pub fn page_current() -> Option<usize> {
+    cur_get()
+}
+#[cfg(ferros_demo)]
+pub fn page_thread(t: usize) -> Option<(u64, usize, usize)> {
+    proc_of(t).map(|p| (p.epoch, p.arc.base, p.arc.size))
 }
 /// Per core: a yield asked of it (`make_room`, `make_way`), as the thread it was asked for plus one, 0 none: asked once, standing while that thread waits for a core (`ask_stands`), cleared when the core next switches.
 static YIELD: [core::sync::atomic::AtomicUsize; 16] = [const { core::sync::atomic::AtomicUsize::new(0) }; 16];
@@ -1064,7 +1079,11 @@ pub fn arc_alloc_room(bytes: usize, ceiling: usize, masked: bool) -> Option<Arc>
     let guard = if masked { GUARD } else { 0 };
     // The window: a power of two that holds the ceiling and the guard, so a masked arc's base is aligned to any size it grows to and every address past its guard is unmapped.
     // An arc that may grow takes twice what the device holds (docs/NO-CEILINGS.md 0.1, step 2: the lower half its image and heap, the upper half its stacks once they grow on their own, step 6), so a ceiling raised to the device's memory (step 3) never needs a larger window; addresses only, as the windows' space is 255.5 TiB (8176 such windows on the Pro, 16352 on the 8a).
+    #[cfg(not(ferros_demo))]
     let room = if ceiling > size { crate::frames::map_bytes().next_power_of_two() << 1 } else { 0 };
+    // A demo's addresses are 32 bits, and twice what its pool holds is more than all of them: a window there is its ceiling's size, and an image for a page declares a ceiling its page can give.
+    #[cfg(ferros_demo)]
+    let room = 0;
     let window = (ceiling + guard).next_power_of_two().max(crate::frames::FRAME).max(room);
     if crate::frames::free() < size.div_ceil(crate::frames::FRAME) {
         return None;
@@ -2291,7 +2310,7 @@ pub fn notices_take() -> Vec<(&'static [u8], ferros_kist::restart::End, bool)> {
     with_lock(|| core::mem::take(unsafe { &mut *(&raw mut NOTICES) }))
 }
 
-const SYS_EXIT: u64 = 0;
+pub const SYS_EXIT: u64 = 0;
 const SYS_CALL: u64 = 1;
 const SYS_RECV: u64 = 2;
 const SYS_REPLY: u64 = 3;
@@ -2321,7 +2340,7 @@ const SYS_STORE: u64 = 13;
 /// thread_spawn(entry, stack_top, arg): a new thread of this process at arc offset `entry` with SP_EL0 at arc offset `stack_top` and x0 = `arg`, runnable at once (the caller carries on). Returns 0 or ERR.
 const SYS_THREAD_SPAWN: u64 = 14;
 /// thread_exit(value): this thread ends; the last thread of a process ends the process as `exit` does.
-const SYS_THREAD_EXIT: u64 = 15;
+pub const SYS_THREAD_EXIT: u64 = 15;
 /// wait(word, expected, deadline): if the 8-byte word at arc offset `word` still holds `expected`, block until another thread of this process wakes it (returns 0) or CNTPCT reaches `deadline` (returns 2; 0 = no deadline); returns 1 at once if the word had already changed. A futex with a timeout: threads hand work to each other without IPC, and a server's loop waits for a request or its next deadline in one call. x3 bit 0: a wait on the world (the watchdog paused); bit 1: a call to an endpoint the thread polls ends it too (returns 3; one already waiting returns 3 at once).
 const SYS_WAIT: u64 = 16;
 /// wake(word, count): make up to `count` threads of this process waiting on that word runnable; returns how many.
@@ -10059,6 +10078,12 @@ fn hold(pi: usize, arc: Option<(usize, u64, u64)>, mv: bool) {
     hold_try(pi);
 }
 
+/// A demo's arc is where its window is (page/cachemap.rs): a page's memory has no other frames to move it to, so the move is said and not made.
+#[cfg(ferros_demo)]
+fn arc_move(_pi: usize, _held: u64) {
+    k().console.extend_from_slice(b"arc not moved: a page's memory has no second place for it\n");
+}
+
 /// Process `pi`'s hold done, if none of its threads is on a core any more: the held SYS_ARC answered into its caller's saved frame (the caller runnable again), then the move made; then its threads may run. Called wherever a thread of it leaves a core: the end of its trap, a slice's end or the hold SGI (`ferros_el0_preempt`). Under the kernel lock.
 fn hold_try(pi: usize) {
     let kk = k();
@@ -10088,6 +10113,7 @@ fn hold_try(pi: usize) {
 }
 
 /// Process `pi`'s arc moved to other frames, while none of its threads is on a core: each frame copied by its own address (the kernel's: cachemap frame_block) to a frame `frames::take` gives (the first free in the map's order), the copy's level-3 table written from the old one with every page's permissions kept (W^X, the grants page, BTI's guarded pages, the guards), the window's slot pointed at it, every core's TLB told, the old frames wiped back into the pool. The window, so every address the process holds, x28, x27 and every kernel record of the arc (bells, waits, the stower's word, the sensors' block), stay as they were: nothing is rewritten. DMA regions are not in an arc and never move. `held` is how long the process waited off the cores for it; the copy and the whole pause go on the console. Under the kernel lock.
+#[cfg(not(ferros_demo))]
 fn arc_move(pi: usize, held: u64) {
     use crate::frames::FRAME;
     let kk = k();

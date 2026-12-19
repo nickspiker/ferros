@@ -9,19 +9,13 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
-use crate::platform::{self, cntfrq, cntpct};
-#[cfg(not(ferros_demo))]
-use crate::platform::{append_hex, open_usb_dma_path, queue_pt_response};
-#[cfg(not(ferros_demo))]
-use crate::vault_boot::{report_vault, VaultProbe};
-use crate::vault_boot::ShimStore;
+use crate::platform::{self, append_hex, cntfrq, cntpct, open_usb_dma_path, queue_pt_response};
+use crate::vault_boot::{report_vault, ShimStore, VaultProbe};
 
-#[cfg(not(ferros_demo))]
 pub const DWC3: usize = 0x1121_0000;
 
 /// Which way ferros got here; decides the DIAG banner and where exits go.
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[cfg(not(ferros_demo))]
 pub enum BootKind {
     /// Chainloaded from the patched Linux on slot a (runtime trigger): exits warm-reset back into Android.
     #[cfg_attr(not(shim_handoff), allow(dead_code))]
@@ -31,7 +25,6 @@ pub enum BootKind {
 }
 
 /// Everything the service needs from the boot path that brought ferros up.
-#[cfg(not(ferros_demo))]
 pub struct Boot {
     pub kind: BootKind,
     /// Address the image is linked at (absolute pointers in its data assume it); RELOAD's copy stub lands every generation here.
@@ -51,20 +44,16 @@ pub struct Boot {
 }
 
 /// What `reboot_to_bootloader` returned when a fastboot request fell through (0 = never tried); reported in r[23].
-#[cfg(not(ferros_demo))]
 static FASTBOOT_FAIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// The GPU came to its reset and was fenced to gpu-mem at this boot (pd.rs `gpu_fresh`, after a jump the crowbar), so the GPU service may start.
 static GPU_FRESH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Exit reasons (crumb byte in the ramoops report, kernel prints it as the low byte of `mbr_sig`).
-#[cfg(not(ferros_demo))]
 const EXIT_REBOOT: u8 = 0xB0;
-#[cfg(not(ferros_demo))]
 const EXIT_FASTBOOT: u8 = 0xB3;
 
 /// The session's command counters for DIAG and the exit report.
 #[derive(Default)]
-#[cfg(not(ferros_demo))]
 struct PtStats {
     /// Commands the USB process handed over (ptlink.rs).
     proc_cmds: u32,
@@ -126,7 +115,6 @@ fn leave(b: &Boot, exit: u8, st: &PtStats) -> ! {
 }
 
 /// Write this session's report: the full vault report when a vault was probed, the minimal one otherwise.
-#[cfg(not(ferros_demo))]
 fn report(b: &Boot, exit: u8) {
     match &b.probe {
         Some(p) => report_vault(p, exit),
@@ -137,7 +125,6 @@ fn report(b: &Boot, exit: u8) {
 /// `ferros.dev.store` on the ira-keyed vault (every set/remove is sealed by commit_root, so it survives a reset). Responses start with a status byte: 0 ok, 1 key not found, 2 vault error, 3 bad request, 4 no vault open, 5 the kernel out of memory for the value (said on the console; until docs/NO-CEILINGS.md step 4 a value over 3 MiB, `STORE_VALUE_MAX`), 6 a native capsule refused by the ferros key's rule (the reason follows; `native_store`).
 /// Write [keylen:2 BE][key][value] -> [0][object hash:32]. Read [key] -> [0][value]; an empty key lists every key, '\n'-separated. Exec [key] -> remove -> [0] or [1].
 /// Under the vault's lock alone (2026-11-22, kernlock): the kernel lock was held across the whole transfer, 126 ms for a 1.6 MB `store get` on the Pro (`diag lock`, service.rs `store_command` under `with_lock` and `vault`), and a camera stream died behind it. Nothing here is the kernel lock's: the vault's blocks and its in-memory identity are the vault lock's to read (kvault `id` and `bound` are written under both locks, read under either, and a set, get or remove writes neither), `note_old_put` and `zone::table_stale` are atomics. The one piece of kernel state, a settings document applied to the preferences, is applied by the caller once the vault's lock is let go (`store_host`), as the kernel lock ranks above it.
-#[cfg(not(ferros_demo))]
 fn store_command(store: Option<&mut ShimStore>, op: ferros_cable::Op, params: &[u8]) -> alloc::vec::Vec<u8> {
     let store = match store {
         Some(s) => s,
@@ -234,7 +221,6 @@ fn store_command(store: Option<&mut ShimStore>, op: ferros_cable::Op, params: &[
 
 /// A host store command on the kernel's own vault (`store_command`) with the kernel lock let go across the vault's transfer, then a settings document it set applied to the preferences at once, as a change on the device does (SYS_SET_PREF): every live process sees it on its next frame. The apply takes the kernel lock itself (`settings::apply` with `held` false).
 /// Between the store and the apply a process's own preference change may land (its document written at its trap's end, `keep_settings`); the apply then puts the stored document's values over it in memory, as a later change would. A development door's race, said here.
-#[cfg(not(ferros_demo))]
 fn store_host(store: &mut Option<ShimStore>, op: ferros_cable::Op, params: &[u8]) -> alloc::vec::Vec<u8> {
     // A native capsule put: the ferros key's rule first (`native_store`), with neither lock held, so its words reach the console.
     if op == ferros_cable::Op::Write {
@@ -263,7 +249,6 @@ fn store_host(store: &mut Option<ShimStore>, op: ferros_cable::Op, params: &[u8]
 
 /// A native capsule put into the kernel's vault ([key length u16 BE][key][value], `store_command`'s put), checked by the ferros key's rule (ferros_kist::native `check`; owner, 2026-12-04; docs/FLASHER.md "Production images"): the install door's put in a production build, which stores only native code the ferros key signed, its signature verified over every byte; every put in a development build, which stores native code signed by any key and says which. Said on the console and in the flash log either way.
 /// Some(the answer) when refused: status 6, the reason after it. None for anything else (not a capsule, a masked one, a request `store_command` refuses itself), which goes on to the vault. Takes the kernel lock for the console, so never under the vault's (which ranks below it).
-#[cfg(not(ferros_demo))]
 fn native_store(params: &[u8]) -> Option<alloc::vec::Vec<u8>> {
     let klen = u16::from_be_bytes([*params.first()?, *params.get(1)?]) as usize;
     let key = core::str::from_utf8(params.get(2..2 + klen)?).ok()?;
@@ -292,7 +277,6 @@ fn native_store(params: &[u8]) -> Option<alloc::vec::Vec<u8>> {
 /// A bridge `store` command the vault process answers (VAULT-OUT.md: the names it holds), through the kernel's own channel (process.rs `vault_call`), a transfer a call. Its PT reply waits until the last call is answered: the USB process polls for a reply that is not ready yet (ptlink.rs).
 /// Also a kist offered to stow (PT `ferros.kist.offer`, `offer_command`): its parts go in as puts into `capsules.` by address, in a production build too, so only `Put` is ever made there.
 #[cfg_attr(ferros_production, allow(dead_code))]
-#[cfg(not(ferros_demo))]
 enum VaultJob {
     /// A value read whole: its full name, what has come so far.
     Get { full: alloc::string::String, got: alloc::vec::Vec<u8> },
@@ -309,15 +293,12 @@ enum VaultJob {
 
 /// A bridge `store extent` read: params [G#FF][block u64 LE][blocks u32 LE][name], at most `EXTENT_PULL` blocks; [G#FE][name] its record. A name in a kist's own domain (a clip Lumis recorded): [G#FD][developer 32][option 32][block u64 LE][blocks u32 LE][name] and [G#FC][developer 32][option 32][name].
 /// A piece, not a bound on the extent (docs/NO-CEILINGS.md step 4): one command's reply is built whole in the kernel's heap and goes out as one PT reply, and the bridge reads an extent of any length 768 blocks (3 MiB) a command.
-#[cfg(not(ferros_demo))]
 const EXTENT_PULL: u64 = 768;
 
 /// One transfer of the kernel's channel (process.rs STORE_MAX, the vault process's one-transfer bound).
-#[cfg(not(ferros_demo))]
 const VAULT_PIECE: usize = crate::process::STORE_MAX;
 
 /// Whether a `store` command is one the install door answers in a production build (install.rs): a put, a get of a name, the listing, a remove; never the development reads (extents, the hold, the drops: a first byte of G#F8 or above).
-#[cfg(not(ferros_demo))]
 fn store_door_op(op: ferros_cable::Op, params: &[u8]) -> bool {
     match op {
         ferros_cable::Op::Write | ferros_cable::Op::Exec => true,
@@ -326,7 +307,6 @@ fn store_door_op(op: ferros_cable::Op, params: &[u8]) -> bool {
 }
 
 /// A bridge `store` command for the vault process: Some(Ok(the job, its first call made)) when the vault process serves and the name is one it holds (a scope's, not one the kernel keeps), or the listing; Some(Err(the PT reply)) when the call could not be made; None: the kernel's vault answers, as before.
-#[cfg(not(ferros_demo))]
 fn vault_job_start(store: &mut Option<ShimStore>, op: ferros_cable::Op, params: &[u8]) -> Option<Result<VaultJob, alloc::vec::Vec<u8>>> {
     if !crate::process::vault_serving() {
         return None;
@@ -420,7 +400,6 @@ fn vault_job_start(store: &mut Option<ShimStore>, op: ferros_cable::Op, params: 
 
 /// A bridge get or remove of a name the kernel's vault does not hold, under a scope this kernel does not know (process.rs `foreign_name`): the vault process asked under the name's own prefix, as a kernel that knows the scope would ask it. Its job, its first call made; None when there is nothing to ask (no vault process, a put, a name of no scope's shape, the call not made).
 /// A kernel without a scope another kernel added (or one that dropped it) then still sees what that kernel moved: on 2026-11-15 the flashed kernel said `cam.frame` absent after the camera kernel had moved it, and it was stored again by hand.
-#[cfg(not(ferros_demo))]
 fn foreign_job(op: ferros_cable::Op, params: &[u8]) -> Option<VaultJob> {
     if !crate::process::vault_serving() {
         return None;
@@ -436,7 +415,6 @@ fn foreign_job(op: ferros_cable::Op, params: &[u8]) -> Option<VaultJob> {
 }
 
 /// A part of a kist offered to stow (`ferros.kist.offer` Write: [capsule 32][offset u64 LE][more u8][bytes], checked by the caller): a put into the device's `capsules.` under the capsule's address, as the bridge's part form of `store` puts one, its first call made. Err(the PT reply) when the vault process is not serving or the call could not be made.
-#[cfg(not(ferros_demo))]
 fn offer_part(params: &[u8]) -> Result<VaultJob, alloc::vec::Vec<u8>> {
     if !crate::process::vault_serving() {
         crate::flashlog::line("kist offer refused (A#4): the vault process is not serving");
@@ -449,7 +427,6 @@ fn offer_part(params: &[u8]) -> Result<VaultJob, alloc::vec::Vec<u8>> {
 }
 
 /// A PT answer of a status and its words ([status][words]), as the store and offer commands give them.
-#[cfg(not(ferros_demo))]
 fn held_status(status: u8, words: &str) -> alloc::vec::Vec<u8> {
     let mut r = alloc::vec![status];
     r.extend_from_slice(words.as_bytes());
@@ -457,7 +434,6 @@ fn held_status(status: u8, words: &str) -> alloc::vec::Vec<u8> {
 }
 
 /// The job's next call to the vault process; Err(the PT reply) when it cannot be made.
-#[cfg(not(ferros_demo))]
 fn vault_job_call(job: &VaultJob, params: &[u8]) -> Result<(), alloc::vec::Vec<u8>> {
     use crate::process::{vault_stamp, VOP_DELETE, VOP_GET, VOP_SET};
     let mut rest = alloc::vec::Vec::with_capacity(16 + VAULT_PIECE);
@@ -512,7 +488,6 @@ fn vault_job_call(job: &VaultJob, params: &[u8]) -> Result<(), alloc::vec::Vec<u
 }
 
 /// One step of a job: the answer to its last call, if it has come, then its next call. Some(the PT reply) when it is done. A get or a remove the vault process does not find goes to the kernel's vault, where a name not yet moved still is.
-#[cfg(not(ferros_demo))]
 fn vault_job_step(job: &mut VaultJob, params: &[u8], store: &mut Option<ShimStore>) -> Option<alloc::vec::Vec<u8>> {
     use crate::process::{ERR, NOTHING};
     let (value, bytes) = match crate::process::vault_answer()? {
@@ -866,7 +841,6 @@ fn kist_step(job: &mut KistJob) -> Option<Result<KistDone, KistFault>> {
 }
 
 /// The boot screen: boot path, generation, vault state + root, and how to get out.
-#[cfg(not(ferros_demo))]
 fn status_text(kind: BootKind, generation: u64, probe: Option<&VaultProbe>) -> alloc::vec::Vec<u8> {
     let mut t = alloc::vec::Vec::new();
     let hex = b"0123456789ABCDEF";
@@ -990,7 +964,6 @@ pub fn recovery_ask_read() {
 /// RECOVERY_ONCE for the hv's gate (ferros_hv gate.rs: the gate refuses a recovery boot without it; no reflash without the handle, owner 2026-11-01), cleaned to DRAM, then the reset into the bootloader's recovery mode. Returns only when the EL3 monitor refused the reboot mode (its answer).
 /// Not in a production build: it has no way into Android or its recovery (owner, 2026-11-24: "we do not support Android dual boot. Period.").
 #[cfg(not(ferros_production))]
-#[cfg(not(ferros_demo))]
 fn recovery_once_reset() -> u64 {
     unsafe {
         let p = 0xFD60_0FF0usize as *mut u64;
@@ -1004,7 +977,6 @@ fn recovery_once_reset() -> u64 {
 
 /// The person said yes to Android's request (the service loop, a person present): misc read again, and only while it still asks what the person was shown and that is theirs to allow, RECOVERY_ONCE and the reset into recovery. misc is not touched: recovery reads the arguments Android left and does what it asked.
 #[cfg(not(ferros_production))]
-#[cfg(not(ferros_demo))]
 fn recovery_yes() {
     let ask = RECOVERY_ASK.load(core::sync::atomic::Ordering::Acquire);
     if !recovery_allowable(ask) {
@@ -1457,14 +1429,12 @@ fn read_capsule(key: &[u8]) -> Option<alloc::vec::Vec<u8>> {
 
 /// The boot checklist's process rows, from what a spawned process did in its first slice (the host's spawn over USB, or init at boot — which marked nothing until 2026-10-29, so a boot without a host left them red): an arc and a spawn, EL0 reached unless it faulted at entry (exit G#FA…), a syscall and its capabilities once it said something, IPC once a call came back; and the first process itself.
 /// A kernel lock call site (process.rs `site_word`) as `serv* line A#1234`: the four bytes of the file's name it keeps, then the line.
-#[cfg(not(ferros_demo))]
 fn site_text(w: u64) -> alloc::string::String {
     let tag: alloc::string::String = ((w >> 24) as u32).to_le_bytes().iter().map(|&c| if c.is_ascii_graphic() { c as char } else { '?' }).collect();
     alloc::format!("{tag}* line A#{}", w & 0xFF_FFFF)
 }
 
 /// DIAG's decoded lines for the lock and the stall catcher: the longest hold since boot and its site, the previous boot's last holder (note slot 0), and the stall records (platform::stall_check), this boot's and the previous boot's. Addresses are the kernel's own (`aarch64-linux-gnu-addr2line -e target/aarch64-unknown-none/release/ferros_kernel`) or, at EL0 (SPSR mode 0), the process's.
-#[cfg(not(ferros_demo))]
 fn stall_lines(freq: u64) -> alloc::string::String {
     use core::sync::atomic::Ordering::Relaxed;
     let mut s = alloc::format!("lock: held longest A#{} us, taken at {}\n", crate::process::LOCK_HOLD_MAX.load(Relaxed) * 1_000_000 / freq, site_text(crate::process::LOCK_HOLD_SITE.load(Relaxed)));
@@ -2102,10 +2072,8 @@ fn start_home(store: &mut Option<ShimStore>) -> bool {
 
 /// The usb process's native capsule the kernel image carries (target/akita-usb.capsule.vsf beside the tree at build, `ferros_usb_capsule`), empty when the build carried none. One copy in the image for both its starts: a vault with no init (`start_home`) and init not running (`usb_rescue`).
 #[cfg(ferros_usb_capsule)]
-#[cfg(not(ferros_demo))]
 static USB_CARRIED: &[u8] = include_bytes!("../../target/akita-usb.capsule.vsf");
 #[cfg(not(ferros_usb_capsule))]
-#[cfg(not(ferros_demo))]
 static USB_CARRIED: &[u8] = &[];
 
 /// init is not running, so nothing will start usb, and the kernel has had no USB of its own since 2026-11-01: the usb process from the capsule the kernel image carries, as a vault with no init gets it, so the bridge still reaches the device and `diag console` and the flash log say why.
@@ -2113,7 +2081,6 @@ static USB_CARRIED: &[u8] = &[];
 /// Why (2026-11-21): a kernel change made init's spawn refused ("more grants than the grants page holds"), and the Pro came up with no init, no USB, no display and no shell; nothing could reach it from the bridge until a hand held its power button.
 /// Native, checked by its signature, without an ihi (the usb process reads none, and a refused init may be a missing ira); nothing started when a usb process runs already.
 /// `glass`: the line drawn on the panel by the kernel too (not under `home.off`, whose panel an instrument may be reading).
-#[cfg(not(ferros_demo))]
 fn usb_rescue(why: &str, glass: bool) {
     let say = |s: &str| {
         crate::process::push_console(alloc::format!("{s}\n").as_bytes());
@@ -2144,7 +2111,6 @@ fn usb_rescue(why: &str, glass: bool) {
 /// FERROS_USB_RESCUE=1, a development build for `fastboot boot` tests on a host port that may never enumerate the device (never in production): when no host has reached the USB process within 2^5 s of the link's first readying (ptlink.rs `FIRST_ON`), the kernel resets itself into the bootloader, so each test returns the device to fastboot with no hands.
 /// Reached means a command came over the link (ptlink.rs `CAME`), not only a SET_CONFIGURATION: a host that configured the device but cannot carry PT (a test build at another speed) cannot send the bridge's `reboot fastboot` either, so the rescue still fires.
 #[cfg(all(ferros_usb_rescue, not(ferros_production)))]
-#[cfg(not(ferros_demo))]
 fn usb_rescue_to_fastboot() {
     use core::sync::atomic::Ordering::Relaxed;
     static FIRED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -2253,7 +2219,6 @@ fn facts() -> [u64; crate::process::FACT_COUNT] {
 }
 
 /// The AoC's start as background work of the service loop, a step a pass, so the X3 never stops serving and drawing for the 1.4 s it takes whole: the rails, the firmware out of the vault a 2 MiB piece at a time, GSA's load and the Trusty start, then polling until the firmware is online. Asked by the `sensors` power switch (sensorlink.rs `START`): the sensors process, which init starts, waits for the AoC online and then speaks USF itself. Nothing after online is the kernel's (decision 2, 2026-11-01).
-#[cfg(not(ferros_demo))]
 enum SensorBoot {
     Wait,
     Pieces(crate::aoc::Loader),
@@ -2262,11 +2227,9 @@ enum SensorBoot {
 }
 
 /// The AoC starts no sooner than this long after the service loop does: the deck first.
-#[cfg(not(ferros_demo))]
 const SENSORS_AFTER_S: u64 = 4;
 
 /// One step of the AoC's start; what it said goes to the flash log.
-#[cfg(not(ferros_demo))]
 fn sensor_step(st: SensorBoot, now: u64, get: &mut dyn FnMut(&str) -> Option<alloc::vec::Vec<u8>>) -> SensorBoot {
     let f = cntfrq();
     let mut out = alloc::vec::Vec::new();
@@ -2324,11 +2287,9 @@ fn sensor_step(st: SensorBoot, now: u64, get: &mut dyn FnMut(&str) -> Option<all
 
 /// The vault's key count for fact 7, kept by the service loop (gauge_poll).
 static VAULT_KEYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
-#[cfg(not(ferros_demo))]
 static VAULT_KEYS_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// A power measurement that does not disturb what it measures (2026-10-25: the old `display power` busy-waited between samples on the kernel's core, so every reading carried the X3 spinning flat out and the display stalled behind it). `diag power start <s> [gap 1/16 s] [input]` cuts the charger (and with `input` deselects CHGIN too) and returns at once; the service loop takes a gauge sample on its ordinary passes whenever one is due, from half a second after the cut (the gauge's own settling), and puts the charger back at the deadline whatever the host does. `diag power` reads the result. Fields: start, settle end, end, next sample, gap (ticks), charger mode before, input before, current sum (µA), voltage sum (µV), samples, min and max current (µA).
-#[cfg(not(ferros_demo))]
 struct PowerWin {
     settle: u64,
     end: u64,
@@ -2349,36 +2310,27 @@ struct PowerWin {
 }
 
 /// The kernel core's idle sleeps and the ticks spent in them (the service loop's idle, plain or deep), for DIAG X3_SLEEPS and the power window's wake count.
-#[cfg(not(ferros_demo))]
 pub static X3_SLEEPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Wakes of the kernel core's idle `wfe` that went back to sleep with no pass (the doze, `DOZE_LOG2`), for DIAG X3_DOZES.
-#[cfg(not(ferros_demo))]
 pub static X3_DOZES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// The doze's bound, as a right shift of the counter's frequency (`diag clock doze <n>`; 9: 2^-9 s, under the event stream's 2.7 ms; 0: no doze, a pass at every wake as before 2026-11-19).
-#[cfg(not(ferros_demo))]
 pub static DOZE_LOG2: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(9);
 
 /// Whether the kernel's core has work of its own now, read without the kernel lock: a queued thread it may run (process.rs `RUNNABLE_KERNEL`), a sleeper's deadline due or a device line pending (`run_slice` wakes their waiters), or no worker up (every thread is this core's).
-#[cfg(not(ferros_demo))]
 fn for_this_core() -> bool {
     use core::sync::atomic::Ordering::Acquire;
     crate::process::RUNNABLE_KERNEL.load(Acquire) != 0 || crate::process::NEXT_WAKE.load(Acquire) <= cntpct() || unsafe { core::ptr::read_volatile(&raw const crate::process::__irq_any) } != 0 || crate::smp::UP.load(Acquire) == 0
 }
-#[cfg(not(ferros_demo))]
 pub static X3_ASLEEP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// What a power window counts across itself: the kernel core's idle sleeps, the interrupts taken, the ticks asleep, the watchdog pets (a pass of the service loop each, more or less).
-#[cfg(not(ferros_demo))]
 fn wakes_now() -> [u64; 4] {
     use core::sync::atomic::Ordering::Relaxed;
     [X3_SLEEPS.load(Relaxed), unsafe { core::ptr::read_volatile(&raw const crate::__irq_count) }, X3_ASLEEP.load(Relaxed), crate::platform::PETS.load(Relaxed)]
 }
-#[cfg(not(ferros_demo))]
 static mut POWER_WIN: Option<PowerWin> = None;
-#[cfg(not(ferros_demo))]
 static mut POWER_RESULT: Option<alloc::string::String> = None;
 
-#[cfg(not(ferros_demo))]
 fn power_start(secs: u64, gap16: u64, input: bool, delay: u64) -> alloc::string::String {
     let (f, now) = (cntfrq(), cntpct());
     if unsafe { (*(&raw const POWER_WIN)).is_some() } {
@@ -2406,7 +2358,6 @@ fn power_start(secs: u64, gap16: u64, input: bool, delay: u64) -> alloc::string:
 }
 
 /// When the running power window next wants the loop (its start, its next sample, its end), for the dark idle's deadline. None without a window.
-#[cfg(not(ferros_demo))]
 fn power_due() -> Option<u64> {
     let w = unsafe { (*(&raw const POWER_WIN)).as_ref() }?;
     let next = if w.start.is_none() { w.settle } else { w.next };
@@ -2414,7 +2365,6 @@ fn power_due() -> Option<u64> {
 }
 
 /// From the service loop: the running power window's sample when one is due, and its end.
-#[cfg(not(ferros_demo))]
 fn power_poll() {
     let Some(w) = (unsafe { (*(&raw mut POWER_WIN)).as_mut() }) else { return };
     let now = cntpct();
@@ -2479,26 +2429,18 @@ fn power_poll() {
 /// Rest puts every shared domain at the lowest point that still carries the rest-state work: MIF at 1014 MHz (2028 → 1014 is 0.36 W; lower bought nothing), INT at its 178 MHz floor, CPU0's cluster (parked) at its 324 MHz floor and the DSU (the clusters' shared cache and snoop) at its 324 MHz floor (90 mW; BCI at its floor bought nothing measurable and stays) (zuma-cpu.dtsi: ACPM answers Ok below a floor and the device hard-resets, so floors, never under).
 /// Active is the boot's own clocks.
 /// Each entry: (ACPM DVFS domain, kHz), applied in order (the X3 first going down, MIF first going up); the X3's and the A715s' entries are the governor's starting points (the boot's top, the floors in the dark) and otherwise its own.
-#[cfg(not(ferros_demo))]
 const CLOCKS_REST: [(u32, u32); 7] = [(4, 2_000_000), (0, 1_014_000), (1, 178_000), (3, 402_000), (2, 324_000), (5, 324_000), (14, 400_000)];
 /// Dark: the screen off, no transfer. Nothing is drawn, so the X3 and MIF go to their floors and the display's clock to its 143 MHz floor (measured 70 mW under rest with the screen off).
-#[cfg(not(ferros_demo))]
 const CLOCKS_DARK: [(u32, u32); 7] = [(4, 500_000), (0, 421_000), (1, 178_000), (3, 402_000), (2, 324_000), (5, 324_000), (14, 143_000)];
-#[cfg(not(ferros_demo))]
 const CLOCKS_ACTIVE: [(u32, u32); 7] = [(0, 2_028_000), (5, 1_197_000), (1, 356_000), (3, 1_065_000), (2, 1_425_000), (14, 400_000), (4, 2_914_000)];
 /// The policy's state (the shared domains' tier): 0 not yet applied, 1 rest, 2 active, 3 dark; and whether it runs (`diag dvfs policy off` holds the clocks wherever `dvfs set` puts them, for measuring). Switches counted for DIAG.
-#[cfg(not(ferros_demo))]
 static mut CLOCK_STATE: u8 = 0;
 /// The clock policy's state now (`CLOCK_STATE`), for the store calls' measure (process.rs `STORE_BY_CLOCK`): a byte written by the service loop alone, read as it stands.
-#[cfg(not(ferros_demo))]
 pub fn clock_state() -> u8 {
     unsafe { core::ptr::read_volatile(&raw const CLOCK_STATE) }
 }
-#[cfg(not(ferros_demo))]
 static mut CLOCK_POLICY_ON: bool = true;
-#[cfg(not(ferros_demo))]
 static mut CLOCK_SWITCHES: u32 = 0;
-#[cfg(not(ferros_demo))]
 static mut CLOCK_WAIT_MAX_US: u64 = 0;
 
 /// The adaptive clock: the X3 and the A715s each at the rate their own load needs, measured from the time their cores spend asleep (smp.rs `IDLE_TICKS`, the service loop's `X3_IDLE_TICKS`), on the service loop's own passes (no tick of its own).
@@ -2507,7 +2449,6 @@ static mut CLOCK_WAIT_MAX_US: u64 = 0;
 /// Down smoothly: the load's level moves an eighth of the way a window (`GOV_DECAY`) toward the rate that would leave the averaged busy share at 4/5 (the running rate × the average × 5/4), and up to it at once when that is higher.
 /// The average takes a quarter of each window's share (`GOV_AVG`), so a 10 Hz redraw is seen as its share of the time and not as a string of busy and idle windows.
 /// The rate asked is the lowest operating point at or above the level, under the thermal cap (thermal.rs `capped`), sent only when it changes.
-#[cfg(not(ferros_demo))]
 struct Gov {
     domain: u32,
     /// The operating points, kHz, lowest first (zuma-b0-ipop.dts `pixel_em`, cpu8 and cpu4): the X3's whole table; the A715s' up to 1065 MHz, their active clock until the owner picks (THERMAL.md decision 3; 2367 trips the clock divider).
@@ -2537,48 +2478,34 @@ struct Gov {
     least: u32,
     whole: u32,
 }
-#[cfg(not(ferros_demo))]
 const X3_OPPS: [u32; 15] = [500_000, 880_000, 1_164_000, 1_298_000, 1_557_000, 1_745_000, 1_885_000, 2_049_000, 2_147_000, 2_294_000, 2_363_000, 2_556_000, 2_687_000, 2_850_000, 2_914_000];
-#[cfg(not(ferros_demo))]
 const A715_OPPS: [u32; 15] = [402_000, 578_000, 697_000, 712_000, 910_000, 1_065_000, 1_221_000, 1_328_000, 1_418_000, 1_572_000, 1_836_000, 1_945_000, 2_130_000, 2_245_000, 2_367_000];
 /// The A715s' ceiling while nobody interacts (`interactive`): 1065 MHz, their active clock before the owner's lift (THERMAL.md decision 3, 2026-11-17: "lift the core cap, yes" during interaction).
-#[cfg(not(ferros_demo))]
 const A715_CALM_KHZ: u32 = 1_065_000;
 /// The A510s' operating points, kHz (zuma-b0-ipop.dts `pixel_em` cpu0; zuma-cpu.dtsi cpufreq_domain0 324 to 1704 MHz, and under 324 the device resets: POWER.md "Floors are real").
-#[cfg(not(ferros_demo))]
 const A510_OPPS: [u32; 10] = [324_000, 610_000, 820_000, 955_000, 1_098_000, 1_197_000, 1_328_000, 1_425_000, 1_548_000, 1_704_000];
 /// The A510s' ceiling while nobody interacts: 1425 MHz, the boot's and the active tier's rate for them, the last point before the energy model's cliff (57 to 155 at 1548 MHz in `pixel_em`, THERMAL.md). While lifted their whole table, as the A715s' (`GOV_LIFT_KHZ` above the A715s' calm, or no lift at all).
-#[cfg(not(ferros_demo))]
 const A510_CALM_KHZ: u32 = 1_425_000;
 /// The clusters' ceiling while someone interacts (`diag clock lift <kHz>`; the A715s' whole table by default, 0 for no lift: the calm ceiling always). The X3 has no calm ceiling: its whole table either way.
-#[cfg(not(ferros_demo))]
 static GOV_LIFT_KHZ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(2_367_000);
 /// How long the lift holds after the last input (a touch interrupt or an injected batch), as a right shift of the counter's frequency (`diag clock hold <n>`, 1: half a second). A real deadline: a finger lifted ends the input but not the frames it set going (a fling, a settle), whose first frames must not be drawn at the calm clock, and Photon's frames during a drag came 50 to 70 ms apart (2026-11-17), so the animation's own sign (`process::ANIM_AT`, frames 2^-4 s apart or closer) can take over only once the lifted clock has sped them up.
-#[cfg(not(ferros_demo))]
 static GOV_HOLD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 /// Windows the governor ran lifted, lifts begun, and windows lifted by a camera stream alone (`diag clock`).
-#[cfg(not(ferros_demo))]
 static mut GOV_LIFTED: [u64; 3] = [0; 3];
-#[cfg(not(ferros_demo))]
 static mut GOV_WAS_LIFTED: bool = false;
 
 /// How long a running camera stream holds the lift after the front end's last answered interrupt, as a right shift of the counter's frequency (`diag clock cam <n>`; 2: a quarter second; 0: the camera holds nothing).
 /// 2026-11-17, the Pro: Lumis draws each new camera image in 82 to 85 ms at the calm clock and 37 to 39 ms lifted, so its shown frames never came within the animation's gap and the preview stayed at the calm clock.
 /// A quarter second is about four frames' gap at the init's 15 a second, so the lift ends within about four frames of the stream stopping.
-#[cfg(not(ferros_demo))]
 static CAM_HOLD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(2);
 /// The camera front end's line (`ispfe0`) as an `IRQS` index plus one, found at the first look (0 not yet); its acks counted at the last look; and when they last moved (counter ticks, 0 never).
-#[cfg(not(ferros_demo))]
 static mut CAM_LINE: usize = 0;
-#[cfg(not(ferros_demo))]
 static mut CAM_ACKS_SEEN: u32 = 0;
-#[cfg(not(ferros_demo))]
 static mut CAM_AT: u64 = 0;
 
 /// Whether a camera stream runs: the camera driver answered its front end's interrupt (process.rs `IRQ_ACKS`, the line `ispfe0`) within the hold (`CAM_HOLD`).
 /// The driver acks the line only after an interrupt it answered, never after a wait that timed out, so a stalled or stopped stream stops the count and the hold runs out.
 /// Read on the service loop's passes like the rest of `interactive`: no timer of its own.
-#[cfg(not(ferros_demo))]
 fn camera_streaming(now: u64, f: u64) -> bool {
     use core::sync::atomic::Ordering::Relaxed;
     let hold = CAM_HOLD.load(Relaxed);
@@ -2597,7 +2524,6 @@ fn camera_streaming(now: u64, f: u64) -> bool {
 
 /// What holds the clock policy's lift now, one bit each: input within the hold (bit 0, `GOV_HOLD`), an animation's frames within the display's gap of one another the last 2^-`ANIM_GAP_LOG2` s (bit 1, `process::ANIM_AT`, its own hold: the gap it was measured by, so the lift ends one frame interval after the frames stop), a running camera stream (bit 2, `camera_streaming`).
 /// Read on the service loop's passes: the touch interrupt and every syscall's kick wake the kernel's core, so a lift begins at the pass after the input; the frames and the camera's answers are seen at the pass after them (the governor's window at the latest, 2^-6 s).
-#[cfg(not(ferros_demo))]
 fn lift_causes(now: u64, f: u64) -> u8 {
     use core::sync::atomic::Ordering::Relaxed;
     let input = crate::process::INPUT_AT.load(Relaxed);
@@ -2607,7 +2533,6 @@ fn lift_causes(now: u64, f: u64) -> u8 {
 }
 
 /// Whether someone is using the device now (the clock policy's lift): anything in `lift_causes`.
-#[cfg(not(ferros_demo))]
 fn interactive(now: u64, f: u64) -> bool {
     lift_causes(now, f) != 0
 }
@@ -2617,24 +2542,18 @@ fn interactive(now: u64, f: u64) -> bool {
 /// The test is on what the load asks (the running rate × the averaged share × 5/4, the governor's own `want`), which stays the same as the clock moves for a paced load and grows with it for one bound by the cores, so a lift begun is not ended by the clock it bought.
 /// Why 1572 MHz (THERMAL.md "The busy lift", the Pro, 2026-11-19): a 12.5 MP Lumis save encoded in 8.58 s at 1065, 5.76 s at 1572 and 5.63 s at 2367, the zones ending at 66, 75 and 90 C, every cluster's divider stepping only at 2367.
 /// A 50 MP save took 31.3 s at 1572 and 48.0 s at 2367 (the dividers stepping), and `pixel_em` gives an A715 449 mW at 1572 against 208 at 1065 and 1514 at 2367: with the device's other 2 W or so the save's energy is least at 1572.
-#[cfg(not(ferros_demo))]
 static GOV_BUSY_KHZ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1_572_000);
 /// The busy lift's hold, as windows in a row (a power of two, `diag clock busyhold <n>`; 4: 16 windows, a quarter second at the 2^-6 s window), both to begin and to end.
-#[cfg(not(ferros_demo))]
 static GOV_BUSY_HOLD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(4);
 /// Windows the A715s ran busy-lifted with no other lift, and busy lifts begun (`diag clock`).
-#[cfg(not(ferros_demo))]
 static mut GOV_BUSY_COUNTS: [u64; 2] = [0; 2];
 
 /// The A715s' ceiling while a RAW clip is recorded (`diag clock clips <kHz>`; 0: none): THERMAL.md "The busy lift"'s 1572 MHz, the least energy for a sustained encode.
-#[cfg(not(ferros_demo))]
 static CLIPS_KHZ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1_572_000);
 /// Whether a recording holds the A715s at `CLIPS_KHZ` rather than under it (`diag clock clipshold <0|1>`): for CPU coders; off, the GPU path's default.
-#[cfg(not(ferros_demo))]
 static CLIPS_HOLD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Whether a RAW clip is being recorded: a clip's extent is given to its writer (from its open to its seal or its writer's end, process.rs `EXTENTS_OPEN`), or, for a writer that writes thru the vault process, the `clips` window was written within the last second.
-#[cfg(not(ferros_demo))]
 fn recording() -> bool {
     use core::sync::atomic::Ordering::Relaxed;
     let at = crate::process::CLIPS_AT.load(Relaxed);
@@ -2643,7 +2562,6 @@ fn recording() -> bool {
 }
 
 /// A cluster's highest operating point allowed now: the X3's whole table; the A715s' up to `GOV_LIFT_KHZ` while lifted, else up to `GOV_BUSY_KHZ` while their own load holds the busy lift, else up to `A715_CALM_KHZ`; the A510s' whole table while lifted (and the lift on), else up to `A510_CALM_KHZ`.
-#[cfg(not(ferros_demo))]
 fn gov_top(g: &Gov, lifted: bool) -> usize {
     use core::sync::atomic::Ordering::Relaxed;
     let busy = GOV_BUSY_KHZ.load(Relaxed);
@@ -2666,97 +2584,63 @@ fn gov_top(g: &Gov, lifted: bool) -> usize {
     g.opps.iter().rposition(|&o| o <= cap).unwrap_or(0)
 }
 /// The shared tier is active while the governor asks more than these (the rest profile's X3 before the adaptive clock, and the A715s' middle).
-#[cfg(not(ferros_demo))]
 const X3_REST_KHZ: u32 = 2_049_000;
-#[cfg(not(ferros_demo))]
 const A715_REST_KHZ: u32 = 712_000;
 /// The A510s' middle, likewise: over it they ask the active tier too (their cluster shares the DSU and MIF with the others).
-#[cfg(not(ferros_demo))]
 const A510_REST_KHZ: u32 = 955_000;
-#[cfg(not(ferros_demo))]
 static mut GOV: [Gov; 3] = [
     Gov { domain: 4, opps: &X3_OPPS, cores: 0, level: 2_914_000, at: 14, avg: 0, last: 0, sat: 0, idle: [0; 8], res: [0; 16], asks: 0, over: 0, under: 0, busy: false, least: 0, whole: 0 },
     Gov { domain: 3, opps: &A715_OPPS, cores: 0xF0, level: 1_065_000, at: 5, avg: 0, last: 0, sat: 0, idle: [0; 8], res: [0; 16], asks: 0, over: 0, under: 0, busy: false, least: 0, whole: 0 },
     Gov { domain: 2, opps: &A510_OPPS, cores: 0xF, level: 324_000, at: 0, avg: 0, last: 0, sat: 0, idle: [0; 8], res: [0; 16], asks: 0, over: 0, under: 0, busy: false, least: 0, whole: 0 },
 ];
 /// Whether the governor runs (`diag clock gov on|off`; off, the X3 and the A715s follow the tier tables as before 2026-11-13).
-#[cfg(not(ferros_demo))]
 static GOV_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 /// The window, as a right shift of the counter's frequency (6: a 64th of a second, 15.6 ms, two frames at 120 Hz); the decay and the average, as shifts of the distance moved a window (3: an eighth; 2: a quarter); the GPU's sustained work, the averaged GPU calls a window in 256ths at which the shared tier goes active (128: a call every other window); the ramp past a saturated window's rate, as a right shift (2: a quarter). Each `diag clock <name> <value>`.
-#[cfg(not(ferros_demo))]
 static GOV_WIN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(6);
-#[cfg(not(ferros_demo))]
 static GOV_DECAY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(3);
-#[cfg(not(ferros_demo))]
 static GOV_AVG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(2);
-#[cfg(not(ferros_demo))]
 static GOV_GPU: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(128);
-#[cfg(not(ferros_demo))]
 static GOV_RAMP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(2);
 /// The operating points under the top that input boosts a cluster to (`diag clock boost <n>`; 0, the top: a finger gets the whole core at once).
-#[cfg(not(ferros_demo))]
 static GOV_BOOST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// The window's start, the input last seen (`INPUT_AT`), the GPU calls at the window's start and their average a window (256ths), the windows looked at, and the shared tier's ticks in each state (`res` for the tiers).
-#[cfg(not(ferros_demo))]
 static mut GOV_AT: u64 = 0;
-#[cfg(not(ferros_demo))]
 static mut GOV_INPUT: u64 = 0;
-#[cfg(not(ferros_demo))]
 static mut GOV_GPU_SEEN: u64 = 0;
-#[cfg(not(ferros_demo))]
 static mut GOV_GPU_AVG: u64 = 0;
 /// Frames shown: the display's new pictures (process.rs `PRESENTS`, never DECON's frame-start interrupt, which the 8a's panel takes on every TE), averaged a window as the GPU's calls are, in 256ths; at `GOV_SHOWN` (96: 24 frames a second, the old policy's "animating") the shared tier goes active, for a focused widget or an app drawing with little CPU work (2026-10-25: the focused scope ran 61 frames a second at the rest clocks, 93 at the active ones). Since 2026-11-17 the threshold is 192: the average takes a quarter of each 2^-6 s window, so at 96 a single window with two frames in it (128) crossed it, and on b923 at rest that alone made half the tier's switches (64 of 128 in 64 s); at 192 none of 32 were the frames'.
-#[cfg(not(ferros_demo))]
 static mut GOV_SHOWN_SEEN: u64 = 0;
-#[cfg(not(ferros_demo))]
 static mut GOV_SHOWN_AVG: u64 = 0;
-#[cfg(not(ferros_demo))]
 static GOV_SHOWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(192);
 
 /// What asks the shared domains for the active tier now, one bit each (`TIER_CAUSES`): the governor asking the X3 over `X3_REST_KHZ` (bit 0) or the A715s over `A715_REST_KHZ` (bit 1), the GPU's sustained work (bit 2), the frames shown (bit 3), the A510s over `A510_REST_KHZ` (bit 6). `clock_policy` adds input with the governor off (bit 4) and a PT transfer's hold (bit 5). None: rest, once the dwell has passed (`TIER_DWELL`).
-#[cfg(not(ferros_demo))]
 fn tier_active(govs: &[Gov; 3]) -> u8 {
     use core::sync::atomic::Ordering::Relaxed;
     (govs[0].opps[govs[0].at] > X3_REST_KHZ) as u8 | ((govs[1].opps[govs[1].at] > A715_REST_KHZ) as u8) << 1 | ((unsafe { GOV_GPU_AVG } >= GOV_GPU.load(Relaxed)) as u8) << 2 | ((unsafe { GOV_SHOWN_AVG } >= GOV_SHOWN.load(Relaxed)) as u8) << 3 | ((govs[2].opps[govs[2].at] > A510_REST_KHZ) as u8) << 6
 }
-#[cfg(not(ferros_demo))]
 pub const TIER_CAUSES: usize = 7;
-#[cfg(not(ferros_demo))]
 const TIER_CAUSE_NAMES: [&str; TIER_CAUSES] = ["X3", "A715", "GPU", "frames", "input", "transfer", "A510"];
 /// The rest tier is taken only once nothing has asked for the active one for 2^-`TIER_DWELL` s (`diag clock dwell <n>`; 0, the default, no dwell: the tier follows its causes window by window).
 /// A real deadline, checked on the service loop's passes: a switch is seven ACPM requests, each waited for by a rate read (`clock_profile`), and on b922 (2026-11-17) the tier switched 2973 times in 16 minutes, about three a second, its causes crossing their thresholds from one 2^-6 s window to the next. Measured on b923 at rest (Photon in front, 64 s each, the frames threshold at 96): no dwell 128 switches with the active tier 14 % of the time, 2^-2 s 66 switches at 51 %, 2^-1 s 45 at 71 %: the causes come in bursts about a second apart, so a dwell halves the switches only by holding MIF and the DSU up most of the time (about 0.36 W). Kept as a knob.
-#[cfg(not(ferros_demo))]
 static TIER_DWELL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// When something last asked for the active tier.
-#[cfg(not(ferros_demo))]
 static mut TIER_BUSY_AT: u64 = 0;
 /// The measure of the tiers' switching (`diag clock`): each switch to active by the causes that asked (a switch counts once under each cause it had), each tier's runs by length (bucket b: under 2^b ms, the last everything longer), and the ticks spent switching.
-#[cfg(not(ferros_demo))]
 static mut TIER_WHY: [u64; TIER_CAUSES] = [0; TIER_CAUSES];
-#[cfg(not(ferros_demo))]
 static mut TIER_RUNS: [[u64; 12]; 4] = [[0; 12]; 4];
-#[cfg(not(ferros_demo))]
 static mut TIER_SINCE: u64 = 0;
-#[cfg(not(ferros_demo))]
 static mut TIER_SWITCH_TICKS: u64 = 0;
 /// A tier switch's requests sent one after another with one rate read after the last (`clock_profile`; `diag clock pipeline 0|1`, on by default since 2026-11-17), or each waited for before the next as before. On b923 a switch took about 4.5 ms of the service loop, its five to seven requests each waited for in turn.
-#[cfg(not(ferros_demo))]
 static TIER_PIPELINE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 /// A tier's requests sent, and those skipped for a domain already at the rate (`acpm::ASKED`).
-#[cfg(not(ferros_demo))]
 static mut TIER_ASKS: u64 = 0;
-#[cfg(not(ferros_demo))]
 static mut TIER_SKIPPED: u64 = 0;
-#[cfg(not(ferros_demo))]
 static mut GOV_WINDOWS: u64 = 0;
-#[cfg(not(ferros_demo))]
 static mut TIER_RES: [u64; 4] = [0; 4];
 /// Counter ticks the kernel's core has spent asleep in the service loop's `wfe`, added as each sleep ends.
-#[cfg(not(ferros_demo))]
 static X3_IDLE_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The governor's operating point for a cluster set from a profile's entry: the lowest at or above it, the level at it.
-#[cfg(not(ferros_demo))]
 fn gov_sync(domain: u32, khz: u32) {
     let g = unsafe { &mut *(&raw mut GOV) };
     for g in g.iter_mut().filter(|g| g.domain == domain) {
@@ -2767,7 +2651,6 @@ fn gov_sync(domain: u32, khz: u32) {
 }
 
 /// One cluster's busy share over the window just ended, in 256ths: its busiest core's time awake. A core that is not up (the workers stopped in the dark) counts for nothing, its idle mark kept current.
-#[cfg(not(ferros_demo))]
 fn gov_share(g: &mut Gov, el: u64) -> Option<u32> {
     use core::sync::atomic::Ordering::Relaxed;
     let up = crate::smp::UP.load(Relaxed);
@@ -2801,7 +2684,6 @@ fn gov_share(g: &mut Gov, el: u64) -> Option<u32> {
 }
 
 /// The governor's window: each cluster's share measured and its rate moved (`Gov`). `boost` puts the X3 and the A715s at their top (never the A510s, which follow their pinned threads' load alone). Returns whether the shared tier should be active for what the clusters ask or the GPU does.
-#[cfg(not(ferros_demo))]
 fn governor(now: u64, f: u64, boost: bool) -> u8 {
     use core::sync::atomic::Ordering::Relaxed;
     let el = now.wrapping_sub(unsafe { GOV_AT });
@@ -2915,20 +2797,17 @@ fn governor(now: u64, f: u64, boost: bool) -> u8 {
 }
 
 /// Whether the governor sets `domain` rather than the tier tables: the X3 and the A715s always; the A510s only while the kernel runs on the X3, as then they run only pinned threads (smp.rs). With the kernel on CPU0 (akita, a FERROS_X3=0 build) the A510s' cluster is the kernel's own and keeps the tiers' rates, as before.
-#[cfg(not(ferros_demo))]
 fn gov_owns(domain: u32) -> bool {
     domain != 2 || crate::board::x3()
 }
 
 /// The operating point input boosts a cluster to: `GOV_BOOST` points under its top (0: the top).
-#[cfg(not(ferros_demo))]
 fn boost_at(g: &Gov) -> usize {
     // WHY the saturating subtraction: the knob is the bridge's number, and one larger than the table would index below its first point; it then means the floor.
     (g.opps.len() - 1).saturating_sub(GOV_BOOST.load(core::sync::atomic::Ordering::Relaxed) as usize)
 }
 
 /// A cluster to operating point `at`, if it is not there: the request under the thermal cap, then a rate read, which the firmware answers only once the request is done (`clock_profile`, why).
-#[cfg(not(ferros_demo))]
 fn gov_ask(g: &mut Gov, at: usize, f: u64) {
     if at == g.at {
         return;
@@ -2943,7 +2822,6 @@ fn gov_ask(g: &mut Gov, at: usize, f: u64) {
 }
 
 /// The rate the clock policy wants for an ACPM DVFS domain now, before any thermal cap (thermal.rs): the governor's for the X3 and the A715s, the tier's entry for the others, or the GPU's top or floor while a `gpu` process lives. None before the policy's first switch, while `diag dvfs policy off` holds the clocks by hand, or for a domain the policy does not set.
-#[cfg(not(ferros_demo))]
 pub fn profile_khz(domain: u32) -> Option<u32> {
     let state = clock_state();
     if unsafe { !CLOCK_POLICY_ON } {
@@ -2967,12 +2845,9 @@ pub fn profile_khz(domain: u32) -> Option<u32> {
 }
 
 /// The process table's generation last looked at, and whether the GPU's clock is up for its service.
-#[cfg(not(ferros_demo))]
 static mut PROCS_SEEN: u32 = u32::MAX;
-#[cfg(not(ferros_demo))]
 static mut GPU_CLOCKED: bool = false;
 
-#[cfg(not(ferros_demo))]
 fn clock_policy(pt_busy: bool, booted_for: u64) {
     let (f, now) = (cntfrq(), cntpct());
     // After the jump from Android the clocks are whatever Android last asked for, the X3 at 377 MHz on the eleventh jump of 2026-11-03 (the attest mark took 19 s to refine, 3.6 s at the boot's clocks, and the screen looked frozen until the policy's first switch at 16 s): the active profile, the clocks a cold boot runs with, at once. The 16 s wait below is for the cold boot's firmware loads, which a jump does not run.
@@ -3063,18 +2938,13 @@ fn clock_policy(pt_busy: bool, booted_for: u64) {
 
 /// MIF and the DSU at the lift's rates while someone interacts (`clock_policy`), or back at the tier's.
 /// Measured 2026-11-17 on the Pro (membench, 2^24-byte buffers): with the A715s at 2367 MHz, four threads' copy 35.9 GB/s at the active tier's MIF 2028 and DSU 1197 MHz, 41.3 at MIF 3744 and DSU 1800; one thread's read 20.8 against 24.4; with the A715s at 1065, four threads' copy 32.5 against 39.5 at MIF 3744 alone. Both are their tables' tops (zuma.dtsi devfreq_mif and devfreq_dsu `freq_info`), which Android's memory-latency and DSU-latency governors reach under load.
-#[cfg(not(ferros_demo))]
 const SHARED_LIFT: [(u32, u32); 2] = [(0, 3_744_000), (5, 1_800_000)];
 /// Whether the camera's switch holds the memory side (`diag clock cammem on|off`, off by default): while the switch is on, the tier stays active (never rest or dark, so INT stays at its 356 MHz) and MIF and the DSU at the lift's rates, from before the sensor streams until after it stops.
 /// A suspect of 2026-11-17 (a MIF change mid-stream stopping the front end), not the cause found: the deaths measured on 2026-11-18 were the descriptor's release behind the kernel lock (camera_power.rs `ferros_cam_fast`), at 36 C with 2194 lifts before them; kept off unless a run says otherwise.
-#[cfg(not(ferros_demo))]
 pub static CAM_MEM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-#[cfg(not(ferros_demo))]
 static mut SHARED_LIFTED: bool = false;
 /// Times the memory side was lifted (`diag clock`).
-#[cfg(not(ferros_demo))]
 static mut SHARED_LIFTS: u64 = 0;
-#[cfg(not(ferros_demo))]
 fn shared_lift(on: bool) {
     // Going up MIF first, coming down the DSU first, as the tiers order them; each request waited for by a rate read (`clock_profile`, why).
     let order: [usize; 2] = if on { [0, 1] } else { [1, 0] };
@@ -3089,10 +2959,8 @@ fn shared_lift(on: bool) {
         SHARED_LIFTS += on as u64;
     }
 }
-#[cfg(not(ferros_demo))]
 static mut TIER_AT: u64 = 0;
 /// The GPU's clock at its top (G3D 890, G3DL2 900 MHz) or its floor (150 / 160 MHz), the L2 first going up and last going down (GPU.md "The GPU's clock"). At the top while a `gpu` process lives and the screen is lit; at the floor otherwise, the dark profile included (2026-11-10: the GPU's rails held ~40 mW with the screen off at its top, idle).
-#[cfg(not(ferros_demo))]
 fn gpu_rate(top: bool) {
     // G3D under the thermal policy's cap (thermal.rs `capped`); the L2 stays at its rate, at or above the GPU's.
     let r = if top {
@@ -3104,23 +2972,17 @@ fn gpu_rate(top: bool) {
 }
 
 /// Whether the GPU's clock follows the GPU service's `gpu-clock` switch (`gpu_clock`) rather than its being alive: set at the switch's first use, for the boot.
-#[cfg(not(ferros_demo))]
 pub static GPU_BY_SWITCH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The switch's turns up and down since boot (`diag clock`), and the longest of either in counter ticks (its two ACPM requests and their answers).
-#[cfg(not(ferros_demo))]
 pub static GPU_CLOCK_UPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-#[cfg(not(ferros_demo))]
 pub static GPU_CLOCK_DOWNS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-#[cfg(not(ferros_demo))]
 pub static GPU_CLOCK_LONGEST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// The turns' ticks summed, for their mean.
-#[cfg(not(ferros_demo))]
 pub static GPU_CLOCK_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The `gpu-clock` switch (2026-11-20, docs/GPU-KISTS.md "Power and clock by events"; the owner, 2026-11-11: "the GPU powers up when work is queued and gates when its queue empties, as events, never a timer"): on when the GPU service has a job queued or running, off when its queues are empty, each turn made by the service at that event.
 /// The GPU at its top (G3D 890, G3DL2 900 MHz) while on and the screen lit, at its floor (150 / 160 MHz) while off or dark; the dark profile's own turn follows it (`clock_policy`). On the kernel's core, as every switch, with the lock let go (`SWITCH_UNLOCKED`): its ACPM requests are the clock policy's, made on this same core, never beside them.
 /// Quiet: a turn a frame would be a line a frame; `diag clock` says the counts.
-#[cfg(not(ferros_demo))]
 pub fn gpu_clock(on: bool) -> bool {
     GPU_BY_SWITCH.store(true, core::sync::atomic::Ordering::Relaxed);
     if on == unsafe { GPU_CLOCKED } {
@@ -3149,12 +3011,10 @@ pub fn gpu_clock(on: bool) -> bool {
 }
 
 /// `diag smp dark on|off`: whether the workers go off with the dark profile (on by default).
-#[cfg(not(ferros_demo))]
 pub static DARK_WORKERS_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// One of the three tiers, every domain in order; then the X3's timer control (its event stream, which wakes the idle loop's `wfe`) and the counter into note 6, and the switch count into note 7, so a hang after a switch says what the core was left with (the first policy build hung the X3 in `wfe` within a minute of going to rest, 2026-10-25).
 /// With the governor on, the X3's and the A715s' entries are applied only on the policy's first switch and going dark (their floors, the workers' before they stop), the governor's starting points; otherwise the governor's own.
-#[cfg(not(ferros_demo))]
 fn clock_profile(want: u8) {
     let table: &[(u32, u32)] = match want {
         2 => &CLOCKS_ACTIVE,
@@ -3215,7 +3075,6 @@ fn clock_profile(want: u8) {
 
 /// `diag clock`: the adaptive clock's state (each cluster's rate, level, busy shares and time at each operating point), the tiers' time, and the touch-to-frame measure (process.rs `INPUT_TO_FRAME`).
 /// `diag clock reset` zeroes the times and the measure; `diag clock gov on|off`; `diag clock win|decay|avg|ramp|boost|gpu|frames <n>` sets a knob (`GOV_WIN`); `diag clock lift <kHz>` the A715s' ceiling while interacting (0: no lift), `hold <n>`, `gap <n>` and `cam <n>` its holds as shifts (`lift_causes`; cam 0: a camera stream holds nothing); `diag clock dwell <n>` the shared tier's dwell before rest (`TIER_DWELL`, 0 none), `diag clock pipeline 0|1` its requests pipelined or each waited for; `diag clock cammem on|off` whether the camera's switch holds the memory side (`CAM_MEM`), `cambts on|off` whether its on sets the front end's bus shapers, `camfast on|off` whether armed actions run (irqarm.rs `ON`: the camera arms its descriptor release on its line; off for an A/B).
-#[cfg(not(ferros_demo))]
 fn clock_diag(params: &[u8], out: &mut alloc::vec::Vec<u8>) {
     use core::sync::atomic::Ordering::Relaxed;
     let words: alloc::vec::Vec<&[u8]> = params.split(|&b| b == b' ').filter(|w| !w.is_empty()).collect();
@@ -3315,21 +3174,16 @@ fn clock_diag(params: &[u8], out: &mut alloc::vec::Vec<u8>) {
     let n: u64 = b.iter().sum();
     out.extend_from_slice(alloc::format!("frames armed A#{}; input to frame: A#{} measured, mean A#{} us, longest A#{} us; by ms <1:A#{} 1:A#{} 2-3:A#{} 4-7:A#{} 8-15:A#{} 16-31:A#{} 32-63:A#{} 64+:A#{}\n", crate::process::PRESENTS.load(Relaxed), n, crate::process::INPUT_TO_FRAME_SUM.load(Relaxed) * 1_000_000 / f / n.max(1), crate::process::INPUT_TO_FRAME_MAX.load(Relaxed) * 1_000_000 / f, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]).as_bytes());
 }
-#[cfg(not(ferros_demo))]
 static mut PT_BUSY_AT: u64 = 0;
 /// Idle sleeps the EL2 timer's backstop ended (the event stream did not): DIAG BACKSTOP_WAKES.
-#[cfg(not(ferros_demo))]
 static BACKSTOP_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The facts a settings page shows as the facts' bell last rang for them (`bell_facts`): the battery's share, whether it charges, the processes alive, the vault's keys, the hottest zone, the throttle. Only the service loop touches it.
-#[cfg(not(ferros_demo))]
 static mut FACTS_SHOWN: [u64; 6] = [crate::process::FACT_UNKNOWN; 6];
 /// The processes alive as last counted (`bell_facts`, when the table changed).
-#[cfg(not(ferros_demo))]
 static ALIVE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The facts' bell (process.rs SYS_BELL, `BELL_FACTS`; owner, 2026-11-10: "Needs a doorbell"): rung when a fact the settings show differs from what it last rang for, so the About page draws again on a change and never on a timer. Called where those facts are published, on the service loop: the gauge's sample (every two seconds, the kernel's own sampling of the hardware, unchanged), the thermal zones' read (once a second), and the process table changing (PROCS_GEN). A sample that changes nothing shown (the cell's voltage, the battery's temperature, a current that stays on its side of zero) rings nothing.
-#[cfg(not(ferros_demo))]
 fn bell_facts() {
     use core::sync::atomic::Ordering::Relaxed;
     let g = unsafe { (*(&raw const GAUGE)).0 };
@@ -3346,19 +3200,16 @@ fn bell_facts() {
 }
 
 /// The gauge's last sample (facts 1-4: %, hundredths of a degree, cell uV, current uA with charging positive), for the heat trace (thermal.rs `trace_second`), on the service loop's own core as `gauge_poll` writes it.
-#[cfg(not(ferros_demo))]
 pub fn gauge_last() -> [u64; 4] {
     unsafe { (*(&raw const GAUGE)).0 }
 }
 
 /// The battery block's generation the charge cap was last applied at; all ones until the first pass applies it.
-#[cfg(not(ferros_demo))]
 static CHARGE_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// From the service loop on the kernel's core, where the charger's bus is driven: the charge voltage cap written to the charger when the battery's control block moves (a set from the battery page, or the settings read at boot), and once on the first pass.
 /// The cap only ever sets the charger's CV (CHG_CNFG_04); the charger's own JEITA stays on, and the temperature tiers are a later step (docs/CHARGING.md).
 /// Kept but not a cap the battery takes (a document stored from the bridge), or nothing kept: 4.20 V, said in the flash log; never the bootloader's 4.35 V.
-#[cfg(not(ferros_demo))]
 fn charge_poll() {
     use core::sync::atomic::Ordering::Relaxed;
     use crate::process::{charge_cv_ok, CHARGE_CV_DEFAULT, CONTROL, CONTROL_BATTERY, CONTROL_CHARGE_CV, CONTROL_GEN};
@@ -3387,14 +3238,12 @@ fn charge_poll() {
 }
 
 /// The charging steps' state on the service loop: the stepping, the last ask written, the gauge sample and the cap it was made from.
-#[cfg(not(ferros_demo))]
 static mut MSC: (ferros_charge::Msc, Option<ferros_charge::Ask>, u64, u64) = (ferros_charge::Msc::new(), None, 0, u64::MAX);
 
 /// From the service loop on the kernel's core, husky only: Android's charging steps for the cell (ferros_charge, docs/CHARGING.md), once a gauge sample and at once when the person's cap moves.
 /// The float and the charge current are written when the ask changes, and said in the flash log; outside every temperature band the charger's MODE goes to 4 (the buck carrying the system, nothing into the cell) and back to 5 when a band is entered again.
 /// The cap is the battery page's (process.rs `CONTROL_CHARGE_CV`), a ceiling on every float; nothing kept, or a kept value the battery does not take: 4.20 V.
 /// Not here: akita's table (its currents are not read yet, so the 8a keeps `charge_poll`'s cap alone).
-#[cfg(not(ferros_demo))]
 fn msc_poll() {
     use core::sync::atomic::Ordering::Relaxed;
     use crate::process::{charge_cv_ok, CHARGE_CV_DEFAULT, CONTROL, CONTROL_BATTERY, CONTROL_CHARGE_CV, FACT_UNKNOWN};
@@ -3441,7 +3290,6 @@ fn msc_poll() {
 }
 
 /// From the service loop on the kernel's core: the battery gauge every two seconds, for facts 1-4, and the vault's key count, for fact 7.
-#[cfg(not(ferros_demo))]
 fn gauge_poll() {
     let (f, now) = (cntfrq(), cntpct());
     unsafe {
@@ -3471,7 +3319,6 @@ fn gauge_poll() {
 }
 
 /// The Type-C port controller's USB switch (the MAX77759's TCPC, G#25 on hsi2c_11, vendor register G#93 USBSW_CTRL: G#09 connects D+/D- to the SoC's PHY, 0 parks them): after the cable came out and went back in, the link never came back (2026-10-25, four times) — VBUS present and CC attached on the replug, the eUSB2 repeater correctly tuned, the charger in its mode, yet the host never saw the device. The chip opens the switch for its own BC1.2 charger detection on a new VBUS, and Google's driver closes it on every attach ("switches will not be configured by HW", tcpci_max77759.c enable_data_path_locked); ABL closes it at power-on and ferros never had. So: attached, VBUS present and the switch not G#09 — close it. The controller's role, CC, power status and the switch go into the flash log when `log` is set and whenever it acts. Called by the kernel's USB re-initialisation and by the `usb` power switch (ptlink.rs), both on the kernel's core, which the battery gauge sharing the bus also polls from.
-#[cfg(not(ferros_demo))]
 pub(crate) fn tcpc_usb_switch(log: bool) {
     use crate::hsi2c::{read_byte, write_byte};
     let bus = crate::hsi2c::tcpc_bus();
@@ -3504,7 +3351,6 @@ pub(crate) fn tcpc_usb_switch(log: bool) {
     }
 }
 
-#[cfg(not(ferros_demo))]
 pub fn run(mut b: Boot) -> ! {
     // Report now too: if the USB bring-up wedges, the watchdog's reset still shows the vault result (handoff) and the crumb shows how far USB got.
     report(&b, 0xA0);
@@ -3545,7 +3391,7 @@ pub fn run(mut b: Boot) -> ! {
     let mut home_started = !matches!(b.kind, BootKind::Cold);
     let t_boot = cntpct();
     // The jumped session's 60 s note, written once (below, in the loop).
-    #[cfg(not(ferros_production))]
+    #[cfg(not(any(ferros_production, ferros_demo)))]
     let mut escape_noted = false;
     let exc_start = crate::exception_count();
     platform::mark(0x34);
@@ -4601,7 +4447,7 @@ pub fn run(mut b: Boot) -> ! {
         // That reset was the owner's "works for a minute or two, then reboots" (2026-11-13, the Pro, boot b863): every jump nobody talked to over USB within 60 s ended there, about 57 s after the jump's first flash-log line.
         // And it kept nothing: after a jump the bootloader read the reset as a crash (RST_STAT PIN_RESET, reason G#CECA), ran its debug-dump stage (about 9 s in BL2) and power-cycled (PIN_RESET | PO_RESET), so DRAM decayed and the pstore ring and the report page with it.
         // The flash log on UFS is what survives now, so the note goes there too.
-        #[cfg(not(ferros_production))]
+        #[cfg(not(any(ferros_production, ferros_demo)))]
         if !escape_noted && platform::from_android() && st.proc_cmds == 0 && cntpct().wrapping_sub(t_boot) > 60 * cntfrq() {
             escape_noted = true;
             crate::flashlog::line(&alloc::format!("jump: no host in 60 s (USB process commands 0); workers up G#{:X}, x3 parked {}; running on, the thread report in the pstore ring", crate::smp::up_mask(), crate::x3::parked()));
@@ -4631,6 +4477,11 @@ pub fn run(mut b: Boot) -> ! {
         if proc_restore.is_some() {
             continue;
         }
+        // A demo has no cable, so no command ever comes: its pass ends here, and the dispatch is left out of it.
+        #[cfg(ferros_demo)]
+        continue;
+        #[cfg(not(ferros_demo))]
+        {
         // The lock only when the inbox says it holds a command (set with it under the lock): every pass took it before 2026-11-19, up to 4,800 a second under a Lumis save.
         if !crate::ptlink::INBOX_FULL.load(core::sync::atomic::Ordering::Relaxed) {
             continue;
@@ -7324,22 +7175,6 @@ pub fn run(mut b: Boot) -> ! {
         if (matches!(vault_job, Some(VaultJob::Put { .. })) || offer_part_waiting) && vault_cmd.is_none() {
             vault_cmd = Some(proc_cmd);
         }
+        }
     }
-}
-
-/// A demo build has no cable and no clock tiers, so the loop above and its governor are left out of it; these are the few names of theirs the rest of the kernel calls.
-/// No USB to rescue: the page is the way in.
-#[cfg(ferros_demo)]
-fn usb_rescue(_why: &str, _glass: bool) {}
-
-/// The clock policy's state: always the first, the device's rest.
-#[cfg(ferros_demo)]
-pub fn clock_state() -> u8 {
-    0
-}
-
-/// The GPU's clock: the page's own, always running.
-#[cfg(ferros_demo)]
-pub fn gpu_clock(_on: bool) -> bool {
-    true
 }

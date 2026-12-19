@@ -15,6 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use ferros_onevault::{Flash, Standing};
 use manifestus::Block;
 
+#[cfg(not(ferros_demo))]
 unsafe extern "C" {
     static _start: u8;
     static __data_start: u8;
@@ -95,6 +96,7 @@ fn partition() -> Option<(Ufs, u64)> {
 /// - `_start` to `__data_start`: the text and the read-only data as they run. Nothing writes them after the loader (restart.rs keeps the same bytes for the kernel's own restart, and `whole` compares them).
 /// - `__data_start` to `__data_end`: .data as the loader left it, which `_entry` copied to `__data_snap` before the first write (main.rs).
 /// - `__data_end` to `__bss_end`: the linker's gap up to .bss and .bss itself, which the file does not carry, so zeros in the image whatever they hold now.
+#[cfg(not(ferros_demo))]
 fn running() -> Option<([u8; 32], u64)> {
     let (s, ds, de, snap, be) = (&raw const _start as usize, &raw const __data_start as usize, &raw const __data_end as usize, &raw const __data_snap as usize, &raw const __bss_end as usize);
     if de == ds {
@@ -103,6 +105,12 @@ fn running() -> Option<([u8; 32], u64)> {
     // SAFETY: the kernel's own text and read-only data, and the snapshot of its data, at the lengths the linker gives; mapped for as long as the kernel runs, and neither is written after `_entry`.
     let (head, data) = unsafe { (core::slice::from_raw_parts(s as *const u8, ds - s), core::slice::from_raw_parts(snap as *const u8, de - ds)) };
     Some(ferros_onevault::image_hash(head, data, be - de))
+}
+
+/// A demo's kernel is a module the page loads, not a flat image a seed starts from a vault: it has no image hash, as a build whose linker script keeps no first values of .data has none.
+#[cfg(ferros_demo)]
+fn running() -> Option<([u8; 32], u64)> {
+    None
 }
 
 /// Nothing to prove: no one vault, or this kernel is not its active one, or it is proven already.

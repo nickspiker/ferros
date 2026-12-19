@@ -146,7 +146,15 @@ fn pool() -> &'static mut Pool {
         assert!(p.total <= MAX_FRAMES, "frames: the map holds more frames than the pool counts");
         // The tables first, in the first frames: one table per frame, those holding tables included (never mapped, so their own tables are spare).
         // A map of a few frames (the handoff path's one 2 MiB pool) keeps its tables in the kernel's own memory (`SMALL`): one frame of tables would leave it none for arcs.
-        p.table_frames = if p.total <= SMALL_TABLES { 0 } else { (p.total * TABLE).div_ceil(FRAME) };
+        #[cfg(not(ferros_demo))]
+        {
+            p.table_frames = if p.total <= SMALL_TABLES { 0 } else { (p.total * TABLE).div_ceil(FRAME) };
+        }
+        // A demo's tables are a place of their own in the page's memory (page/cachemap.rs `TABLES`): no frame holds one.
+        #[cfg(ferros_demo)]
+        {
+            p.table_frames = 0;
+        }
         for f in 0..p.table_frames {
             p.used[f / 64] |= 1 << (f % 64);
             zero(pa(f));
@@ -179,7 +187,35 @@ fn took(p: &mut Pool, f: usize, zeroed: bool) {
     p.clean[w] &= !b;
 }
 
+/// A demo's frame has no address of its own: a page has one memory and no tables, so a frame is a count of 2 MiB until a window takes it, and then it is that window's place (page/cachemap.rs `bound`).
+/// Before that its address is a name only, odd so that no place is mistaken for it (every place is a multiple of 2 MiB), and nothing reads or writes there (machine/page.rs `line_zero`).
+#[cfg(ferros_demo)]
+pub fn pa(f: usize) -> usize {
+    match crate::cachemap::bound(f) {
+        0 => crate::cachemap::POOL.0 + f * FRAME + 1,
+        va => va,
+    }
+}
+
+/// A demo's frame by its address: the name `pa` gave it before a window took it (odd), or the window's place since.
+#[cfg(ferros_demo)]
+pub fn of_pa(a: usize) -> usize {
+    if a & 1 == 1 { (a - crate::cachemap::POOL.0) / FRAME } else { crate::cachemap::frame_at(a).expect("frames: no frame is at that place") }
+}
+
+/// A demo's frame's table word: 4 KiB of the page's tables' place, written only as zeros when the frame is given back.
+#[cfg(ferros_demo)]
+pub fn table(f: usize) -> usize {
+    crate::cachemap::TABLES.0 + f * TABLE
+}
+
+#[cfg(ferros_demo)]
+pub fn of_table(t: usize) -> usize {
+    (t - crate::cachemap::TABLES.0) / TABLE
+}
+
 /// Frame `f`'s address: its range's start plus its place in it.
+#[cfg(not(ferros_demo))]
 pub fn pa(f: usize) -> usize {
     let mut k = f;
     for &(lo, hi) in map() {
@@ -193,6 +229,7 @@ pub fn pa(f: usize) -> usize {
 }
 
 /// The frame at address `a` (its range's frames before it plus its place in it): `pa`'s inverse, for a mapping that kept only the address (kheap.rs). An address in no range is a bug in the caller: fail loud.
+#[cfg(not(ferros_demo))]
 pub fn of_pa(a: usize) -> usize {
     let mut k = 0;
     for &(lo, hi) in map() {
@@ -205,6 +242,7 @@ pub fn of_pa(a: usize) -> usize {
 }
 
 /// Frame `f`'s level-3 table (the one `cachemap::map_slot` fills when the frame joins an arc).
+#[cfg(not(ferros_demo))]
 pub fn table(f: usize) -> usize {
     if pool().table_frames == 0 {
         return (&raw const SMALL) as usize + f * TABLE;
@@ -213,6 +251,7 @@ pub fn table(f: usize) -> usize {
 }
 
 /// The frame a level-3 table belongs to (`cachemap::slot_table` gives the table of a mapped slot).
+#[cfg(not(ferros_demo))]
 pub fn of_table(t: usize) -> usize {
     let p = pool();
     if p.table_frames == 0 {

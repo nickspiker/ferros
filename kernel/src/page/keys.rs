@@ -108,3 +108,8 @@ pub fn id_root(id_context: &str, device_secret: &[u8; 32], seed: &[u8; 32]) -> O
     m[32..].copy_from_slice(seed);
     Some(Held { key: *blake3::keyed_hash(&k, &m).as_bytes() })
 }
+
+/// The cores' share of the secrets (keys.rs `serve`): on a page they are in the one memory every worker reads, so there is nothing to hand over and nothing to forget.
+pub fn serve() {}
+
+pub fn forget_missing() {}

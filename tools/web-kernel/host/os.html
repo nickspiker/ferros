@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ferros</title>
+<style>
+    html, body { margin: 0; height: 100%; background: #000; color: #ccc; font: 12px monospace; }
+    body { display: flex; }
+    canvas { height: 100%; }
+    pre { margin: 0; padding: 8px; overflow: auto; flex: 1; white-space: pre-wrap; }
+</style>
+<canvas id="glass"></canvas>
+<pre id="console"></pre>
+<script type="module">
+    import { start } from "./os.js";
+    const out = document.getElementById("console"), canvas = document.getElementById("glass");
+    // The glass: the device's own (the Pro's panel), in pixels.
+    const glass = [1008, 2244];
+    canvas.width = glass[0];
+    canvas.height = glass[1];
+    const ctx = canvas.getContext("2d");
+    const say = (text) => {
+        out.textContent += text;
+        if (location.hash.includes("report")) fetch("/log", { method: "POST", body: text });
+    };
+    const show = (pixels, width, rows, stride) => {
+        const image = ctx.createImageData(width, rows), px = new Uint32Array(image.data.buffer);
+        for (let y = 0; y < rows; y++) {
+            for (let x = 0; x < width; x++) {
+                const v = pixels[y * stride + x];
+                px[y * width + x] = 0xFF000000 | (v & 0xFF) << 16 | (v & 0xFF00) | (v >> 16 & 0xFF);
+            }
+        }
+        ctx.putImageData(image, 0, 0);
+        if (location.hash.includes("report")) fetch("/log", { method: "POST", body: "page: a frame of A#" + width + " by A#" + rows + " shown\n" });
+    };
+    start("./", glass, say, show).catch((e) => say("page: " + e.message + "\n"));
+</script>

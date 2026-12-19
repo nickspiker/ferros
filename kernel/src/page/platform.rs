@@ -72,3 +72,92 @@ pub fn priv_reg(_addr: u64, _write: bool, _val: u32) -> u64 {
 /// Each core's last steps, for the device's stall report (irqarm.rs): the names stand, and nothing on a page writes them.
 pub const CORE_CRUMB_N: usize = 8;
 pub static CORE_CRUMBS: [[core::sync::atomic::AtomicU64; 2 * CORE_CRUMB_N + 1]; 16] = [const { [const { core::sync::atomic::AtomicU64::new(0) }; 2 * CORE_CRUMB_N + 1] }; 16];
+
+/// What the service loop asks at its start and its end (platform.rs): the last boot's end, the marks, the cable's path, and the ways out. A page keeps nothing over a reset and has one way out, its own restart.
+pub struct PreviousEnd {
+    pub boot: u64,
+    pub core: u64,
+    pub crumb: u64,
+    pub line: u64,
+    pub column: u64,
+    pub file: alloc::string::String,
+    pub message: alloc::string::String,
+    pub heap: [u64; 3],
+}
+
+pub fn previous_panic() -> Option<PreviousEnd> {
+    None
+}
+
+pub fn previous_fault() -> Option<[u64; 3]> {
+    None
+}
+
+/// What runs before the device's reset (the vault's lock): kept by name, and the page's restart does not call it, since the page's vault is the same file after.
+pub static mut BEFORE_RESET: Option<fn()> = None;
+
+pub fn mark(_step: u64) {}
+
+pub fn report_exit(_exit: u8) {}
+
+/// The USB controller's memory path as the bootloader left it: no controller, every word zero.
+pub struct DmaPath {
+    pub s2mpu_ctrl: u32,
+    pub num_vm: usize,
+    pub vm_ctrl_before: [u32; 8],
+    pub vm_ctrl_after: [u32; 8],
+}
+
+pub fn open_usb_dma_path() -> DmaPath {
+    DmaPath { s2mpu_ctrl: 0, num_vm: 0, vm_ctrl_before: [0; 8], vm_ctrl_after: [0; 8] }
+}
+
+pub fn close_usb_dma_path() -> DmaPath {
+    open_usb_dma_path()
+}
+
+/// The cable's reply helpers: their callers are the cable's commands, which a demo leaves out, and the names stand for the imports.
+pub fn append_hex(_log: &mut alloc::vec::Vec<u8>, _label: &[u8], _val: u32) {}
+
+pub fn queue_pt_response(_out: &mut alloc::vec::Vec<u8>, _payload: &[u8]) {}
+
+pub static RAW_REPLY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static RAW_REPLIED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Every way out of the kernel is the page starting it again.
+pub const REBOOT_MODE_RECOVERY: u32 = 0xFF;
+
+pub fn reboot_to_bootloader() -> u64 {
+    reboot()
+}
+
+pub fn reboot_to_mode(_mode: u32) -> u64 {
+    reboot()
+}
+
+pub fn psci_reset() -> ! {
+    reboot()
+}
+
+pub fn power_off() -> ! {
+    reboot()
+}
+
+pub fn android_once() {}
+
+/// The stall report's sources: no watchdog catches a stall on a page, so the count stays 0 and the words are never read.
+pub const STALL_WORDS: usize = 6;
+pub const CORE_CRUMB_LAST: usize = RAMOOPS_RESULT + 0x400;
+pub static PETS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn stalls() -> u64 {
+    0
+}
+
+pub fn stall_read(_prev: bool) -> [u64; STALL_WORDS] {
+    [0; STALL_WORDS]
+}
+
+pub fn note_read(_slot: usize) -> u64 {
+    0
+}

@@ -21,3 +21,6 @@ pub fn big() -> usize {
 pub fn probe(_n: u32) {}
 
 pub fn probe_log(_n: u32) {}
+
+/// The reload word's board bit (board.rs): no reload reaches a page, and the name stands for the service loop's reading of its start word.
+pub const RELOAD_AKITA: u64 = 1 << 63;

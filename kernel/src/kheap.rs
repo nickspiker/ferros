@@ -34,7 +34,11 @@ pub fn open() {
     if BASE.load(Relaxed) != 0 {
         return;
     }
+    #[cfg(not(ferros_demo))]
     let reach = crate::frames::map_bytes().next_power_of_two();
+    // A demo's addresses are 32 bits, and the power of two over its pool is all of them: its heap's window is a quarter of the one GiB every window shares (page/cachemap.rs `ARC_VA`).
+    #[cfg(ferros_demo)]
+    let reach = (crate::cachemap::ARC_VA.1 - crate::cachemap::ARC_VA.0) >> 2;
     let opened = crate::process::with_lock(|| {
         let base = crate::process::window_take(reach)?;
         // The tables of the whole reach at once: one level-2 table a GiB (16 on the Pro, 64 KiB), so a growth never takes a frame for a table.

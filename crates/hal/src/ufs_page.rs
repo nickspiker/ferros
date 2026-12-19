@@ -103,4 +103,12 @@ impl UfsController {
     pub fn h8_enter_if_idle(&self, _idle_ticks: u64) -> bool {
         false
     }
+
+    /// Since when the link has been awake and idle, for the loop's next deadline: no link, no deadline.
+    pub fn h8_awake_since() -> Option<u64> {
+        None
+    }
 }
+
+/// Whether the link sleeps when idle: a page's file has no link to put to sleep.
+pub static H8_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

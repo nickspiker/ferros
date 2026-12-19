@@ -4,6 +4,8 @@
 
 #![no_std]
 #![no_main]
+// The wait and notify instructions a core and a thread sleep by (page/cores.rs).
+#![feature(stdarch_wasm_atomic_wait)]
 
 extern crate alloc;
 
@@ -54,7 +56,9 @@ mod thermal;
 mod cachemap;
 #[path = "page/absent.rs"]
 mod absent;
-use absent::{acpm, modem, ready, install, restart, amp, bt, camera_power, display, dpu_power, ffa, gps, idle, killswitch, nfc, panel_power, pcie_guard, prof, ptlink, s2mpu, smp, torch, touch};
+#[path = "page/cores.rs"]
+mod cores;
+use absent::{aoc, coresight, odpm, pd, trusty, acpm, modem, ready, install, restart, amp, bt, camera_power, display, dpu_power, ffa, gps, idle, killswitch, nfc, panel_power, pcie_guard, prof, ptlink, s2mpu, smp, torch, touch};
 
 /// The kernel's heap, the device's own allocator (main.rs `KERNEL_HEAP`): its first region is given at the page's start, and it grows by frames as on the device (kheap.rs).
 #[global_allocator]
@@ -68,6 +72,27 @@ pub fn heap_largest_free() -> usize {
 /// The core showing the kernel's own words on the glass (main.rs `GLASS_CORE`): 0, none.
 pub static GLASS_CORE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 mod service;
+// The key chords and the I2C buses, the device's files as they are: the chords are logic over three keys the page says are up, and a bus whose controller is not up answers so at once.
+mod chord;
+mod hsi2c;
+
+/// The names the service loop reads of the device's root (main.rs): the heap's first region and its end, the power key's press and the interrupt count its vectors keep, the exceptions taken.
+pub const HEAP_SIZE: usize = 1 << 26;
+#[unsafe(no_mangle)]
+pub static __stack_top: u8 = 0;
+pub static mut __power_pressed: u64 = 0;
+pub static mut __irq_count: u64 = 0;
+
+pub fn exception_count() -> u64 {
+    0
+}
+
+/// The heap's second region is the device's, joined late for its cache lines: a page's heap is whole from the start.
+pub fn heap2_join() {}
+
+pub fn heap_report() -> Option<ferros_heap::kernel::Report> {
+    KERNEL_HEAP.report()
+}
 mod checklist;
 mod doorwords;
 mod bootlock;
@@ -90,4 +115,82 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let _ = core::fmt::Write::write_fmt(&mut l, format_args!("ferros: PANIC: {info}\n"));
     platform::pstore(&l.0[..l.1]);
     platform::reboot()
+}
+
+/// The kernel's start on a page, on core 0's worker: main.rs `kernel_main` less everything it does for a board (the caches, the killswitch's pin, the panel's bring-up, the flash's link, the bootloader's slot), in its order, and then the kernel's loop. `heap` and `heap_len`: the kernel heap's first region, the part of its own memory the page keeps for it (main.rs adds the bytes after its image the same way).
+/// It does not return: the page's reset ends it (page/platform.rs `reboot`).
+#[unsafe(no_mangle)]
+pub extern "C" fn boot(heap: usize, heap_len: usize) -> ! {
+    use core::sync::atomic::Ordering::Relaxed;
+    cores::core_enter(0);
+    platform::pstore(b"ferros: the demo build, on a page\n");
+    checklist::ENTRY.store(platform::cntpct(), Relaxed);
+    // SAFETY: the page gives this range to the heap alone, once.
+    unsafe { KERNEL_HEAP.add(heap, heap_len) };
+    kheap::open();
+    // The cores the page gave workers to beside this one (tools/web-kernel/host/demo.js starts one for each of 1 to 7).
+    smp::UP.store(0xFE, Relaxed);
+    checklist::PRESS.store(platform::cntpct(), Relaxed);
+    checklist::set_reason(checklist::Reason::Cold);
+    checklist::start(platform::cntfrq(), &[checklist::Item::Killswitch]);
+    checklist::step(checklist::Step::Panel);
+    checklist::at("checklist drawn");
+    platform::pstore(b"ferros: checklist drawn\n");
+    checklist::step(checklist::Step::Board);
+    checklist::mark(checklist::Item::CacheMap);
+    // The page's file is the flash, and it is always there.
+    let link_up = true;
+    partfs::NO_LINK.store(false, Relaxed);
+    checklist::step(checklist::Step::Disk);
+    checklist::mark(checklist::Item::Disk);
+    platform::pstore(if ufs_device::locate() { b"ferros: the ferros partition found\n" as &[u8] } else { b"ferros: NO ferros partition\n" });
+    let ok = flashlog::init();
+    flashlog::line(&alloc::format!("boot cold, on a page, flash log init {ok}"));
+    checklist::step(checklist::Step::Log);
+    let clock = rtc::sync_early();
+    flashlog::line(&match clock {
+        Ok(eagle) => alloc::format!("wall clock read before the vault opens: Eagle second A#{eagle}"),
+        Err(e) => alloc::format!("wall clock NOT read before the vault opens (G#{e:X}): its commits are stamped 0, the Eagle epoch, until the service reads it"),
+    });
+    let one = onevault::boot();
+    let (probe, mut store) = vault_boot::vault_probe(link_up, one);
+    if let Some(doc) = store.as_mut().and_then(|s| s.get_by_key(checklist::SPAN_KEY).ok().flatten()) {
+        checklist::span_from_disk(&doc);
+    }
+    if probe.opened == 1 {
+        checklist::mark(checklist::Item::VaultOpen);
+    }
+    if probe.verified == 1 {
+        checklist::mark(checklist::Item::VaultVerified);
+    }
+    if probe.ira_fail == 0 {
+        checklist::mark_interim(checklist::Item::Ira);
+    }
+    checklist::step(checklist::Step::Protect);
+    platform::pstore(alloc::format!("ferros: vault probe: opened {} verified {} sealed {} stage {}\n", probe.opened, probe.verified, probe.sealed, probe.stage).as_bytes());
+    // No bootloader's slot on a page: the programs are the plain names' (system.rs `boot`), and there is nothing to mark.
+    let _ = store.as_mut().is_some_and(system::boot);
+    checklist::step(checklist::Step::Slot);
+    if let Some(s) = store.as_mut() {
+        if update::boot_check(s, false, false) {
+            system::drop_after_update(s);
+        }
+    }
+    base::load(tatau::base().code(), 0, false, false);
+    process::set_pref(process::PREF_BRIGHTNESS, 2 << 5);
+    if let Some(doc) = store.as_mut().and_then(|s| s.get_by_key(settings::KEY).ok().flatten()) {
+        let _ = settings::apply(&doc, false);
+    }
+    if let Some(s) = store.as_mut() {
+        match s.boot_unlock(process::pref(process::PREF_UNLOCK_AT_BOOT) == 1) {
+            Ok(true) => flashlog::line("identity unlocked at boot (unlock at boot on)"),
+            Ok(false) => {}
+            Err(e) => flashlog::line(&alloc::format!("unlock at boot failed: {e:?}")),
+        }
+    }
+    checklist::step(checklist::Step::Settings);
+    checklist::at("service start");
+    platform::pstore(b"ferros: boot done; the service loop\n");
+    // The device's own loop (service.rs `run`), told what a cold boot tells it. The reload's three addresses are the cable's (a kernel sent over it, staged and copied), which a demo leaves out: nothing reads them.
+    service::run(service::Boot { kind: service::BootKind::Cold, link_base: 0, stage: 0, stub: 0, x0: 0, probe: Some(probe), store, prev: None, extras: alloc::vec::Vec::new() })
 }
