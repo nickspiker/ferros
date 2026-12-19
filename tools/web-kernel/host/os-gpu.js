@@ -232,7 +232,7 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
     const others = [{ region: FB, mirror: new Mirror(device, memory, comparers) }], life = 0;
     // The display said its phases are the GPU's to write and no process's (crates/sys gpu `OP_CACHED`, `CACHED_PHASES`): then nothing of them is compared, the GPU's copy being the only one written.
     let phasesCached = false;
-    const check = location.hash.includes("check");
+    const check = location.hash.includes("check"), times = location.hash.includes("times");
     // What processes named apart (crates/sys gpu `apart`): sent when a job is about to read it, so the check leaves it out.
     const apart = [];
     // The check's findings: bytes that changed unnamed, by the 64 KiB of the block they lie in, each place said once.
@@ -356,8 +356,10 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
         pass.dispatchWorkgroups(row, Math.ceil(groups / row));
         pass.end();
         device.pushErrorScope("validation");
+        const t1 = performance.now();
         device.queue.submit([encoder.finish()]);
         const [error] = await Promise.all([device.popErrorScope(), device.queue.onSubmittedWorkDone()]);
+        c.ran = performance.now() - t1;
         record.destroy();
         if (error) {
             once("gpu: a job failed: " + error.message);
@@ -388,6 +390,15 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
             c.done = n + 1n;
             // The first jobs' times said, a browser's GPU being whatever the machine has.
             if (c.jobs++ < 4 || status !== S_DONE) say("gpu: job " + n + " ended with status " + status + " after " + Number(t1 - t0) / 1000 + " ms, " + c.sync[0].toFixed(1) + " of them bringing the GPU's copy of the block up to date (" + (c.sync[1] >> 10) + " KiB sent" + (check ? ", the whole block compared" : "") + ")");
+            // `#times`: what the queue's jobs took, said every 32 of them: the whole of a job, the part bringing the GPU's copies up to date with the bytes sent, and the part from the submit to the GPU's word that it is done.
+            if (times) {
+                const t = c.times ??= [0, 0, 0, 0, 0];
+                t[0]++; t[1] += Number(t1 - t0) / 1000; t[2] += c.sync[0]; t[3] += c.sync[1]; t[4] += c.ran ?? 0;
+                if (t[0] === 32) {
+                    say("gpu: times: 32 jobs, " + (t[1] / 32).toFixed(2) + " ms a job: " + (t[2] / 32).toFixed(2) + " ms sending " + (t[3] / 32 >> 10) + " KiB, " + (t[4] / 32).toFixed(2) + " ms the GPU");
+                    c.times = null;
+                }
+            }
             Atomics.store(head, DONE, c.done);
             k.wake_word(c.ring + DONE * 8);
         }
