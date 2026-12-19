@@ -379,6 +379,12 @@ pub extern "C" fn syscall(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a
     h.frame.x[4] = a4;
     h.frame.x[5] = a5;
     h.frame.x[8] = n;
+    // The page's own call (crates/sys gpu `PAGE_WROTE`, a number no device's kernel is asked): GPU memory this program wrote (x2 0) or names apart (1), kept for the page's GPU, which reads no memory of the page's and is sent what was named (`wrote_take`).
+    if n == PAGE_WROTE {
+        let list = if a2 == 1 { &APART } else { &WROTE };
+        list.with(|v| v.push(((arc_base() as u64).wrapping_add(a0) as u32, a1 as u32)));
+        return 0;
+    }
     // A supervisor call (class G#15), as the device's exception syndrome says it.
     h.frame.esr = 0x15 << 26;
     let r = crate::process::ferros_el0_trap(&mut h.frame);
@@ -495,4 +501,68 @@ pub extern "C" fn handle_store32(slot: u32, off: u64, v: u32) {
 pub extern "C" fn handle_store64(slot: u32, off: u64, v: u64) {
     // SAFETY: as `handle_load8`.
     unsafe { (handle_at(slot, off) as *mut u64).write_unaligned(v) }
+}
+
+// ---------------------------------------------------------------- what the page's hardware calls
+
+/// crates/sys gpu `PAGE_WROTE`.
+const PAGE_WROTE: u64 = 1 << 16;
+/// The GPU memory programs said they wrote, and what they named apart, since the page's GPU last took each list: (address, bytes).
+static WROTE: Spin<alloc::vec::Vec<(u32, u32)>> = Spin::new(alloc::vec::Vec::new());
+static APART: Spin<alloc::vec::Vec<(u32, u32)>> = Spin::new(alloc::vec::Vec::new());
+
+/// The page's GPU takes the ranges programs said they wrote (`apart` 0) or named apart (1), oldest first, into `out` as (address, bytes) pairs, at most `pairs` of them: how many it was given. It asks again until it is given none.
+#[unsafe(no_mangle)]
+pub extern "C" fn wrote_take(out: *mut u32, pairs: u32, apart: u32) -> u32 {
+    let list = if apart == 1 { &APART } else { &WROTE };
+    list.with(|v| {
+        // WHY the min: the buffer is the page's; what it does not hold stays in the list for the next asking.
+        let n = v.len().min(pairs as usize);
+        for (i, (at, bytes)) in v.drain(..n).enumerate() {
+            // SAFETY: the page lends `pairs` pairs of words at `out`.
+            unsafe {
+                *out.add(2 * i) = at;
+                *out.add(2 * i + 1) = bytes;
+            }
+        }
+        n as u32
+    })
+}
+
+/// The room the page's hardware is handed lists in (`wrote_take`): `1 << 12` pairs of words, the kernel's own and no heap's, since the page's GPU starts before the heap is given.
+static mut TAKEN: [u32; 1 << 13] = [0; 1 << 13];
+
+/// Where that room is.
+#[unsafe(no_mangle)]
+pub extern "C" fn page_list() -> usize {
+    &raw mut TAKEN as usize
+}
+
+/// An interrupt line of the page's hardware fires (the panel's frame start, a finger on the glass): what the device's vector does for a granted line before any Rust runs, the time, the pending byte and the word every idle core looks at, then every core woken to look.
+#[unsafe(no_mangle)]
+pub extern "C" fn line_raise(intid: u32) {
+    // WHY the test: the tables hold 1024 lines, and the number is the page's.
+    if intid >= 1024 {
+        return;
+    }
+    // SAFETY: the words the device's vector writes, each a single store other cores read as it reads them there.
+    unsafe {
+        core::ptr::write_volatile(&raw mut crate::process::__irq_at[intid as usize], crate::platform::cntpct());
+        core::ptr::write_volatile(&raw mut crate::process::__irq_pending[intid as usize], 1);
+        core::ptr::write_volatile(&raw mut crate::process::__irq_any, 1);
+    }
+    wake();
+}
+
+/// The page's hardware wakes every thread waiting on the word at `addr` (its GPU at a job's end, as the device's GPU service wakes a client's word): how many.
+#[unsafe(no_mangle)]
+pub extern "C" fn wake_word(addr: u32) -> u32 {
+    crate::process::with_lock(|| crate::process::page_wake(addr as usize)) as u32
+}
+
+/// Where the page's memory keeps what its hardware reads, by number (page/cachemap.rs): 0 and 1 the GPU blocks' window, 2 and 3 the display's phases, 4 and 5 the apps' surfaces, 6 and 7 the display's own buffer, 8 a surface's bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn window(which: u32) -> u32 {
+    use crate::cachemap::{DISPLAY_FB, DISPLAY_PHASES, GPUB_VA, SURFACE_SIZE, SURF_VA};
+    [GPUB_VA.0, GPUB_VA.1, DISPLAY_PHASES.0, DISPLAY_PHASES.1, SURF_VA.0, SURF_VA.1, DISPLAY_FB.0, DISPLAY_FB.1, SURFACE_SIZE].get(which as usize).map_or(0, |&v| v as u32)
 }

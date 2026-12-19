@@ -3,12 +3,18 @@
 import { BLOCK, CORE_BLOCKS, HEAP, PAGES, Ended, imports, newDisk } from "./os-imports.js";
 // The programs this page carries (tools/web-demo.sh writes the list): each a signed capsule beside this file, programs/<name>.vsf.
 import { programs as names } from "./programs.js";
+import { gpu } from "./os-gpu.js";
 
 // The cores beside the kernel's own (kernel/src/demo.rs `boot` says the same seven are up).
 const CORES = 8;
 
-// `say`: a line of the kernel's console. `show(pixels, width, rows)`: a whole frame of the kernel's own painting (the boot ring), u32 G#00RRGGBB pixels.
-export async function start(base, glass, say, show) {
+// The display unit's registers as the display server finds them after a bootloader, by their device addresses (kernel/src/process.rs `HW`; a page plays that range of addresses as plain memory, kernel/src/page/cachemap.rs): DECON's main block and its windows' control, the layer's reader, the TE pin's bank, the link.
+const DECON = 0x19470000, WINCON = 0x194A0000, DMA0 = 0x19900000, GPP0 = 0x10840000, DSIM = 0x19440000;
+// DECON's frame start, the display server's frame clock (process.rs `IRQ_DECON0_FRAME_START`).
+const FRAME_START = 275;
+
+// `canvas`: the glass, `glass` its size in pixels. `say`: a line of the kernel's console.
+export async function start(base, canvas, glass, say) {
     if (!crossOriginIsolated) throw new Error("this page was not served cross-origin isolated, so the browser gives it no shared memory");
     const kmod = await WebAssembly.compileStreaming(fetch(base + "ferros_demo.wasm"));
     let memory;
@@ -26,19 +32,38 @@ export async function start(base, glass, say, show) {
         else say("page: no capsule for " + n + "\n");
     }));
     const workers = new Set();
-    // The page's own instance of the kernel, on the block after the cores': to give a thread's block back to the kernel heap once its worker has ended.
-    const own = new WebAssembly.Instance(kmod, imports(memory, disk, glass, () => {})).exports;
+    // The page's own instance of the kernel, on the block after the cores': to give a thread's block back to the kernel heap once its worker has ended, and for the page's hardware (the GPU, the panel) to wake what waits on it.
+    const own = new WebAssembly.Instance(kmod, imports(memory, disk, glass, (m) => { if (m.log !== undefined) say(m.log); })).exports;
     own.__stack_pointer.value = CORE_BLOCKS + (CORES + 1) * BLOCK;
     own.core_enter(CORES);
+    // The registers, a word at a device address.
+    const reg = new Uint32Array(memory.buffer);
+    const get = (at) => Atomics.load(reg, at >>> 2), set = (at, v) => Atomics.store(reg, at >>> 2, v);
+    // The pipe as a bootloader leaves it running: the TE pin on its function, the base layer on window 5, the glass's raster at the layer's reader (payloads/display main.rs `RDMA_IMG_SIZE`), and the link up with its four data lanes and its clock lane, its command FIFOs empty and nothing in its receive FIFO (crates/dsi `alive`, `wait_fifo`, `read`).
+    // What the display sends the panel goes nowhere, there being no panel but the page, and what it asks the panel is never answered.
+    set(GPP0, 2 << 12);
+    set(WINCON + 5 * 0x1000, 1);
+    set(DMA0 + 0x1C, glass[1] * 65536 + glass[0]);
+    set(DSIM + 0x4C, 0x1F);
+    set(DSIM + 0x68, 1 << 12 | 1 << 10 | 1 << 8);
+    // The GPU: the browser's, or none, and then the glass shows nothing the GPU composes.
+    let service = null;
+    try {
+        service = await gpu(own, memory, { base, canvas, say: (line) => say(line + "\n") });
+    } catch (e) {
+        say("page: no GPU: " + e.message + "\n");
+    }
     const worker = (init) => {
         const w = new Worker(base + "os-worker.js", { type: "module" });
         workers.add(w);
         w.onmessage = ({ data }) => {
             if (data.log !== undefined) say(data.log);
             else if (data.thread !== undefined) worker({ block: data.thread });
+            else if (data.gpu) { try { if (!service) say("page: a word for the GPU before it is up: lost\n"); service?.handle(...data.gpu); } catch (e) { say("page: the GPU threw: " + (e.stack || e) + "\n"); } }
             else if (data.present) {
-                const [fb, width, rows, stride] = data.present;
-                show(new Uint32Array(memory.buffer, fb, stride * rows).slice(), width, rows, stride);
+                // The kernel's own painting (its boot ring), eight bits a channel.
+                const [fb, width, rows] = data.present;
+                service?.show(fb, width, rows, false);
             } else if (data.done !== undefined) {
                 w.terminate();
                 workers.delete(w);
@@ -49,5 +74,22 @@ export async function start(base, glass, say, show) {
         w.postMessage({ kmod, memory, disk, glass, ...init });
     };
     for (let c = 0; c < CORES; c++) worker({ core: c, block: CORE_BLOCKS + c * BLOCK, heap: HEAP, programs: c === 0 ? programs : undefined });
-    return { memory, stop() { for (const w of workers) w.terminate(); } };
+    // The panel: at each of the page's frames, when the display has armed one (DECON's trigger on and not masked, payloads/display main.rs `arm`), the frame starts: what the layer's reader points at is on the glass, the frame-start bit is pending and its line raised.
+    // The display arms frames before it has pointed the layer at one of its own, and the kernel's ring stays until then. The pixels are ten bits a channel once the display's modeset has said so (modeset.rs `GLOBAL_CON_TEN_BPC`).
+    let frames = 0;
+    const tick = () => {
+        const trigger = get(DECON + 0x30);
+        if ((trigger & 1) === 1 && (trigger & 16) === 0) {
+            const layer = get(DMA0 + 0x40);
+            if (layer !== 0) {
+                if (frames++ === 0) say("page: the display's first frame is on the glass\n");
+                service?.show(layer, glass[0], glass[1], (get(DECON + 0x20) >>> 20 & 1) === 1);
+            }
+            set(DECON + 0x70, get(DECON + 0x70) | 1 << 12);
+            own.line_raise(FRAME_START);
+        }
+        requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+    return { memory, own, service, stop() { for (const w of workers) w.terminate(); } };
 }

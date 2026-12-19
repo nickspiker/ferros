@@ -30,7 +30,7 @@ function thread(k, memory, tell) {
     const image = word(IMAGE), view = new DataView(memory.buffer);
     const moduleLen = Number(view.getBigUint64(image + 24, true)), dataLen = Number(view.getBigUint64(image + 32, true)), tableLen = Number(view.getBigUint64(image + 40, true));
     const program = new WebAssembly.Module(new Uint8Array(memory.buffer, image + HEADER, moduleLen).slice());
-    // The module's own data lies right after its image, in the zeroed memory the kernel maps there (the image's length is a multiple of 16, the most a module's data is aligned to), and its heap after that.
+    // The module's own data lies right after its image, in the zeroed memory the kernel maps there (tools/page-image pads the image to the alignment the module's data asks), and its heap after that.
     const base = image + word(IMAGE_LEN);
     const fixed = (v) => new WebAssembly.Global({ value: "i32" }, v);
     const table = new WebAssembly.Table({ initial: tableLen + 1, element: "anyfunc" });
@@ -46,6 +46,8 @@ function thread(k, memory, tell) {
         env: { memory, __indirect_function_table: table, __stack_pointer: new WebAssembly.Global({ value: "i32", mutable: true }, word(SP)), __memory_base: fixed(base), __table_base: fixed(1) },
         "GOT.mem": got,
         ferros: k,
+        // The page's own hardware, for the one program that is its driver (tools/web-kernel/gpu): a word to the page's GPU, which the page's own thread serves (os-gpu.js `handle`).
+        page: { gpu: (kind, at) => tell({ gpu: [kind, at >>> 0] }) },
     }).exports;
     const arg = (i) => k.thread_start(i);
     try {

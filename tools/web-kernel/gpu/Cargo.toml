@@ -1,0 +1,20 @@
+[package]
+name = "page-gpu"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The GPU service of ferros's demo build (the kernel in a browser page): the program that holds the `gpu` endpoint there, between the kernel's calls and the page's own GPU (tools/web-kernel/host/os-gpu.js over WebGPU). The device's is payloads/gpu, the Mali's driver."
+
+# Its own workspace: a program for wasm32 alone (it imports the page), built by tools/web-demo.sh and by nothing a device's build names.
+[workspace]
+
+[[bin]]
+name = "gpu"
+path = "src/main.rs"
+
+[dependencies]
+ferros_sys = { path = "../../../crates/sys" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3

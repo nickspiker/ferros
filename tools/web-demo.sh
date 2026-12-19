@@ -18,19 +18,31 @@ cargo build -q -p ferros-bridge
 mkdir -p "$out/programs" "$here/target/web-demo/images"
 cp "$here/target/demo/wasm32-unknown-unknown/release/ferros_demo.wasm" "$out/"
 # The programs, each with its heap ceiling's log2: a page's memory is 32 bits wide and every program's window lies in one GiB of it, so "what the device holds" is cut to this (tools/page-image).
-declare -A heap=([init]=24)
-order="init"
+declare -A heap=([init]=24 [display]=27 [touch]=24)
+order="init display touch"
+# The display is a production build (FERROS_PRODUCTION, docs/FLASHER.md "Production images"): no orange outside the glass's edge, no development pages or ops.
+# The touch server is not: the page's pointers reach it thru its injection op, which a production build does not have, there being no touch controller behind its port to play instead.
+declare -A production=([display]=1)
+# Where a payload's build writes its GPU kernels' shaders, each under its recording's key (payloads/display build.rs `loaded`): the page's GPU service reads them from there.
+mkdir -p "$out/kernels"
+export FERROS_WEB_KERNELS="$out/kernels"
 pie="$shared -C relocation-model=pic -C link-arg=--experimental-pic -C link-arg=-pie -C link-arg=--unresolved-symbols=import-dynamic"
 for p in $order; do
+    if [ -n "${production[$p]}" ]; then export FERROS_PRODUCTION=1; else unset FERROS_PRODUCTION; fi
     RUSTFLAGS="$pie" cargo +nightly rustc $std -p "ferros-payload-$p" --bin "$p" --target wasm32-unknown-unknown --release --target-dir "$here/target/web-demo"
     "$here/tools/page-image/target/release/page-image" "$here/target/web-demo/wasm32-unknown-unknown/release/$p.wasm" "$here/target/web-demo/images/$p.bin" "${heap[$p]}"
     FERROS_DEV_KEY="$key" "$here/target/debug/ferros-bridge" capsule "$here/target/web-demo/images/$p.bin" "$out/programs/$p.vsf"
 done
+# The GPU service: on a page the program between the kernel's `gpu` endpoint and the page's own GPU (tools/web-kernel/gpu), stored under the name the kernel starts the service by.
+RUSTFLAGS="$pie" cargo +nightly rustc $std --manifest-path "$here/tools/web-kernel/gpu/Cargo.toml" --bin gpu --target wasm32-unknown-unknown --release --target-dir "$here/target/web-demo"
+"$here/tools/page-image/target/release/page-image" "$here/target/web-demo/wasm32-unknown-unknown/release/gpu.wasm" "$here/target/web-demo/images/gpu.bin"
+FERROS_DEV_KEY="$key" "$here/target/debug/ferros-bridge" capsule "$here/target/web-demo/images/gpu.bin" "$out/programs/gpu.vsf"
+order="$order gpu"
 {
     echo "// The programs this page carries (tools/web-demo.sh writes this file)."
     echo "export const programs = ["
     for p in $order; do echo "    \"$p\","; done
     echo "];"
 } > "$out/programs.js"
-cp "$here"/tools/web-kernel/host/os*.js "$here/tools/web-kernel/host/os.html" "$out/"
+cp "$here"/tools/web-kernel/host/os*.js "$here/tools/web-kernel/host/diff.js" "$here/tools/web-kernel/host/os.html" "$out/"
 ls -l "$out" "$out/programs"

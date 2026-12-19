@@ -451,6 +451,11 @@ fn cur_get() -> Option<usize> {
 pub fn page_current() -> Option<usize> {
     cur_get()
 }
+/// And a third, for the page's own hardware (its GPU, page/cores.rs `wake_word`): every thread waiting on the word at `addr` made runnable, whatever process it is in, as a device's GPU service wakes a client's word (`wake_range`). Under the lock.
+#[cfg(ferros_demo)]
+pub fn page_wake(addr: usize) -> u64 {
+    wake_range(addr, addr + 8)
+}
 #[cfg(ferros_demo)]
 pub fn page_thread(t: usize) -> Option<(u64, usize, usize)> {
     proc_of(t).map(|p| (p.epoch, p.arc.base, p.arc.size))
@@ -3262,8 +3267,10 @@ pub static DMA: &[Dma] = &[
     // The GPU blocks' window whole (cachemap GPUB_VA; until 2026-11-13 the fixed 128 MiB layer arena at G#9800_0000, by the same name): CPU write-back, the GPU coherent. The GPU service's (it reads a client's kernel from the client's own block) and init's to pass on, which passes a block of it (SYS_SPAWN); no client holds it whole.
     Dma { name: "arena", base: crate::cachemap::GPUB_VA.0, size: crate::cachemap::GPUB_VA.1 - crate::cachemap::GPUB_VA.0 },
     // Each slot alone, a GPU client's own block when given (`NewRegion`, `block_grow`): its frames taken from the pool as it is given and as its holder asks for more (SYS_DMA x1 = 2), given back when its holder ends; its size the frames it holds (`region`). Must stay consecutive and in order: `gpub0() + k` is slot k. Never granted by name (`resolve`), only given.
-    gpu_block_slot(0), gpu_block_slot(1), gpu_block_slot(2), gpu_block_slot(3), gpu_block_slot(4), gpu_block_slot(5), gpu_block_slot(6), gpu_block_slot(7),
-    gpu_block_slot(8), gpu_block_slot(9), gpu_block_slot(10), gpu_block_slot(11), gpu_block_slot(12), gpu_block_slot(13), gpu_block_slot(14), gpu_block_slot(15),
+    gpu_block_slot(0), gpu_block_slot(1),
+    // A demo has the two above alone: a page's addresses hold no more blocks at a block's full size (page/cachemap.rs `GPU_BLOCK_SLOTS`).
+    #[cfg(not(ferros_demo))] gpu_block_slot(2), #[cfg(not(ferros_demo))] gpu_block_slot(3), #[cfg(not(ferros_demo))] gpu_block_slot(4), #[cfg(not(ferros_demo))] gpu_block_slot(5), #[cfg(not(ferros_demo))] gpu_block_slot(6), #[cfg(not(ferros_demo))] gpu_block_slot(7),
+    #[cfg(not(ferros_demo))] gpu_block_slot(8), #[cfg(not(ferros_demo))] gpu_block_slot(9), #[cfg(not(ferros_demo))] gpu_block_slot(10), #[cfg(not(ferros_demo))] gpu_block_slot(11), #[cfg(not(ferros_demo))] gpu_block_slot(12), #[cfg(not(ferros_demo))] gpu_block_slot(13), #[cfg(not(ferros_demo))] gpu_block_slot(14), #[cfg(not(ferros_demo))] gpu_block_slot(15),
     // The AoC's IPC control block and its services' rings (aoc.rs IPC, cachemap.rs AOC_IPC), EL0 Device memory for the sensors process: com.google.usf's rings lie in its first G#85000 bytes.
     Dma { name: "aoc-ipc", base: crate::cachemap::AOC_IPC.0, size: crate::cachemap::AOC_IPC.1 - crate::cachemap::AOC_IPC.0 },
     // The AoC's playback and capture rings, which lie past `aoc-ipc` (cachemap.rs AOC_PLAY_LO, AOC_PLAY_HI and AOC_CAPTURE: the sizes' WHY, and what else of the AoC's heap they reach): the audio service's alone (service.rs `audio_grants`). The playback ring straddles G#9600_0000, so it takes two.
@@ -3813,7 +3820,7 @@ fn surfaces_ring() {
 
 /// The GPU blocks a spawn can give out at once (cachemap GPU_BLOCK_SLOTS), and where the first slot is in `DMA`.
 pub const GPU_BLOCK_SLOTS: usize = crate::cachemap::GPU_BLOCK_SLOTS;
-const _: () = assert!(GPU_BLOCK_SLOTS == 16, "the DMA table lists sixteen GPU block slots");
+const _: () = assert!(GPU_BLOCK_SLOTS == if cfg!(ferros_demo) { 2 } else { 16 }, "the DMA table lists sixteen GPU block slots, a demo's two");
 fn gpub0() -> usize {
     DMA.iter().position(|r| r.name == "gpu-block").unwrap()
 }

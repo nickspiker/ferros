@@ -105,10 +105,11 @@ fn main() {
         }
     }
     let Some(data) = data else { fail("the module has no dylink.0 section: build it position independent (tools/web-demo.sh)") };
-    // The page puts the module's data right after the image, which ends on a multiple of 16: a module whose data wants more is refused here, not started askew.
-    if align > 4 {
-        fail(&format!("the module's data is aligned to 2^{align}, and an image's end only to 2^4"));
+    // The page puts the module's data right after the image, so the image is padded to end on the data's alignment, 16 at the least. An image begins a page into its arc (process.rs `CODE`) and an arc on a frame, so an alignment up to a page holds wherever the arc is; a module whose data wants more is refused here, not started askew.
+    if align > 12 {
+        fail(&format!("the module's data is aligned to 2^{align}, and an image's place only to 2^12"));
     }
+    let pad = 1usize << align.max(4);
     let data = (data as u64).next_multiple_of(16);
     // The lesser of what the program declared and what its page has addresses for. A program that declared no heap (its own static one) keeps none.
     let ceiling = declared.min(1 << given);
@@ -121,7 +122,7 @@ fn main() {
     out[40..48].copy_from_slice(&(table as u64).to_le_bytes());
     out[48..56].copy_from_slice(&ceiling.to_le_bytes());
     out.extend_from_slice(&module);
-    out.resize(out.len().next_multiple_of(16), 0);
+    out.resize(out.len().next_multiple_of(pad), 0);
     std::fs::write(&args[2], &out).unwrap_or_else(|e| fail(&format!("{}: {e}", args[2])));
     println!("page-image: {} -> {}: A#{} bytes, data A#{}, table A#{}, flags G#{flags:X}, heap ceiling G#{ceiling:X}", args[1], args[2], out.len(), data, table);
 }

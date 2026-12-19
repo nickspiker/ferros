@@ -55,15 +55,16 @@ pub const SURFACE_PORCH: usize = 64;
 pub const SURFACE_SLOTS: usize = 16;
 pub const SURF_VA: (usize, usize) = (0x2000_0000, 0x2000_0000 + SURFACE_SLOTS * SURFACE_SIZE);
 
-/// The pucks: the device's sixteen slots of 64 MiB.
-pub const PUCK_SIZE: usize = 64 << 20;
+/// The pucks: the device's sixteen slots, each half the device's 64 MiB of addresses so the GPU blocks fit after them. A square that asks past its slot is refused more, as on a device.
+pub const PUCK_SIZE: usize = 32 << 20;
 pub const PUCK_SLOTS: usize = 16;
 pub const PUCK_VA: (usize, usize) = (0x4000_0000, 0x4000_0000 + PUCK_SLOTS * PUCK_SIZE);
 
-/// The GPU blocks: sixteen slots as on the device, each a sixteenth of the device's most so they fit.
-pub const GPU_BLOCK_MOST: usize = 32 << 20;
-pub const GPU_BLOCK_SLOTS: usize = 16;
-pub const GPUB_VA: (usize, usize) = (0x8000_0000, 0x8000_0000 + GPU_BLOCK_SLOTS * GPU_BLOCK_MOST);
+/// The GPU blocks: a block's addresses are the device's most (crates/sys `GPU_BLOCK_MOST`), since the display's block at the device's raster grows to that; so two of them, where a device has sixteen (process.rs `DMA` lists as many). The display holds one.
+pub const GPU_BLOCK_MOST: usize = 512 << 20;
+pub const GPU_BLOCK_SLOTS: usize = 2;
+pub const GPUB_VA: (usize, usize) = (0x6000_0000, 0x6000_0000 + GPU_BLOCK_SLOTS * GPU_BLOCK_MOST);
+const _: () = assert!(PUCK_VA.1 <= GPUB_VA.0 && GPUB_VA.1 <= DISPLAY_PHASES.0, "the pucks, the GPU blocks and the display's larger windows follow one another");
 
 /// The camera: no camera on a page; the windows stand, small, for what is sized by them.
 pub const CAM_VA: (usize, usize) = (0xA800_0000, 0xA820_0000);
