@@ -139,7 +139,9 @@ const PRESENT = `
         colour = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         if ((V.w & 1u) == 1u) {
             let w = P[V.x + u32(g.y) * V.y + u32(g.x)];
-            colour = vec4<f32>(vec3<f32>(f32((w >> 2u) & 1023u), f32((w >> 12u) & 1023u), f32(w >> 22u)) / 1023.0, 1.0);
+            // The display is asked for its brightest on a page (kernel/src/demo.rs boot), and its brightest white is half its panel's peak light (payloads/display panel.rs \`brightness_f\`: one stop under), the panel's light a power of 2.185 of its code.
+            // So the code is scaled until that white is the screen's own (1), and what the display puts above white goes above 1, which a screen with the room shows and any other cuts off (the canvas's extended range).
+            colour = vec4<f32>(vec3<f32>(f32((w >> 2u) & 1023u), f32((w >> 12u) & 1023u), f32(w >> 22u)) * (pow(2.0, 1.0 / 2.185) / 1023.0), 1.0);
             // The kernel's own painting before the display's first frame (its boot ring): eight bits a channel, red highest.
             if ((V.w & 2u) == 0u) {
                 colour = vec4<f32>(vec3<f32>(f32((w >> 16u) & 255u), f32((w >> 8u) & 255u), f32(w & 255u)) / 255.0, 1.0);
@@ -430,8 +432,9 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0 }) {
 
     // The glass: the frame at an address, drawn on the canvas.
     const context = canvas.getContext("webgpu");
-    const format = navigator.gpu.getPreferredCanvasFormat();
-    context.configure({ device, format, alphaMode: "premultiplied" });
+    // Sixteen-bit floats in the extended range, so light above the screen's white is kept for a screen that shows it; Display P3, the nearest a browser has to the panel's own primaries.
+    const format = "rgba16float";
+    context.configure({ device, format, alphaMode: "premultiplied", colorSpace: "display-p3", toneMapping: { mode: "extended" } });
     const module = device.createShaderModule({ code: PRESENT });
     const present = device.createRenderPipeline({ layout: "auto", vertex: { module, entryPoint: "v" }, fragment: { module, entryPoint: "f", targets: [{ format }] } });
     const view = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });

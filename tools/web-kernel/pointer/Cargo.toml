@@ -1,0 +1,20 @@
+[package]
+name = "page-pointer"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The pointers of ferros's demo build (the kernel in a browser page): the program that hands the page's fingers and mouse to the device's touch server, by the injection op a development build of it has (docs/INPUT-INJECT.md)."
+
+# Its own workspace: a program for wasm32 alone (it imports the page), built by tools/web-demo.sh and by nothing a device's build names.
+[workspace]
+
+[[bin]]
+name = "pointer"
+path = "src/main.rs"
+
+[dependencies]
+ferros_sys = { path = "../../../crates/sys" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3

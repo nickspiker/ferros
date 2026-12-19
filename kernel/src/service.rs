@@ -2035,6 +2035,14 @@ fn start_home(store: &mut Option<ShimStore>) -> bool {
             None => crate::process::push_console(b"home: no gpu capsule in the vault\n"),
         }
     }
+    // A demo's pointers (tools/web-kernel/pointer): the page's fingers and mouse, handed to the touch server as an injector's are (payloads/touch op 3). A page has no touch controller for the server to read.
+    #[cfg(ferros_demo)]
+    if let Some(pc) = vault(|| store.as_mut().and_then(|s| crate::system::get(s, "pointer").ok().flatten())) {
+        match crate::process::spawn_capsule(b"pointer", &pc, b"", &[crate::process::Grant::Use(b"touch")], &sealed) {
+            Ok(o) => mark_ran(&o),
+            Err(e) => crate::process::push_console(alloc::format!("home: pointer refused: {e}\n").as_bytes()),
+        }
+    }
     // The pipe stays at ABL's 8 bpc here: the display server takes it to the 10 bpc blend at its start (payloads/display modeset.rs; KERNEL-OUT.md decision 6, 2026-11-01).
     // The touch controller is the touch process's to bring up (its `touch` power switch, then the ready event and scan mode: payloads/touch; KERNEL-OUT.md move 1).
     #[cfg(not(ferros_init_refuse))]

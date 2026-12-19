@@ -46,8 +46,9 @@ function thread(k, memory, tell) {
         env: { memory, __indirect_function_table: table, __stack_pointer: new WebAssembly.Global({ value: "i32", mutable: true }, word(SP)), __memory_base: fixed(base), __table_base: fixed(1) },
         "GOT.mem": got,
         ferros: k,
-        // The page's own hardware, for the one program that is its driver (tools/web-kernel/gpu): a word to the page's GPU, which the page's own thread serves (os-gpu.js `handle`).
-        page: { gpu: (kind, at) => tell({ gpu: [kind, at >>> 0] }) },
+        // The page's own hardware, for the program that is its driver (tools/web-kernel/gpu): a word to the page's GPU, which the page's own thread serves (os-gpu.js `handle`).
+        // And its pointers' (tools/web-kernel/pointer): where the ring the page writes its pointer events into lies.
+        page: { gpu: (kind, at) => tell({ gpu: [kind, at >>> 0] }), pointer: (at) => tell({ pointer: at >>> 0 }) },
     }).exports;
     const arg = (i) => k.thread_start(i);
     try {

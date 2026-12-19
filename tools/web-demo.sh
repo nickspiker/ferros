@@ -33,11 +33,13 @@ for p in $order; do
     "$here/tools/page-image/target/release/page-image" "$here/target/web-demo/wasm32-unknown-unknown/release/$p.wasm" "$here/target/web-demo/images/$p.bin" "${heap[$p]}"
     FERROS_DEV_KEY="$key" "$here/target/debug/ferros-bridge" capsule "$here/target/web-demo/images/$p.bin" "$out/programs/$p.vsf"
 done
-# The GPU service: on a page the program between the kernel's `gpu` endpoint and the page's own GPU (tools/web-kernel/gpu), stored under the name the kernel starts the service by.
-RUSTFLAGS="$pie" cargo +nightly rustc $std --manifest-path "$here/tools/web-kernel/gpu/Cargo.toml" --bin gpu --target wasm32-unknown-unknown --release --target-dir "$here/target/web-demo"
-"$here/tools/page-image/target/release/page-image" "$here/target/web-demo/wasm32-unknown-unknown/release/gpu.wasm" "$here/target/web-demo/images/gpu.bin"
-FERROS_DEV_KEY="$key" "$here/target/debug/ferros-bridge" capsule "$here/target/web-demo/images/gpu.bin" "$out/programs/gpu.vsf"
-order="$order gpu"
+# The page's own two programs (tools/web-kernel/gpu, tools/web-kernel/pointer), each stored under the name the kernel starts it by: the GPU service, between the kernel's `gpu` endpoint and the page's own GPU, and the pointers, from the page's fingers and mouse to the touch server.
+for p in gpu pointer; do
+    RUSTFLAGS="$pie" cargo +nightly rustc $std --manifest-path "$here/tools/web-kernel/$p/Cargo.toml" --bin "$p" --target wasm32-unknown-unknown --release --target-dir "$here/target/web-demo"
+    "$here/tools/page-image/target/release/page-image" "$here/target/web-demo/wasm32-unknown-unknown/release/$p.wasm" "$here/target/web-demo/images/$p.bin"
+    FERROS_DEV_KEY="$key" "$here/target/debug/ferros-bridge" capsule "$here/target/web-demo/images/$p.bin" "$out/programs/$p.vsf"
+done
+order="$order gpu pointer"
 {
     echo "// The programs this page carries (tools/web-demo.sh writes this file)."
     echo "export const programs = ["

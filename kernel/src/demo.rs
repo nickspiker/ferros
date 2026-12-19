@@ -170,7 +170,8 @@ pub extern "C" fn boot(heap: usize, heap_len: usize) -> ! {
     platform::pstore(alloc::format!("ferros: vault probe: opened {} verified {} sealed {} stage {}\n", probe.opened, probe.verified, probe.sealed, probe.stage).as_bytes());
     // The programs the page carries, into the vault under their plain names, as a device's install stores them thru its door: each whose bytes the vault does not hold already. The kernel then starts them from the vault as it does on a device, by the same gate.
     if let Some(s) = store.as_mut() {
-        for name in ferros_kist::system::NAMES.iter().chain(ferros_kist::system::VALUE_NAMES.iter()) {
+        // And the page's own one a device has no name for: its pointers (tools/web-kernel/pointer).
+        for name in ferros_kist::system::NAMES.iter().chain(ferros_kist::system::VALUE_NAMES.iter()).chain(["pointer"].iter()) {
             let Some(capsule) = platform::component(name) else { continue };
             if s.value_blake3(name).ok().flatten() == Some(*blake3::hash(&capsule).as_bytes()) {
                 continue;
@@ -190,7 +191,8 @@ pub extern "C" fn boot(heap: usize, heap_len: usize) -> ! {
         }
     }
     base::load(tatau::base().code(), 0, false, false);
-    process::set_pref(process::PREF_BRIGHTNESS, 2 << 5);
+    // A page's panel is the person's own screen, whose brightness is theirs to set on it: the display is asked for its brightest, so its white is the screen's.
+    process::set_pref(process::PREF_BRIGHTNESS, 0);
     if let Some(doc) = store.as_mut().and_then(|s| s.get_by_key(settings::KEY).ok().flatten()) {
         let _ = settings::apply(&doc, false);
     }
