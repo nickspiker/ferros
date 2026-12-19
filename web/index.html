@@ -3,8 +3,8 @@
   You read source. Of course you do :)
   This page runs no script, sets no cookie, fetches no font and nothing from anyone else's computer.
   It has one picture, the mark, and one thing to touch: the circle that asks "Ready?".
-  The circle is a plain link to /alumina/, ferros's deck in your browser as WebAssembly.
-  That page runs scripts, and says in its own source what they are (tools/web-deck in the repository).
+  The circle is a plain link to /alumina/, ferros itself in your browser as WebAssembly.
+  That page runs scripts, and names every one of them in its own source.
   The page that says how all of it works is /how/.
 -->
 <html lang="en">
@@ -19,8 +19,9 @@
    <meta property="og:description" content="Everything on your device is an app. Except one thing.">
    <style>
       :root {
-         /* The one scaling base, no pixels anywhere: a part of the window's width plus the same part of its height, so nothing steps as the window turns or changes shape. */
-         --u: calc(0.59vw + 0.59vh);
+         /* The one scaling base, no pixels anywhere: the reader's own text size (the browser's, set for that display by its maker or by the reader) plus a part of the window's width.
+            Never the window's height: this page scrolls, and a browser changes its window's height under the reader (bars that come and go, an app's own frame around the page), which rescaled and rewrapped everything while it was being read (2026-12-19). */
+         --u: calc(0.4375rem + 0.25vw);
          --bg: #0a0e13;
          --ink: #e1e8f0;
          --dim: #8b949e;
@@ -43,7 +44,16 @@
          line-height: 1.75;
       }
 
+      /* The circle's glow reaches past a narrow window's sides; it is cut there, where it has faded to nothing, and the page never pans sideways or widens. */
+      html,
+      body {
+         /* `hidden` for a browser from before `clip`. */
+         overflow-x: hidden;
+         overflow-x: clip;
+      }
+
       main {
+         /* The column is thirty ems wide, and no wider than the window leaves room for. */
          width: min(92vw, 30em);
          margin: 0 auto;
          padding: calc(14 * var(--u)) 0 calc(10 * var(--u));
@@ -62,6 +72,7 @@
          line-height: 1.35;
          letter-spacing: 0.01em;
          margin-bottom: calc(4 * var(--u));
+         text-wrap: balance;
       }
 
       h1 span,
@@ -73,6 +84,8 @@
 
       p {
          margin: calc(2 * var(--u)) 0;
+         /* No last line of one short word. */
+         text-wrap: pretty;
       }
 
       .said {
@@ -81,6 +94,7 @@
 
       /* The one thing to touch, and the one word the device itself says before it starts. */
       .puck {
+         position: relative;
          display: flex;
          align-items: center;
          justify-content: center;
@@ -93,9 +107,36 @@
          border-radius: 50%;
          margin: calc(10 * var(--u)) auto calc(5 * var(--u));
          background: radial-gradient(circle, #2c3743 0%, #1b242e 60%, #111820 100%);
-         box-shadow: 0 0 calc(1 * var(--u)) rgba(50, 255, 0, 0.6),
-            0 0 calc(4 * var(--u)) rgba(50, 255, 0, 0.4),
-            0 0 calc(12 * var(--u)) rgba(50, 255, 0, 0.25);
+      }
+
+      /* The glow: a layer of its own behind the circle, green at a falling opacity, worked out at every pixel from its distance to the centre.
+         It was three blurred shadows, which one renderer drew in squares with a visible step where two met (2026-12-19); the stops are those shadows' own falloff, sampled. */
+      .puck::before {
+         content: "";
+         position: absolute;
+         inset: calc(-16 * var(--u));
+         border-radius: 50%;
+         z-index: -1;
+         pointer-events: none;
+         background: radial-gradient(closest-side,
+               rgba(50, 255, 0, 0.51) 40.74%,
+               rgba(50, 255, 0, 0.4126) 41.67%,
+               rgba(50, 255, 0, 0.3291) 42.59%,
+               rgba(50, 255, 0, 0.2687) 43.52%,
+               rgba(50, 255, 0, 0.2292) 44.44%,
+               rgba(50, 255, 0, 0.1825) 46.3%,
+               rgba(50, 255, 0, 0.15) 48.15%,
+               rgba(50, 255, 0, 0.1233) 50%,
+               rgba(50, 255, 0, 0.1018) 51.85%,
+               rgba(50, 255, 0, 0.0716) 55.56%,
+               rgba(50, 255, 0, 0.0529) 59.26%,
+               rgba(50, 255, 0, 0.0402) 62.96%,
+               rgba(50, 255, 0, 0.0305) 66.67%,
+               rgba(50, 255, 0, 0.0228) 70.37%,
+               rgba(50, 255, 0, 0.0119) 77.78%,
+               rgba(50, 255, 0, 0.0057) 85.19%,
+               rgba(50, 255, 0, 0.0025) 92.59%,
+               rgba(50, 255, 0, 0) 100%);
       }
 
       .puck:focus-visible {
