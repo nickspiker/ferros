@@ -168,6 +168,19 @@ pub extern "C" fn boot(heap: usize, heap_len: usize) -> ! {
     }
     checklist::step(checklist::Step::Protect);
     platform::pstore(alloc::format!("ferros: vault probe: opened {} verified {} sealed {} stage {}\n", probe.opened, probe.verified, probe.sealed, probe.stage).as_bytes());
+    // The programs the page carries, into the vault under their plain names, as a device's install stores them thru its door: each whose bytes the vault does not hold already. The kernel then starts them from the vault as it does on a device, by the same gate.
+    if let Some(s) = store.as_mut() {
+        for name in ferros_kist::system::NAMES.iter().chain(ferros_kist::system::VALUE_NAMES.iter()) {
+            let Some(capsule) = platform::component(name) else { continue };
+            if s.value_blake3(name).ok().flatten() == Some(*blake3::hash(&capsule).as_bytes()) {
+                continue;
+            }
+            flashlog::line(&match s.set(name, &capsule) {
+                Ok(_) => alloc::format!("demo: {name} from the page into the vault, A#{} bytes", capsule.len()),
+                Err(e) => alloc::format!("demo: {name} from the page NOT stored: {e:?}"),
+            });
+        }
+    }
     // No bootloader's slot on a page: the programs are the plain names' (system.rs `boot`), and there is nothing to mark.
     let _ = store.as_mut().is_some_and(system::boot);
     checklist::step(checklist::Step::Slot);

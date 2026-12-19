@@ -3299,7 +3299,11 @@ pub fn recv_long(cap: u64, buf: &mut [u8], token: &mut [u8; 32], poll: bool) -> 
 /// A new thread of this process: `entry(arg)` on `stack` (its top is the thread's SP; give it 16 KiB or more), runnable at once while the caller carries on. Threads share the arc and every capability; they are not addressable (KERNEL.md "Threads, interrupts and cores"). Returns 0 or ERR.
 pub fn thread_spawn(entry: extern "C" fn(u64) -> !, stack: &mut [u8], arg: u64) -> u64 {
     let top = unsafe { stack.as_mut_ptr().add(stack.len()) };
-    svc(nr::THREAD_SPAWN, off(entry as usize as *const u8), off(top), arg, 0, 0)
+    #[cfg(target_arch = "aarch64")]
+    return svc(nr::THREAD_SPAWN, off(entry as usize as *const u8), off(top), arg, 0, 0);
+    // A WebAssembly build's function is no address in its memory: it is its place in the module's table, and that number goes as the entry's offset for the machine under it to call (tools/web-kernel/host/os-worker.js).
+    #[cfg(target_arch = "wasm32")]
+    return svc(nr::THREAD_SPAWN, entry as usize as u64, off(top), arg, 0, 0);
 }
 
 /// This thread ends with `value`; the last thread of a process ends the process.
@@ -4957,15 +4961,31 @@ _entry:
     };
 }
 
-/// The WebAssembly build's entry (docs/TOKA.md "The image"): toka's image calls the module's exported `_ferros_main` with the kernel's grants offset, input offset and input length, so this exports one that calls `main`; the growing heap's words are the image's toka writes, so they are taken and not used here.
+/// The WebAssembly build's entry (docs/TOKA.md "The image"): the image calls the module's exported `_ferros_main` with the kernel's grants offset, input offset and input length, so this exports one that calls `main`.
+/// The growing heap's two words (the flags and the ceiling, as the native forms above put them in the header) go into a section of the module's own, `ferros.image`: four bytes of flags, eight of ceiling, for whoever writes the image's header (tools/page-image for a page).
 #[cfg(target_arch = "wasm32")]
 #[macro_export]
 macro_rules! entry {
-    ($main:path $(, $($rest:tt)*)?) => {
+    ($main:path) => {
+        $crate::entry!(@image $main, 0u32, 0u64);
+    };
+    ($main:path, grows $ceiling:expr) => {
+        $crate::entry!(@image $main, 1u32, $ceiling as u64);
+    };
+    ($main:path, grows $ceiling:expr, starts $log2:expr) => {
+        $crate::entry!(@image $main, 1u32 | ((($log2) as u32 & 63) << 8), $ceiling as u64);
+    };
+    (@image $main:path, $flags:expr, $ceiling:expr) => {
         #[unsafe(no_mangle)]
         pub extern "C" fn _ferros_main(grants: u64, input: u64, input_len: u64) {
             $main(grants, input, input_len)
         }
+        #[used]
+        #[unsafe(link_section = "ferros.image")]
+        static __FERROS_IMAGE: [u8; 12] = {
+            let (f, c): ([u8; 4], [u8; 8]) = (($flags).to_le_bytes(), ($ceiling).to_le_bytes());
+            [f[0], f[1], f[2], f[3], c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]
+        };
     };
 }
 

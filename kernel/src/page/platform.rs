@@ -9,6 +9,9 @@ unsafe extern "C" {
     /// The kernel ended and is started again from nothing, as the device's reset does; does not come back.
     #[link_name = "restart"]
     safe fn host_restart() -> !;
+    /// A program the page carries, by name: its capsule's length, and its bytes to `to` when `room` holds them; 0 when the page has none by that name.
+    #[link_name = "component"]
+    fn host_component(name: *const u8, name_len: usize, to: *mut u8, room: usize) -> usize;
 }
 
 /// The device marks a result block in memory that outlives a reset; the names stand so the vault's boot report compiles, and nothing on a page reads them.
@@ -160,4 +163,17 @@ pub fn stall_read(_prev: bool) -> [u64; STALL_WORDS] {
 
 pub fn note_read(_slot: usize) -> u64 {
     0
+}
+
+/// A program the page carries, by its name: its signed capsule, as a device's install is handed it over the cable. None when the page has none by that name.
+pub fn component(name: &str) -> Option<alloc::vec::Vec<u8>> {
+    // SAFETY: the name is read for its length, and nothing is written with no room given.
+    let n = unsafe { host_component(name.as_ptr(), name.len(), core::ptr::null_mut(), 0) };
+    if n == 0 {
+        return None;
+    }
+    let mut v = alloc::vec![0u8; n];
+    // SAFETY: `v` holds the `n` bytes the page said.
+    unsafe { host_component(name.as_ptr(), name.len(), v.as_mut_ptr(), n) };
+    Some(v)
 }

@@ -1,0 +1,9 @@
+[package]
+name = "page-image"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "A ferros program's image for the demo build (the kernel in a browser page): the WebAssembly module a payload builds to, behind the header every ferros image carries, with the header's spare words saying what the page needs to start it."
+
+# Its own workspace, as the other host tools under tools/ have. No dependencies.
+[workspace]

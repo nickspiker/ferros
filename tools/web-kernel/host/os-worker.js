@@ -5,7 +5,7 @@ import { BLOCK, Ended, imports } from "./os-imports.js";
 onmessage = ({ data }) => {
     const { kmod, memory, disk, glass, block } = data;
     const tell = (m) => postMessage(m);
-    const k = new WebAssembly.Instance(kmod, imports(memory, disk, glass, tell)).exports;
+    const k = new WebAssembly.Instance(kmod, imports(memory, disk, glass, tell, data.programs)).exports;
     k.__stack_pointer.value = block + BLOCK;
     try {
         if (data.core !== undefined) {
@@ -21,7 +21,7 @@ onmessage = ({ data }) => {
 
 // A thread's start, as the kernel's frame for it says (kernel/src/page/cores.rs `thread_start`): its program's image, where it begins, on what stack, with what arguments.
 const X0 = 0, X1 = 1, X2 = 2, SP = 3, AT = 4, ARC = 5, IMAGE = 6, IMAGE_LEN = 7, FIRST = 8;
-// A program's image for a page (tools/toka-image): the header every ferros image has (56 bytes, kernel/src/process.rs `has_image_header`), whose spare words say the module's length, the memory its data and zeroed data take, and its table's length; then the module.
+// A program's image for a page (tools/page-image): the header every ferros image has (56 bytes, kernel/src/process.rs `has_image_header`), whose spare words say the module's length, the memory its data and zeroed data take, and its table's length; then the module.
 const HEADER = 56;
 
 function thread(k, memory, tell) {
@@ -34,9 +34,17 @@ function thread(k, memory, tell) {
     const base = image + word(IMAGE_LEN);
     const fixed = (v) => new WebAssembly.Global({ value: "i32" }, v);
     const table = new WebAssembly.Table({ initial: tableLen + 1, element: "anyfunc" });
+    // The addresses a position independent module leaves to whoever loads it. The two a ferros program asks are its data's end by either name, where its heap begins (payload.ld `__bss_end` on a device); any other is said and left 0.
+    const got = {};
+    for (const i of WebAssembly.Module.imports(program)) {
+        if (i.module !== "GOT.mem") continue;
+        const end = i.name === "__bss_end" || i.name === "__heap_base";
+        if (!end) tell({ log: "page: a program asks an address the page does not know: " + i.name + "\n" });
+        got[i.name] = new WebAssembly.Global({ value: "i32", mutable: true }, end ? base + dataLen : 0);
+    }
     const p = new WebAssembly.Instance(program, {
         env: { memory, __indirect_function_table: table, __stack_pointer: new WebAssembly.Global({ value: "i32", mutable: true }, word(SP)), __memory_base: fixed(base), __table_base: fixed(1) },
-        "GOT.mem": { __heap_base: new WebAssembly.Global({ value: "i32", mutable: true }, base + dataLen) },
+        "GOT.mem": got,
         ferros: k,
     }).exports;
     const arg = (i) => k.thread_start(i);

@@ -111,7 +111,8 @@ export class Ended extends Error {
 }
 
 // The imports for one instance of the kernel. `tell`: a message to the page (a worker posts it; the page handles its own).
-export function imports(memory, diskBuffer, glass, tell) {
+// `programs`: the capsules the page carries, by name (os.js fetches them); only the worker that boots the kernel is given any.
+export function imports(memory, diskBuffer, glass, tell, programs = {}) {
     const flash = disk(diskBuffer);
     const text = (at, len) => new TextDecoder().decode(new Uint8Array(memory.buffer, at, len).slice());
     return {
@@ -134,6 +135,13 @@ export function imports(memory, diskBuffer, glass, tell) {
                 }
             },
             restart: () => { tell({ restart: true }); throw new Ended(0); },
+            // A program the page carries, by name: its capsule's length, and its bytes to `to` when `room` holds them; 0 when the page has none by that name.
+            component: (name, nameLen, to, room) => {
+                const c = programs[text(name, nameLen)];
+                if (!c) return 0;
+                if (room >= c.length) new Uint8Array(memory.buffer, to, c.length).set(c);
+                return c.length;
+            },
             civil: (field) => {
                 const d = new Date();
                 return [d.getUTCSeconds(), d.getUTCMinutes(), d.getUTCHours(), d.getUTCDay(), d.getUTCDate(), d.getUTCMonth() + 1, d.getUTCFullYear() - 2000][field];
