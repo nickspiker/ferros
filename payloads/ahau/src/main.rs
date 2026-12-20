@@ -1552,6 +1552,10 @@ impl Ahau {
         match (self.bound, self.holder) {
             (true, _) | (false, 2) => Msg::AttestBound,
             (false, 1) => Msg::AttestUnbound,
+            // A page (the demo build) has no network to say whether an identity holds the device, and its kernel binds it to the first handle attested (kernel service.rs): unbound is what it is.
+            #[cfg(target_arch = "wasm32")]
+            _ => Msg::AttestUnbound,
+            #[cfg(not(target_arch = "wasm32"))]
             _ => Msg::AttestPresent,
         }
     }

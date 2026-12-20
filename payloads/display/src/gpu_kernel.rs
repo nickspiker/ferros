@@ -155,6 +155,11 @@ pub fn record() -> Compiled {
                 let sy = U::select(ringed, ry0 + U::select(r.ge(h), r - h, r), y);
                 let i = sy.wrapping_mul(w) + x;
                 let (lo, hi) = (ssa::load(s, i, 3, 0), ssa::load(s, i, 3, 4));
+                // A window of working values (bit 3): each channel's g2t code by the table (bake.rs `working_row`, one 16-bit load a channel), its fourth lane as it is; a warp with no such pixel loads nothing.
+                let (lo, hi) = ssa::when((flags & U::splat(8)).ne(zero), (lo, hi), || {
+                    let code = |v: U| ssa::load16(slot::WBAKE, v, 1, 0);
+                    (code(lo & low) | (code(lo >> 16) << 16), code(hi & low) | (hi & U::splat(0xFFFF_0000)))
+                });
                 // A see-through pixel of a window not opaque: nothing (main.rs `clear_mark`); an opaque window's pixel as it is.
                 let keep = U::from_mask((hi >> 31).eq(zero) | (flags & U::splat(1)).ne(zero));
                 // A fluor window (G2t16: α in bits 48-63, each channel's darkness, red in 32-47): each channel α less its darkness, its light over black (bake.rs `g2t_identity`); no flags. WHY the select: the pixels are another process's, and darkness ≤ α is fluor's invariant there, not one the display can prove; a pixel breaking it is black on that channel, never a wrapped code (which would index far past the light table).

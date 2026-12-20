@@ -54,6 +54,9 @@ pub const P_LIGHT_AT: usize = (49 << 20) + (256 << 10);
 pub const P_CODE_AT: usize = (49 << 20) + (512 << 10);
 /// The room's set's words (`set_words`) where the layered kernel reads them (it has no uniform slots to spare).
 pub const P_SETS_AT: usize = (49 << 20) + (768 << 10);
+/// A working value's g2t code (bake.rs `Bake::working_row`, the identity): 2^16 u16, by the value, which a window shown in working values (ferros_sys `window::WORKING`) is read thru.
+pub const W_BAKE_AT: usize = (49 << 20) + (832 << 10);
+const _: () = assert!(P_SETS_AT + 8 * SET_SLOTS as usize <= W_BAKE_AT && W_BAKE_AT + (2 << 16) <= SHARED_AT, "the working values' table lies past the sets' words and under the workgroup storage");
 
 /// The roll-off on the GPU (present.rs, gpu_kernel.rs `present`): the literal tanh² (sqrt, exp, a reciprocal: three special-function ops a channel) when built with FERROS_PRESENT_EXACT, else the set's polynomial in r = q / (1 + q) as NEON runs it (one reciprocal and FMAs).
 pub const PRESENT_EXACT: bool = option_env!("FERROS_PRESENT_EXACT").is_some();
@@ -221,14 +224,16 @@ pub mod slot {
     pub const GRID: u8 = 4;
     /// [the screen's width][the phase's turn of the thresholds (neon.rs `TURN`) | the channels' masks << 8 (a byte each, R G B: G#FF on, 0 off)].
     pub const SCREEN: u8 = 5;
-    /// Window w's four slots from `WIN + 4 w`: its pixel 0's address, [x0 | y0 << 16][x1 | y1 << 16] its rect, [x0 | x1 << 16][y0 | y1 << 16] its ring's rect, [the ring's origin][bit 0 opaque, bit 1 absolute (ferros_sys `window::ABSOLUTE`), bit 2 fluor's G2t16 (α and darkness) rather than g2t codes].
+    /// Window w's four slots from `WIN + 4 w`: its pixel 0's address, [x0 | y0 << 16][x1 | y1 << 16] its rect, [x0 | x1 << 16][y0 | y1 << 16] its ring's rect, [the ring's origin][bit 0 opaque, bit 1 absolute (ferros_sys `window::ABSOLUTE`), bit 2 fluor's G2t16 (α and darkness) rather than g2t codes, bit 3 working values (ferros_sys `window::WORKING`), each channel read thru `WBAKE`'s table].
     pub const WIN: u8 = 6;
     /// The present (present.rs, gpu_kernel.rs `Present`): the light table (`P_LIGHT_AT`), the code table (`P_CODE_AT`), the room's set's words and the absolute windows' (`set_words`, `SET_SLOTS` each).
     pub const PLIGHT: u8 = WIN + 4 * super::WINDOWS as u8;
     pub const PCODE: u8 = PLIGHT + 1;
     pub const SET: u8 = PCODE + 1;
     pub const SET_ABS: u8 = SET + super::SET_SLOTS;
-    pub const RESERVED: u8 = SET_ABS + super::SET_SLOTS;
+    /// The working values' table (`W_BAKE_AT`).
+    pub const WBAKE: u8 = SET_ABS + super::SET_SLOTS;
+    pub const RESERVED: u8 = WBAKE + 1;
 }
 
 /// The deck's kernel's uniform slots (gpu_deck.rs, step 6).

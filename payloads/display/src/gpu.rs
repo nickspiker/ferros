@@ -498,6 +498,8 @@ struct Wn {
     absolute: bool,
     /// fluor's G2t16 (α and darkness), taken as α less each darkness; else g2t codes (`BAKED`).
     g2t: bool,
+    /// Working values (ferros_sys `window::WORKING`), each channel read thru the table at `W_BAKE_AT`.
+    working: bool,
 }
 
 impl Wn {
@@ -508,7 +510,7 @@ impl Wn {
             ferros_sys::gpu::SURFACES_VA + ferros_sys::SURFACES_WINDOW + (self.slot * ferros_sys::SURFACE_BYTES) as u64 - ferros_sys::gpu::SURFACES_PA + crate::PORCH as u64,
             xy(self.rect.x0, self.rect.y0) | xy(self.rect.x1, self.rect.y1) << 32,
             (self.ring.x0 as u64 | (self.ring.x1 as u64) << 16) | (self.ring.y0 as u64 | (self.ring.y1 as u64) << 16) << 32,
-            self.ring.o as u64 | (self.opaque as u64 | (self.absolute as u64) << 1 | (self.g2t as u64) << 2) << 32,
+            self.ring.o as u64 | (self.opaque as u64 | (self.absolute as u64) << 1 | (self.g2t as u64) << 2 | (self.working as u64) << 3) << 32,
         ]
     }
 }
@@ -538,9 +540,42 @@ fn present_update(c: &mut Ctx) {
     c.present = g;
 }
 
+/// Whether the working values' table is in the block (`working_update`).
+static W_BAKED: AtomicBool = AtomicBool::new(false);
+
+/// The working values' table in the block (`W_BAKE_AT`), made once: every 16-bit working value baked as NEON bakes a working window's channel (bake.rs `working_row`; the display's bake is the identity and never changes), so the GPU's frame of such a window holds the codes NEON's would.
+fn working_update(c: &Ctx) {
+    if W_BAKED.load(Ordering::Acquire) {
+        return;
+    }
+    let b = crate::bake::now();
+    // SAFETY: 2^16 u16 from `W_BAKE_AT` lie in the block (gpu_layout.rs, under `SHARED_AT`), and only this thread writes them.
+    let table = unsafe { core::slice::from_raw_parts_mut((c.block + W_BAKE_AT) as *mut u16, 1 << 16) };
+    let mut row = [0u64; 1 << 8];
+    for (k, out) in table.chunks_mut(1 << 8).enumerate() {
+        for (j, p) in row.iter_mut().enumerate() {
+            let v = (k << 8 | j) as u64;
+            *p = v | v << 16 | v << 32;
+        }
+        b.working_row(&mut row);
+        for (o, p) in out.iter_mut().zip(&row) {
+            // The identity's matrix is one scale on its diagonal (bake.rs `IDENTITY_M`), so a channel's code is its own value's alone: a bake where the three differ is not that one, and this table would be wrong for it.
+            assert!(*p as u16 == (*p >> 16) as u16 && *p as u16 == (*p >> 32) as u16, "the display's bake is not a channel's own");
+            *o = *p as u16;
+        }
+    }
+    ferros_sys::gpu::wrote((c.block + W_BAKE_AT) as *const u8, 2 << 16);
+    W_BAKED.store(true, Ordering::Release);
+}
+
 /// The present's uniforms into `u`: the light table and the code table at slots `light` and `code`, then the room's set's words at `set` and the absolute windows' at `set_abs` (the step 2 kernel), or the room's words' address at `mem` (the layered kernel, gpu_layout.rs `lslot::PSET`).
 fn present_words(c: &Ctx, u: &mut [u64; 64], light: u8, code: u8, set: Option<u8>, set_abs: Option<u8>, mem: Option<u8>) {
     let va = ferros_sys::gpu::ARENA_VA;
+    // The step 2 kernel's (the callers that name the absolute set): the working values' table with its present.
+    if set_abs.is_some() {
+        working_update(c);
+        u[slot::WBAKE as usize] = va + W_BAKE_AT as u64;
+    }
     u[light as usize] = va + P_LIGHT_AT as u64;
     u[code as usize] = va + P_CODE_AT as u64;
     let n = SET_SLOTS as usize;
@@ -561,11 +596,11 @@ fn eligible(width: usize, height: usize) -> Option<([Wn; WINDOWS], usize)> {
     if n > WINDOWS {
         return None;
     }
-    let mut out = [Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false }; WINDOWS];
+    let mut out = [Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false }; WINDOWS];
     let mut i = 0;
     for &(k, w) in &ord[..n] {
         // A window of the panel's own codes (`PANEL`, Cal's sweep) is NEON's: the kernel presents every pixel.
-        if (w.format != BAKED && w.format != G2T16) || w.mode & MODE_MASK != 0 || w.mode & crate::PANEL != 0 {
+        if (w.format != BAKED && w.format != G2T16 && w.format != ferros_sys::window::WORKING) || w.mode & MODE_MASK != 0 || w.mode & crate::PANEL != 0 {
             return None;
         }
         let rect = w.rect.clip(width, height);
@@ -576,7 +611,7 @@ fn eligible(width: usize, height: usize) -> Option<([Wn; WINDOWS], usize)> {
         if out[..i].iter().any(|o| !o.rect.intersect(rect).is_empty()) {
             return None;
         }
-        out[i] = Wn { slot: unsafe { PIXELS[k] } as usize, rect, ring: unsafe { RINGS[k] }, opaque: w.mode & OPAQUE != 0, absolute: w.mode & ABSOLUTE != 0, g2t: w.format == G2T16 };
+        out[i] = Wn { slot: unsafe { PIXELS[k] } as usize, rect, ring: unsafe { RINGS[k] }, opaque: w.mode & OPAQUE != 0, absolute: w.mode & ABSOLUTE != 0, g2t: w.format == G2T16, working: w.format == ferros_sys::window::WORKING };
         i += 1;
     }
     Some((out, i))
