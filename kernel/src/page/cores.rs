@@ -385,7 +385,11 @@ pub extern "C" fn syscall(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a
         if a2 == 2 {
             // SAFETY: the text is the calling program's own bytes, in the one memory, read while it waits in this call.
             let text = unsafe { core::slice::from_raw_parts((arc_base() as u64).wrapping_add(a0) as u32 as usize as *const u8, a1 as usize) }.to_vec();
-            SHADERS.with(|v| v.push((a3, text)));
+            // One text a key: a program that compiles the same shader again hands it over again, and the page takes it only the first time.
+            SHADERS.with(|v| {
+                v.retain(|s| s.0 != a3);
+                v.push((a3, text));
+            });
             return 0;
         }
         let list = if a2 == 1 { &APART } else { &WROTE };

@@ -32,6 +32,10 @@ pub mod form;
 #[cfg(not(target_os = "none"))]
 pub mod wgsl;
 
+/// A recording run on the host in Rust's own f32, node by node (feature `eval`; host tests only).
+#[cfg(feature = "eval")]
+pub mod eval;
+
 /// An f32 per invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
@@ -296,6 +300,7 @@ impl Op {
     }
 }
 
+#[derive(Clone)]
 struct Loop {
     /// (phi node, its update node).
     carried: Vec<(u32, u32)>,
@@ -303,6 +308,7 @@ struct Loop {
     exits: Vec<(u32, u32)>,
 }
 
+#[derive(Clone)]
 struct Rec {
     nodes: Vec<Op>,
     loops: Vec<Loop>,
@@ -1048,6 +1054,9 @@ pub struct Compiled {
     /// That form's shader, which the page's GPU service finds by the key in `page`.
     #[cfg(not(target_os = "none"))]
     pub wgsl: alloc::string::String,
+    /// The recording itself, for [`eval::Graph::run`].
+    #[cfg(feature = "eval")]
+    pub graph: Option<eval::Graph>,
     reserved: u8,
 }
 
@@ -1143,6 +1152,29 @@ impl Recording {
         core::hash::Hasher::finish(&h)
     }
 
+    /// The key with every constant's value left out of it: what names a shader that reads its constants from the job's record ([`wgsl::loose`]), so two recordings that differ in their numbers alone share one.
+    #[cfg(not(target_os = "none"))]
+    fn key_loose(&self) -> u64 {
+        use core::hash::Hash;
+        let r = &self.rec;
+        // Another start than `key`'s, so a loose shader's key is never a plain one's.
+        let mut h = Fnv(0x84222325_CBF29CE4);
+        r.nodes.len().hash(&mut h);
+        for op in &r.nodes {
+            match op {
+                Op::Const(_) => Op::Const(0).hash(&mut h),
+                op => op.hash(&mut h),
+            }
+        }
+        for l in &r.loops {
+            l.carried.hash(&mut h);
+            l.exits.hash(&mut h);
+        }
+        (r.reserved, r.exact, r.slots, r.params.len(), r.wg_log2, r.wls).hash(&mut h);
+        r.params.hash(&mut h);
+        core::hash::Hasher::finish(&h)
+    }
+
     /// The params' values, by index: what [`Compiled::bind`] takes.
     pub fn params(&self) -> &[u32] {
         &self.rec.params
@@ -1158,7 +1190,9 @@ impl Recording {
     /// As [`Recording::compile`], a recording the back end cannot place refused with the reason and no panic: what compiles a kernel someone else wrote ([`form::from_vsf`]).
     pub fn try_compile(self) -> Result<Compiled, Refused> {
         #[cfg(not(target_os = "none"))]
-        let (page, text) = (wgsl::page(&self.rec, self.key()), wgsl::shader(&self.rec));
+        let (page, text) = (wgsl::page(&self.rec, if wgsl::is_loose() { self.key_loose() } else { self.key() }), wgsl::shader(&self.rec));
+        #[cfg(feature = "eval")]
+        let graph = eval::Graph { rec: self.rec.clone() };
         #[cfg(feature = "form-check")]
         let c = form::checked(self.rec);
         #[cfg(not(feature = "form-check"))]
@@ -1167,6 +1201,11 @@ impl Recording {
         let c = c.map(|mut c| {
             c.page = page;
             c.wgsl = text;
+            c
+        });
+        #[cfg(feature = "eval")]
+        let c = c.map(|mut c| {
+            c.graph = Some(graph);
             c
         });
         c
@@ -2178,7 +2217,7 @@ fn compile_rec(rec: Rec) -> Result<Compiled, Refused> {
         }
     }
     kinds.sort_by(|a, b| b.1.cmp(&a.1));
-    Ok(Compiled { words, regs64, nodes: n, kept, peak, loop_words, loop_consts, consts, kinds, params, wg_log2: rec.wg_log2, shared_bytes: rec.wls, #[cfg(not(target_os = "none"))] page: Vec::new(), #[cfg(not(target_os = "none"))] wgsl: alloc::string::String::new(), reserved })
+    Ok(Compiled { words, regs64, nodes: n, kept, peak, loop_words, loop_consts, consts, kinds, params, wg_log2: rec.wg_log2, shared_bytes: rec.wls, #[cfg(not(target_os = "none"))] page: Vec::new(), #[cfg(not(target_os = "none"))] wgsl: alloc::string::String::new(), #[cfg(feature = "eval")] graph: None, reserved })
 }
 
 /// Registers taking new values all at once (a parallel copy): each (destination, source) pair, then each (destination, constant, the param it is if one). A copy waits until no other pending copy still reads its destination, and a ring of them goes through the scratch register; constants last, as nothing reads them from a register. Used where a loop's phis take their values: a value can be another field's phi (a fold handing back a node already recorded).

@@ -21,7 +21,7 @@ const ARENA = [0x80000000, 0], PHASES = [0, 2];
 const SURFACES = [0, 0x50];
 // And the pucks' squares in the display's view (crates/sys gpu `PUCKS_VA`): slot j a slot's bytes times j from here.
 const PUCKS = [0x36000000, 0x50];
-// The job's record as a shader reads it (ssa/wgsl.rs): the windows from word 4, the uniforms from word 32.
+// The job's record as a shader reads it (ssa/wgsl.rs): the windows from word 4, the uniforms from word 32, and after them the constants of a kernel that keeps them out of its text.
 const J_WORDS = 32 + 128;
 // The most workgroups a dispatch row holds: a browser's limit is 65535 a dimension.
 const ROW = 1 << 15;
@@ -306,7 +306,8 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0, body }) {
             return S_REFUSED;
         }
         const row = kernel.barred ? groups : Math.min(groups, ROW);
-        const j = new Uint32Array(J_WORDS);
+        const j = new Uint32Array(J_WORDS + (kernel.consts ? kernel.consts.length : 0));
+        if (kernel.consts) j.set(kernel.consts, J_WORDS);
         j[0] = groups << kernel.wg;
         j[1] = row << kernel.wg;
         j[2] = Number(resources & 0xFFFFFFFFn);
@@ -441,7 +442,10 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0, body }) {
                 return null;
             }
         }
-        return { pipeline, wg: Number(w0 >> 32n), barred: (w2 >> 32n & 1n) === 1n };
+        // Constants kept out of the shader's text (valhall ssa/wgsl.rs `loose`, bit 33): their count in the form's fourth word and their values after it, read now, since the same shader serves the program's next kernel with other values.
+        const loose = (w2 >> 33n & 1n) === 1n;
+        const consts = loose ? new Uint32Array(memory.buffer, c.block.base + at + 32, Number(words(c.block.base + at + 24, 1)[0])).slice() : null;
+        return { pipeline, wg: Number(w0 >> 32n), barred: (w2 >> 32n & 1n) === 1n, consts };
     };
 
     const load = async (c, at, answer) => {

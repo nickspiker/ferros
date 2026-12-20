@@ -11,6 +11,10 @@
 //! The special function unit's values are the browser's (`1 / x`, `inverseSqrt`, `log2`, `exp2`), each within the browser's own error of the device's; a half is rounded by `pack2x16float`, whose rounding the browser chooses.
 //! An atomic add is a load, an add and a store: two invocations adding to one word in the same job may lose one.
 //! A kernel with a barrier has no test of the invocation against the job's count (`barred`), so its jobs are at most one dispatch row long.
+//!
+//! # Each sum and product as recorded
+//! A browser's shader compiler may regroup float arithmetic: Mesa turns `(x + c) - c` into `x`, which is the rounding a recording does by adding and taking away 1.5 times 2^23, and the attest mark came out washed to white for it (2026-12-20, found node by node against ssa/eval.rs).
+//! So every sum, product and fused multiply-add is xored with `z`, a word of the job's record that is always 0 (the fourth word of the first window, [`ZERO_AT`]): the compiler cannot know it is 0, so it cannot see thru the result, and each value is the one its node names.
 
 use super::{Op, Rec, SHARED};
 use crate::Cond;
@@ -19,12 +23,38 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// The page's form of a kernel, three words in place of Valhall words: this mark with the workgroup's size (log 2) above it, the recording's key, the workgroup storage's bytes.
+/// The page's form of a kernel, three words in place of Valhall words: this mark with the workgroup's size (log 2) above it, the recording's key, the workgroup storage's bytes (bit 32 a barrier, bit 33 constants that follow: [`loose`]).
 /// The shader's text is not in it: a kernel's room in a client's block is sized for Valhall words, which the text is many times longer than, so the page's GPU service finds the text by the key among the files the build wrote.
 pub const MARK: u32 = u32::from_le_bytes(*b"fwgs");
 
 /// Where the job's uniforms start in `J`, in words.
 pub const UNIFORMS_AT: u32 = 32;
+
+/// A word of `J` that is always 0: the fourth word of the first window.
+pub const ZERO_AT: u32 = 7;
+
+/// Where a kernel's own constants start in `J`, in words, when its shader reads them from there ([`loose`]): after the 64 uniform slots.
+pub const CONSTS_AT: u32 = UNIFORMS_AT + 128;
+
+/// Whether the recordings compiled from here on keep their constants out of the shader's text.
+static LOOSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// From here on (`on`), a recording's page form keeps its constants out of the shader: the text reads each from `J` ([`CONSTS_AT`], in the order recorded), the form carries their values after its three words (their count, then two a word), and the key leaves their values out.
+/// For a program that compiles the same code again and again with other numbers (the attest mark: a kernel a pass and a handle): a browser takes most of 100 ms to compile a shader, and with the constants in the text every one of those is a new shader.
+/// A kernel whose shader is compiled once keeps them in the text, where the browser's compiler can work with them, so this is off until a program asks.
+pub fn loose(on: bool) {
+    LOOSE.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`loose`] is on.
+pub(super) fn is_loose() -> bool {
+    LOOSE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The recording's constants, in the order recorded.
+fn constants(rec: &Rec) -> Vec<u32> {
+    rec.nodes.iter().filter_map(|op| if let Op::Const(b) = op { Some(*b) } else { None }).collect()
+}
 
 const HEAD: &str = "
 @group(0) @binding(0) var<storage, read> J: array<u32>;
@@ -133,7 +163,14 @@ fn tex(handle: u32, s: f32, t: f32) -> vec4<f32> {
 
 /// The recording in the page's form ([`MARK`]), `key` its key.
 pub(super) fn page(rec: &Rec, key: u64) -> Vec<u64> {
-    vec![MARK as u64 | (rec.wg_log2 as u64) << 32, key, rec.wls as u64 | (barred(rec) as u64) << 32]
+    let loose = is_loose();
+    let mut form = vec![MARK as u64 | (rec.wg_log2 as u64) << 32, key, rec.wls as u64 | (barred(rec) as u64) << 32 | (loose as u64) << 33];
+    if loose {
+        let c = constants(rec);
+        form.push(c.len() as u64);
+        form.extend(c.chunks(2).map(|p| p[0] as u64 | (*p.get(1).unwrap_or(&0) as u64) << 32));
+    }
+    form
 }
 
 /// Whether the kernel has a barrier: its shader then runs every invocation it is dispatched for (a browser takes no barrier after a return only some invocations take), so its jobs are dispatched in one row of exactly their workgroups, and one of more than a row holds (65535) is refused. Bit 32 of the form's third word.
@@ -188,9 +225,20 @@ pub(super) fn shader(rec: &Rec) -> String {
             _ => {}
         }
     }
+    // Loose constants: each node's place among the constants, and each read once at the function's top (a browser's compiler need not lift a read of `J` out of a loop).
+    let loose = is_loose();
+    let mut place = vec![0u32; n];
+    let mut count = 0;
+    for (i, op) in rec.nodes.iter().enumerate() {
+        if matches!(op, Op::Const(_)) {
+            place[i] = count;
+            count += 1;
+        }
+    }
     // A value's name where it is read: a constant its literal (thru `rt` when its bits as a float are not finite, which a constant expression may not be), a param its value, anything else its variable.
     let v = |i: u32| -> String {
         match rec.nodes[i as usize] {
+            Op::Const(_) if loose => format!("c{}", place[i as usize]),
             Op::Const(b) if b >> 23 & 0xFF == 0xFF => format!("rt({b}u)"),
             Op::Const(b) => format!("{b}u"),
             Op::Param(p) => format!("{}u", rec.params[p as usize]),
@@ -226,9 +274,9 @@ pub(super) fn shader(rec: &Rec) -> String {
             Const(_) | Param(_) => continue,
             Gid => Some("gid".into()),
             Phi(a) => Some(v(a)),
-            FAdd(a, b) => Some(format!("bitcast<u32>({} + {})", f(a), f(b))),
-            FMul(a, b) => Some(format!("bitcast<u32>({} * {})", f(a), f(b))),
-            FFma(a, b, c) => Some(format!("bitcast<u32>(fma({}, {}, {}))", f(a), f(b), f(c))),
+            FAdd(a, b) => Some(format!("bitcast<u32>({} + {}) ^ z", f(a), f(b))),
+            FMul(a, b) => Some(format!("bitcast<u32>({} * {}) ^ z", f(a), f(b))),
+            FFma(a, b, c) => Some(format!("bitcast<u32>(fma({}, {}, {})) ^ z", f(a), f(b), f(c))),
             FNeg(a) => Some(format!("{} ^ 2147483648u", v(a))),
             FMin(a, b) => Some(format!("bitcast<u32>(min({}, {}))", f(a), f(b))),
             FMax(a, b) => Some(format!("bitcast<u32>(max({}, {}))", f(a), f(b))),
@@ -249,7 +297,8 @@ pub(super) fn shader(rec: &Rec) -> String {
             Shr(a, s) => Some(format!("{} >> ({} & 31u)", v(a), v(s))),
             ShiftOp { left, kind, a, s, b } => Some(format!("({} {} ({} & 31u)) {} {}", v(a), if left { "<<" } else { ">>" }, v(s), ["&", "|", "^"][kind as usize], v(b))),
             F2U(a) => Some(format!("u32({})", f(a))),
-            F2I(a) => Some(format!("bitcast<u32>(i32({}))", f(a))),
+            // A NaN is 0, as the device's and Rust's are (a browser's own answer for one is not fixed: Mesa gave the least i32); told by its bits, since a shader compiler may take it that no float is a NaN and drop a float test for one.
+            F2I(a) => Some(format!("select(bitcast<u32>(i32({})), 0u, ({} & 2147483647u) > 2139095040u)", f(a), v(a))),
             U2F(a) => Some(format!("bitcast<u32>(f32({}))", v(a))),
             S2F(a) => Some(format!("bitcast<u32>(f32(bitcast<i32>({})))", v(a))),
             FrexpE(a, sqrt, log) => {
@@ -341,7 +390,12 @@ pub(super) fn shader(rec: &Rec) -> String {
     if rec.wls != 0 {
         s += &format!("var<workgroup> W: array<u32, {}>;\n", rec.wls.div_ceil(4));
     }
-    s += &format!("@compute @workgroup_size({}, 1, 1)\nfn main(@builtin(global_invocation_id) g: vec3<u32>) {{\n    let gid = g.y * J[1] + g.x;\n{}", 1u32 << rec.wg_log2, if barred(rec) { "" } else { "    if (gid >= J[0]) { return; }\n" });
+    s += &format!("@compute @workgroup_size({}, 1, 1)\nfn main(@builtin(global_invocation_id) g: vec3<u32>) {{\n    let gid = g.y * J[1] + g.x;\n    let z = J[{}];\n{}", 1u32 << rec.wg_log2, ZERO_AT, if barred(rec) { "" } else { "    if (gid >= J[0]) { return; }\n" });
+    if loose {
+        for k in 0..count {
+            line(&mut s, 1, &format!("let c{k}: u32 = J[{}];", CONSTS_AT + k));
+        }
+    }
     s += &tops;
     s += &body;
     s += "}\n";

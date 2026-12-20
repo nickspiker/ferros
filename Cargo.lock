@@ -931,6 +931,7 @@ dependencies = [
  "libm",
  "tapuwae",
  "tatau",
+ "valhall",
  "vsf 0.11.2",
 ]
 

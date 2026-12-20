@@ -631,20 +631,37 @@ static GPU_JOB_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 /// The last quick pass's other parts (µs): the handle's parameters, the stage (0 when it was already made), the whole GPU call.
 static GPU_PARTS_US: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// The page's form with its constants apart, from here on (the recorder tapuwae records thru is this one).
+#[cfg(target_arch = "wasm32")]
+fn valhall_loose() {
+    valhall::ssa::wgsl::loose(true);
+}
+
 fn gpu_run(grants: u64, what: &str, addrs: &[u64], groups: u32, make: impl FnOnce() -> tapuwae::gpu::Compiled) -> bool {
     if HEAP_USE.compare_exchange(0, 1, core::sync::atomic::Ordering::Acquire, core::sync::atomic::Ordering::Relaxed).is_err() {
         return false;
     }
     let mark = heap_mark();
     let t0 = now();
+    // On a page (docs/TOKA.md, the demo build) the kernel's constants stay out of its shader's text, so the browser compiles three shaders for every handle and pass and not one for each (valhall ssa/wgsl.rs `loose`).
+    #[cfg(target_arch = "wasm32")]
+    valhall_loose();
     let k = make();
     GPU_COMPILE_US.store(ferros_sys::us_since(t0), core::sync::atomic::Ordering::Relaxed);
     // Into the arena through its handle: a pointer store lands in ahau's own arc under the mask (`Arena`).
-    Arena::write_words(GPU_CODE as u64, &k.words);
+    // What the service loads: the kernel's Valhall words; on a page its page form in their place, and the shader's text handed to the page's GPU under its key, as wallgen hands its own.
+    #[cfg(not(target_arch = "wasm32"))]
+    let words = &k.words;
+    #[cfg(target_arch = "wasm32")]
+    let words = {
+        ferros_sys::gpu::shader(k.page[1], k.wgsl.as_bytes());
+        &k.page
+    };
+    Arena::write_words(GPU_CODE as u64, words);
     // A run (ferros_gpuq::request `run_head`: the preload word with bit 15 for 64 registers, the code's place and its word count whole, the grid, the uniforms' count), then its uniforms, then [n u8]["ahau"][n u8][the kernel's name] (payloads/gpu `label`: a failure says whose job it was).
     let mut msg = [0u8; ferros_sys::gpu::request::RUN_HEAD + 8 * 16 + 2 + 32];
     let nu = addrs.len() + k.consts.len();
-    ferros_sys::gpu::request::run_head(&ferros_sys::gpu::request::Code { preload: 0x1000u16 | if k.regs64 { 0x8000 } else { 0 }, at: GPU_CODE as u64, words: k.words.len() as u64 }, (groups, 1), nu as u8, &mut msg);
+    ferros_sys::gpu::request::run_head(&ferros_sys::gpu::request::Code { preload: 0x1000u16 | if k.regs64 { 0x8000 } else { 0 }, at: GPU_CODE as u64, words: words.len() as u64 }, (groups, 1), nu as u8, &mut msg);
     for (i, a) in addrs.iter().chain(k.consts.iter()).enumerate() {
         msg[ferros_sys::gpu::request::RUN_HEAD + 8 * i..ferros_sys::gpu::request::RUN_HEAD + 8 + 8 * i].copy_from_slice(&a.to_le_bytes());
     }

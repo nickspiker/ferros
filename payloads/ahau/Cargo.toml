@@ -25,3 +25,7 @@ vsf = { version = "0.11", path = "../../../vsf", default-features = false }
 ferros_kept = { path = "../../crates/kept" }
 # The attest button's squircle edge (a cube root) and the keys' hues (a cosine).
 libm = "0.2"
+
+# A page's build alone (docs/TOKA.md): the recorder tapuwae records the mark's kernels thru, named here to ask for their page form with the constants apart (src/main.rs `valhall_loose`).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+valhall = { path = "../../crates/valhall", features = ["ssa"] }

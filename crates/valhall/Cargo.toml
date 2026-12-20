@@ -20,6 +20,8 @@ form = ["ssa", "dep:vsf", "dep:blake3"]
 form-check = ["form"]
 # The host emulator of Valhall words (sim.rs): host tests only, it needs std.
 sim = []
+# A recording run on the host in Rust's own f32, node by node (ssa/eval.rs): host tests only, it needs std.
+eval = ["ssa"]
 
 [dev-dependencies]
 # tests/form.rs writes hostile forms by hand, section by section, to hand to `from_vsf`.
