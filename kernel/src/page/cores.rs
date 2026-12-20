@@ -388,6 +388,11 @@ pub extern "C" fn syscall(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a
             SHADERS.with(|v| v.push((a3, text)));
             return 0;
         }
+        // x2 3: what the program reads after its next run by a call (crates/sys gpu `reads`), an address of the one memory as its handle gave it.
+        if a2 == 3 {
+            READS.with(|v| v.push((a0 as u32, a1 as u32)));
+            return 0;
+        }
         let list = if a2 == 1 { &APART } else { &WROTE };
         list.with(|v| v.push(((arc_base() as u64).wrapping_add(a0) as u32, a1 as u32)));
         return 0;
@@ -517,6 +522,8 @@ const PAGE_WROTE: u64 = 1 << 16;
 /// The GPU memory programs said they wrote, and what they named apart, since the page's GPU last took each list: (address, bytes).
 static WROTE: Spin<alloc::vec::Vec<(u32, u32)>> = Spin::new(alloc::vec::Vec::new());
 static APART: Spin<alloc::vec::Vec<(u32, u32)>> = Spin::new(alloc::vec::Vec::new());
+/// What programs said they read after a run by a call (crates/sys gpu `reads`), until the page's GPU takes it.
+static READS: Spin<alloc::vec::Vec<(u32, u32)>> = Spin::new(alloc::vec::Vec::new());
 
 /// The shaders programs handed over for kernels they compiled as they ran, each under its recording's key, until the page's GPU takes it.
 static SHADERS: Spin<alloc::vec::Vec<(u64, alloc::vec::Vec<u8>)>> = Spin::new(alloc::vec::Vec::new());
@@ -538,7 +545,7 @@ pub extern "C" fn shader_drop(key: u64) {
 /// The page's GPU takes the ranges programs said they wrote (`apart` 0) or named apart (1), oldest first, into `out` as (address, bytes) pairs, at most `pairs` of them: how many it was given. It asks again until it is given none.
 #[unsafe(no_mangle)]
 pub extern "C" fn wrote_take(out: *mut u32, pairs: u32, apart: u32) -> u32 {
-    let list = if apart == 1 { &APART } else { &WROTE };
+    let list = if apart == 3 { &READS } else if apart == 1 { &APART } else { &WROTE };
     list.with(|v| {
         // WHY the min: the buffer is the page's; what it does not hold stays in the list for the next asking.
         let n = v.len().min(pairs as usize);

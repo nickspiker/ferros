@@ -3268,8 +3268,9 @@ pub static DMA: &[Dma] = &[
     Dma { name: "arena", base: crate::cachemap::GPUB_VA.0, size: crate::cachemap::GPUB_VA.1 - crate::cachemap::GPUB_VA.0 },
     // Each slot alone, a GPU client's own block when given (`NewRegion`, `block_grow`): its frames taken from the pool as it is given and as its holder asks for more (SYS_DMA x1 = 2), given back when its holder ends; its size the frames it holds (`region`). Must stay consecutive and in order: `gpub0() + k` is slot k. Never granted by name (`resolve`), only given.
     gpu_block_slot(0), gpu_block_slot(1),
-    // A demo has the two above alone: a page's addresses hold no more blocks at a block's full size (page/cachemap.rs `GPU_BLOCK_SLOTS`).
-    #[cfg(not(ferros_demo))] gpu_block_slot(2), #[cfg(not(ferros_demo))] gpu_block_slot(3), #[cfg(not(ferros_demo))] gpu_block_slot(4), #[cfg(not(ferros_demo))] gpu_block_slot(5), #[cfg(not(ferros_demo))] gpu_block_slot(6), #[cfg(not(ferros_demo))] gpu_block_slot(7),
+    gpu_block_slot(2), gpu_block_slot(3),
+    // A demo has the four above alone: a page's addresses hold no more (page/cachemap.rs `GPU_BLOCK_SLOTS`).
+    #[cfg(not(ferros_demo))] gpu_block_slot(4), #[cfg(not(ferros_demo))] gpu_block_slot(5), #[cfg(not(ferros_demo))] gpu_block_slot(6), #[cfg(not(ferros_demo))] gpu_block_slot(7),
     #[cfg(not(ferros_demo))] gpu_block_slot(8), #[cfg(not(ferros_demo))] gpu_block_slot(9), #[cfg(not(ferros_demo))] gpu_block_slot(10), #[cfg(not(ferros_demo))] gpu_block_slot(11), #[cfg(not(ferros_demo))] gpu_block_slot(12), #[cfg(not(ferros_demo))] gpu_block_slot(13), #[cfg(not(ferros_demo))] gpu_block_slot(14), #[cfg(not(ferros_demo))] gpu_block_slot(15),
     // The AoC's IPC control block and its services' rings (aoc.rs IPC, cachemap.rs AOC_IPC), EL0 Device memory for the sensors process: com.google.usf's rings lie in its first G#85000 bytes.
     Dma { name: "aoc-ipc", base: crate::cachemap::AOC_IPC.0, size: crate::cachemap::AOC_IPC.1 - crate::cachemap::AOC_IPC.0 },
@@ -3821,7 +3822,7 @@ fn surfaces_ring() {
 
 /// The GPU blocks a spawn can give out at once (cachemap GPU_BLOCK_SLOTS), and where the first slot is in `DMA`.
 pub const GPU_BLOCK_SLOTS: usize = crate::cachemap::GPU_BLOCK_SLOTS;
-const _: () = assert!(GPU_BLOCK_SLOTS == if cfg!(ferros_demo) { 2 } else { 16 }, "the DMA table lists sixteen GPU block slots, a demo's two");
+const _: () = assert!(GPU_BLOCK_SLOTS == if cfg!(ferros_demo) { 4 } else { 16 }, "the DMA table lists sixteen GPU block slots, a demo's four");
 fn gpub0() -> usize {
     DMA.iter().position(|r| r.name == "gpu-block").unwrap()
 }
@@ -9194,11 +9195,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
                         objects.push((Object::NewSurface, r))
                     }
                     // The whole blocks' window passes as a 32 MiB block of it, the child's own (GPU-KISTS.md plan step 1, 2026-11-12): init hands the attest screen its region this way.
-                    #[cfg(not(ferros_demo))]
                     Some((Object::Dma(i), r)) if DMA[i].name == "arena" => objects.push((Object::NewRegion(BLOCK_LEAST_LOG), r)),
-                    // A demo has two blocks (page/cachemap.rs `GPU_BLOCK_SLOTS`), the display's and one more: the attest screen gets none, draws its mark on the cores as it does with no GPU service, and the one is there for wallgen when the person attests.
-                    #[cfg(ferros_demo)]
-                    Some((Object::Dma(i), _)) if DMA[i].name == "arena" => objects.push((Object::Empty, 0)),
                     // A GPU block is its owner's alone: freed when that owner ends (`regions_free`), it could not stay a child's. The camera's view likewise: its holder's, taken back at the camera's close.
                     Some((Object::Dma(i), _)) if DMA[i].name == "gpu-block" || DMA[i].name == "camera-view" => {
                         bad = true;

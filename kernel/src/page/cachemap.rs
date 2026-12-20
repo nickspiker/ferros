@@ -60,9 +60,10 @@ pub const PUCK_SIZE: usize = 32 << 20;
 pub const PUCK_SLOTS: usize = 16;
 pub const PUCK_VA: (usize, usize) = (0x3000_0000, 0x3000_0000 + PUCK_SLOTS * PUCK_SIZE);
 
-/// The GPU blocks: a block's addresses are the device's most (crates/sys `GPU_BLOCK_MOST`), since the display's block at the device's raster grows to that; so two of them, where a device has sixteen (process.rs `DMA` lists as many). The display holds one.
-pub const GPU_BLOCK_MOST: usize = 512 << 20;
-pub const GPU_BLOCK_SLOTS: usize = 2;
+/// The GPU blocks: four slots of 256 MiB of addresses, where a device has sixteen of 512 (process.rs `DMA` lists as many): the display's, the attest screen's, wallgen's and one more.
+/// The display's block grows with its raster, and 256 MiB holds it up to a glass of 1080 by 2160, which is the largest the page makes (web/alumina/index.html `WIDEST`; owner, 2026-12-20: "Fine by me if you want to restrict it to 1080x2160").
+pub const GPU_BLOCK_MOST: usize = 256 << 20;
+pub const GPU_BLOCK_SLOTS: usize = 4;
 pub const GPUB_VA: (usize, usize) = (0x5000_0000, 0x5000_0000 + GPU_BLOCK_SLOTS * GPU_BLOCK_MOST);
 const _: () = assert!(SURF_VA.1 <= PUCK_VA.0 && PUCK_VA.1 <= GPUB_VA.0 && GPUB_VA.1 <= DISPLAY_PHASES.0, "the pucks, the GPU blocks and the display's larger windows follow one another");
 

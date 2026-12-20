@@ -230,8 +230,8 @@
 
       // The body's rim along the glass's straight edges: a 44th of the body's width (32 of 1408 columns, 1.5 mm on a 6 inch face, docs/GLYPH.md). The glass is twice as tall as wide.
       const RIM_PART = 44;
-      // The widest glass the page's memory is laid out for: the Pixel 8 Pro's 1344 columns (kernel/src/page/cachemap.rs), until that map is worked out from the glass.
-      const WIDEST = 1344;
+      // The widest glass the page's memory is laid out for: 1080 columns, so 1080 by 2160 (kernel/src/page/cachemap.rs `GPU_BLOCK_MOST`; owner, 2026-12-20), until that map is worked out from the glass.
+      const WIDEST = 1080;
       // The largest device the stage holds, in the screen's own pixels: the body's width and height, its rim, the glass's width and height, and where the body's corner lands on the screen's pixel grid.
       // The glass's width is even (the display's two slices a line).
       const fit = () => {
