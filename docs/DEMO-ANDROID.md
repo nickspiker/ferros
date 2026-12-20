@@ -19,7 +19,8 @@ Under an app the thing underneath is still Android, so this build can show ferro
   ira and wairua live only in CPU registers on a device (KEY_REGISTERS.md); a guest's keys are bytes in memory its host can read.
 - **No identity.**
   The owner, 2026-12-20: "def no Wateo and def not identity minting".
-  The person on it is the demo build's, as on the page: no mint, no attest, no join, no fleet.
+  The person on it is the demo build's, as on the page: its attest screen takes the handle as typed and opens the local vault for it (the demo attests since 2026-12-20, a243d8ea), and nothing is minted, joined or sent to a fleet.
+  A real handle typed there is typed under Android, the same exposure Photon's Android app already has.
 - **No radio of its own.**
   Android owns the modem, so no Wateo line.
 
@@ -77,13 +78,25 @@ A browser is one host for those files; this app is a second, and nothing of the 
 
 ## State
 
-- 2026-12-20: this document. Nothing is built.
-  Stage 0 is being measured in scratch, in no repository.
+- 2026-12-20: this document. Nothing is built in the repository.
+- **Stage 0, measured 2026-12-20 in scratch (no repository): yes.**
+  The page's files, byte for byte (the build named 54dfd538aa651c58), boot under a Rust host of 569 lines on wasmtime 51.0.2, on the developer's machine (x86_64 Linux, 32 cores), four runs, no trap in any.
+  - The kernel says "ferros: the demo build, on a page", opens its vault and reaches "boot done; the service loop".
+    Seven programs start (vault, gpu, pointer, init, touch, display, ahau), 56 program threads beside the 8 cores.
+    The display draws the attest screen on the cores (the status circles, the mark, "This device is unbound. Present an identity to bind it to.", the keyboard), read out of the memory as a picture 672 by 1344, and ahau waits for a handle; nobody typed one, so the deck and the pucks were not reached.
+  - The display's first frame comes 4.6 s after the cores start; the kernel's module compiles in 1.27 s and the seven programs in 4.8 s together, in parallel.
+    584 MB resident, 9.5 GB of addresses, a flash of 33 MB.
+  - wasmtime refused nothing the files need: a shared memory of 3840 MiB, atomic waits, an instance of the kernel a thread over the one memory, a program's module linked against that instance's exports.
+    It needs shared memory switched on, calls its threads support second tier, and its runtime compiles one C file of 60 lines thru the cc crate.
+    A thread's end, which the page does by throwing, is an error returned from the host's call.
+  - The same host builds for aarch64-linux-android with cargo-ndk and the 16 KB page flag (41 s, 8.6 MB stripped). It has run on no device.
+  - Seen, not explained: at rest the touch server takes 0.68 of a core, 136 million register reads in 25 s, polling a controller a page does not have. Not measured on the page itself.
+  - Not measured: Cranelift's compile time on a device, or compiling the modules at build time so the app carries no compiler.
 
 ## Open for the owner
 
 - Whether the app keeps its flash.
-- The WebAssembly runtime: wasmtime runs modules as a browser does (threads over a shared memory, one module linked against another's exports); toka is ferros's own compiler of WebAssembly but is built to make masked images for a device, not to host a page's modules. Stage 0 measures the first.
+- The WebAssembly runtime: wasmtime runs modules as a browser does (threads over a shared memory, one module linked against another's exports); toka is ferros's own compiler of WebAssembly but is built to make masked images for a device, not to host a page's modules. Stage 0 ran on wasmtime (above); toka is not tried.
 - The GPU layer: wgpu on Android's Vulkan is the candidate, and is not measured.
 - The app's name and picture, and the key that signs the package (a new key, kept in the keys directory).
 - Whether the app, unlike the page, gets the network.
