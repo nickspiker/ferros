@@ -90,7 +90,11 @@ cp "$here/tools/web-kernel/body/target/wasm32-unknown-unknown/release/page_body.
 cp "$here"/tools/web-kernel/host/os*.js "$here/tools/web-kernel/host/diff.js" "$here/tools/web-kernel/host/os.html" "$out/"
 ls -l "$out" "$out/programs"
 # The site's page, ferros.org/alumina/ (web/alumina/index.html, kept): everything built here beside it, less the test page, in place of what was there. None of it is kept (.gitignore), so a deploy of web/ runs this first.
+# It all goes in one folder named by what is in it, and `build` beside the page says the name: the site hands a .js file out with a four hour lifetime in a browser whatever its headers ask, so a script's address has to change when the script does, or a visitor's browser runs the new page over the scripts it kept.
 site="$here/web/alumina"
-rm -rf "$site/programs" "$site/kernels"
-cp -r "$out/programs" "$out/kernels" "$site/"
-cp "$out/ferros_demo.wasm" "$out/body.wasm" "$out/programs.js" "$out"/os*.js "$out/diff.js" "$site/"
+find "$site" -mindepth 1 -maxdepth 1 ! -name index.html ! -name preview.jpeg -exec rm -rf {} +
+stamp=$(cd "$out" && find . -type f ! -name os.html -print0 | sort -z | xargs -0 cat | sha256sum | cut -c1-16)
+mkdir "$site/$stamp"
+cp -r "$out/programs" "$out/kernels" "$site/$stamp/"
+cp "$out/ferros_demo.wasm" "$out/body.wasm" "$out/programs.js" "$out"/os*.js "$out/diff.js" "$site/$stamp/"
+printf '%s' "$stamp" > "$site/build"

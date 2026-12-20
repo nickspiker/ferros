@@ -37,10 +37,6 @@ toka/tests/apk/keep/build/
 toka/tests/apk/iface/build/
 
 # The OS in a page: built by tools/web-demo.sh into web/alumina, not kept (the page itself, index.html, and its link picture are).
-web/alumina/ferros_demo.wasm
-web/alumina/body.wasm
-web/alumina/programs/
-web/alumina/programs.js
-web/alumina/kernels/
-web/alumina/os*.js
-web/alumina/diff.js
+web/alumina/*
+!web/alumina/index.html
+!web/alumina/preview.jpeg

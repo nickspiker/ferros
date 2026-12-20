@@ -19,6 +19,7 @@
     body.wasm            The body's curve: tools/web-kernel/body in the repository, the corner walk the display draws the glass's edge with,
                          built for WebAssembly.
     programs.js          Written by the build: the list of the programs above.
+    build                Written by the build: the name of the folder all of the above is in, which changes when any of it does.
     the lines at the bottom   Size the device to your window a pixel for a pixel, run the two controls over it,
                          start os.js and say what went wrong when something does.
 
@@ -200,8 +201,18 @@
    </main>
 
    <script type="module">
-      import { start, load } from "./os.js";
-      import { face } from "./os-gpu.js";
+      // Whatever stops this script before the device is there is said on the page, in place of a circle that never fills.
+      const stopped = (e) => {
+         document.getElementById("loading")?.remove();
+         document.querySelector("main").classList.remove("fetching");
+         document.getElementById("says").textContent = "ferros could not start here: " + String(e.reason?.message || e.message || e.reason || e);
+      };
+      addEventListener("error", stopped);
+      addEventListener("unhandledrejection", stopped);
+      // Where this build's files are: a folder named by what is in it, which `build` says (tools/web-demo.sh). The site lets a browser keep a script for four hours whatever the page asks, so a script that changed has a new address, and `build` itself is asked for anew at every load.
+      const base = "./" + (await (await fetch("./build", { cache: "no-store" })).text()).trim() + "/";
+      const { start, load } = await import(base + "os.js");
+      const { face } = await import(base + "os-gpu.js");
       const says = document.getElementById("says"), canvas = document.getElementById("glass"), out = document.getElementById("console"), stage = document.getElementById("stage");
       const kill = document.getElementById("kill"), wipe = document.getElementById("wipe");
       const log = location.hash.includes("log");
@@ -272,7 +283,7 @@
          says.textContent = "";
          const was = os;
          try {
-            os = await start("./", canvas, [made.w, made.h], say, { rim: made.rim, body, disk, loaded });
+            os = await start(base, canvas, [made.w, made.h], say, { rim: made.rim, body, disk, loaded });
          } catch (e) {
             return off(String(e.message || e));
          }
@@ -302,10 +313,10 @@
       }
       if (!navigator.gpu) says.textContent = "This browser has no WebGPU, which ferros's display composes on. Chrome and Edge have it; Safari and Firefox have it on some systems.";
       else try {
-         walk = (await WebAssembly.instantiateStreaming(fetch("./body.wasm"))).instance.exports;
+         walk = (await WebAssembly.instantiateStreaming(fetch(base + "body.wasm"))).instance.exports;
          // Everything the device is made of, before anything of the page is shown: the circle fills by the bytes that have come.
          const pie = document.getElementById("pie");
-         [loaded, first] = await Promise.all([load("./", (share) => pie.style.setProperty("--done", share)), face(canvas, { body })]);
+         [loaded, first] = await Promise.all([load(base, (share) => pie.style.setProperty("--done", share)), face(canvas, { body })]);
          document.getElementById("loading").remove();
          document.querySelector("main").classList.remove("fetching");
          dark = first.dark;
