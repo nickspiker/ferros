@@ -640,19 +640,11 @@ fn gpu_run(grants: u64, what: &str, addrs: &[u64], groups: u32, make: impl FnOnc
     let k = make();
     GPU_COMPILE_US.store(ferros_sys::us_since(t0), core::sync::atomic::Ordering::Relaxed);
     // Into the arena through its handle: a pointer store lands in ahau's own arc under the mask (`Arena`).
-    // What the service loads: the kernel's Valhall words; on a page (docs/TOKA.md, the demo build) the page's three in their place, and the shader's text handed to the page's GPU under its key, as wallgen hands its own.
-    #[cfg(not(target_arch = "wasm32"))]
-    let words = &k.words;
-    #[cfg(target_arch = "wasm32")]
-    let words = {
-        ferros_sys::gpu::shader(k.page[1], k.wgsl.as_bytes());
-        &k.page
-    };
-    Arena::write_words(GPU_CODE as u64, words);
+    Arena::write_words(GPU_CODE as u64, &k.words);
     // A run (ferros_gpuq::request `run_head`: the preload word with bit 15 for 64 registers, the code's place and its word count whole, the grid, the uniforms' count), then its uniforms, then [n u8]["ahau"][n u8][the kernel's name] (payloads/gpu `label`: a failure says whose job it was).
     let mut msg = [0u8; ferros_sys::gpu::request::RUN_HEAD + 8 * 16 + 2 + 32];
     let nu = addrs.len() + k.consts.len();
-    ferros_sys::gpu::request::run_head(&ferros_sys::gpu::request::Code { preload: 0x1000u16 | if k.regs64 { 0x8000 } else { 0 }, at: GPU_CODE as u64, words: words.len() as u64 }, (groups, 1), nu as u8, &mut msg);
+    ferros_sys::gpu::request::run_head(&ferros_sys::gpu::request::Code { preload: 0x1000u16 | if k.regs64 { 0x8000 } else { 0 }, at: GPU_CODE as u64, words: k.words.len() as u64 }, (groups, 1), nu as u8, &mut msg);
     for (i, a) in addrs.iter().chain(k.consts.iter()).enumerate() {
         msg[ferros_sys::gpu::request::RUN_HEAD + 8 * i..ferros_sys::gpu::request::RUN_HEAD + 8 + 8 * i].copy_from_slice(&a.to_le_bytes());
     }
@@ -706,9 +698,6 @@ fn gpu_quick(grants: u64, r: usize, p: &tapuwae::Params) -> bool {
     GPU_PARTS_US[1].store(ferros_sys::us_since(t), core::sync::atomic::Ordering::Relaxed);
     let t = now();
     let back = gpu_back();
-    // The frame this run writes is all the screen reads of the block after it (ferros_sys::gpu `reads`, a page's alone).
-    #[cfg(target_arch = "wasm32")]
-    ferros_sys::gpu::reads(Arena::pair().0 + back as u64, (2 * r + 4) * (2 * r + 4) * 8);
     if !gpu_run(grants, "quick", &[ARENA_VA + back as u64, ARENA_VA + GPU_STAGE as u64], staged.div_ceil(16) as u32, || tapuwae::gpu::button_quick_staged_kernel(r as f32, p, &tapuwae::Look::attest())) {
         return false;
     }
@@ -767,8 +756,6 @@ fn gpu_fine_passes(g: u64, frames: &mut u64) -> bool {
         }
         let back = gpu_back();
         let addrs = [ARENA_VA + back as u64, ARENA_VA + GPU_STAGE as u64, ARENA_VA + GPU_SUMS as u64];
-        #[cfg(target_arch = "wasm32")]
-        ferros_sys::gpu::reads(Arena::pair().0 + back as u64, side * side * 8);
         if !gpu_run(grants, "fine", &addrs, staged.div_ceil(16) as u32, || tapuwae::gpu::button_fine_kernel(r as f32, &p, &tapuwae::Look::attest(), m)) {
             return false;
         }

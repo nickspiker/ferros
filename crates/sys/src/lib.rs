@@ -805,12 +805,6 @@ pub mod gpu {
     pub fn apart(at: *const u8, bytes: usize) {
         super::svc(PAGE_WROTE, super::off(at), bytes as u64, 1, 0, 0);
     }
-    /// What this process will read of its GPU block after the run it is about to ask for by a call, at the address its handle's pair gives (`Handle::pair`'s base plus the offset): the page's GPU reads back that much of its copy and no more. With none named it reads the whole block back, since it cannot know what a kernel wrote.
-    /// A page's alone: a device's GPU writes the RAM the process reads.
-    #[cfg(target_arch = "wasm32")]
-    pub fn reads(at: u64, bytes: usize) {
-        super::svc(PAGE_WROTE, at, bytes as u64, 3, 0, 0);
-    }
     /// A kernel compiled as the program runs, for a page: its shader's text handed to the page's GPU under the recording's key (valhall::ssa `Compiled::wgsl` and the second word of its `page`), which the page finds it by when the kernel's page form is loaded or run.
     /// A kernel recorded at build time needs none of this: its build writes the text beside the page (payloads/display build.rs `loaded`).
     #[cfg(target_arch = "wasm32")]

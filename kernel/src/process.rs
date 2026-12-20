@@ -9195,7 +9195,11 @@ fn el0_trap(f: &mut Frame) -> u64 {
                         objects.push((Object::NewSurface, r))
                     }
                     // The whole blocks' window passes as a 32 MiB block of it, the child's own (GPU-KISTS.md plan step 1, 2026-11-12): init hands the attest screen its region this way.
+                    #[cfg(not(ferros_demo))]
                     Some((Object::Dma(i), r)) if DMA[i].name == "arena" => objects.push((Object::NewRegion(BLOCK_LEAST_LOG), r)),
+                    // A demo's attest screen gets no block and draws its mark on the cores, as it does with no GPU service: drawn by the page's GPU the bound mark came out wrong (2026-12-20: washed to white beside the cores' for the same handle, cause not found), and a mark that names an identity is not shown wrong.
+                    #[cfg(ferros_demo)]
+                    Some((Object::Dma(i), _)) if DMA[i].name == "arena" => objects.push((Object::Empty, 0)),
                     // A GPU block is its owner's alone: freed when that owner ends (`regions_free`), it could not stay a child's. The camera's view likewise: its holder's, taken back at the camera's close.
                     Some((Object::Dma(i), _)) if DMA[i].name == "gpu-block" || DMA[i].name == "camera-view" => {
                         bad = true;

@@ -116,24 +116,16 @@ class Mirror {
         }
     }
     // The GPU's copy read back whole into the page's memory and into the copy compares are made against, so what a job wrote is a process's to read and is not sent again.
-    // `pairs`: the [address, bytes] ranges its process said it reads (crates/sys gpu `reads`), cut to this mirror and widened to whole words, read back in place of the whole; with none of them in it, the whole.
-    async back(pairs = []) {
-        let from = this.bytes, to = 0;
-        for (let i = 0; i < pairs.length; i += 2) {
-            const a = Math.max(pairs[i], this.base) - this.base & ~3, b = Math.min(pairs[i] + pairs[i + 1], this.base + this.bytes) - this.base + 3 & ~3;
-            if (a < b) [from, to] = [Math.min(from, a), Math.max(to, b)];
-        }
-        if (from >= to) [from, to] = [0, this.bytes];
-        const out = this.device.createBuffer({ size: to - from, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    async back() {
+        const out = this.device.createBuffer({ size: this.bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
         const encoder = this.device.createCommandEncoder();
-        encoder.copyBufferToBuffer(this.buffer, from, out, 0, to - from);
+        encoder.copyBufferToBuffer(this.buffer, 0, out, 0, this.bytes);
         this.device.queue.submit([encoder.finish()]);
         await out.mapAsync(GPUMapMode.READ);
         const got = new Uint8Array(out.getMappedRange());
-        new Uint8Array(this.memory.buffer, this.base + from, to - from).set(got);
-        if (this.sent) new Uint8Array(this.sent, from, to - from).set(got);
+        new Uint8Array(this.memory.buffer, this.base, this.bytes).set(got);
+        if (this.sent) new Uint8Array(this.sent).set(got);
         out.destroy();
-        return to - from;
     }
     // Every word the processes changed since the last call, sent: the ranges sent, as [first word, words] pairs.
     async sync() {
@@ -464,7 +456,6 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0, body }) {
     const called = async (c, m, answer) => {
         const v = new DataView(m.buffer, m.byteOffset, m.byteLength);
         const n = m[27];
-        const tc = performance.now();
         const kernel = m.length >= 28 + 8 * n ? await compile(c, Number(v.getBigUint64(3, true))) : null;
         if (c.life !== life) return;
         if (!kernel) return answer(new Uint8Array([1]));
@@ -472,11 +463,7 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0, body }) {
         const status = await job(c, kernel, v.getUint32(19, true), v.getUint32(23, true), Array.from({ length: n }, (_, u) => v.getBigUint64(28 + 8 * u, true)), 0n, true);
         if (c.life !== life) return;
         if (status !== S_DONE) return answer(new Uint8Array([1]));
-        // What the caller said it reads of its block, read back; all of the block when it said nothing.
-        const tb = performance.now();
-        const read = await c.arena.back(wrote(3));
-        // Said: a client's first eight runs by a call, and every one with #times.
-        if (c.calls++ < 8 || times) say("gpu: a run by a call: its kernel " + (t0 - tc).toFixed(1) + " ms, the block brought up to date " + c.sync[0].toFixed(1) + " ms (" + (c.sync[1] >> 10) + " KiB), the GPU " + c.ran.toFixed(1) + " ms, " + (read >> 10) + " KiB read back in " + (performance.now() - tb).toFixed(1) + " ms");
+        await c.arena.back();
         if (c.life !== life) return;
         const us = Math.round((performance.now() - t0) * 1000);
         answer(new Uint8Array([0, us & 255, us >> 8 & 255, us >> 16 & 255, us >>> 24]));
@@ -510,7 +497,7 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0, body }) {
         if (s.pucks) pucks = s.pucks;
         const m = s.own;
         let c = clients.get(s.epoch);
-        if (!c) clients.set(s.epoch, c = { life, block, arena: new Mirror(device, memory, comparers), kernels: [], ring: 0, depth: 1, done: 0n, pumping: false, jobs: 0, calls: 0 });
+        if (!c) clients.set(s.epoch, c = { life, block, arena: new Mirror(device, memory, comparers), kernels: [], ring: 0, depth: 1, done: 0n, pumping: false, jobs: 0 });
         // The block as this stamp has it: it grows in place as its holder asks.
         c.block = block;
         const u32 = (i) => new DataView(m.buffer, m.byteOffset, m.byteLength).getUint32(i, true);
