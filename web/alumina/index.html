@@ -145,22 +145,24 @@
          visibility: hidden;
       }
 
-      /* What the page says, in two lines' room whether it says anything or not, so the device under it never moves. */
+      /* The page's one line, under the device, and it does not change: it says what this is, and nothing about how a control works (owner, 2026-12-20).
+         Only a thing gone wrong takes its place. It has two lines' room either way, so the device over it never moves. */
       #says {
          flex: none;
          height: 3em;
          width: 100%;
          overflow: hidden;
          color: var(--dim);
-         margin: calc(1 * var(--ru)) 0;
+         margin-top: calc(1 * var(--ru));
       }
 
-      /* The room the device has: what the window leaves under the controls. The script fits the device to it, a pixel of the device a pixel of the screen. */
+      /* The room the device has: what the window leaves between the controls and the page's line. The script fits the device to it, a pixel of the device a pixel of the screen. */
       #stage {
          flex: 1;
          min-height: 0;
          width: 100%;
          position: relative;
+         margin-top: calc(1 * var(--ru));
       }
 
       /* The device from the front: a sapphire face twice as tall as wide in a flush rubber rim (docs/GLYPH.md), drawn by the page's GPU pass; outside the body's curve the canvas is empty and the page shows. */
@@ -194,9 +196,9 @@
 <body>
    <div id="loading"><div id="pie"></div></div>
    <main class="fetching">
-      <p id="controls"><a href="/">ferros.org</a><button id="kill" type="button">Power on</button><button id="wipe" type="button">Start over</button></p>
-      <p id="says"></p>
+      <p id="controls"><a href="/">ferros.org</a><button id="kill" type="button">On</button><button id="wipe" type="button">Start over</button></p>
       <div id="stage"><canvas id="glass"></canvas></div>
+      <p id="says">Full ferros, running in your browser.</p>
       <pre id="console"></pre>
    </main>
 
@@ -217,13 +219,14 @@
       const kill = document.getElementById("kill"), wipe = document.getElementById("wipe");
       const log = location.hash.includes("log");
       if (log) out.style.display = "block";
-      // The kernel's console: read with #log. A line the page itself says (no GPU, a worker's error, a restart asked) is shown over the device either way, and the first frame clears the line.
+      // The page's one line, as the page has it written under the device.
+      const WORDS = says.textContent;
+      // The kernel's console: read with #log. A line the page itself says (no GPU, a worker's error, a restart asked) takes the place of the page's line under the device either way, and the first frame puts that line back.
       const say = (text) => {
          if (log) out.textContent += text;
-         if (text.startsWith("page: the display's first frame")) says.textContent = "";
+         if (text.startsWith("page: the display's first frame")) says.textContent = WORDS;
          else if (text.startsWith("page: ")) says.textContent = text.slice(6);
       };
-      const OFF = "Power on starts ferros itself, built for a page: its kernel, its display server, its deck and its pucks. Nothing leaves this page.";
 
       // The body's rim along the glass's straight edges: a 44th of the body's width (32 of 1408 columns, 1.5 mm on a 6 inch face, docs/GLYPH.md). The glass is twice as tall as wide.
       const RIM_PART = 44;
@@ -266,21 +269,23 @@
       };
 
       let state = "off", os = null, disk, first = null, loaded = null;
-      const off = (words) => {
+      // The device off: with what went wrong said in the page's line when a power on failed, and the line as it was otherwise.
+      const off = (wrong) => {
          state = "off";
-         kill.textContent = "Power on";
-         says.textContent = words;
+         kill.textContent = "On";
+         says.textContent = wrong || WORDS;
          place();
       };
-      // The power control: on a device that is off, the power on; on one that has power, the killswitch (docs/GLYPH.md "Killswitch": a power cut with no firmware in the loop).
+      // The power control, named On and Off (owner, 2026-12-20: "Just a simple on/off is good for the name, not killswitch").
+      // On a device that is off it is the power on; on one that has power it is the Glyph's killswitch (docs/GLYPH.md "Killswitch": a power cut with no firmware in the loop), and the next power on starts cold with what the flash holds.
       kill.onclick = async () => {
          if (state === "starting" || !made) return;
          if (state === "on") {
             os.stop();
-            return off("The killswitch cut the power. Power on starts it cold, with what its flash holds.");
+            return off();
          }
          state = "starting";
-         says.textContent = "";
+         says.textContent = WORDS;
          const was = os;
          try {
             os = await start(base, canvas, [made.w, made.h], say, { rim: made.rim, body, disk, loaded });
@@ -297,14 +302,14 @@
          disk = os.disk;
          globalThis.ferros = os;
          state = "on";
-         kill.textContent = "Killswitch";
+         kill.textContent = "Off";
       };
       // Start over: the power cut and the flash gone with it, a device no one has used.
       wipe.onclick = () => {
          if (state === "starting") return;
          if (state === "on") os.stop();
          disk = undefined;
-         off(OFF);
+         off();
       };
 
       if (!navigator.gpu) {
@@ -320,7 +325,6 @@
          document.getElementById("loading").remove();
          document.querySelector("main").classList.remove("fetching");
          dark = first.dark;
-         says.textContent = OFF;
          new ResizeObserver(place).observe(stage);
          place();
       } catch (e) {
