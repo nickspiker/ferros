@@ -79,6 +79,8 @@ export async function start(base, canvas, glass, say, { rim = 0, body, disk = ne
         say("page: no GPU: " + e.message + "\n");
     }
     took("the GPU");
+    // The kernel's console as it comes: the line not yet ended, and the last one that was.
+    let tail = "", last = "";
     const firsts = { log: true, present: true, shown: true };
     const worker = (init) => {
         const w = new Worker(base + "os-worker.js", { type: "module" });
@@ -86,7 +88,13 @@ export async function start(base, canvas, glass, say, { rim = 0, body, disk = ne
         w.onmessage = ({ data }) => {
             if (firsts.log && data.log !== undefined) { firsts.log = false; took("the kernel's first word"); }
             if (firsts.present && data.present) { firsts.present = false; took("the kernel's first painting"); }
-            if (data.log !== undefined) say(data.log);
+            if (data.log !== undefined) {
+                say(data.log);
+                // The kernel's last whole line, for a restart to be said with (below).
+                const lines = (tail + data.log).split("\n");
+                tail = lines.pop();
+                last = lines.findLast((l) => l.trim() !== "") ?? last;
+            }
             else if (data.thread !== undefined) worker({ block: data.thread });
             else if (data.pointer !== undefined) ring = data.pointer;
             else if (data.gpu) { try { if (!service) say("page: a word for the GPU before it is up: lost\n"); service?.handle(...data.gpu); } catch (e) { say("page: the GPU threw: " + (e.stack || e) + "\n"); } }
@@ -99,7 +107,7 @@ export async function start(base, canvas, glass, say, { rim = 0, body, disk = ne
                 w.terminate();
                 workers.delete(w);
                 if (data.done !== 0) own.block_free(data.done);
-            } else if (data.restart) say("page: the kernel asked for a restart\n");
+            } else if (data.restart) say("page: the kernel asked for a restart, its last line: " + last + "\n");
         };
         w.onerror = (e) => say("page: worker error: " + e.message + "\n");
         w.postMessage({ kmod, memory, disk, glass, ...init });
