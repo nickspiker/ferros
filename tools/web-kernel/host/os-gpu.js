@@ -108,6 +108,13 @@ class Mirror {
         }
         return total;
     }
+    // The words at these [address, bytes] pairs sent as they stand, compared with nothing: for a range the GPU writes too, where the copy of what was last sent says nothing of what the GPU holds now.
+    whole(pairs) {
+        for (let i = 0; i < pairs.length; i += 2) {
+            const from = Math.max(pairs[i], this.base) - this.base >>> 2, to = Math.min(pairs[i] + pairs[i + 1], this.base + this.bytes) - this.base + 3 >>> 2;
+            if (from < to) this.device.queue.writeBuffer(this.buffer, from * 4, new Uint32Array(this.memory.buffer, this.base + from * 4, to - from).slice());
+        }
+    }
     // The GPU's copy read back whole into the page's memory and into the copy compares are made against, so what a job wrote is a process's to read and is not sent again.
     async back() {
         const out = this.device.createBuffer({ size: this.bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -345,8 +352,9 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0, body }) {
                 await squares.named(pucks.flatMap((q) => [PUCK.base + q.slot * PUCK.slot, q.frames * FRAME]));
             } else sent += await squares.named(named);
         }
-        // The phases are the GPU's alone once the display has said so; before that they are compared whole.
+        // The phases are the GPU's once the display has said so, but for the rows a process says it wrote (a window's frame the display composed itself: payloads/display main.rs `publish_app_mask`); before that they are compared whole.
         if (!phasesCached) await glass.sync();
+        else glass.whole(take(glass));
         c.sync = [performance.now() - t0, sent];
         const record = device.createBuffer({ size: j.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
         device.queue.writeBuffer(record, 0, j);
@@ -560,6 +568,11 @@ export async function gpu(k, memory, { base, canvas, say, rim = 0, body }) {
             // A layer some process writes is brought up to date first, the frame drawn once it is; the phases while they are the GPU's alone are drawn as they stand.
             // A frame that waits for its layer's copy is dropped if the kernel has gone or a frame asked after it is on the glass already: never an older one over a newer.
             const now = life, mine = ++shows;
+            // The rows of the phases a process wrote itself since the last frame or job, sent before this one is drawn.
+            if (mirror === glass && phasesCached) {
+                owed.push(...wrote());
+                glass.whole(take(glass));
+            }
             if (mirror !== glass || !phasesCached) return mirror.sync().then(() => {
                 if (now !== life || mine < shown) return;
                 shown = mine;

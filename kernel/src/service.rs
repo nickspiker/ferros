@@ -1233,6 +1233,11 @@ fn store_unlock_held(op: u8, seed: Option<&[u8; 32]>) -> Result<u64, ()> {
         }) {
             Ok(()) => {
                 crate::flashlog::line("identity unlocked");
+                // A demo's person (owner, 2026-12-18: "ahau takes the handle as typed and unlocks the local vault; minting and the network are off"): no fleet can bind a page's device, so the first handle attested on it binds it here, and the attest screen goes as it does on a device that knows its person.
+                #[cfg(ferros_demo)]
+                if !st.bound().unwrap_or(false) && st.bind().is_ok() {
+                    crate::flashlog::line("the demo's device bound to the handle typed");
+                }
                 Ok(st.identity_entries() as u64)
             }
             Err(crate::kvault::KvError::Belongs) => {

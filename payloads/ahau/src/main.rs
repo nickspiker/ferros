@@ -23,7 +23,6 @@
 extern crate alloc;
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::arch::global_asm;
 use ferros_sys::{call, cap, console, exit, freq, now, sleep_until, window};
 use honeycomb::{Event, Key, Keyboard, Touch, Touches};
 
@@ -540,24 +539,7 @@ const PRESSED: u64 = 1 << 13;
 /// The flat dark grey behind the network picked on the network page.
 const SELECTED: u64 = 1 << 11;
 
-global_asm!(
-    r#"
-    .section .text.entry, "ax"
-    .globl _entry
-    .type _entry, %function
-_entry:
-    b {main}
-    .4byte 0
-    .ascii "ferrosRT"
-    .quad __ferros_tail
-    .quad 0
-    .quad 0
-    .quad 0
-    .quad 0
-    .size _entry, . - _entry
-"#,
-    main = sym ahau_main
-);
+ferros_sys::entry!(ahau_main);
 
 /// The handle proof's scratch and nothing else: a bump allocator over a zeroed static, whose last allocation can be given back (the proof's one buffer, so a second derivation fits).
 #[repr(C, align(64))]

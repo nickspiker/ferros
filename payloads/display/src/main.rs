@@ -4762,6 +4762,11 @@ fn publish_app_mask(r: draw::Rect, tabs: &neon::Odt, mask: u32, width: usize, he
         APP_TAIL.fetch_add(now() - t_tail, Ordering::Relaxed);
         unsafe { PUB_KIND = 0 };
     }
+    // The rows written here of each phase said as written (ferros_sys::gpu `wrote`, nothing on a device): a page's GPU shows its own copy of the phases, which no job of its wrote for this frame.
+    #[cfg(target_arch = "wasm32")]
+    for k in (0..PHASES).filter(|&k| mask >> k & 1 != 0) {
+        ferros_sys::gpu::wrote(unsafe { (PHASE_BASE[k] + r.y0 as usize * width * 4) as *const u8 }, (r.y1 - r.y0) as usize * width * 4);
+    }
     // NEON's cost while the GPU compose is on (gpu.rs `cost_add`), for the stats line.
     if check.is_none() {
         gpu::neon_took(r, mask, crate::us_since(t_neon));

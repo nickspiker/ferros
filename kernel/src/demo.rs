@@ -221,16 +221,6 @@ pub extern "C" fn boot(heap: usize, heap_len: usize) -> ! {
             Err(e) => flashlog::line(&alloc::format!("unlock at boot failed: {e:?}")),
         }
     }
-    // A demo's person: no one mints or attests on a page (owner, 2026-12-18), so the identity of a seed anyone can read is unlocked here and the device bound to it, as a device with unlock at boot on comes up for its own person. Init then starts the map with no attest screen before it.
-    if let Some(s) = store.as_mut() {
-        if !s.unlocked() {
-            let seed = *blake3::hash(b"ferros demo: the person of a page").as_bytes();
-            match s.unlock(&seed, false).and_then(|()| s.bind()) {
-                Ok(()) => flashlog::line("the demo's identity unlocked and the device bound to it"),
-                Err(e) => flashlog::line(&alloc::format!("the demo's identity did not unlock: {e:?}")),
-            }
-        }
-    }
     checklist::step(checklist::Step::Settings);
     checklist::at("service start");
     platform::pstore(b"ferros: boot done; the service loop\n");
