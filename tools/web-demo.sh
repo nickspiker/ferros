@@ -81,6 +81,8 @@ done
     echo "export const programs = ["
     for p in $order; do echo "    \"$p\","; done
     echo "];"
+    # What the page fetches before any power on, in bytes, for its loading circle: the kernel and every capsule.
+    echo "export const bytes = $(cat "$out/ferros_demo.wasm" "$out"/programs/*.vsf | wc -c);"
 } > "$out/programs.js"
 # The device's body round the glass (tools/web-kernel/body): a module the page calls itself, with its own memory, so built plainly.
 cargo build -q --release --target wasm32-unknown-unknown --manifest-path "$here/tools/web-kernel/body/Cargo.toml"

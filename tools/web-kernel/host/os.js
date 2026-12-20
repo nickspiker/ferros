@@ -2,7 +2,7 @@
 // Everything else is the kernel's module (kernel/src built for wasm32, tools/web-demo.sh): this file starts it and plays its hardware (os-imports.js).
 import { BLOCK, CORE_BLOCKS, HEAP, PAGES, Ended, imports, newDisk } from "./os-imports.js";
 // The programs this page carries (tools/web-demo.sh writes the list): each a signed capsule beside this file, programs/<name>.vsf.
-import { programs as names } from "./programs.js";
+import { programs as names, bytes } from "./programs.js";
 import { gpu } from "./os-gpu.js";
 
 // The cores beside the kernel's own (kernel/src/demo.rs `boot` says the same seven are up).
@@ -13,15 +13,40 @@ const DECON = 0x19470000, WINCON = 0x194A0000, DMA0 = 0x19900000, GPP0 = 0x10840
 // DECON's frame start, the display server's frame clock (process.rs `IRQ_DECON0_FRAME_START`).
 const FRAME_START = 275;
 
+// Everything a device is made of, fetched once a visit and before any power on: the kernel, compiled, and the capsules its boot puts in its vault (kernel/src/demo.rs `boot`), as a device's install stores them.
+// `progress(share)`: how much of it has come, of 1, by its bytes (`bytes`, which the build counted).
+export async function load(base, progress = () => {}) {
+    let got = 0;
+    const take = async (url) => {
+        const r = await fetch(url);
+        if (!r.ok) return null;
+        const parts = [];
+        for (const reader = r.body.getReader(); ;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            parts.push(value);
+            got += value.length;
+            progress(got / bytes);
+        }
+        return new Uint8Array(await new Blob(parts).arrayBuffer());
+    };
+    const [kernel, ...capsules] = await Promise.all([take(base + "ferros_demo.wasm"), ...names.map((n) => take(base + "programs/" + n + ".vsf"))]);
+    if (!kernel) throw new Error("the kernel could not be fetched");
+    const programs = {}, missing = [];
+    names.forEach((n, i) => { if (capsules[i]) programs[n] = capsules[i]; else missing.push(n); });
+    return { kmod: await WebAssembly.compile(kernel), programs, missing };
+}
+
 // `canvas`: the device from the front, `glass` its glass's size in pixels. `say`: a line of the kernel's console.
-// `rim` and `body`: the body round the glass on the canvas (os-gpu.js `presenter`). `disk`: the device's flash from an earlier start (what comes back has it), for a device that had its power cut and not its flash wiped; none, a new one.
-export async function start(base, canvas, glass, say, { rim = 0, body, disk = newDisk() } = {}) {
+// `rim` and `body`: the body round the glass on the canvas (os-gpu.js `presenter`). `disk`: the device's flash from an earlier start (what comes back has it), for a device that had its power cut and not its flash wiped; none, a new one. `loaded`: what `load` gave, when the page fetched it ahead.
+export async function start(base, canvas, glass, say, { rim = 0, body, disk = newDisk(), loaded } = {}) {
     if (!crossOriginIsolated) throw new Error("this page was not served cross-origin isolated, so the browser gives it no shared memory");
     // How long each part of a start takes, for the console: the milliseconds since the last part.
     let then = performance.now();
     const took = (what) => { const now = performance.now(); say("start: " + what + " " + (now - then).toFixed(0) + " ms\n"); then = now; };
-    const kmod = await WebAssembly.compileStreaming(fetch(base + "ferros_demo.wasm"));
-    took("the kernel fetched and compiled");
+    const { kmod, programs, missing } = loaded ?? await load(base);
+    for (const n of missing) say("page: no capsule for " + n + "\n");
+    took("the kernel and the programs fetched and compiled");
     let memory;
     try {
         memory = new WebAssembly.Memory({ initial: PAGES, maximum: PAGES, shared: true });
@@ -30,13 +55,6 @@ export async function start(base, canvas, glass, say, { rim = 0, body, disk = ne
     }
     took("the one memory made");
     // The capsules, for the kernel's boot to put in its vault (kernel/src/demo.rs `boot`), as a device's install stores them.
-    const programs = {};
-    await Promise.all(names.map(async (n) => {
-        const r = await fetch(base + "programs/" + n + ".vsf");
-        if (r.ok) programs[n] = new Uint8Array(await r.arrayBuffer());
-        else say("page: no capsule for " + n + "\n");
-    }));
-    took("the programs fetched");
     const workers = new Set();
     // The page's own instance of the kernel, on the block after the cores': to give a thread's block back to the kernel heap once its worker has ended, and for the page's hardware (the GPU, the panel) to wake what waits on it.
     const own = new WebAssembly.Instance(kmod, imports(memory, disk, glass, (m) => { if (m.log !== undefined) say(m.log); })).exports;

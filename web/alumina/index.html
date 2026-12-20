@@ -125,6 +125,25 @@
          cursor: pointer;
       }
 
+      /* The loading circle: it fills as the page fetches ferros, by its bytes, and goes once the device is there to be powered. Until then nothing else of the page is shown. */
+      #loading {
+         position: fixed;
+         inset: 0;
+         display: grid;
+         place-items: center;
+      }
+
+      #pie {
+         width: calc(30 * var(--ru));
+         aspect-ratio: 1;
+         border-radius: 50%;
+         background: conic-gradient(var(--dim) calc(var(--done, 0) * 1turn), var(--line) 0);
+      }
+
+      main.fetching > * {
+         visibility: hidden;
+      }
+
       /* What the page says, in two lines' room whether it says anything or not, so the device under it never moves. */
       #says {
          flex: none;
@@ -172,7 +191,8 @@
    </style>
 </head>
 <body>
-   <main>
+   <div id="loading"><div id="pie"></div></div>
+   <main class="fetching">
       <p id="controls"><a href="/">ferros.org</a><button id="kill" type="button">Power on</button><button id="wipe" type="button">Start over</button></p>
       <p id="says"></p>
       <div id="stage"><canvas id="glass"></canvas></div>
@@ -180,7 +200,7 @@
    </main>
 
    <script type="module">
-      import { start } from "./os.js";
+      import { start, load } from "./os.js";
       import { face } from "./os-gpu.js";
       const says = document.getElementById("says"), canvas = document.getElementById("glass"), out = document.getElementById("console"), stage = document.getElementById("stage");
       const kill = document.getElementById("kill"), wipe = document.getElementById("wipe");
@@ -234,7 +254,7 @@
          return new Uint8Array(walk.memory.buffer, at, (w + 2 * rim) * (h + 2 * rim) * 4).slice();
       };
 
-      let state = "off", os = null, disk, first = null;
+      let state = "off", os = null, disk, first = null, loaded = null;
       const off = (words) => {
          state = "off";
          kill.textContent = "Power on";
@@ -249,10 +269,10 @@
             return off("The killswitch cut the power. Power on starts it cold, with what its flash holds.");
          }
          state = "starting";
-         says.textContent = "Fetching the kernel and its programs, about 27 MB.";
+         says.textContent = "";
          const was = os;
          try {
-            os = await start("./", canvas, [made.w, made.h], say, { rim: made.rim, body, disk });
+            os = await start("./", canvas, [made.w, made.h], say, { rim: made.rim, body, disk, loaded });
          } catch (e) {
             return off(String(e.message || e));
          }
@@ -276,15 +296,25 @@
          off(OFF);
       };
 
+      if (!navigator.gpu) {
+         document.getElementById("loading").remove();
+         document.querySelector("main").classList.remove("fetching");
+      }
       if (!navigator.gpu) says.textContent = "This browser has no WebGPU, which ferros's display composes on. Chrome and Edge have it; Safari and Firefox have it on some systems.";
       else try {
          walk = (await WebAssembly.instantiateStreaming(fetch("./body.wasm"))).instance.exports;
-         first = await face(canvas, { body });
+         // Everything the device is made of, before anything of the page is shown: the circle fills by the bytes that have come.
+         const pie = document.getElementById("pie");
+         [loaded, first] = await Promise.all([load("./", (share) => pie.style.setProperty("--done", share)), face(canvas, { body })]);
+         document.getElementById("loading").remove();
+         document.querySelector("main").classList.remove("fetching");
          dark = first.dark;
          says.textContent = OFF;
          new ResizeObserver(place).observe(stage);
          place();
       } catch (e) {
+         document.getElementById("loading")?.remove();
+         document.querySelector("main").classList.remove("fetching");
          says.textContent = String(e.message || e);
       }
       // The browser's own zoom of the page: Safari's two finger zoom, which it starts whatever touch-action says, and a wheel with the control key held. The glass's two fingers are the deck's.

@@ -383,10 +383,23 @@ pub fn frame_trace() {
     }
 }
 
-/// The steps a page's boot runs (demo.rs `boot`, vault_boot.rs, the service loop's wairua and init): every one but the eUSB repeater's and KOHI's, which are a board's.
-/// A page's ring gives each an equal part of the circle as it ends (owner, 2026-12-19: "the boot progress needs to absolutely follow the boot itself. Not sure how time is relevant"): a device scales its ring by its last boot's length, which a page's visitor never has on a first power on.
+/// Each step's share of a page's boot, as the work it is: the microseconds it took on the machine this was measured on (2026-12-19, headless Chrome, two boots within a hundredth of each other), read as shares of their sum and never as times.
+/// A page's ring gives each step its share of the circle as it ends (owner, 2026-12-19: "the boot progress needs to absolutely follow the boot itself. Not sure how time is relevant", and "If it takes my 386 4 hours to load and it's 2 hours in, it should prolly show 50%"): a device scales its ring by its last boot's length, which a page's visitor never has on a first power on, and a slower machine does the same work in the same shares.
+/// In `Step`'s order; the eUSB repeater's and KOHI's are a board's and a page runs neither.
 #[cfg(ferros_demo)]
-const PAGE_STEPS: i64 = STEPS as i64 - 2;
+const PAGE_SHARE: [u64; STEPS] = [0, 130, 15, 2, 1300, 7150, 274000, 4575, 25, 150000, 2375, 61570, 771265, 0];
+/// Where step `s` begins on a page's ring: the shares before it, of the circle's `FINE` parts.
+#[cfg(ferros_demo)]
+fn page_at(s: usize) -> i64 {
+    let (mut before, mut all) = (0, 0);
+    for (i, share) in PAGE_SHARE.iter().enumerate() {
+        if i < s {
+            before += share;
+        }
+        all += share;
+    }
+    (before * FINE as u64 / all) as i64
+}
 
 /// Which steps are on the ring, and how many.
 static mut RING_DRAWN: u32 = 0;
@@ -399,7 +412,7 @@ pub fn draw_new() {
         return;
     };
     // No scale yet (a power-on): everything waits for `close`.
-    // A page's ring has no scale and waits for none (`PAGE_STEPS`).
+    // A page's ring has no scale and waits for none (`PAGE_SHARE`).
     #[cfg(not(ferros_demo))]
     let f = CIRCLE.load(Relaxed);
     #[cfg(not(ferros_demo))]
@@ -421,22 +434,22 @@ pub fn draw_new() {
         if e <= z {
             continue;
         }
-        let n = unsafe { RING_N };
+        // One that began before the zero (KOHI starts before the gate) is drawn from the zero: the time before the press is the person's, not the boot's.
         #[cfg(not(ferros_demo))]
-        let (a0, a1) = {
-            // One that began before the zero (KOHI starts before the gate) is drawn from the zero: the time before the press is the person's, not the boot's.
-            let b = BEGIN[s].load(Relaxed);
-            let b = if b > z { b } else { z };
-            let fine = |t: u64| ((t - z) * FINE as u64 / f) as i64;
-            // A boot longer than the last runs past the circle: that time is off the ring (`diag boot` still lists it).
-            (fine(b), if fine(e) < FINE as i64 { fine(e) } else { FINE as i64 })
-        };
-        // On a page the ring follows the boot's steps and no clock (`PAGE_STEPS`): each step that ends takes the next part of the circle, and init, the last, takes what is left, so the ring is whole when the boot is.
+        let b = BEGIN[s].load(Relaxed);
+        #[cfg(not(ferros_demo))]
+        let b = if b > z { b } else { z };
+        #[cfg(not(ferros_demo))]
+        let fine = |t: u64| ((t - z) * FINE as u64 / f) as i64;
+        #[cfg(not(ferros_demo))]
+        let a0 = fine(b);
+        // A boot longer than the last runs past the circle: that time is off the ring (`diag boot` still lists it).
+        #[cfg(not(ferros_demo))]
+        let a1 = if fine(e) < FINE as i64 { fine(e) } else { FINE as i64 };
+        let n = unsafe { RING_N };
+        // On a page the ring follows the boot's steps and no clock (`PAGE_SHARE`): each step that ends takes its share of the circle, from where the shares before it end.
         #[cfg(ferros_demo)]
-        let (a0, a1) = {
-            let part = FINE as i64 / PAGE_STEPS;
-            (n as i64 * part, if s == Step::Init as usize { FINE as i64 } else { (n as i64 + 1) * part })
-        };
+        let (a0, a1) = (page_at(s), page_at(s + 1));
         let rgb = ramp(n, STEPS as u32);
         if a0 < a1 {
             let (r1, r2) = g.lanes[STEP_LANE[s] as usize];
