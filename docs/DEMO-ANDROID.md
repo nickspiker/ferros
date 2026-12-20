@@ -53,20 +53,33 @@ A browser is one host for those files; this app is a second, and nothing of the 
 - **The Android side is Lumis's shape** (lumis: a small Kotlin shell, the Rust core as one library thru JNI, the SurfaceView's window drawn from Rust, built by cargo-ndk with 16 KB page alignment).
   The owner measured Lumis at 60 frames a second on a Samsung and on a Pixel under Android (2026-12-20).
 
-## Over the page, proposed (not the owner's word yet)
+## Over the page
+
+Decided by the owner, 2026-12-20, asked whether it keeps its flash ("Yes") and whether it gets the network ("Network also yes (demo should have it on too, otherwise mahere won't work)"):
 
 - **It keeps its flash**: the vault's file in the app's own storage, so a deck's arrangement and settings outlast the app's closing.
-  The page forgets all of it; the same question is open for the page.
-  What it keeps is sealed to nobody, and the app says nothing private belongs in it.
+  The page forgets all of it.
+  What it keeps is sealed to nobody the hardware vouches for, and the app says nothing private belongs in it.
+- **It has the network**, and so should the demo build on the page, which has it off today; the page's side is the page's session's to build.
+
+Proposed, not his word yet:
+
 - **Real hardware where Android hands it to an app**: the camera, the sensors, the location, sound.
   Each is a driver of the host's own, as the page's `gpu` and `pointer` programs are, and none exists yet.
+
+## The package
+
+- **Its picture is the ferros mark** (the owner, 2026-12-20: "picture, ferros logo, easy"; web/logo.svg).
+- **Its signing key is its own**, made 2026-12-20 on his word ("Keys, generate one and throw it in Code/keys"): the keys directory's `ferros-demo-android.p12` with its `.pass` beside it, as that directory keeps its other Android keys; ECDSA on P-256, alias `ferros-demo`.
+  Its certificate's SHA-256 is B6:B2:13:B4:E3:74:35:A2:A7:0E:6B:66:31:0A:30:42:DF:D8:8D:96:49:D4:B4:2C:97:7D:60:CE:05:98:88:65.
+  It is not the key the owner's other Android apps share, so this app shares no sign-in or device id with them, which a demo should not.
 
 ## Left out
 
 - A hosted member of an identity (above).
 - Being the home screen and launching the person's Android apps: decided after a first version exists.
 - The Play Store: sideloaded first.
-- The network and the mint, as the demo build has them off.
+- The mint, which the demo build has off.
 
 ## Stages
 
@@ -95,8 +108,10 @@ A browser is one host for those files; this app is a second, and nothing of the 
 
 ## Open for the owner
 
-- Whether the app keeps its flash.
+The owner, 2026-12-20, of the first two: "I'll tell you when we get stats."
+Stage 0's numbers are above; the GPU layer's are being measured.
+
 - The WebAssembly runtime: wasmtime runs modules as a browser does (threads over a shared memory, one module linked against another's exports); toka is ferros's own compiler of WebAssembly but is built to make masked images for a device, not to host a page's modules. Stage 0 ran on wasmtime (above); toka is not tried.
 - The GPU layer: wgpu on Android's Vulkan is the candidate, and is not measured.
-- The app's name and picture, and the key that signs the package (a new key, kept in the keys directory).
-- Whether the app, unlike the page, gets the network.
+- The app's name and its Android package name.
+- Whether the host's own drivers for the camera, the sensors and the location are wanted.
