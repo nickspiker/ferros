@@ -550,6 +550,21 @@ impl Rng {
     }
 }
 
+/// A circle's seeded size and own turn, for one no place is kept for (owner, 2026-12-19: "seed the position, rotation and size of every deck item and do a plus or minus 50% ish so we get a fairly organic deck when we launch"): by what the circle is, so the same thing is the same size at the same turn on every start and on every device.
+/// The size as 1024ths of the radius it would have had, from a half to one and a half; the turn within an eighth of a turn either way of upright (half a right angle: a face still reads), (cos, sin) in Q14.
+fn seeded(id: &CircleId) -> (i64, deck::Turn) {
+    let word = match id {
+        CircleId::Settings => 0x7365_7474_696E_6773,
+        CircleId::Kist(t) | CircleId::Puck(t) | CircleId::Contact(t) => u64::from_le_bytes(core::array::from_fn(|i| t.as_bytes()[i])),
+    };
+    // Never zero: the generator stays at zero from zero.
+    let mut rng = Rng(word | 1);
+    rng.next();
+    let size = (1 << 9) + (rng.next() >> 33) as i64 % (1 << 10);
+    let a = rng.signed(1 << 16) as f64 * (core::f64::consts::FRAC_PI_4 / (1u64 << 16) as f64);
+    (size, deck::Turn { c: libm::round(libm::cos(a) * ONE as f64) as i64, s: libm::round(libm::sin(a) * ONE as f64) as i64 })
+}
+
 /// The device at the centre; then the rest one at a time, in table order (biggest first), each at the first random spot that keeps clear of every circle already placed by at least the larger of the two radii again: more air is better, and no two ever overlap.
 fn place(rs: &[i64], xs: &mut [i64], ys: &mut [i64]) {
     let mut rng = Rng(0x6D61_7020_6C69_6665);
@@ -2286,6 +2301,8 @@ struct Map {
     /// Its own field, not `back`: a circle opened from the centred view keeps `back` for its close, and this one waits under it.
     /// Kept across taps on other pucks, so Deck goes back to where the person started; dropped once the camera is taken elsewhere (a pan or pinch of the plane, Deck's swipe, Back's zoom out, a pack, the view read again).
     puck_view: Option<Cam>,
+    /// The camera the deck's own pack last flew to (`refresh_circles`): while the camera is there or on its way there, the person has not moved the deck since, and a circle that comes is packed in with the rest.
+    seeded: Option<Cam>,
     /// The fade from the plane (0) to the open page (1), on the flight's spring; and whether the display flies this flight from its two prerendered images (op 45 took it), and the page image's camera (the open circle landed).
     /// On the plane, a flight between two scenes (`prerender_scenes`) fades from where it starts (0) to where it lands (1), and `fast_scenes` says the display took it in that form.
     fade: f64,
@@ -2842,9 +2859,17 @@ impl Map {
         }
         // A deck the person has not moved, its camera still the fit of the circles it had (`deck_fit`, as a start with no view kept leaves it), is fitted to the circles it has now: a circle that comes is on the glass.
         // Until 2026-12-18 the camera stayed, and on a deck of the settings circle alone, which fills the glass, every kist stowed landed off it (the demo build's page, whose kists are stowed after its map starts).
-        let fitted = self.view == View::Map && self.cam == self.deck_fit();
+        // Since 2026-12-19 such a deck is packed into the screen (`pack_deck`; owner: "and do pack to fit"), and one still where the last such pack put it is packed again.
+        let own = self.view == View::Map && (self.cam == self.deck_fit() || self.seeded.is_some_and(|p| self.target.unwrap_or(self.cam) == p));
         self.place_circles(n, &was);
-        if fitted {
+        if own && !self.app_front {
+            self.pack_deck();
+            self.seeded = self.target;
+            // The deck's own pack and no gesture of the person's: Back's tap has no step for it.
+            self.undo.gesture = false;
+            self.undo.pack = false;
+            self.undo_forget_rest();
+        } else if own {
             self.cam = self.deck_fit();
             self.rest = self.cam;
         }
@@ -2886,6 +2911,12 @@ impl Map {
     /// `n` circles placed by the seeded fit, a circle already on the deck (`was`, by what it is) where it stands, each kept place winning (`load_places_near`), pushed apart, and the scene sent. Until 2026-11-12 every circle went back to its seed first, so one the vault kept no place for jumped (owner, on the 8a: "sometimes that ferros logo just BOOP!": the settings circle, its place taken out of the vault by the fleet's sync, sent off the deck at its last size whenever the fleet wrote).
     fn place_circles(&mut self, n: usize, was: &[(CircleId, deck::Place)]) {
         self.deck = self.fresh_deck(n);
+        // Each circle at its seeded size and turn (`seeded`); a place kept for it, below, has its own of both.
+        for c in self.deck.circles.iter_mut() {
+            let (size, turn) = seeded(&c.id);
+            c.r = (c.r * size) >> 10;
+            c.turn = turn;
+        }
         // WHY: a circle open when the deck shrank (its kist unstowed on another device) is no circle now; the deck shows instead of an index past the circles.
         if matches!(self.view, View::Open(i) if i >= n) {
             self.view = View::Map;
@@ -2924,7 +2955,10 @@ impl Map {
         rs.sort_unstable();
         let m = rs[rs.len() / 2];
         for i in 0..n {
-            if !held[i] || self.deck.circles[i].r * RADIUS_RATIO < m {
+            if !held[i] {
+                // Its seeded share of the median (`seeded`), as a deck with nothing kept has its seeded share of the radius every circle starts at.
+                self.deck.circles[i].r = (m * seeded(&self.deck.circles[i].id).0) >> 10;
+            } else if self.deck.circles[i].r * RADIUS_RATIO < m {
                 self.deck.circles[i].r = m;
             }
         }
@@ -8885,6 +8919,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         back: None,
         leaving: false,
         puck_view: None,
+        seeded: None,
         fade: 0.,
         fast: false,
         fast_scenes: false,
