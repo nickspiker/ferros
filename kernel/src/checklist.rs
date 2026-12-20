@@ -383,6 +383,11 @@ pub fn frame_trace() {
     }
 }
 
+/// The steps a page's boot runs (demo.rs `boot`, vault_boot.rs, the service loop's wairua and init): every one but the eUSB repeater's and KOHI's, which are a board's.
+/// A page's ring gives each an equal part of the circle as it ends (owner, 2026-12-19: "the boot progress needs to absolutely follow the boot itself. Not sure how time is relevant"): a device scales its ring by its last boot's length, which a page's visitor never has on a first power on.
+#[cfg(ferros_demo)]
+const PAGE_STEPS: i64 = STEPS as i64 - 2;
+
 /// Which steps are on the ring, and how many.
 static mut RING_DRAWN: u32 = 0;
 static mut RING_N: u32 = 0;
@@ -394,7 +399,10 @@ pub fn draw_new() {
         return;
     };
     // No scale yet (a power-on): everything waits for `close`.
+    // A page's ring has no scale and waits for none (`PAGE_STEPS`).
+    #[cfg(not(ferros_demo))]
     let f = CIRCLE.load(Relaxed);
+    #[cfg(not(ferros_demo))]
     if f == 0 {
         return;
     }
@@ -413,14 +421,22 @@ pub fn draw_new() {
         if e <= z {
             continue;
         }
-        // One that began before the zero (KOHI starts before the gate) is drawn from the zero: the time before the press is the person's, not the boot's.
-        let b = BEGIN[s].load(Relaxed);
-        let b = if b > z { b } else { z };
-        let fine = |t: u64| ((t - z) * FINE as u64 / f) as i64;
-        let a0 = fine(b);
-        // A boot longer than the last runs past the circle: that time is off the ring (`diag boot` still lists it).
-        let a1 = if fine(e) < FINE as i64 { fine(e) } else { FINE as i64 };
         let n = unsafe { RING_N };
+        #[cfg(not(ferros_demo))]
+        let (a0, a1) = {
+            // One that began before the zero (KOHI starts before the gate) is drawn from the zero: the time before the press is the person's, not the boot's.
+            let b = BEGIN[s].load(Relaxed);
+            let b = if b > z { b } else { z };
+            let fine = |t: u64| ((t - z) * FINE as u64 / f) as i64;
+            // A boot longer than the last runs past the circle: that time is off the ring (`diag boot` still lists it).
+            (fine(b), if fine(e) < FINE as i64 { fine(e) } else { FINE as i64 })
+        };
+        // On a page the ring follows the boot's steps and no clock (`PAGE_STEPS`): each step that ends takes the next part of the circle, and init, the last, takes what is left, so the ring is whole when the boot is.
+        #[cfg(ferros_demo)]
+        let (a0, a1) = {
+            let part = FINE as i64 / PAGE_STEPS;
+            (n as i64 * part, if s == Step::Init as usize { FINE as i64 } else { (n as i64 + 1) * part })
+        };
         let rgb = ramp(n, STEPS as u32);
         if a0 < a1 {
             let (r1, r2) = g.lanes[STEP_LANE[s] as usize];
