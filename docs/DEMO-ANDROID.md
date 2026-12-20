@@ -105,13 +105,29 @@ Proposed, not his word yet:
   - The same host builds for aarch64-linux-android with cargo-ndk and the 16 KB page flag (41 s, 8.6 MB stripped). It has run on no device.
   - Seen, not explained: at rest the touch server takes 0.68 of a core, 136 million register reads in 25 s, polling a controller a page does not have. Not measured on the page itself.
   - Not measured: Cranelift's compile time on a device, or compiling the modules at build time so the app carries no compiler.
+- **Stage 1, measured 2026-12-20 in scratch (no repository): yes, on a desktop card.**
+  The page's GPU service runs on wgpu 31.0.1 over Vulkan with the same page build unchanged (an AMD Radeon RX 6500 XT under Mesa's driver, a Ryzen 9 5950X; the glass 672 by 1344, drawn to a picture, no window).
+  The host is 1760 lines of Rust with it (937 the GPU's).
+  - A handle typed by scripted taps passes the attest screen, the stower stows the pucks, and the deck is composed by the build's own shaders: eleven circles, the status row, the wallpaper wallgen made. Looked at, and right but for one grey circle (the icon decoder refused a piece of Tide's icon; not followed).
+    The attest screen from the GPU differs from stage 0's from the cores by a mean of 0.03 in 255.
+  - wgpu's shader compiler takes all eight of the build's WGSL files as built, and all eight that wallgen hands over as it runs (the largest, 1.08 MB, in 0.7 to 1.1 s).
+  - A job while the deck pans: 4.4 ms median, 9.6 ms worst of 1240; about 4 ns a pixel, 8.6 ms median on a glass 1008 by 2016.
+    At rest the deck runs no GPU job at all, only the present (0.13 to 0.23 ms).
+    The first job after boot sends 20 MiB and takes 41 to 44 ms.
+  - The pan shows about 51 frames a second whatever the panel offers, and it is not the GPU: jobs come 19 ms apart with 4.5 ms and 8.5 ms jobs alike, while the touch server takes 98% of a core with a finger down and the map says "stall 50 ms (touch read 17 ms ...)". Not followed; the programs are the page's.
+  - From the cores' start: the first frame at 4.5 to 4.8 s, the deck's first frame on the GPU at 7.2 to 7.9 s, the wallpaper at 10.7 to 11.2 s, with the kernel's module compiled in 1.25 s before that.
+  - At rest on the deck: 59 to 60% of one core, the touch server 54.6% of it, 1176 to 1214 MiB resident.
+  - **The limits are the open risk.** The page binds whole windows of the memory as storage buffers: at the deck six buffers of 640 MiB together, the display's block 256 MiB in one binding.
+    Under WebGPU's default limits (a 128 MiB storage binding) every compose job is refused and nothing is drawn; this card allows 2047 MiB.
+    What a Samsung's or a Pixel's GPU allows is not measured; the host prints it in its first lines on any device.
+  - wgpu's tree compiles no C or C++. With it the host still builds for aarch64-linux-android (13.2 MB stripped, 16 KB aligned) and has run on no device.
 
 ## Open for the owner
 
 The owner, 2026-12-20, of the first two: "I'll tell you when we get stats."
-Stage 0's numbers are above; the GPU layer's are being measured.
+Stage 0's and stage 1's numbers are above, both from a desktop; a device's GPU limits and speed are the numbers still missing.
 
 - The WebAssembly runtime: wasmtime runs modules as a browser does (threads over a shared memory, one module linked against another's exports); toka is ferros's own compiler of WebAssembly but is built to make masked images for a device, not to host a page's modules. Stage 0 ran on wasmtime (above); toka is not tried.
-- The GPU layer: wgpu on Android's Vulkan is the candidate, and is not measured.
+- The GPU layer: wgpu ran the page's GPU service on a desktop's Vulkan (above); on Android's it is not measured.
 - The app's name and its Android package name.
 - Whether the host's own drivers for the camera, the sensors and the location are wanted.
