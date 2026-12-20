@@ -83,6 +83,41 @@ static JOBS: AtomicU64 = AtomicU64::new(0);
 static JOB_US: AtomicU64 = AtomicU64::new(0);
 static ROUND_US: AtomicU64 = AtomicU64::new(0);
 static NEON_FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Why a window's frame was left to the cores, each reason's count since the display started (`cores`): asked for by the owner, 2026-12-20 ("all be GPU composited after the boot progress circle rather than CPU, not sure why that's still giving us grief"), so a frame the GPU did not compose names its reason.
+#[derive(Clone, Copy)]
+enum Why {
+    Off,
+    Capture,
+    Layered,
+    Many,
+    Kind,
+    Overlap,
+    View,
+    Job,
+}
+static WHY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// A window's frame left to the cores for `why`: counted, and said on the console the first time for each reason. Always false, as `compose` answers for such a frame.
+fn cores(why: Why) -> bool {
+    NEON_FRAMES.fetch_add(1, Ordering::Relaxed);
+    if WHY[why as usize].fetch_add(1, Ordering::Relaxed) == 0 {
+        let mut l = crate::Log { grants: unsafe { GRANTS }, buf: [0; 256], n: 0 };
+        l.s(b"display: a window's frame was composed on the cores and not the GPU: ");
+        l.s(match why {
+            Why::Off => &b"the GPU compose is off or not ready"[..],
+            Why::Capture => b"a capture is being taken",
+            Why::Layered => b"a layered window with another window up, or one the GPU is not ready for (its view, its kernel)",
+            Why::Many => b"more windows up than the kernel takes",
+            Why::Kind => b"a window in the panel's own codes or with a blend mode",
+            Why::Overlap => b"two windows overlap",
+            Why::View => b"a window's surface is not in the GPU's view yet (asked for)",
+            Why::Job => b"a GPU job did not end done",
+        });
+        l.s(b" (said once a reason)\n");
+        l.flush();
+    }
+    false
+}
 /// The render thread's own time a GPU-composed frame (from the frame's start to its last submit, the front layer's making in it, then the hit map's rows: everything but the sleep on the jobs), µs summed, and the frames.
 static CPU_US: AtomicU64 = AtomicU64::new(0);
 static GPU_FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -591,17 +626,17 @@ fn present_words(c: &Ctx, u: &mut [u64; 64], light: u8, code: u8, set: Option<u8
 }
 
 /// The windows up, if step 2 composes them: at most `WINDOWS`, each `BAKED` (g2t codes) or fluor's G2t16 in Normal, none overlapping another (so every pixel has one window or none, and no partly covered pixel stands over a window).
-fn eligible(width: usize, height: usize) -> Option<([Wn; WINDOWS], usize)> {
+fn eligible(width: usize, height: usize) -> Result<([Wn; WINDOWS], usize), Why> {
     let (ord, n) = front_order();
     if n > WINDOWS {
-        return None;
+        return Err(Why::Many);
     }
     let mut out = [Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false }; WINDOWS];
     let mut i = 0;
     for &(k, w) in &ord[..n] {
         // A window of the panel's own codes (`PANEL`, Cal's sweep) is NEON's: the kernel presents every pixel.
         if (w.format != BAKED && w.format != G2T16 && w.format != ferros_sys::window::WORKING) || w.mode & MODE_MASK != 0 || w.mode & crate::PANEL != 0 {
-            return None;
+            return Err(Why::Kind);
         }
         let rect = w.rect.clip(width, height);
         // A window with no pixel on the screen composes nothing.
@@ -609,12 +644,12 @@ fn eligible(width: usize, height: usize) -> Option<([Wn; WINDOWS], usize)> {
             continue;
         }
         if out[..i].iter().any(|o| !o.rect.intersect(rect).is_empty()) {
-            return None;
+            return Err(Why::Overlap);
         }
         out[i] = Wn { slot: unsafe { PIXELS[k] } as usize, rect, ring: unsafe { RINGS[k] }, opaque: w.mode & OPAQUE != 0, absolute: w.mode & ABSOLUTE != 0, g2t: w.format == G2T16, working: w.format == ferros_sys::window::WORKING };
         i += 1;
     }
-    Some((out, i))
+    Ok((out, i))
 }
 
 /// Rect `r` (clipped to the screen) of the phases `mask` names composed on the GPU, one job a phase, waited for; the hit map's share of its rows with it on the CPU, as `hits` says (hit.rs `Write`). False when step 2 does not compose this frame (`eligible`, the switch, the view, a failed job): the caller publishes it on NEON as before.
@@ -631,8 +666,11 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
         }
         return true;
     }
-    if !ON.load(Ordering::Acquire) || STATE.load(Ordering::Acquire) != READY || unsafe { crate::CAPTURE } != 0 {
-        return false;
+    if !ON.load(Ordering::Acquire) || STATE.load(Ordering::Acquire) != READY {
+        return cores(Why::Off);
+    }
+    if unsafe { crate::CAPTURE } != 0 {
+        return cores(Why::Capture);
     }
     // A layered window (step 4): the layered kernel when it is the only window up, else NEON's.
     let (ord, nw) = front_order();
@@ -640,12 +678,11 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
         if nw == 1 && compose_layered(ord[0].0, r, mask, width, height, hits) {
             return true;
         }
-        NEON_FRAMES.fetch_add(1, Ordering::Relaxed);
-        return false;
+        return cores(Why::Layered);
     }
-    let Some((wins, n)) = eligible(width, height) else {
-        NEON_FRAMES.fetch_add(1, Ordering::Relaxed);
-        return false;
+    let (wins, n) = match eligible(width, height) {
+        Ok(e) => e,
+        Err(why) => return cores(why),
     };
     // Every window's surface named by the view under its generation; else asked for (with what is named and still live) and this frame on NEON.
     let named = VIEW_NAMED.load(Ordering::Acquire);
@@ -659,8 +696,7 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
             VIEW_WANT.store(want, Ordering::Release);
             ring();
         }
-        NEON_FRAMES.fetch_add(1, Ordering::Relaxed);
-        return false;
+        return cores(Why::View);
     }
     // Every such frame is the GPU's, whatever its size (owner, 2026-12-13, of the CPU's paths behind the compose: "All the things"). Until then the cheaper path by the display's own measured costs took it (step 3's crossover), and a small frame went to NEON: on the Pro the same day NEON 107 to 131 us and 1 to 2 ns a pixel, the GPU 512 to 631 us and under 1 ns, crossing at 265391 to 415614 pixels, so a small frame now costs some 400 us more than it did.
     let px = ((r.x1 - r.x0) * (r.y1 - r.y0)) as u64 * (mask & 15).count_ones() as u64;
@@ -725,7 +761,7 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
         l.s(if reopened { &b"yes"[..] } else { &b"no"[..] });
         l.s(b"\n");
         l.flush();
-        return false;
+        return cores(Why::Job);
     }
     JOBS.fetch_add(nj as u64, Ordering::Relaxed);
     cost_add(1, px, crate::us_since(t0));
@@ -1413,7 +1449,7 @@ pub fn check(k: usize, width: usize, height: usize) -> Option<(u64, u64, u32, u3
     if STATE.load(Ordering::Acquire) != READY {
         return None;
     }
-    let (wins, n) = eligible(width, height)?;
+    let (wins, n) = eligible(width, height).ok()?;
     let named = VIEW_NAMED.load(Ordering::Acquire);
     if wins[..n].iter().any(|w| (named >> (4 * w.slot)) & 15 != live_gen(w.slot) as u64) {
         return None;
@@ -1593,7 +1629,7 @@ fn compose_layered(k: usize, r: draw::Rect, mask: u32, width: usize, height: usi
             VIEW_WANT.store(want, Ordering::Release);
             ring();
         }
-        NEON_FRAMES.fetch_add(1, Ordering::Relaxed);
+        // Counted by the caller (`cores`), as every frame this leaves to the cores is.
         return false;
     }
     let px = ((r.x1 - r.x0) * (r.y1 - r.y0)) as u64 * (mask & 15).count_ones() as u64;
