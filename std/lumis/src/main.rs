@@ -261,7 +261,7 @@ fn ranger_open() {
     }
 }
 
-/// lumis_core `set_before_exit`: a clip recording sealed before Lumis ends, so the Exit button (the UI thread) or an error never leaves one open. The camera thread never ends Lumis while it holds `CLIP` (it seals a clip itself before each of its own exits), so this waits at most for the frame in hand.
+/// lumis_core `set_before_exit`: a clip recording sealed before Lumis ends, so an end on the UI thread or an error never leaves one open. The camera thread never ends Lumis while it holds `CLIP` (it seals a clip itself before each of its own exits), so this waits at most for the frame in hand.
 fn seal_at_exit() {
     if let Some(r) = RANGER.lock().unwrap().take() {
         r.close();
