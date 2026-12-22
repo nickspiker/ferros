@@ -1,6 +1,6 @@
 //! The compose on the GPU (docs/GPU-COMPOSE.md, step 2, 2026-11-21): the display's GPU block's map and the compose kernel's uniform slots, shared by the device (gpu.rs) and the kernel's recording on the host (gpu_kernel.rs, run by build.rs).
 //!
-//! Step 2's frame: today's windows (op 22, each a single surface, `BAKED`, Normal, none overlapping another), the glass and the bars in front of them as one layer the CPU makes (`FRONT_AT`), presented into one phase a job. Everything else (formats 0 and 1, blend modes, overlapping windows, the capture, the hit map's view) stays NEON's.
+//! Step 2's frame: today's windows (op 22, each a single surface, Normal, folded front to back where they overlap), the glass and the bars in front of them as one layer the CPU makes (`FRONT_AT`), presented into one phase a job. Everything else (formats 0 and 1, blend modes, overlapping windows, the capture, the hit map's view) stays NEON's.
 
 /// Where each buffer lies in the block (bytes from its start; the GPU sees the block at `ferros_sys::gpu::ARENA_VA`).
 /// The queue: a header page and 2^2 records.
@@ -207,7 +207,7 @@ pub fn deck_layout(width: usize, height: usize, extra: usize) -> DeckLayout {
 /// A front pixel with nothing in front of the scene: the scene goes out as it came, its own no-dither bit kept (main.rs `glass_front`'s early return).
 pub const PASS: u64 = 0x7FFF << 49;
 
-/// The windows a job composes: at most this many, none overlapping (`gpu.rs` `eligible`).
+/// The windows a job composes: at most this many, frontmost first, folded front to back where they overlap (`gpu.rs` `eligible`).
 pub const WINDOWS: usize = 4;
 
 /// The kernel's uniform slots (the caller's: the kernel's own constants follow from `RESERVED`).

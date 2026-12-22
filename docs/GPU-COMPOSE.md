@@ -549,3 +549,15 @@ The owner: "Or we compute the spiral entirely on the GPU every frame and the CPU
 - **Chosen a job** (gpu.rs `deck`): DF when a circle that reaches the owed rect has a fill, DI when one reaches it with none, D otherwise. When DF did not load the display says so in the kept log and draws a filled circle on the CPU (puck.rs `arrow`, `draw_into`).
 - **Checked** (tools/compose-check `fills`, and `deck` with two filled circles): the fill against `WeekSpiral::px` lane for lane, the most 2 steps of 65535; the frame against the CPU's, the most one panel code.
 - **Not measured**: the GPU's time a frame on the Pro. The deck's kept lines carry it (`DECK_GPU_US`, the flips' line).
+
+### 6.18 Windows that overlap, folded on the GPU (2026-12-22; host only, not run on a device)
+
+The owner, 2026-12-22, asked whether a window over another (a keyboard over an app, and the permission card to come) is composed on both paths or moved to the GPU first: "GPU".
+
+- **The kernel's scene step is a fold** (gpu_kernel.rs step 1): the windows frontmost first, each pixel under what is in front of it in g2t codes, its channels by what still shows (Q14) and what shows after it the product with its own transparency. A pixel nothing shows behind reads no window further back. This is main.rs `fold` in Normal, the fold NEON already ran for a keyboard (working values) over a fluor window.
+- **A pixel's transparency**: a window of codes or working values, bits 49 to 62 and the see-through bit; a fluor window (G2t16), 16384 − α / 4; an opaque window, none. One step is taken as none (main.rs `PARTIAL`).
+- **`eligible` no longer refuses an overlap**, and takes a system window over the whole screen as opaque, as `layout_build` does.
+- **What differs from NEON**: a chain of baked or working windows alone had its partly covered pixels mixed in working values (`partial_run`); the kernel mixes every chain in codes. An antialiased edge of one such window over another is a little darker in its bright pixels than NEON drew it. Not looked at on a device.
+- **What NEON still composes** (`eligible`): a blend mode other than Normal, a window of the panel's own codes, more than four windows, a layered window with another up, a capture.
+- **Checked** (tools/compose-check): four windows overlapping (codes with every transparency, fluor's pixels not opaque, a ring, an opaque one behind) and then the three that do not, both presents: 0 of 6956 words differ each time, none written outside the rect. The kernel is 799 words at a peak of 25 registers.
+- **Not measured**: the GPU's time for a frame with a keyboard up, on a device.

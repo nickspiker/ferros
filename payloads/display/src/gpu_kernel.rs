@@ -2,7 +2,7 @@
 //!
 //! One invocation a pixel of the owed rect, 16 neighbouring pixels a warp (a 16-pixel block of a row), the blocks row after row. Each pixel, front to back, in g2t codes (bake.rs: 2^16 · tanh of the working value, premultiplied), then presented:
 //! 0. The front layer (the glass's edge, the hole's knockout, the bars), made on the CPU (gpu.rs `front_row`, the same arithmetic as main.rs `glass_front` and `bars_front` up to the scene): the channels so far and what of the scene still shows, Q14.
-//! 1. The scene: the window covering the pixel (step 2's windows never overlap, gpu.rs `eligible`), read thru its ring as main.rs `src_row` reads it; a see-through pixel of a window that is not opaque is black, as `clear_mark` leaves it; a fluor window (G2t16) taken as α less each darkness (bake.rs `g2t_identity`); no window, black.
+//! 1. The scene: the windows covering the pixel, frontmost first, each read thru its ring as main.rs `src_row` reads it and folded under what is in front of it in g2t codes (main.rs `fold` in Normal: the channels by what still shows, what shows the product with the pixel's own transparency), until nothing shows behind; a see-through pixel of a window that is not opaque adds nothing; a fluor window (G2t16) taken as α less each darkness (bake.rs `g2t_identity`); no window, black.
 //! 2. The scene under the front (`under_pm` with the scene opaque: each channel the front's plus the scene's by what still shows), integer, as NEON's.
 //! 3. The present (`present`, present.rs's stage on the GPU, 2026-12-04; its order since 2026-12-05): each channel's light by the code's table, the 3 by 3 (the ODT after the room's adaptation, or the ODT alone for a pixel of an absolute window with nothing in front) in f16 pairs, the roll-off on each panel channel in f32 (`roll`), the panel's code by the light's f16 bits, then the dither (BLUE ^ the phase's turn, 0 for a pixel with the no-dither bit), saturating, its high byte, the channels' masks, packed B[31:22] G[21:12] R[11:2] A[1:0].
 //!
@@ -138,14 +138,18 @@ pub fn record() -> Compiled {
     ssa::when(x.lt(x1), (), || {
         // 0. The front.
         let (flo, fhi) = (ssa::load(slot::FRONT, at, 3, 0), ssa::load(slot::FRONT, at, 3, 4));
-        // 1. The scene, and whether its window is absolute (all ones) or not.
+        // 1. The scene: the windows covering the pixel folded front to back (window 0 is frontmost, gpu.rs `eligible`), and whether the frontmost one covering it is absolute (all ones) or not.
+        // Each window's pixel goes under what is in front of it: its channels by what still shows (`t`, Q14), and what shows after it is the product with its own transparency.
+        // A pixel nothing shows behind (`t` 0) reads no window further back.
         let zero = U::splat(0);
-        let mut p = (zero, zero, zero);
+        let whole = U::splat(16384);
+        // (red, green, blue, what still shows, the no-dither bit, absolute, a window covers the pixel).
+        let mut p = (zero, zero, zero, whole, zero, zero, zero);
         for k in 0..WINDOWS as u8 {
             let s = slot::WIN + 4 * k;
             let (a, c) = (ssa::uniform(s + 1, 0), ssa::uniform(s + 1, 1));
             let inside: M = x.ge(a & low) & y.ge(a >> 16) & x.lt(c & low) & y.lt(c >> 16);
-            p = ssa::when(inside, p, || {
+            p = ssa::when(inside & p.3.ne(zero), p, || {
                 let (ra, rc) = (ssa::uniform(s + 2, 0), ssa::uniform(s + 2, 1));
                 let (o, flags) = (ssa::uniform(s + 3, 0), ssa::uniform(s + 3, 1));
                 let (rx0, rx1, ry0, ry1) = (ra & low, ra >> 16, rc & low, rc >> 16);
@@ -160,17 +164,33 @@ pub fn record() -> Compiled {
                     let code = |v: U| ssa::load16(slot::WBAKE, v, 1, 0);
                     (code(lo & low) | (code(lo >> 16) << 16), code(hi & low) | (hi & U::splat(0xFFFF_0000)))
                 });
-                // A see-through pixel of a window not opaque: nothing (main.rs `clear_mark`); an opaque window's pixel as it is.
-                let keep = U::from_mask((hi >> 31).eq(zero) | (flags & U::splat(1)).ne(zero));
-                // A fluor window (G2t16: α in bits 48-63, each channel's darkness, red in 32-47): each channel α less its darkness, its light over black (bake.rs `g2t_identity`); no flags. WHY the select: the pixels are another process's, and darkness ≤ α is fluor's invariant there, not one the display can prove; a pixel breaking it is black on that channel, never a wrapped code (which would index far past the light table).
-                let a = hi >> 16;
-                let sub = |d: U| U::select(a.ge(d), a - d, zero);
+                let opaque = (flags & U::splat(1)).ne(zero);
+                // A window of codes: see-through by its bit (its channels then nothing, whatever they hold, main.rs `clear_mark`), else its transparency from bits 17 to 30 of the high word (Q14).
+                let clear = (hi >> 31).ne(zero);
+                let ct = U::select(clear, whole, (hi >> 17) & U::splat(0x3FFF));
+                // A fluor window (G2t16: α in bits 48-63, each channel's darkness, red in 32-47): each channel α less its darkness, its light over black (bake.rs `g2t_identity`), its transparency 16384 − α / 4, no flags.
+                // WHY the select: the pixels are another process's, and darkness ≤ α is fluor's invariant there, not one the display can prove; a pixel breaking it is black on that channel, never a wrapped code (which would index far past the light table).
+                let al = hi >> 16;
+                let sub = |d: U| U::select(al.ge(d), al - d, zero);
                 let g2t = (flags & U::splat(4)).ne(zero);
-                let (glo, ghi) = (sub(hi & low) | (sub(lo >> 16) << 16), sub(lo & low));
-                let absolute = U::from_mask((flags & U::splat(2)).ne(zero));
-                (U::select(g2t, glo, lo & keep), U::select(g2t, ghi, hi & keep), absolute)
+                let gt = whole - (al >> 2);
+                // An opaque window's pixel covers whole, whatever its bits say; a transparency of one step is opaque too (fluor's α 65535 has no Q14 form; main.rs `PARTIAL`).
+                let tp = U::select(g2t, gt, ct);
+                let tp = U::select(opaque | tp.lt(U::splat(2)), zero, tp);
+                let keep = U::from_mask(opaque | !clear);
+                let cr = U::select(g2t, sub(hi & low), lo & low & keep);
+                let cg = U::select(g2t, sub(lo >> 16), (lo >> 16) & keep);
+                let cb = U::select(g2t, sub(lo & low), hi & low & keep);
+                // The frontmost pixel that is not see-through gives the no-dither bit; the frontmost window covering the pixel says whether it is absolute.
+                let first = U::from_mask(p.3.eq(whole) & tp.ne(whole) & !g2t);
+                let absolute = U::from_mask((flags & U::splat(2)).ne(zero) & p.6.eq(zero));
+                let under = |a: U, c: U| a + (c.wrapping_mul(p.3) >> 14);
+                (under(p.0, cr), under(p.1, cg), under(p.2, cb), p.3.wrapping_mul(tp) >> 14, p.4 | ((hi >> 16) & U::splat(1) & first), p.5 | absolute, U::splat(1))
             });
         }
+        // WHY the selects: the windows' pixels are other processes', and a premultiplied pixel's channel at most its α's share is their invariant, not one the display can prove; a sum past the field's top is held at it, never an index past the light table.
+        let top = |c: U| U::select(c.ge(low), low, c);
+        let p = (top(p.0) | (top(p.1) << 16), top(p.2) | (p.4 << 16), U::from_mask(p.5.ne(zero)));
         // 2. Under the front: `PASS` sends the scene out whole, its own no-dither bit kept; else each channel the front's plus the scene's by what shows (Q14), the front's no-dither bit.
         let t = fhi >> 17;
         let pass = t.eq(U::splat(0x7FFF));

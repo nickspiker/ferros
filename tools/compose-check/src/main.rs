@@ -1,5 +1,5 @@
 //! The display's compose kernel (payloads/display/src/gpu_kernel.rs) on the host, in valhall's emulator, against the same frame worked out the way the display's NEON path works it (main.rs `publish_app_rows` with `glass_front` and `bars_front`, neon.rs `present_app16`): every word of the owed rect equal, none outside it written.
-//! The frame: a small screen, a front layer of every kind (nothing in front, the mask whole, an edge or a bar partly covering), two windows that do not overlap (one opaque, one with see-through pixels and a ring), black elsewhere, two phases' turns, a channel off.
+//! The frame: a small screen, a front layer of every kind (nothing in front, the mask whole, an edge or a bar partly covering), windows that overlap (codes and fluor's pixels, opaque and partly see-through, one with a ring) and then the ones among them that do not, black elsewhere, two phases' turns, a channel off.
 
 #[path = "../../../payloads/display/src/gpu_layout.rs"]
 #[allow(dead_code)]
@@ -599,14 +599,16 @@ fn main() {
     }
     for paper in [false, true] {
         println!("the room's set: {}", if paper { "paper's clip" } else { "a roll-off" });
-        bad |= check(&Pres::new(paper), paper);
+        // The windows that overlap (the first of them left out, the kernel takes `WINDOWS`), then the three that do not.
+        bad |= check(&Pres::new(paper), paper, 1);
+        bad |= check(&Pres::new(paper), paper, 2);
     }
     steps_say();
     std::process::exit(bad as i32);
 }
 
 /// The step 2 kernel and the layered one against the reference for one present; true when a word is off by more than a code or written outside its rect.
-fn check(pres: &Pres, nearest: bool) -> bool {
+fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
     let k = gpu_kernel::record();
     println!("the compose kernel: {} words, peak {} registers", k.words.len(), k.peak);
     const LIGHT: usize = 1 << 20;
@@ -637,11 +639,15 @@ fn check(pres: &Pres, nearest: bool) -> bool {
     for y in 0..16 {
         mem.bytes[BLUE + 16 * y..BLUE + 16 * y + 16].copy_from_slice(&BLUE_T[y]);
     }
+    // Frontmost first: a see-through window of codes over the others' corners, a fluor window that is not opaque over the middle, then the three that do not overlap each other.
     let wins = [
+        Win { rect: (40, 5, 75, 30), ring: (0, 0, 0, 0, 0), opaque: false, absolute: false, g2t: false },
+        Win { rect: (10, 15, 90, 35), ring: (0, 0, 0, 0, 0), opaque: false, absolute: true, g2t: true },
         Win { rect: (0, 0, 60, 25), ring: (5, 55, 3, 23, 7), opaque: false, absolute: false, g2t: false },
         Win { rect: (60, 10, 100, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: true, g2t: false },
         Win { rect: (0, 25, 60, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: false, g2t: true },
     ];
+    let wins = &wins[skip..];
     // The surfaces: g2t codes, some see-through (bit 63), some with the no-dither bit, channels up to the field's top; the fluor window's α and darkness, a few pixels breaking darkness ≤ α.
     let mut surf = vec![vec![0u64; W * H]; wins.len()];
     for (j, sf) in surf.iter_mut().enumerate() {
@@ -700,25 +706,35 @@ fn check(pres: &Pres, nearest: bool) -> bool {
                     outside += (got != marker) as usize;
                     continue;
                 }
-                // The scene: main.rs `src_row`, the copy (opaque) or the select then `clear_mark`; a fluor window's α less each darkness.
-                let (mut p, mut abs) = (0u64, false);
+                // The scene: each window's pixel read as main.rs `src_row` reads it and folded front to back in codes (main.rs `fold` in Normal), a transparency of one step taken as none (`PARTIAL`); the frontmost window covering the pixel says whether it is absolute.
+                let (mut acc, mut t, mut flag, mut abs, mut seen) = ([0u64; 3], 16384u64, 0u64, false, false);
                 for (j, w) in wins.iter().enumerate() {
-                    if x >= w.rect.0 && x < w.rect.2 && y >= w.rect.1 && y < w.rect.3 {
+                    if x >= w.rect.0 && x < w.rect.2 && y >= w.rect.1 && y < w.rect.3 && t != 0 {
                         let (rx0, rx1, ry0, ry1, o) = w.ring;
                         let sy = if x >= rx0 && x < rx1 && y >= ry0 && y < ry1 { let (r, h) = (y - ry0 + o, ry1 - ry0); ry0 + if r >= h { r - h } else { r } } else { y };
                         let v = surf[j][sy * W + x];
-                        p = if w.g2t {
+                        let (c, tp, fl) = if w.g2t {
                             let a = v >> 48;
                             let c = |sh: u32| a.saturating_sub(v >> sh & 0xFFFF);
-                            c(32) | c(16) << 16 | c(0) << 32
-                        } else if w.opaque {
-                            v
+                            ([c(32), c(16), c(0)], 16384 - (a >> 2), None)
+                        } else if v >> 63 != 0 && !w.opaque {
+                            ([0; 3], 16384, None)
                         } else {
-                            v & ((v >> 63) ^ 1).wrapping_neg()
+                            ([v & 0xFFFF, v >> 16 & 0xFFFF, v >> 32 & 0xFFFF], if v >> 63 != 0 { 16384 } else { v >> 49 & 0x3FFF }, Some(v >> 48 & 1))
                         };
-                        abs = w.absolute;
+                        let tp = if w.opaque || tp < 2 { 0 } else { tp };
+                        if t == 16384 && tp != 16384 {
+                            flag |= fl.unwrap_or(0);
+                        }
+                        for k in 0..3 {
+                            acc[k] += c[k] * t >> 14;
+                        }
+                        t = t * tp >> 14;
+                        abs |= w.absolute && !seen;
+                        seen = true;
                     }
                 }
+                let p = acc[0].min(0xFFFF) | acc[1].min(0xFFFF) << 16 | acc[2].min(0xFFFF) << 32 | flag << 48;
                 // `glass_front` / `bars_front` from the front's (channels, what shows), then the present.
                 let f = front[i];
                 let t = f >> 49;

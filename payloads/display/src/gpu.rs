@@ -3,7 +3,7 @@
 //! The display is a GPU client like any other (GPU-COMPOSE.md 1.2): its own block (slot 28, grown to 64 MiB), its own queue there, its kernel recorded on the host (gpu_kernel.rs, build.rs). The kernel stamps its calls on `gpu` with its view (the phases read-write, the windows it names read-only), so its GPU space maps nothing of anyone's it does not compose, and nothing writable but its block and the phases.
 //! Two threads: the render thread composes (`compose`: one job a phase, waited for, so the phases' rules are NEON's: a phase is written only while it is neither on the glass nor armed); the GPU thread (`gpu_thread`) makes the calls (the block, the queue, the kernel, the view), so a call never holds the render thread.
 //! The present stage is the kernel's last step since 2026-12-04 (present.rs, gpu_kernel.rs `present`): the windows and the front in g2t codes, each pixel's light by its white's table, the 3 by 3 (the ODT after the room's adaptation, or the ODT alone for an absolute window), the panel's code, the dither; its tables and matrices copied into the block when the present changes (`present_update`), no compile.
-//! What step 2 leaves to NEON (`eligible`): format 0 (working values), blend modes, windows that overlap (a partly covered pixel over another window is composed in working values, main.rs `partial_run`), more than `WINDOWS` windows, the screencap, a window whose surface the view does not name yet (named for the next frame), and anything while the GPU is not ready. Each of those windows' frames is published as before, so a window never waits on the GPU; the deck's frames are the GPU's alone (step 6, `deck`).
+//! What step 2 leaves to NEON (`eligible`): blend modes, a window of the panel's own codes, more than `WINDOWS` windows, the screencap, a window whose surface the view does not name yet (named for the next frame), and anything while the GPU is not ready. Each of those windows' frames is published as before, so a window never waits on the GPU; the deck's frames are the GPU's alone (step 6, `deck`).
 
 use crate::gpu_layout::*;
 use crate::{bar_line, draw, edge_cols, edge_mask, front_order, hit, live_gen, q16, scale_q16, trans, under_pm, GlassRow, ABSOLUTE, BAKED, CLEAR, G2T16, MODE_MASK, OPAQUE, PIXELS, RINGS, SURFACES};
@@ -91,7 +91,6 @@ enum Why {
     Layered,
     Many,
     Kind,
-    Overlap,
     View,
     Job,
 }
@@ -109,7 +108,6 @@ fn cores(why: Why) -> bool {
             Why::Layered => b"a layered window with another window up, or one the GPU is not ready for (its view, its kernel)",
             Why::Many => b"more windows up than the kernel takes",
             Why::Kind => b"a window in the panel's own codes or with a blend mode",
-            Why::Overlap => b"two windows overlap",
             Why::View => b"a window's surface is not in the GPU's view yet (asked for)",
             Why::Job => b"a GPU job did not end done",
         });
@@ -625,7 +623,7 @@ fn present_words(c: &Ctx, u: &mut [u64; 64], light: u8, code: u8, set: Option<u8
     }
 }
 
-/// The windows up, if step 2 composes them: at most `WINDOWS`, each `BAKED` (g2t codes) or fluor's G2t16 in Normal, none overlapping another (so every pixel has one window or none, and no partly covered pixel stands over a window).
+/// The windows up, frontmost first, if step 2 composes them: at most `WINDOWS`, each `BAKED` (g2t codes), working values or fluor's G2t16, in Normal. They may overlap (owner, 2026-12-22, of where a window over another is composed: "GPU"): the kernel folds them front to back.
 fn eligible(width: usize, height: usize) -> Result<([Wn; WINDOWS], usize), Why> {
     let (ord, n) = front_order();
     if n > WINDOWS {
@@ -643,10 +641,9 @@ fn eligible(width: usize, height: usize) -> Result<([Wn; WINDOWS], usize), Why> 
         if rect.is_empty() {
             continue;
         }
-        if out[..i].iter().any(|o| !o.rect.intersect(rect).is_empty()) {
-            return Err(Why::Overlap);
-        }
-        out[i] = Wn { slot: unsafe { PIXELS[k] } as usize, rect, ring: unsafe { RINGS[k] }, opaque: w.mode & OPAQUE != 0, absolute: w.mode & ABSOLUTE != 0, g2t: w.format == G2T16, working: w.format == ferros_sys::window::WORKING };
+        // A system window over the whole screen is the only thing on the glass, whatever its pixels say (main.rs `layout_build`): opaque here as there, so nothing behind it is read.
+        let alone = w.level == ferros_sys::window::SYSTEM && w.rect == draw::Rect::full(width, height);
+        out[i] = Wn { slot: unsafe { PIXELS[k] } as usize, rect, ring: unsafe { RINGS[k] }, opaque: alone || w.mode & OPAQUE != 0, absolute: w.mode & ABSOLUTE != 0, g2t: w.format == G2T16, working: w.format == ferros_sys::window::WORKING };
         i += 1;
     }
     Ok((out, i))
