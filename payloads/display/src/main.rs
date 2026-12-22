@@ -4908,26 +4908,26 @@ fn glass_front(x: usize, g: &GlassRow, edge_px: &[(u16, u16, u16, u16)], c: u64,
 }
 /// The windows into phase `k` over `r` (screen coordinates): each row composed frontmost first (a pixel comes from the first window that covers it; nothing behind the windows but black), to the glass's edge (since 2026-11-12, "Drawn under the controls": no longer cut to the app's circle), the bars in front of it; each window's pixels baked first unless its surface already is (`layer_row`), so the compose is in the panel's codes; then each pixel presented, the dither and the pack (neon.rs `present_app16`), bit 48 set = no dither for that pixel.
 /// `hits`: what this call writes into the hit map with the rows it composes (hit.rs `Write`: the rows whole, one window's own ids, or nothing for a capture), once for all the phases published together; in development the map's phase shows the map instead of the image.
-fn publish_app(r: draw::Rect, tabs: &neon::Odt, k: usize, width: usize, height: usize, hits: hit::Write) {
-    publish_app_mask(r, tabs, 1 << k, width, height, hits);
+fn publish_app(r: draw::Rect, tabs: &neon::Odt, k: usize, width: usize, height: usize, hits: hit::Write) -> bool {
+    publish_app_mask(r, tabs, 1 << k, width, height, hits)
 }
 
 /// `publish_app` into every phase `mask` names at once (2026-11-11, owner on the Pro: "no reason we can't hit 120fps with a sliding console row"): each row composed once, and only the dither and the pack done per phase (the codes are the composed pixels, bake.rs). The bars' changes go into all four phases, and until then each phase composed the windows, the glass and the bars, and coded every pixel, again.
-fn publish_app_mask(r: draw::Rect, tabs: &neon::Odt, mask: u32, width: usize, height: usize, hits: hit::Write) {
+/// False when the GPU did not compose the frame (owner, 2026-12-22: "GPU off, no UI"): nothing is composed on the CPU for the glass, the phases keep what they hold, and the caller keeps the frame owed, as a deck frame the GPU did not take is (`publish10x4`); `gpu::compose` kept the cause (`gpu::app_untaken`).
+/// The cores' rows below are left for a capture the GPU's frame alone did not take (op 30) and for the development check (op 86's 4), until those go.
+fn publish_app_mask(r: draw::Rect, tabs: &neon::Odt, mask: u32, width: usize, height: usize, hits: hit::Write) -> bool {
     let r = r.clip(width, height);
     if r.is_empty() || RAW_HOLD.load(Ordering::Acquire) == 1 {
-        return;
+        return true;
     }
-    // The GPU's compose when it is on and takes this frame (GPU-COMPOSE.md step 2, `gpu::compose`); else NEON's below, as before. A check asked (op 86's 4) takes this one on NEON and then again on the GPU.
+    // The GPU's compose (GPU-COMPOSE.md step 2, `gpu::compose`). A check asked (op 86's 4) takes this one on NEON and then again on the GPU.
     let check = gpu::check_take(mask);
     if check.is_none() && gpu::compose(r, mask, width, height, hits) {
         fps_dot(mask, width, height);
-        return;
+        return true;
     }
-    // The card is the GPU's alone (owner, 2026-12-22: "GPU"): a frame NEON composes holds none, so the card is taken down before its rows are written, never left owning touches on a glass that does not show it. A capture composes no glass and a check is NEON's frame composed again, so neither takes it down.
     if check.is_none() && unsafe { CAPTURE } == 0 {
-        let shown = unsafe { (*(&raw const CARD)).is_some_and(|c| c.shown) };
-        card_down(shown, width, height);
+        return false;
     }
     let t_neon = now();
     // The rows by stripes across the publish workers and this thread, as `publish10x4` splits the deck's (2026-11-11: an app's whole-screen frame, Mahere's map from the GPU every frame, took 28 ms of one thread a show on the Pro). Each row is its own: its composition, its codes (`codes_row`, a scratch a thread), its hit map row and its phases' words. A capture (op 30) stays on this thread.
@@ -4970,12 +4970,13 @@ fn publish_app_mask(r: draw::Rect, tabs: &neon::Odt, mask: u32, width: usize, he
         gpu::neon_took(r, mask, crate::us_since(t_neon));
     }
     if unsafe { CAPTURE } != 0 {
-        return;
+        return true;
     }
     if let Some(k) = check {
         gpu::check_say(k, width, height);
     }
     fps_dot(mask, width, height);
+    true
 }
 
 /// The apps' shows since the last stats line: how many, their publishes' µs, their waits for the armed frame's start.
@@ -11689,12 +11690,12 @@ fn server(grants: u64) -> ! {
                                 // SAFETY: the canvas, the display's own, only read here (`pixels` in this arm is the window's surface slot).
                                 publish10x4(unsafe { core::slice::from_raw_parts(back as *const Px, width * height) }, width, height, &tabs, 1 << k, dirty, None)
                             } else {
-                                publish_app(dirty, &tabs, k, width, height, hits);
-                                true
+                                // False when the GPU did not compose the windows' frame (`publish_app_mask`): the phase keeps what it owes and is not the one shown, as the deck's.
+                                publish_app(dirty, &tabs, k, width, height, hits)
                             };
                             unsafe {
                                 READ_END[sk] = now();
-                                if !docked && hits == hit::Write::Rows && dirty.clip(width, height) == full {
+                                if took && !docked && hits == hit::Write::Rows && dirty.clip(width, height) == full {
                                     HITS_STALE = false;
                                 }
                                 if took {
@@ -11932,22 +11933,25 @@ fn server(grants: u64) -> ! {
                         ferros_sys::gpu::wrote(unsafe { CARD_BUF as *const u8 }, width * height * 8);
                         let k = unsafe { (CUR_PHASE + 1) % PHASES };
                         let dirty = unsafe { PHASE_DIRTY[k] };
-                        publish_app(dirty, &tabs, k, width, height, hit::Write::Rows);
+                        // A frame the GPU did not compose (`publish_app_mask`): the phase keeps what it owes and is not the one shown, and the card below finds itself not composed.
+                        let took = publish_app(dirty, &tabs, k, width, height, hit::Write::Rows);
                         pipe.settle(&mut armed, true);
-                        unsafe {
-                            if dirty.clip(width, height) == draw::Rect::full(width, height) {
-                                HITS_STALE = false;
+                        if took {
+                            unsafe {
+                                if dirty.clip(width, height) == draw::Rect::full(width, height) {
+                                    HITS_STALE = false;
+                                }
+                                PHASE_DIRTY[k] = draw::Rect::EMPTY;
+                                CUR_PHASE = k;
+                                PHASE_HOLDS = true;
                             }
-                            PHASE_DIRTY[k] = draw::Rect::EMPTY;
-                            CUR_PHASE = k;
-                            PHASE_HOLDS = true;
+                            ferros_sys::dma_barrier();
+                            pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
+                            armed = Some(pipe.arm(win));
+                            frames += 1;
+                            FRAMES.store(frames, Ordering::Relaxed);
                         }
-                        ferros_sys::dma_barrier();
-                        pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
-                        armed = Some(pipe.arm(win));
-                        frames += 1;
-                        FRAMES.store(frames, Ordering::Relaxed);
-                        // A card taken: shown only if the GPU composed it into that frame (NEON's frame took it down, `publish_app_mask`); then the frame's start is waited for, so the map hears only once the card is on the panel, and marks the fingers down before that as dead for it.
+                        // A card taken: shown only if the GPU composed it into that frame; then the frame's start is waited for, so the map hears only once the card is on the panel, and marks the fingers down before that as dead for it.
                         if let Some(c) = unsafe { (*(&raw mut CARD)).as_mut() } {
                             if CARD_COMPOSED.load(Ordering::Acquire) {
                                 pipe.settle(&mut armed, true);
@@ -11987,17 +11991,19 @@ fn server(grants: u64) -> ! {
                         if ten && unsafe { TEMPORAL } {
                             pipe.settle(&mut armed, true);
                             let k = unsafe { (CUR_PHASE + 1) % PHASES };
-                            publish_app(unsafe { PHASE_DIRTY[k] }, &tabs, k, width, height, hit::Write::Rows);
-                            unsafe {
-                                PHASE_DIRTY[k] = draw::Rect::EMPTY;
-                                CUR_PHASE = k;
-                                PHASE_HOLDS = true;
+                            // A frame the GPU did not compose (`publish_app_mask`): the phase keeps what it owes and the glass what it shows, the idle fill asks again.
+                            if publish_app(unsafe { PHASE_DIRTY[k] }, &tabs, k, width, height, hit::Write::Rows) {
+                                unsafe {
+                                    PHASE_DIRTY[k] = draw::Rect::EMPTY;
+                                    CUR_PHASE = k;
+                                    PHASE_HOLDS = true;
+                                }
+                                ferros_sys::dma_barrier();
+                                pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
+                                armed = Some(pipe.arm(win));
+                                frames += 1;
+                                FRAMES.store(frames, Ordering::Relaxed);
                             }
-                            ferros_sys::dma_barrier();
-                            pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
-                            armed = Some(pipe.arm(win));
-                            frames += 1;
-                            FRAMES.store(frames, Ordering::Relaxed);
                         }
                     } else if sk < SURFACES && m[2] != 0 && live_gen(sk) == m[2] {
                         // No window yet, but the surface lives under that generation: an app from before this display started again (WINDOWS.md "A display started again"), told it was behind when it re-attached (events.rs `watch`). Told it is in front now, it draws whole and shows, and its show makes its window here, in front.
@@ -12302,7 +12308,7 @@ fn server(grants: u64) -> ! {
                             // The frame as the GPU composes it for the glass, before its present (`frame_capture`): the windows, the card and the front, by the windows' own kernel. Where that kernel does not take the frame (a layered window, a blend mode, more windows than it folds, no GPU side) the rows are the cores', as that frame's are on the glass.
                             if !frame_capture(width, height, s) {
                                 unsafe { CAPTURE = s.as_mut_ptr() as usize };
-                                publish_app(draw::Rect::full(width, height), &tabs, 0, width, height, hit::Write::Nothing);
+                                let _ = publish_app(draw::Rect::full(width, height), &tabs, 0, width, height, hit::Write::Nothing);
                                 unsafe { CAPTURE = 0 };
                             }
                             unbake(s);
@@ -12718,7 +12724,12 @@ fn server(grants: u64) -> ! {
                 }
                 if { APP }.is_some() {
                     // Every phase in one pass of the rows: composed and coded once, dithered four times (`publish_app_mask`).
-                    publish_app_mask(r, &tabs, (1 << PHASES) - 1, width, height, hit::Write::Rows);
+                    // A frame the GPU did not compose: every phase owes the bars' rows.
+                    if !publish_app_mask(r, &tabs, (1 << PHASES) - 1, width, height, hit::Write::Rows) {
+                        for k in 0..PHASES {
+                            PHASE_DIRTY[k] = PHASE_DIRTY[k].union(r);
+                        }
+                    }
                 } else {
                     // The deck: the canvas by its address (`pixels` is held by the request handler's closure here).
                     let canvas = core::slice::from_raw_parts(back as *const Px, width * height);
@@ -13438,10 +13449,7 @@ fn server(grants: u64) -> ! {
                     // The true image, from what the screen holds now, as the idle fill publishes a phase.
                     // A deck image the GPU did not take leaves every phase owed whole (set above) and the phase on the layer the current one: the idle fill and the flips bring the true image once the GPU takes it.
                     took = match unsafe { APP } {
-                        Some(_) => {
-                            publish_app(full, &tabs, kk, width, height, hit::Write::Rows);
-                            true
-                        }
+                        Some(_) => publish_app(full, &tabs, kk, width, height, hit::Write::Rows),
                         None => publish10x4(pixels, width, height, &tabs, 1 << kk, full, None),
                     };
                     if took {
@@ -13490,15 +13498,13 @@ fn server(grants: u64) -> ! {
         // The fill asked the GPU for the deck's next phase this pass and it did not take it: the wait at the pass's end does not wake for that phase (below).
         let mut fill_refused = false;
         // Only once the frames have stopped coming (an eighth of a second without a camera op): while a finger moves, the phases wait and the frames go out spatial only, rather than every frame also paying for a stale phase.
-        if unsafe { TEMPORAL } && client_owned && now().wrapping_sub(last_interaction) > freq() / 8 {
+        // A window's frame the GPU did not compose is owed now (`gpu::app_owed`): asked again at this pass, whatever started it (the GPU ready, a surface named), with no rest first.
+        if unsafe { TEMPORAL } && client_owned && (now().wrapping_sub(last_interaction) > freq() / 8 || (gpu::app_owed() && unsafe { (*(&raw const APP)).is_some() })) {
             let k = unsafe { (CUR_PHASE + 1) % PHASES };
             if unsafe { !PHASE_DIRTY[k].is_empty() } {
                 // A deck phase the GPU did not take stays owed (`publish10x4`), asked again at the next pass that comes here.
                 let took = match unsafe { APP } {
-                    Some(_) => {
-                        publish_app(unsafe { PHASE_DIRTY[k] }, &tabs, k, width, height, hit::Write::Rows);
-                        true
-                    }
+                    Some(_) => publish_app(unsafe { PHASE_DIRTY[k] }, &tabs, k, width, height, hit::Write::Rows),
                     None => publish10x4(pixels, width, height, &tabs, 1 << k, unsafe { PHASE_DIRTY[k] }, None),
                 };
                 if took {
@@ -13514,11 +13520,13 @@ fn server(grants: u64) -> ! {
         // Drawn once, and again only for another cause or after something else wrote the phases: no timer and no redraw, this is asked at each pass that something else started.
         // As a degauss step goes out: one whole frame into the next phase in turn, which becomes the current one, armed. Every phase owes the whole screen (that phase holds the notice, not the deck, and the rest owed it already), so no flip moves off it, the idle fill keeps asking the GPU for the deck, and the first deck frame the GPU takes replaces it whole (`publish_next`, then the fill for the other phases).
         let mut notice_armed = false;
-        let glass_taken = unsafe { (*(&raw const APP)).is_some() } || degauss.is_some() || RAW_HOLD.load(Ordering::Acquire) == 1;
+        // A window's frame owed for a cause that does not end by itself (`gpu::app_untaken`; owner, 2026-12-22: "GPU off, no UI") is told the same way: the glass is then not the windows', and the notice does not wait for a first frame shown (at a start whose GPU never comes up none ever is, and the kernel's ring would stay for good).
+        let app_cause = gpu::app_untaken().filter(|_| unsafe { (*(&raw const APP)).is_some() });
+        let glass_taken = (unsafe { (*(&raw const APP)).is_some() } && app_cause.is_none()) || degauss.is_some() || RAW_HOLD.load(Ordering::Acquire) == 1;
         if glass_taken {
             notice = None;
-        } else if ten && unsafe { TEMPORAL && PHASE_HOLDS } && !screen_off {
-            if let Some(cause) = gpu::untaken().filter(|&c| notice != Some(c)) {
+        } else if ten && unsafe { TEMPORAL && (PHASE_HOLDS || app_cause.is_some()) } && !screen_off {
+            if let Some(cause) = app_cause.or_else(gpu::untaken).filter(|&c| notice != Some(c)) {
                 let full = draw::Rect::full(width, height);
                 let at = notice_draw(width, height, cause);
                 pipe.settle(&mut armed, true);
@@ -13527,7 +13535,11 @@ fn server(grants: u64) -> ! {
                 degauss_publish(at, width, height, &bake::now().gained(1.), kk);
                 // The phase holds the notice, not the screen: none of its compose-once bits hold any more.
                 clean_forget(kk);
-                unsafe { CUR_PHASE = kk };
+                // The phases hold a frame from here, the notice: at a start where no window's frame was ever composed the layer leaves the kernel's ring for it (`program_layer`).
+                unsafe {
+                    CUR_PHASE = kk;
+                    PHASE_HOLDS = true;
+                }
                 ferros_sys::dma_barrier();
                 pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
                 armed = Some(pipe.arm(win));

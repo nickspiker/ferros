@@ -97,12 +97,46 @@ enum Why {
 }
 static WHY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
-/// A window's frame left to the cores for `why`: counted, and said on the console the first time for each reason. Always false, as `compose` answers for such a frame.
+/// The cause the last window frame asked was not composed for (`cores`), None once one was (`app_taken`). The render thread's alone.
+static mut APP_HELD: Option<Held> = None;
+
+/// The cause to tell the person on the glass while a window's frame is owed (main.rs, the notice; owner, 2026-12-22: "GPU off, no UI"): the last one asked was not composed, for a cause that does not end by itself (not the setup under way, not a surface being named).
+pub fn app_untaken() -> Option<Held> {
+    // SAFETY: the render thread's alone, as `cores`.
+    unsafe { APP_HELD }.filter(|&c| c != Held::Starting && c != Held::View)
+}
+
+/// Whether the last window frame asked is owed (`cores`): the idle fill then asks again at once, not after its rest (main.rs).
+pub fn app_owed() -> bool {
+    // SAFETY: as `app_untaken`.
+    unsafe { APP_HELD }.is_some()
+}
+
+/// A window's frame the GPU composed: nothing is owed for a cause any more.
+fn app_taken() {
+    // SAFETY: the render thread's alone, as `compose` is.
+    unsafe { APP_HELD = None };
+}
+
+/// A window's frame the GPU did not compose, for `why`: counted, and said on the console the first time for each reason. Always false, as `compose` answers for such a frame.
+/// Nothing composes it on the CPU (owner, 2026-12-22: "GPU off, no UI"): the caller keeps the frame owed, as a deck frame is (`deck_held`), and its cause is kept for the notice (`app_untaken`).
 fn cores(why: Why) -> bool {
     NEON_FRAMES.fetch_add(1, Ordering::Relaxed);
+    let held = match why {
+        Why::Off if !ON.load(Ordering::Acquire) => Held::Off,
+        Why::Off if STATE.load(Ordering::Acquire) == FAILED => Held::Failed,
+        Why::Off => Held::Starting,
+        Why::View => Held::View,
+        Why::Job => Held::WindowJob,
+        Why::Layered | Why::Kind => Held::WindowKernel,
+        // A capture's frame is the cores' own, asked by the capture: nothing is owed for it.
+        Why::Capture => return false,
+    };
+    // SAFETY: the render thread's alone, as `compose` is.
+    unsafe { APP_HELD = Some(held) };
     if WHY[why as usize].fetch_add(1, Ordering::Relaxed) == 0 {
         let mut l = crate::Log { grants: unsafe { GRANTS }, buf: [0; 256], n: 0 };
-        l.s(b"display: a window's frame was composed on the cores and not the GPU: ");
+        l.s(b"display: a window's frame was not composed (nothing is composed on the CPU: the glass keeps what it shows and the frame is owed): ");
         l.s(match why {
             Why::Off => &b"the GPU compose is off or not ready"[..],
             Why::Capture => b"a capture is being taken",
@@ -316,6 +350,8 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
                         ferros_sys::console_flash(grants, b"display: the GPU service does not say which puck frames it maps (a service from before): the pucks' circles show their icons for the display's life\n");
                     }
                     VIEW_NAMED.store(want, Ordering::Release);
+                    // A window's frame owed for its surface's naming (`compose`, `Held::View`) is asked again by the pass this starts.
+                    crate::ring_bell();
                     // A puck's square newly named: the deck drawn again, so its circle goes to the GPU (puck.rs `arrow`).
                     if PUCK_NAMED.swap(pwant, Ordering::AcqRel) != pwant {
                         crate::puck::redraw();
@@ -790,7 +826,7 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     let (ord, nw) = front_order();
     let layered = ord[..nw].iter().any(|&(_, w)| w.format == crate::layered::FORMAT);
     if layered && !scene_only && nw == 1 && crate::card_layer().is_none() && crate::gkeys_layer().is_none() {
-        return compose_layered(ord[0].0, r, mask, width, height, hits) || cores(Why::Layered);
+        return compose_layered(ord[0].0, r, mask, width, height, hits);
     }
     let (wins, n) = match eligible(width, height) {
         Ok(e) => e,
@@ -820,7 +856,7 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     let t0 = ferros_sys::now();
     front_update(width, height);
     // SAFETY: `READY` was read above (Acquire), and only this thread uses the context after it.
-    let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return false };
+    let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return !scene_only && cores(Why::Off) };
     present_update(c);
     // The layered windows' noise, into its layer, before the jobs that read it.
     // WHY rearmost first, each waited for, and the last writer of a pixel standing (feedback_painters_needs_proof): the layer is one screen for every layered window up, and a pixel of it is read for one of them alone, the frontmost whose clip holds it.
@@ -893,7 +929,7 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
         }
         // The service itself gone: its whole GPU side is set up again (`service_ended`), and the frame is asked again once that is done.
         if service_ended(c) {
-            return false;
+            return !scene_only && cores(Why::Off);
         }
         let reopened = c.q.reopen();
         let mut l = crate::Log { grants: unsafe { GRANTS }, buf: [0; 256], n: 0 };
@@ -922,6 +958,7 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     }
     CPU_US.fetch_add((t_sub - t0 + ferros_sys::now() - t_hits) * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
     GPU_FRAMES.fetch_add(1, Ordering::Relaxed);
+    app_taken();
     // The card's frame: its layer was one of this job's windows (main.rs `card_end` reads it after the publish it asked for).
     if wins[..n].iter().any(|w| w.kind == Kind::Card) {
         crate::CARD_COMPOSED.store(true, Ordering::Release);
@@ -1442,6 +1479,12 @@ pub enum Held {
     NoBlock,
     Outside,
     Job,
+    /// A window's frame (`compose`): its surface not yet in the GPU's view, asked for; ends named.
+    View,
+    /// A window's frame: its jobs failed, the second try too.
+    WindowJob,
+    /// A window's frame: a kernel it needs was not loaded, or its layers are in no block.
+    WindowKernel,
 }
 
 impl Held {
@@ -1456,6 +1499,9 @@ impl Held {
             Held::NoBlock => "the deck's layers are not in a GPU block (none at the display's start)",
             Held::Outside => "a layer lies outside the GPU block",
             Held::Job => "a GPU deck job failed",
+            Held::View => "a window's surface is not in the GPU's view yet (asked for)",
+            Held::WindowJob => "a GPU job of a window's frame failed, and again when sent once more",
+            Held::WindowKernel => "a window's frame needs a kernel that was not loaded, or a layer in no GPU block",
         }
     }
 }
@@ -1930,9 +1976,9 @@ fn noise_job(c: &mut Ctx, k: usize, r: draw::Rect, width: usize, height: usize) 
     true
 }
 
-/// Window `k` (a layered one, the only window up) over rect `r` of the phases `mask` names, on the GPU: its pixel layers, the noise under them, the front, the present (gpu_layers.rs), one job a phase, waited for. False when it does not take this frame (the kernel not loaded, the view not yet naming its layers' surfaces, the crossover, a failed job): NEON's then.
+/// Window `k` (a layered one, the only window up) over rect `r` of the phases `mask` names, on the GPU: its pixel layers, the noise under them, the front, the present (gpu_layers.rs), one job a phase, waited for. False when it does not take this frame (the kernel not loaded, the view not yet naming its layers' surfaces, a failed job), each said and kept as its cause (`cores`): the frame is owed.
 fn compose_layered(k: usize, r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit::Write) -> bool {
-    let Some(s) = (unsafe { crate::layered::STACKS[k] }) else { return false };
+    let Some(s) = (unsafe { crate::layered::STACKS[k] }) else { return cores(Why::Layered) };
     // Every layer's surface named by the view under its generation; else asked for, and this frame on NEON.
     let named = VIEW_NAMED.load(Ordering::Acquire);
     let mut need = 0u64;
@@ -1945,14 +1991,13 @@ fn compose_layered(k: usize, r: draw::Rect, mask: u32, width: usize, height: usi
             VIEW_WANT.store(want, Ordering::Release);
             ring();
         }
-        // Counted by the caller (`cores`), as every frame this leaves to the cores is.
-        return false;
+        return cores(Why::View);
     }
     let px = ((r.x1 - r.x0) * (r.y1 - r.y0)) as u64 * (mask & 15).count_ones() as u64;
     let t0 = ferros_sys::now();
     front_update(width, height);
-    let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return false };
-    let Some(lk) = c.lkernel else { return false };
+    let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return cores(Why::Off) };
+    let Some(lk) = c.lkernel else { return cores(Why::Layered) };
     tables_update(c);
     present_update(c);
     use crate::gpu_layout::lslot as ls;
@@ -2001,7 +2046,7 @@ fn compose_layered(k: usize, r: draw::Rect, mask: u32, width: usize, height: usi
     }
     if !ok {
         if service_ended(c) {
-            return false;
+            return cores(Why::Off);
         }
         let reopened = c.q.reopen();
         let mut l = crate::Log { grants: unsafe { GRANTS }, buf: [0; 256], n: 0 };
@@ -2009,7 +2054,7 @@ fn compose_layered(k: usize, r: draw::Rect, mask: u32, width: usize, height: usi
         l.s(if reopened { &b"yes"[..] } else { &b"no"[..] });
         l.s(b"\n");
         l.flush();
-        return false;
+        return cores(Why::Job);
     }
     JOBS.fetch_add(nj as u64, Ordering::Relaxed);
     cost_add(2, px, crate::us_since(t0));
@@ -2021,6 +2066,7 @@ fn compose_layered(k: usize, r: draw::Rect, mask: u32, width: usize, height: usi
     }
     CPU_US.fetch_add((t_sub - t0 + ferros_sys::now() - t_hits) * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
     GPU_FRAMES.fetch_add(1, Ordering::Relaxed);
+    app_taken();
     true
 }
 
