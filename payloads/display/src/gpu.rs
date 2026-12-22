@@ -1622,7 +1622,7 @@ pub fn deck_stats() -> (u64, u64, u64, u64, u64) {
     (f, j, g / j.max(1), c / f.max(1), w / f.max(1))
 }
 
-/// The stats line's part (main.rs's once-a-second line), taken and reset: (jobs, their mean GPU µs, their mean round µs, frames left to NEON).
+/// The stats line's part (main.rs's once-a-second line), taken and reset: (jobs, their mean GPU µs, their mean round µs, frames the GPU did not compose, owed).
 pub fn stats() -> (u64, u64, u64, u64) {
     let j = JOBS.swap(0, Ordering::Relaxed);
     let g = JOB_US.swap(0, Ordering::Relaxed);

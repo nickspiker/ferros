@@ -13198,7 +13198,7 @@ fn server(grants: u64) -> ! {
                     tlog.dec(round_us);
                     tlog.s(b" us the round each, A#");
                     tlog.dec(neon);
-                    tlog.s(b" frames left to NEON");
+                    tlog.s(b" frames not composed and owed");
                     let c = gpu::costs();
                     tlog.s(b" (NEON A#");
                     tlog.dec(c[0].0);
