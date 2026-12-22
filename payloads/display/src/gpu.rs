@@ -589,8 +589,9 @@ impl Wn {
 
 /// The most entries a frame's table holds: every surface a window, and the display's two layers (the card's, the keys').
 const TABLE_MOST: usize = SURFACES + 2;
-// The table's room in the block holds them all, their pixels lie within a u64 index of 32 bits from their base (the surfaces' window, the block at its largest, 2^32 pixels being 32 GiB), and the kernel's walk counts them exactly (its counter an f32, to 2^24).
-const _: () = assert!(TABLE_MOST * WIN_WORDS * 4 <= WIN_TABLE_ROOM && TABLE_MOST < 1 << 24 && SURFACES * ferros_sys::SURFACE_BYTES <= 1 << 35);
+// The table's room in the block holds them all, and the kernel's walk counts them exactly (its counter an f32, to 2^24).
+// An entry's pixels are reached by 32 bits of arithmetic on its base's low word (valhall's loads; the page's shader works an address out the same way): the surfaces' base's low word is 0, so every surface must lie within 2^32 bytes of it, and the block's is `ARENA_VA`'s, 2^31, which leaves a block of 2^31 bytes (`block_early` refuses a larger one).
+const _: () = assert!(TABLE_MOST * WIN_WORDS * 4 <= WIN_TABLE_ROOM && TABLE_MOST < 1 << 24 && (SURFACES * ferros_sys::SURFACE_BYTES) as u64 <= 1u64 << 32 && (ferros_sys::gpu::SURFACES_VA + ferros_sys::SURFACES_WINDOW - ferros_sys::gpu::SURFACES_PA) as u32 == 0 && ferros_sys::gpu::ARENA_VA == 1 << 31);
 
 /// The windows' table written into the block for a job (`wins`, frontmost first) and the kernel's four slots that name it: the table, the two bases its entries' pixels are reckoned from, the count.
 fn table_put(c: &Ctx, wins: &[Wn], u: &mut [u64; 64]) {
@@ -961,6 +962,10 @@ pub fn block_early(grants: u64, width: usize, height: usize, extra: usize) -> Op
     unsafe { KEYS = Some(crate::gpu_layout::keys_layout(d.keys, width, crate::keys::PAGE_BYTES)) };
     let bcap = ferros_sys::cap(grants, S_BLOCK);
     let base = ferros_sys::dma(bcap);
+    // WHY the test: a kernel reaches a layer in the block by 32 bits of arithmetic from `ARENA_VA` (2^31), so a block past 2^31 bytes holds layers no load can name. A glass that needs one is refused its block here (no GPU compose, said by `setup`) and never composed from the wrong pixels; it wants 64-bit addresses in the kernels first.
+    if d.log2 > 31 {
+        return None;
+    }
     if base == ferros_sys::ERR || base == 0 || ferros_sys::gpu_block_ask(bcap, d.log2).is_none() {
         return None;
     }
