@@ -35,6 +35,8 @@ swash = { version = "0.2.9", default-features = false, features = ["scale", "ren
 libm = "0.2"
 # The texture descriptors the deck's kernel samples the pucks' squares thru (gpu.rs `deck`; valhall::tex), no feature of it: the kernels are recorded on the host (build.rs).
 valhall = { path = "../../crates/valhall" }
+# The keyboard's geometry, colours and labels, which the keys' fill reads (keys_fill.rs; docs/GPU.md "The keys").
+honeycomb = { path = "../../crates/honeycomb" }
 
 # Where there is no NEON (a WebAssembly build): the same types and operations in plain Rust.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -45,3 +47,5 @@ ferros_neon = { path = "../../crates/neon" }
 vsf = { path = "../../../vsf" }
 # The compose kernel (GPU-COMPOSE.md step 2, gpu_kernel.rs) recorded on the host into words, as compbench's are: the device compiles nothing.
 valhall = { path = "../../crates/valhall", features = ["ssa"] }
+# The keys' face read on the host into its table of signed distances (build.rs `keys_face`, tools/glyph-table's table.rs).
+swash = { version = "0.2.9", default-features = false, features = ["scale", "render", "libm"] }

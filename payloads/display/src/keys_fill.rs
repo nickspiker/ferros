@@ -6,8 +6,8 @@
 use crate::gpu_layout::{key as kw, KEY_WORDS};
 use honeycomb::{Key, Keyboard, Label, Shift};
 
-/// The records the keys take: the four rows of hexes, then the bar's ten cells.
-pub const KEYS: usize = 48;
+/// The records the keys take (gpu_layout.rs `KEY_RECORDS`).
+pub const KEYS: usize = crate::gpu_layout::KEY_RECORDS;
 /// A glyph's record's words (gpu_layout.rs `LETTER_WORDS`).
 const GW: usize = crate::gpu_layout::LETTER_WORDS as usize;
 

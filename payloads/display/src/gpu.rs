@@ -68,6 +68,9 @@ struct Ctx {
     dfkernel: Option<u32>,
     /// The hit map's view's kernel (gpu_view.rs), when it loaded.
     vkernel: Option<u32>,
+    /// The keys' kernel (gpu_keys.rs), when it loaded; run by nothing yet.
+    #[allow(dead_code)]
+    kkernel: Option<u32>,
     /// The fade view's kernel (gpu_fade.rs), when it loaded.
     fkernel: Option<u32>,
     block: usize,
@@ -458,7 +461,26 @@ fn setup(grants: u64) -> bool {
     if vk.is_none() {
         l.s(b"display: GPU compose: the hit map's view's kernel was not loaded (the view's phase is not painted)\n");
     }
-    unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, lkernel: lk, dkernel: dk, dikernel: dik, dfkernel: dfk, fkernel: fk, vkernel: vk, block: base, tables: u32::MAX, present: u32::MAX, sets: [[0; SET_SLOTS as usize]; 2] }) };
+    // The keys' kernel (gpu_keys.rs; docs/GPU.md "The keys"): its words in their own room (`KEYS_K_AT`), and the face's page with its texture in the block where the display's start made room for them (keys.rs `load`).
+    unsafe { core::slice::from_raw_parts_mut((base + crate::gpu_layout::KEYS_K_AT) as *mut u64, kernel::KEYS_WORDS.len()).copy_from_slice(kernel::KEYS_WORDS) };
+    let kpre = ferros_sys::gpu::PRELOAD_X | if kernel::KEYS_REGS64 { ferros_sys::gpu::PRELOAD_REGS64 } else { 0 };
+    let kk = match unsafe { *(&raw const KEYS) } {
+        Some(kl) => {
+            // SAFETY: the block was grown to hold the keys' tables (`block_early`, the same layout), this thread its one writer here, no job in flight before the first.
+            unsafe { crate::keys::load(base, ferros_sys::gpu::ARENA_VA, &kl) };
+            q.kernel(crate::gpu_layout::KEYS_K_AT, kernel::KEYS_WORDS.len(), kpre)
+        }
+        None => None,
+    };
+    l.s(if kk.is_some() { b"display: GPU compose: the keys' kernel loaded, A#" as &[u8] } else { b"display: GPU compose: the keys' kernel was not loaded, A#" });
+    l.dec(kernel::KEYS_WORDS.len() as u64);
+    l.s(b" words; its face's page A#");
+    l.dec(crate::keys::PAGE_ROWS as u64);
+    l.s(b" rows, A#");
+    l.dec(crate::keys::GLYPHS.len() as u64);
+    l.s(b" glyphs\n");
+    l.flush();
+    unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, kkernel: kk, lkernel: lk, dkernel: dk, dikernel: dik, dfkernel: dfk, fkernel: fk, vkernel: vk, block: base, tables: u32::MAX, present: u32::MAX, sets: [[0; SET_SLOTS as usize]; 2] }) };
     l.s(b"display: GPU compose ready: block A#");
     l.dec(1 << (log2 - 20));
     l.s(b" MiB, kernel A#");
@@ -808,10 +830,14 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
 static BLOCK_LOG2_NOW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(BLOCK_LOG2);
 /// The deck's layers' place in the block (`block_early`).
 static mut DECK: Option<DeckLayout> = None;
+/// What the keys' kernel reads, its places in the block (`block_early`; gpu_layout.rs `keys_layout`).
+static mut KEYS: Option<crate::gpu_layout::KeysLayout> = None;
 
 /// The display's GPU block grown at the display's start to hold the compose's buffers and the deck's layers (`deck_layout` for this screen, `extra` the wallpaper's record), before the canvas is placed (main.rs): the block's base and the layers' places. None with no block (no GPU service at the display's start, after a jump) or the pool too full: then the deck's layers live in the display's own regions, where no job reaches them, and the deck is not drawn for the display's life (`deck_held`; GPU-COMPOSE.md step 6).
 pub fn block_early(grants: u64, width: usize, height: usize, extra: usize) -> Option<(usize, DeckLayout)> {
-    let d = deck_layout(width, height, extra);
+    let d = deck_layout(width, height, extra, crate::keys::PAGE_BYTES);
+    // The keys' tables' places, for `setup`, which has no screen to reckon them from.
+    unsafe { KEYS = Some(crate::gpu_layout::keys_layout(d.keys, width, crate::keys::PAGE_BYTES)) };
     let bcap = ferros_sys::cap(grants, S_BLOCK);
     let base = ferros_sys::dma(bcap);
     if base == ferros_sys::ERR || base == 0 || ferros_sys::gpu_block_ask(bcap, d.log2).is_none() {

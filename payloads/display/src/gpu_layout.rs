@@ -70,6 +70,9 @@ pub const D_AT: usize = 512 << 10;
 pub const DI_AT: usize = D_AT + (K_ROOM >> 1);
 /// The deck's kernel with the pucks' circles and their fills (gpu_deck.rs `fill`), 2^16 bytes of room past the other two.
 pub const DF_AT: usize = D_AT + K_ROOM;
+/// The keys' kernel's words (gpu_keys.rs; docs/GPU.md "The keys"), 2^16 bytes of room past the deck's kernels', under the arrow table.
+pub const KEYS_K_AT: usize = DF_AT + K_ROOM;
+const _: () = assert!(KEYS_K_AT + K_ROOM <= ITEMS_AT, "the keys' kernel's room lies under the arrow table");
 /// The block's size, log 2, for the compose's buffers alone (64 MiB, GPU-COMPOSE.md knob 20): the block grows past it to hold the deck's layers (`deck_layout`).
 pub const BLOCK_LOG2: u32 = 26;
 
@@ -85,6 +88,7 @@ pub const CIRCLE_LAYERS: usize = 3;
 /// - a layer is a full screen of 8-byte pixels plus `extra` (the wallpaper's record past its pixels, main.rs `WallHeld`), in whole 2 MiB frames (the pool's unit, ferros_sys::gpu `FRAME`);
 /// - the first starts at the first frame past the compose's buffers (the workgroups' storage, `SHARED_AT` and its room), the rest one after another;
 /// - the block is the least power of two that holds the last (the kernel grows a block by its log 2, `gpu_block_ask`).
+/// - the keys' tables (`keys_layout`: about 1.6 MiB on husky, the face's page most of it) follow the hit map.
 /// - the tile lists (`tiles_bytes`) follow the last layer, in whole frames: 4 MiB on husky (3948 tiles of 32 pixels, the smallest), to 254 MiB, the block still 2^28.
 /// On husky's 1344 by 2992: a layer 32 MiB (30.7 MiB of pixels and the record), the layers from 58 MiB to 282 MiB, the block 2^29, 512 MiB: the seventh layer (the open page's text, `page`, 2026-12-13) is the first the 2^28 block had no room for (six ended at 250 MiB), and a block grows by its log 2. On akita's 1080 by 2400: a layer 22 MiB, the layers to 212 MiB, the block 2^28 as before.
 #[derive(Clone, Copy)]
@@ -106,6 +110,8 @@ pub struct DeckLayout {
     pub tiles: usize,
     /// The hit map (hit.rs `MAP`: a u32 a pixel, 16 MiB on husky), after the tile lists, where the GPU reads it for the development view (gpu_view.rs).
     pub hit: usize,
+    /// What the keys' kernel reads (`keys_layout`), after the hit map.
+    pub keys: usize,
     pub log2: u32,
 }
 
@@ -196,14 +202,52 @@ pub const fn tiles_bytes(width: usize, height: usize) -> usize {
     tw * th * (8 + 2 * 2 * ITEMS_MAX as usize)
 }
 
-pub fn deck_layout(width: usize, height: usize, extra: usize) -> DeckLayout {
+/// What the keys' kernel reads, in the block (docs/GPU.md "The keys"; gpu_keys.rs, keys_fill.rs), bytes from the block's start, each start a multiple of 64:
+/// - the job's resource table (one entry), the two descriptors it names (the face's page as a texture, then its sampler) and the page's plane, as tools/compose-check lays them for the same kernel;
+/// - the keys' records (`keys_fill::KEYS` of `KEY_WORDS` u32) and the columns' two f32 (`kslot::COLT`), which change with the keyboard;
+/// - the labels' columns (`kslot::COLS`, a u16 a screen column for each of the five rows) and their glyphs' records (`kslot::GLYPHS`);
+/// - the face's page of distances (tools/glyph-table: `PAGE_W` u16 a row), summed from its differences once at the display's start.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub struct KeysLayout {
+    pub table: usize,
+    pub descs: usize,
+    pub plane: usize,
+    pub keys: usize,
+    pub colt: usize,
+    pub cols: usize,
+    pub glyphs: usize,
+    /// The glyphs' records' room, in records.
+    pub glyph_room: usize,
+    pub page: usize,
+    pub end: usize,
+}
+
+/// The keys' tables from `at` for a glass `width` pixels wide and a page of `page` bytes.
+/// The glyphs' room is a record a screen column of each of the five rows and the fill's four guards: a column names one glyph (`kslot::COLS`), so a row shows at most its width of them, and a fill that asks for more is refused (keys_fill.rs `fill`), nothing cut short.
+pub const fn keys_layout(at: usize, width: usize, page: usize) -> KeysLayout {
+    let table = at;
+    let descs = table + 64;
+    let plane = descs + 64;
+    let keys = plane + 64;
+    let colt = keys + KEY_RECORDS * KEY_WORDS as usize * 4;
+    let cols = colt + (8 * width).next_multiple_of(64);
+    let glyphs = cols + (10 * width).next_multiple_of(64);
+    let glyph_room = 5 * width + 4;
+    let page_at = glyphs + (glyph_room * LETTER_WORDS as usize * 4).next_multiple_of(64);
+    KeysLayout { table, descs, plane, keys, colt, cols, glyphs, glyph_room, page: page_at, end: page_at + page }
+}
+
+/// `keys_page`: the bytes of the face's page of distances (the display's build knows them, build.rs).
+pub fn deck_layout(width: usize, height: usize, extra: usize, keys_page: usize) -> DeckLayout {
     let frame = 1usize << 21;
     let layer = (width * height * 8 + extra).next_multiple_of(frame);
     let base = (SHARED_AT + (1 << SHARED_ROOM_LOG2)).next_multiple_of(frame);
     let tiles = base + DECK_LAYERS * layer;
     let hit = tiles + tiles_bytes(width, height).next_multiple_of(frame);
-    let end = hit + (width * height * 4).next_multiple_of(frame);
-    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, page: base + 6 * layer, circles: base + 7 * layer, card: base + (7 + CIRCLE_LAYERS) * layer, layer, tiles, hit, log2: usize::BITS - (end - 1).leading_zeros() }
+    let keys = hit + (width * height * 4).next_multiple_of(frame);
+    let end = keys_layout(keys, width, keys_page).end;
+    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, page: base + 6 * layer, circles: base + 7 * layer, card: base + (7 + CIRCLE_LAYERS) * layer, layer, tiles, hit, keys, log2: usize::BITS - (end - 1).leading_zeros() }
 }
 
 
@@ -345,6 +389,8 @@ pub mod key {
 }
 #[allow(dead_code)]
 pub const KEY_WORDS: u32 = 1 << 4;
+/// The records the keys take: the four rows of hexes (10, 9, 10 and 9 keys), then the bar's ten cells.
+pub const KEY_RECORDS: usize = 48;
 
 /// A lettering record's words (`tslot::GLYPHS`): 2^3 f32, the six above and two unused.
 #[allow(dead_code)]

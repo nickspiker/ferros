@@ -1085,6 +1085,7 @@ dependencies = [
  "ferros_sys",
  "ferros_thing",
  "fluor",
+ "honeycomb",
  "libm",
  "orb",
  "swash",

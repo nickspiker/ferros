@@ -73,6 +73,10 @@ mod front;
 mod glyphs;
 mod hit;
 mod keyboard;
+mod keys;
+// The keys' fill (docs/GPU.md "The keys"): its glyph record is the face's table's here; the fill itself runs once the display draws the keys.
+#[allow(dead_code)]
+mod keys_fill;
 mod modeset;
 mod neon;
 mod odt;

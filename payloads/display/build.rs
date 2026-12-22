@@ -11,6 +11,15 @@ mod gpu_deck;
 mod gpu_fade;
 #[path = "src/gpu_view.rs"]
 mod gpu_view;
+#[path = "src/gpu_letters.rs"]
+#[allow(dead_code)]
+mod gpu_letters;
+#[path = "src/gpu_keys.rs"]
+mod gpu_keys;
+/// The face's table of signed distances as tools/glyph-table makes it (docs/GPU.md "The glyph tables").
+#[path = "../../tools/glyph-table/src/table.rs"]
+#[allow(dead_code)]
+mod table;
 /// The background noise's parallel form (the Photon session's generator, as compbench copies it; fluor's own constants stay private until the Photon session makes them public, GPU-COMPOSE.md 3.4).
 #[path = "../compbench/src/noise.rs"]
 #[allow(dead_code)]
@@ -18,6 +27,7 @@ mod noise;
 
 fn main() {
     compose_kernel();
+    keys_face();
     let ld = std::path::Path::new("payloads/display/payload.ld");
     // The native image's link: its script, position independence and the relocations left for `relocate`. A WebAssembly build (docs/TOKA.md) links as a module and takes none of them.
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
@@ -160,5 +170,47 @@ fn compose_kernel() {
         let _ = write!(s, "{x},");
     }
     s.push_str("];\n");
+    // The keys' kernel (src/gpu_keys.rs, its labels by src/gpu_letters.rs): `KEYS_WORDS`, `KEYS_CONSTS`, `KEYS_REGS64`, in its own room (`KEYS_K_AT`).
+    println!("cargo:rerun-if-changed=src/gpu_keys.rs");
+    println!("cargo:rerun-if-changed=src/gpu_letters.rs");
+    println!("cargo:rerun-if-changed=src/gpu_deck.rs");
+    let ky = gpu_keys::record();
+    assert!(loaded(&ky).len() * 8 <= gpu_layout::K_ROOM, "the keys' kernel's {} words pass its room", loaded(&ky).len());
+    let _ = writeln!(s, "/// The keys' kernel: {} words, peak {} registers.", loaded(&ky).len(), ky.peak);
+    let _ = writeln!(s, "pub const KEYS_REGS64: bool = {};", ky.regs64);
+    s.push_str("pub static KEYS_WORDS: &[u64] = &[");
+    for x in loaded(&ky) {
+        let _ = write!(s, "{x},");
+    }
+    s.push_str("];\npub static KEYS_CONSTS: &[u64] = &[");
+    for x in &ky.consts {
+        let _ = write!(s, "{x},");
+    }
+    s.push_str("];\n");
     std::fs::write(std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("compose.rs"), s).unwrap();
+}
+
+/// The keys' face (Oxanium, the +glyphs cut, the face the keyboard's labels are in) as its table of signed distances (tools/glyph-table's `build`, the same the keys' check runs the kernel over): the page as it ships, each texel's difference from the one before (owner, 2026-12-11: "if we ship and do the diff from previous px for our maps, the ROM should compress that itself well"), two bytes a texel, low byte first, in `keys_page.bin`; and the glyphs' records with the table's numbers in `keys_face.rs`.
+/// The display sums the differences into its GPU block once at its start (src/keys.rs).
+fn keys_face() {
+    use std::fmt::Write;
+    let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let ttf = manifest.join("../../assets/fonts/Oxanium-Regular+glyphs.ttf");
+    println!("cargo:rerun-if-changed={}", ttf.display());
+    println!("cargo:rerun-if-changed=../../tools/glyph-table/src/table.rs");
+    let bytes = std::fs::read(&ttf).expect("the keys' face");
+    let (glyphs, page, rows) = table::build(swash::FontRef::from_index(&bytes, 0).expect("the keys' face: a face"));
+    let d = table::differences(&page);
+    assert!(table::whole(&d) == page, "the page's differences do not sum back to the page");
+    std::fs::write(out.join("keys_page.bin"), d.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let mut s = String::new();
+    let _ = writeln!(s, "/// The page: {} texels a row, {rows} rows; {} texels an em, the distance to {} texels either side of the edge.", table::PAGE_W, table::EM, table::SPAN);
+    let _ = writeln!(s, "pub const PAGE_W: usize = {};\npub const PAGE_ROWS: usize = {rows};\npub const EM: f32 = {}.;\npub const SPAN: f32 = {}.;", table::PAGE_W, table::EM, table::SPAN);
+    let _ = writeln!(s, "pub static GLYPHS: [Metric; {}] = [", glyphs.len());
+    for g in &glyphs {
+        let _ = writeln!(s, "    Metric {{ ch: {:?}, at: [{}, {}, {}, {}], bearing: ({}, {}), advance: {} }},", g.ch, g.at.0, g.at.1, g.at.2, g.at.3, g.bearing.0, g.bearing.1, g.advance);
+    }
+    s.push_str("];\n");
+    std::fs::write(out.join("keys_face.rs"), s).unwrap();
 }
