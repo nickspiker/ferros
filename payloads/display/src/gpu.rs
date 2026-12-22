@@ -453,7 +453,7 @@ fn setup(grants: u64) -> bool {
     let lpre = ferros_sys::gpu::PRELOAD_X | if kernel::L_REGS64 { ferros_sys::gpu::PRELOAD_REGS64 } else { 0 };
     let lk = q.kernel_group(L_AT, kernel::L_WORDS.len(), lpre, kernel::L_WG_LOG2 as u8, kernel::L_SHARED.trailing_zeros() as u8, SHARED_AT, SHARED_ROOM_LOG2).map(|x| x.0);
     if lk.is_none() {
-        l.s(b"display: GPU compose: the layered kernel was not loaded (layered windows stay on NEON)\n");
+        l.s(b"display: GPU compose: the layered kernel was not loaded (a layered window's frame is owed and the notice says why)\n");
     }
     // The deck's kernel: its words in its own room (`D_AT`).
     unsafe { core::slice::from_raw_parts_mut((base + D_AT) as *mut u64, kernel::D_WORDS.len()).copy_from_slice(kernel::D_WORDS) };
@@ -737,18 +737,23 @@ fn present_words(c: &Ctx, u: &mut [u64; 64], light: u8, code: u8, set: Option<u8
     }
 }
 
+/// `eligible`'s table: the frame's entries, frontmost first. The render thread's alone.
+static mut TABLE: [Wn; TABLE_MOST] = [Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: None, kind: Kind::Window, panel: false }; TABLE_MOST];
+
 /// Whether a window's blend mode was said to be a stub (`eligible`), once a display's life.
 static BLEND_SAID: AtomicBool = AtomicBool::new(false);
 
 /// The windows up, frontmost first, if step 2 composes them: as many as are up (the kernel walks a table of them, `table_put`), each `BAKED` (g2t codes), working values or fluor's G2t16, in Normal. They may overlap (owner, 2026-12-22, of where a window over another is composed: "GPU"): the kernel folds them front to back.
-fn eligible(width: usize, height: usize) -> Result<([Wn; TABLE_MOST], usize), Why> {
+fn eligible(width: usize, height: usize) -> Result<(&'static [Wn; TABLE_MOST], usize), Why> {
     let (ord, n) = front_order();
     // The permission card (main.rs `CARD`), a layer of its own between the input windows and the app's: one of the kernel's windows while it is up.
     let card = crate::card_layer().zip(unsafe { DECK }).map(|(rect, d)| Wn { slot: 0, rect, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: Some(d.card), kind: Kind::Card, panel: false });
     // The keys (main.rs `GKEYS`; docs/GPU.md "The keys"): their layer directly in front of the keyboard's own window.
     let gkeys = crate::gkeys_layer().zip(unsafe { DECK }).map(|((rect, base), d)| (base, Wn { slot: 0, rect, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: Some(d.keys_layer), kind: Kind::Keys, panel: false }));
     let none = Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: None, kind: Kind::Window, panel: false };
-    let mut out = [none; TABLE_MOST];
+    // The table is a static, never this thread's stack (2026-12-22, komodo: at 98 entries the array and its copy in `compose` made that frame 18.5 KiB, and the display faulted at its stack's end as the first app's window showed; main.rs keeps the scene's list off the stack for the same reason).
+    // SAFETY: the render thread's alone, as `compose` and `check` are; each call fills it anew and its caller reads it before the next.
+    let out = unsafe { &mut *(&raw mut TABLE) };
     let mut i = 0;
     let mut carded = card.is_none();
     for &(k, w) in &ord[..n] {
@@ -796,7 +801,7 @@ fn eligible(width: usize, height: usize) -> Result<([Wn; TABLE_MOST], usize), Wh
             i += 1;
         }
     }
-    Ok((out, i))
+    Ok((&*out, i))
 }
 
 /// Rect `r` (clipped to the screen) of the phases `mask` names composed on the GPU, one job a phase, waited for; the hit map's share of its rows with it on the CPU, as `hits` says (hit.rs `Write`). False when step 2 does not compose this frame (`eligible`, the switch, the view, a failed job): the caller publishes it on NEON as before.
