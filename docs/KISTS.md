@@ -203,6 +203,47 @@ Fleet questions (a device joining or leaving), Android's recovery request and th
 - **The first start's words** still say "asks for, once; change it later in settings" (`Msg::AsksForOnce`), true of that screen, less so of the model; left as they are.
 - **The question that is a repeat** looks the same as a first one: the first-start screen marks nothing, so `Put { again }` is carried and not shown.
 
+## Asking at use (owner, 2026-12-22)
+
+This replaces rule 6's first-launch question, the stow question it named, and the proposed path at the end of "Asking again"; `ask` and the "may ask me again" switch stay as built.
+The set came thru the Lumis session and was then settled with the owner in the ferros session.
+Nothing of it is built.
+
+**Decided**
+- **A kist or a puck runs with zero permissions** ("Kist or puck needs to run with zero permissions").
+  Nothing is asked at stow and nothing at first start ("Correct. nothing is asked at stow"): a stowed kist holds no asked right, and a launch never waits on an answer.
+- **Every want is asked when it is used**, at the person's tap that needs it, under the gesture's one-shot ticket (2026-11-10).
+  There are no kinds of want (his "Your call on the asked at launch then"; the three kinds first proposed are one behaviour and two marks).
+- **Two marks a want may carry in the signed capsule:**
+  - **asked at launch**: the tap on the circle that opens the kist is the gesture. While the right is refused and "may ask me again" is on, every open asks again; with the switch off nothing is asked and the kist opens without it. This is the one place a question follows a launch, and it lifts "never at its launch" for a want so marked.
+  - **used while behind**: the scope of a yes, not a time of asking. The question says so in words and the card has a second switch for it, so a person can allow a right in front and not behind. Without the mark a yes covers the front only.
+- **The question is the kist's own permission card**, drawn by the system over the kist's window at the tap that asked (his: "What if it's a checkbox and an ok, like basically it brings up the permissions grid and what it wants now and might ask in the future?").
+  The right asked now is first and marked; under it the rights the kist may ask for later; every switch as the person left it, off where never answered; "may ask me again" with them; then OK.
+  OK with nothing switched on is a no. There is no "just this once" (2026-11-07: "1 means 1"), and "don't ask again" is the card's own switch.
+- **A touch that began before the card was drawn does nothing on it**, and no switch lies under the tap that raised it (his: "the aim at yes, good catch").
+  A kist cannot time the person's finger onto a yes, and no timer is used to stop it.
+- **A yes goes live.** The kernel puts the right into the slot that has been empty since spawn and rings that process's bell; nothing is polled and nothing is relaunched. A kist and a puck alike.
+  This answers "For the owner: the path itself" above.
+- **A revoke is still kill and relaunch** (rule 7): a grant leaves nothing stale, a revoke must leave nothing held.
+- **Only the system's card writes an answer.** A kist that draws a card of its own gains no right.
+
+**Mine, to build to unless he says otherwise**
+- A want marked asked at use whose first use has no tap behind it is never asked (`NoGesture`), and the console says so with the kist's name and the right, so its developer sees why.
+- The card over a window is an exception to NOTIFY.md's "no popup", for a question that answers what the person just did; a question from the system about anything else is still the Deck button's.
+
+**Open, found while reading the code, for the owner**
+- **Front only needs an enforcer.** A grant is a send right on a service's endpoint, usable whenever the process runs. "A yes covers the front only" needs either each service to refuse a caller that is behind, or the kernel to take the right out of the slot when the window goes behind and put it back when it returns. Neither exists.
+- **The person's list needs the second answer** (allowed behind) and the marks beside each want, and the second answer must travel as an answer does: one more kind in the fgtw crate's registry, which is the Photon session's.
+- **Old capsules and old lists.** A capsule signed before this declares no marks: its wants are asked at use, front only. A list written before holds answers given on the first-start screen, which stand.
+
+**Order to build**
+0. The marks in the signed declaration (`ferros_kist`), in `ferros-bridge capsule --want` and `kistcat kist --want`, and in `ferros kist list`.
+1. The launch that waits on nothing: init launches with empty slots for unanswered wants; the map's first-start screen goes, but for wants marked asked at launch.
+2. The ticket handed (the display's op 27, the map's ops 74 and 90) and the kernel's ask call.
+3. The live grant: the kernel fills the slot of a running process and rings its bell.
+4. The card as the question, over the kist's window, with the fresh-touch rule.
+5. Used while behind: the second switch, the second answer, and whichever enforcer the owner picks.
+
 ## The implicit set (owner, 2026-11-12)
 
 Owner, 2026-11-12, "Yes on the implicit set", to the proposal that a kist the person chose to run needs a window, their touches in it, its own storage, randomness, its own key sealed to this device and sound out, and that asking about those only teaches people to tap yes. So these rights are handed to every kist at launch without a question: **display, touch, surface, domain** (its own vault domain), **entropy, ira** (its own key sealed to this device) and **audio** (sound out). The GPU was already handed to every kist, and is no right ("I feel like GPU should be implicit", 2026-11-12; GPU-KISTS.md 1.6). Questions are for the rest: today gps, udp and, since 2026-11-12, camera.

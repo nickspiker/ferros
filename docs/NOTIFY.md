@@ -129,6 +129,7 @@ Nothing showed it was waiting (the Deck page opens on an offer only once the per
 - **One tap on Deck goes straight to the waiting question**, not just to the deck.
 - **It stays lit until answered**: any answer, Cancel included, clears it. No timeout.
 - **No popups or banners** beyond that.
+  One exception since 2026-12-22 (the owner, KISTS.md "Asking at use"): a kist's ask for a right at the person's own tap is answered on the kist's permission card, drawn by the system over that kist's window. It answers what the person just did in the app in front, so it is not a wait they must be told of; every other system question is still the Deck button's.
 
 **Mine, the owner can change it:** with a question and kists' notes both waiting, the question wins the Deck button: it blocks something until answered (a host waiting on Stow, a device waiting on its departure), where a kist's note waits as well later as now.
 Its notes show again as soon as the last question is answered.
