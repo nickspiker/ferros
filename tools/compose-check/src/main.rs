@@ -20,6 +20,8 @@ mod gpu_view;
 mod gpu_letters;
 #[path = "../../../payloads/display/src/gpu_keys.rs"]
 mod gpu_keys;
+#[path = "../../../payloads/display/src/keys_fill.rs"]
+mod keys_fill;
 #[path = "../../glyph-table/src/table.rs"]
 #[allow(dead_code)]
 mod table;
@@ -1222,7 +1224,7 @@ fn letters() -> (usize, u64, usize) {
 /// True when something is wrong: a lane more than one step of 65535 from the reference, a pixel written outside the rect, a point inside a key (a sixteenth of a pixel or more by honeycomb) given to another key, or a hex's distance more than a sixteenth of a pixel from honeycomb's.
 fn keys(alt: bool, shift: honeycomb::Shift) -> bool {
     use gpu_layout::{key as kw, kslot as ks, KEY_WORDS};
-    use honeycomb::{Key, Keyboard, Label};
+    use honeycomb::{Key, Keyboard};
     use valhall::tex::{self, Format, Plane, Sampler, Texture, Wrap};
     const KW: usize = 320;
     let mut kb = Keyboard::new(KW, (160., 370.2, 342.1));
@@ -1234,83 +1236,28 @@ fn keys(alt: bool, shift: honeycomb::Shift) -> bool {
     let k = gpu_keys::record();
     println!("the keys' kernel: {} words, peak {} registers", k.words.len(), k.peak);
     let q = |v: i64| v as f32 / 256.;
-    // The honeycomb's numbers from its public geometry.
-    let (px, py) = (q(kb.hex_at(1).0 - kb.hex_at(0).0), q(kb.hex_at(10).1 - kb.hex_at(0).1));
-    let (cy0, a) = (q(kb.hex_at(0).1), q(kb.hex_radii().0));
-    let mid = (KW as i64) << 7;
-    let bar1 = q(kb.bar_span(mid).1 - kb.sag(mid));
-    let (ipx, ipy) = (1. / px, 1. / py);
-    // A record a key: record 10 r − ⌊r / 2⌋ + c, the bar's ten cells each its key's.
-    let key_of = |r: usize, c: usize| if r == 4 { Key::Bar(honeycomb::BAR_OF[c]) } else { Key::Hex(10 * r - r / 2 + c) };
-    let grey = |v: u64, al: u64| v | v << 16 | v << 32 | al << 48;
+    // The fill the display makes (payloads/display/src/keys_fill.rs), with honeycomb's own greys as g2t codes, a few keys lit and every key tinted: what the kernel reads on a device.
+    let metrics: Vec<keys_fill::Metric> = glyphs.iter().map(|g| keys_fill::Metric { ch: g.ch, at: [g.at.0 as u16, g.at.1 as u16, g.at.2 as u16, g.at.3 as u16], bearing: (g.bearing.0 as i16, g.bearing.1 as i16), advance: g.advance }).collect();
+    let face = keys_fill::Face { em: table::EM as f32, span: table::SPAN as f32, glyphs: &metrics };
     let mut s = 0x2545_F491_4F6C_DD1Du64;
-    let mut recs = vec![[0u32; KEY_WORDS as usize]; 48];
-    // The labels: a guard, then each row's glyphs left to right with a guard after the row; a glyph's record and its pen (the column its slot starts at), by row.
-    let guard = [0f32, 0., 0., 0., 1., 1., 0., 0.];
-    let mut grecs: Vec<[f32; 8]> = vec![guard];
-    let mut slots: Vec<Vec<(f32, usize)>> = vec![Vec::new(); 5];
-    let (mut mark, mut missing) = ([0f32; 3], 0usize);
-    let mut mark_colour = 0u64;
-    for r in 0..5 {
-        for c in 0..10 - (r & 1) {
-            let key = key_of(r, c);
-            // The bar's cells after a key's first repeat its record and add no label.
-            let first_cell = r < 4 || c == 0 || key_of(r, c - 1) != key;
-            let sh = kb.shown(key);
-            // A grey of its own a key, the bar's cells their key's.
-            let face = if first_cell { 9000 + rng(&mut s) % 9000 } else { recs[10 * r - r / 2 + c - 1][kw::FACE as usize] as u64 & 0xFFFF };
-            let lines = [face + 9000, face + 4000, face - 3000, face - 6000];
-            let (left, right) = match key {
-                Key::Hex(h) => (q(kb.hex_at(h).0) - a, q(kb.hex_at(h).0) + a),
-                Key::Bar(b) => (q(kb.bar_sides(b).0), q(kb.bar_sides(b).1)),
-                Key::None => unreachable!(),
-            };
-            let size = sh.size as f32;
-            let scale = size / table::EM as f32;
-            let text: String = match sh.label {
-                Label::Char(ch) => ch.to_string(),
-                Label::Word(t) => t.to_string(),
-                Label::Up(_) => {
-                    if first_cell {
-                        mark = [q(sh.cx), q(sh.cy), size];
-                        mark_colour = grey(52000, 65535);
-                    }
-                    String::new()
-                }
-                Label::None => String::new(),
-            };
-            let found: Vec<&table::Glyph> = text.chars().filter_map(|ch| glyphs.iter().find(|g| g.ch == ch)).collect();
-            missing += (first_cell && found.len() != text.chars().count()) as usize;
-            let lettered = !found.is_empty();
-            if lettered && first_cell {
-                // The word centred on the key's label place, its baseline 0.35 of its size under it.
-                let width: f32 = found.iter().map(|g| g.advance as f32 / 64. * scale).sum();
-                let mut pen = q(sh.cx) - width / 2.;
-                for (i, g) in found.iter().enumerate() {
-                    slots[r].push((if i == 0 { left } else { pen }, grecs.len()));
-                    grecs.push([pen + g.bearing.0 as f32 * scale, q(sh.cy) + 0.35 * size - g.bearing.1 as f32 * scale, g.at.0 as f32, g.at.1 as f32, if g.at.2 == 0 { 1. } else { g.at.2 as f32 }, if g.at.3 == 0 { 1. } else { g.at.3 as f32 }, 0., 0.]);
-                    pen += g.advance as f32 / 64. * scale;
-                }
-            }
-            let rec = &mut recs[10 * r - r / 2 + c];
-            let mut put = |n: i16, v: u64| (rec[n as usize], rec[n as usize + 1]) = (v as u32, (v >> 32) as u32);
-            put(kw::FACE, grey(face, 65535));
-            for (i, l) in lines.iter().enumerate() {
-                put(kw::LINES + 2 * i as i16, grey(*l, 65535));
-            }
-            // A key with no label letters nothing: its label's colour is nothing, whatever its columns name.
-            put(kw::LABEL, if lettered { grey(52000, 65535) } else { 0 });
-            rec[kw::LEFT as usize] = left.to_bits();
-            rec[kw::RIGHT as usize] = right.to_bits();
-            rec[kw::TPP as usize] = (if lettered { 1. / scale } else { 1. }).to_bits();
-            rec[kw::GAIN as usize] = (if lettered { 2. * table::SPAN as f32 * scale } else { 0. }).to_bits();
-        }
-        grecs.push(guard);
-    }
-    grecs.push(guard);
-    // A column's glyph in a row: the last whose slot starts at or left of the column's centre, the row's first before any; a row with none names the last guards. What is stored is the record before it.
-    let slot_of = |r: usize, x: usize| slots[r].iter().rev().find(|(p, _)| *p <= x as f32 + 0.5).or(slots[r].first()).map_or(grecs.len() - 2, |(_, i)| *i) - 1;
-    let colt: Vec<[f32; 2]> = (0..KW).map(|x| ((x as i64) << 8) + 128).map(|fx| [q(kb.sag(fx)), q(kb.surround_top(fx))]).collect();
+    kb.tint = Some(core::array::from_fn(|_| core::array::from_fn(|_| 12000 + (rng(&mut s) % 4384) as u16)));
+    let lit = 1 << 3 | 1 << 17 | 1 << (48 + honeycomb::B_SPACE);
+    let code = |v: u64| (65536. * (v as f64 / 16384.).tanh()) as u64;
+    let mut recs_flat = vec![0u32; keys_fill::KEYS * KEY_WORDS as usize];
+    let mut grecs_flat = vec![0f32; 8 << 8];
+    let mut cols = vec![0u16; 5 * KW];
+    let mut colt_flat = vec![0f32; 2 * KW];
+    let nums = keys_fill::fill(&kb, KW, lit, &face, &code, keys_fill::Room { keys: &mut recs_flat, glyphs: &mut grecs_flat, cols: &mut cols, colt: &mut colt_flat }).expect("room for the labels' glyphs");
+    let missing = nums.missing;
+    let recs: Vec<[u32; KEY_WORDS as usize]> = recs_flat.chunks(KEY_WORDS as usize).map(|c| c.try_into().unwrap()).collect();
+    let grecs: Vec<[f32; 8]> = grecs_flat.chunks(8).map(|c| c.try_into().unwrap()).collect();
+    let colt: Vec<[f32; 2]> = colt_flat.chunks(2).map(|c| [c[0], c[1]]).collect();
+    let slot_of = |r: usize, x: usize| cols[r * KW + x] as usize;
+    let f2 = |v: u64| (f32::from_bits(v as u32), f32::from_bits((v >> 32) as u32));
+    let ((px, ipx), (py, ipy), (cy0, a), (bar1, _)) = (f2(nums.pitch_x), f2(nums.pitch_y), f2(nums.top), f2(nums.foot));
+    let mark = [f2(nums.mark).0, f2(nums.mark).1, f2(nums.mark_size).0];
+    let mark_colour = nums.mark_colour;
+    let key_of = |r: usize, c: usize| if r == 4 { Key::Bar(honeycomb::BAR_OF[c]) } else { Key::Hex(10 * r - r / 2 + c) };
     // The emulator's memory: the layer, the tables, the page.
     let n = KW * kh;
     let (out_at, cols_at, colt_at, keys_at, grecs_at, table_at, descs_at, plane_at) = (0usize, 8 * n, 8 * n + (1 << 14), 8 * n + (2 << 14), 8 * n + (3 << 14), 8 * n + (5 << 14), 8 * n + (5 << 14) + (1 << 10), 8 * n + (5 << 14) + (1 << 11));
