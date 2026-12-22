@@ -312,7 +312,8 @@ KISTS.md "Asking at use" has a want asked at the tap that needs it, on the kist'
 - **Shown**: the batch's end publishes the next phase with the card in it, arms it, waits for that frame's start, and posts `EV_CARD_SHOWN` (kind 10, the serial) on the deck's events (op 100). No time rides with it: the map reads the touch ring to its end on that event and marks every finger then down as dead for the card, so a touch begun before the card showed does nothing on it.
 - **Gone**: the display takes the card down by itself when the window it is over is no longer the app in front under the same owner (`card_follow`, at every change of the windows), or at a frame the GPU did not compose, and posts `EV_CARD_GONE` (kind 11, the serial). A card the map took down or replaced is not said back to it.
 - **Checked** on the host: the kernel with the card's layer among four windows against the same fold on the CPU (tools/compose-check, 0 of 6956 words differ, both presents; 823 words at 26 registers); the display builds for the device and for a page. The op, the events and the hit map's rows have run nowhere.
-- **Open**: a card over an app with a layered window (step 4) or a blend mode is refused (`[2]`), since those frames are NEON's. An app that brings the keyboard up under a standing card costs it one NEON frame while the keyboard's surface is named to the GPU, which takes the card down: an unanswered question, never a yes.
+- **Open**: a card over an app with a layered window (step 4) or a blend mode is refused (`[2]`), since those frames are NEON's.
+- **A keyboard coming up under a card** no longer costs a NEON frame (2026-12-22, read from the code, not measured): every window in the table is named to the GPU's view, one held behind too (gpu.rs `windows_changed`), where before a surface was asked for at the first frame that composed it. A window's very first show can still find it unnamed.
 
 ## Surfaces on demand (2026-11-12)
 

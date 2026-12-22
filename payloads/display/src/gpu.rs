@@ -177,11 +177,22 @@ pub fn op(what: u8) -> [u8; 3] {
 }
 
 /// The windows changed (main.rs `wins_mirror`): a surface the view names whose window is gone or whose owner ended is named no more, so the kernel can give its frames back.
+/// And every window in the table is named, one kept behind too (owner, 2026-12-22, of the keyboard's first frame over an app going to the cores: "Go for it"): until then a surface was asked for at the first frame that composed it, which NEON then drew, so a keyboard coming up (its window held behind until someone wants it, main.rs `keys_follow`) cost one frame on the cores and took a standing permission card down with it. A window is named from its first show on, so only that first show's frame can still find it unnamed.
 pub fn windows_changed() {
     let named = VIEW_NAMED.load(Ordering::Acquire);
-    let keep = live_of(named);
-    if keep != VIEW_WANT.load(Ordering::Acquire) && keep != named {
-        VIEW_WANT.store(keep, Ordering::Release);
+    let mut want = live_of(named);
+    // Off, the view stays empty (`op`).
+    if ON.load(Ordering::Acquire) {
+        // SAFETY: the windows' table is the render thread's, which is the caller.
+        for (k, w) in unsafe { (*(&raw const crate::WINS)).iter().enumerate() } {
+            let g = live_gen(k) as u64;
+            if w.is_some_and(|w| w.generation as u64 == g) && g != 0 {
+                want = want & !(15 << (4 * k)) | g << (4 * k);
+            }
+        }
+    }
+    if want != VIEW_WANT.load(Ordering::Acquire) && want != named {
+        VIEW_WANT.store(want, Ordering::Release);
         ring();
     }
 }
