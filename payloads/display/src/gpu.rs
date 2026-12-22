@@ -412,6 +412,7 @@ fn service_ended(c: &Ctx) -> bool {
 
 /// The block grown to 64 MiB, the kernel's words and the thresholds written into it, the queue opened, the kernel loaded. False with no GPU service (empty slots) or a refusal, said on the console.
 fn setup(grants: u64) -> bool {
+    SETUPS.fetch_add(1, Ordering::AcqRel);
     let (gcap, bcap) = (ferros_sys::cap(grants, S_GPU), ferros_sys::cap(grants, S_BLOCK));
     let mut l = crate::Log { grants, buf: [0; 256], n: 0 };
     let base = ferros_sys::dma(bcap);
@@ -737,6 +738,23 @@ fn present_words(c: &Ctx, u: &mut [u64; 64], light: u8, code: u8, set: Option<u8
     }
 }
 
+/// What the noise's layer holds (`compose`): window `k`'s noise of these parameters, under this bake, written by this GPU side's jobs (`SETUPS`), whole over `rect`.
+#[derive(Clone, Copy)]
+struct NoiseHeld {
+    k: usize,
+    noise: crate::layered::Noise,
+    bake: u32,
+    setup: u64,
+    rect: draw::Rect,
+}
+/// The render thread's alone.
+static mut NOISE_HELD: Option<NoiseHeld> = None;
+/// The noise's jobs run and the frames that read the layer as it stood, a display's life.
+static NOISE_JOBS: AtomicU64 = AtomicU64::new(0);
+static NOISE_READ: AtomicU64 = AtomicU64::new(0);
+/// The setups of the GPU side so far (`setup`): what a layer held under an earlier one is not taken as held.
+static SETUPS: AtomicU64 = AtomicU64::new(0);
+
 /// `eligible`'s table: the frame's entries, frontmost first. The render thread's alone.
 static mut TABLE: [Wn; TABLE_MOST] = [Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: None, kind: Kind::Window, panel: false }; TABLE_MOST];
 
@@ -874,8 +892,39 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
             if nr.is_empty() || hidden {
                 continue;
             }
-            if !noise_job(c, w.slot, nr, width, height) {
+            // The layer keeps what a job wrote (`NOISE_HELD`): the same window's noise, the same parameters, the same bake and the same GPU side, over a rect that holds this one, is read as it stands and no job runs (feedback_cache_page_buffer: a layer drawn once).
+            // A rect it does not hold is written with what it holds (their bounding rect, inside the clip as both are), so what is held stays one rect, whole.
+            let now = unsafe { crate::layered::STACKS[w.slot] }.and_then(|s| s.noise).map(|noise| NoiseHeld { k: w.slot, noise, bake: crate::bake::generation(), setup: SETUPS.load(Ordering::Acquire), rect: nr });
+            // SAFETY: the render thread's alone, as `compose` is.
+            let held = unsafe { NOISE_HELD }.zip(now).filter(|(h, n)| h.k == n.k && h.noise == n.noise && h.bake == n.bake && h.setup == n.setup).map(|(h, _)| h.rect);
+            if held.is_some_and(|h| h.intersect(nr) == nr) {
+                NOISE_READ.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            // Inside this entry's rect, so a job still writes only inside its own window (the proof above).
+            let jr = held.map_or(nr, |h| h.union(nr).intersect(w.rect));
+            unsafe { NOISE_HELD = None };
+            let t_noise = ferros_sys::now();
+            if !noise_job(c, w.slot, jr, width, height) {
                 return if scene_only { false } else { cores(Why::Layered) };
+            }
+            unsafe { NOISE_HELD = now.map(|n| NoiseHeld { rect: jr, ..n }) };
+            // Said at the first job and each power of two after: the job's wall time on this thread and its rect, and the frames since that read the layer as it stood.
+            let jobs = NOISE_JOBS.fetch_add(1, Ordering::Relaxed) + 1;
+            if jobs.is_power_of_two() {
+                let mut l = crate::Log { grants: unsafe { GRANTS }, buf: [0; 256], n: 0 };
+                l.s(b"display: a layered window's noise written, job A#");
+                l.dec(jobs);
+                l.s(b": A#");
+                l.dec(crate::us_since(t_noise));
+                l.s(b" us waited, A#");
+                l.dec((jr.x1 - jr.x0) as u64);
+                l.s(b" by A#");
+                l.dec((jr.y1 - jr.y0) as u64);
+                l.s(b" pixels; A#");
+                l.dec(NOISE_READ.load(Ordering::Relaxed));
+                l.s(b" frames so far read the layer as it stood\n");
+                l.flush();
             }
         }
     }

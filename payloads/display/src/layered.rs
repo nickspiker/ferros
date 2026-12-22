@@ -26,7 +26,7 @@ pub struct Pix {
     pub opaque: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Noise {
     /// Its clip, inside the screen's 1-pixel edge unless full screen (fluor `lay`'s inset).
     pub clip: draw::Rect,
