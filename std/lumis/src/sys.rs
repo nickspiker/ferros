@@ -114,3 +114,33 @@ pub fn board() -> Option<u64> {
     let v = u64::from_le_bytes(b[84 * 8..85 * 8].try_into().unwrap());
     (v != u64::MAX).then_some(v)
 }
+
+const WAIT: u64 = 16;
+const CLAIM: u64 = 37;
+const BELL: u64 = 38;
+
+/// A kist's own rights' bell source (ferros_sys `BELL_RIGHTS`; kernel ≥ 2026-12-22, docs/KISTS.md "Asking at use"): a count the kernel rings into the kist's word at every end of a question it put, the slot holding the right by then when the answer was yes.
+pub const BELL_RIGHTS: u64 = 21;
+/// The camera right's code in ferros_kist::RIGHTS, as an ask names it (its slot is `CAMERA`, the first asked want).
+pub const RIGHT_CAMERA: u64 = 9;
+/// The Bluetooth right's code in ferros_kist::RIGHTS (its slot is mount.rs `BT`, the third asked want).
+pub const RIGHT_BLUETOOTH: u64 = 14;
+
+/// Ask the person for right `right` (its code in ferros_kist::RIGHTS; ferros_sys `claim::ask`, kernel op 8), at a tap of theirs: the question is put only when a finger landed on Lumis's window before it, and by the system, on Lumis's permission card. Some(true) asked, the end coming on the rights' bell (`bell`, `BELL_RIGHTS`); Some(false) the slot holds the right already; None not a want Lumis declares, or a kernel from before.
+pub fn ask(right: u64) -> Option<bool> {
+    match svc(CLAIM, 8, right, 0, 0, 0) {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
+/// A doorbell (ferros_sys `bell`): the kernel writes `source`'s count into `word` now and whenever it changes, waking whatever waits on it (`wait_world`). False for no such source, or a kernel without it.
+pub fn bell(source: u64, word: &core::sync::atomic::AtomicU64) -> bool {
+    svc(BELL, source, off(word as *const core::sync::atomic::AtomicU64), 0, 0, 0) == 0
+}
+
+/// Block while `word` still holds `expected`, for something the world brings (ferros_sys `wait_world`: the process watchdog's clock paused while it waits); no deadline.
+pub fn wait_world(word: &core::sync::atomic::AtomicU64, expected: u64) -> u64 {
+    svc(WAIT, off(word as *const core::sync::atomic::AtomicU64), expected, 0, 1, 0)
+}

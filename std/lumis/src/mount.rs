@@ -11,7 +11,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 /// The Bluetooth right's slot: a kist's asked rights from slot 7 in the order it declares them (camera 7, items 8, bluetooth 9; KISTS.md "The slots"), and a spawn's `--use camera --items --use bt` alike.
-const BT: u64 = 9;
+pub(crate) const BT: u64 = 9;
 /// The entropy right (slot 6, implicit).
 const ENTROPY: u64 = 6;
 /// The accessories' channel (ACCESSORIES.md "The link").
@@ -169,10 +169,29 @@ pub fn start() {
 
 /// One tap's connection, from opening a `bt` session to its end (reconnections to the mount Lumis is master of included): the row's state after it.
 fn connect(bound: &mut Option<Bound>) -> Mount {
-    // An empty slot: the person said no to Bluetooth for Lumis (the question at the tap, KISTS.md's gesture ticket, is not built: the answer is changed on Lumis's card).
+    // An empty slot: Bluetooth not given to Lumis. Asked for here, at the person's tap on the row (this thread wakes at it; docs/KISTS.md "Asking at use": the question is put only with a finger's landing behind it), and the answer waited for on the rights' bell, which rings at every end of the question: a yes has filled the slot by then, so nothing is relaunched.
     if !sys::held(BT) {
-        println!("lumis: mount: Bluetooth not given to Lumis");
-        return Mount::NoBluetooth;
+        let since = crate::rights::rings();
+        match sys::ask(sys::RIGHT_BLUETOOTH) {
+            Some(true) if crate::rights::listening() => {
+                println!("lumis: mount: Bluetooth asked for at the person's tap");
+                crate::rights::wait_past(since);
+                if !sys::held(BT) {
+                    println!("lumis: mount: Bluetooth not given to Lumis");
+                    return Mount::NoBluetooth;
+                }
+                println!("lumis: mount: Bluetooth given");
+            }
+            Some(true) => {
+                println!("lumis: mount: Bluetooth asked for; with no rights' bell a yes relaunches Lumis");
+                return Mount::NoBluetooth;
+            }
+            Some(false) => {}
+            None => {
+                println!("lumis: mount: Bluetooth not given to Lumis, and the kernel takes no ask");
+                return Mount::NoBluetooth;
+            }
+        }
     }
     let Some(r) = call(&[6], 1 << 4) else {
         println!("lumis: mount: the bt driver did not answer");

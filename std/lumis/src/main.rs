@@ -12,6 +12,7 @@ use ferros_camera as camera;
 mod gpu;
 mod hold;
 mod mount;
+mod rights;
 /// A stacked CLIP: every completed exposure a frame of its exact sums (ferros_clip packed).
 mod stack;
 mod sys;
@@ -2669,6 +2670,10 @@ struct Lumis {
     relaid_us: u64,
     /// The mount's state changes the menu last drew (lumis_core `spin::mount_changes`): its MOUNT row drawn again when they move.
     mount_seen: u32,
+    /// Whether the cameras are Lumis's: the camera slot held at the start, or filled since by a yes at the person's tap (`rights_rang`).
+    camera_live: bool,
+    /// The rights' bell's rings handled (`rights::rings`): a ring past it is looked at in `tick`.
+    rights_seen: u64,
     /// Lumis's hit map, a fluor `HitMap` the host lends the display's hit plane (ferros docs/HITMAP.md "The plane is the map"; the owner, 2026-12-03: Lumis was not on the global hit map): every frame claims the screen's controls into it (`claim_hits`, from lumis_core `ui::hits`), each under its index in that frame's list plus one, so the display's debug view, its list and a tap by id reach Lumis's controls. Touches keep their path (`on_event` to lumis_core's touch handling); the map is what the display reads.
     hits: paint::HitMap,
     /// The camera screen's layers (lumis_core ui::screen::Layers; the owner, 2026-12-03: the image at the panel's sixteen bits): the image's 16-bit g2t darkness and the controls drawn over black and over white, in the GPU block where the layers kernel composes them (`gpu::Gpu::layers`), or on the heap, composed here (`render`, `present_baked`: lumis_core `compose_dark16`).
@@ -2739,7 +2744,7 @@ impl Lumis {
             let light = (v as f32 / 255.) * (v as f32 / 255.);
             *d = G2t16::ONE - vsf::colour::convert::delinearize_gamma2tanh_bits_f32(light, 16);
         }
-        Lumis { width: 0, height: 0, tone_written: None, cameras, vault, screen: Screen::Menu, menu: None, menu_dirty: true, camera_name: String::new(), camera_index: 0, dev_opened: false, surface: None, opened: Arc::new(Mutex::new(None)), finger: None, down_sampled: false, pending_up: false, changed: false, parts: Vec::new(), video_label: (String::new(), None, false, 0, false), video_drawn: std::time::Instant::now(), ui_pass: std::time::Instant::now(), frame_seen: 0, knobs: dev_input().0, lut, probe: Probe::new(), gpu_asked: false, menu_fresh: true, own: None, own_changed: None, relayout: false, relaids: 0, relaid_us: 0, mount_seen: 0, hits: paint::HitMap::default(), layers: None, develop: None, develop_last: None, tile_rects: None }
+        Lumis { width: 0, height: 0, tone_written: None, cameras, vault, screen: Screen::Menu, menu: None, menu_dirty: true, camera_name: String::new(), camera_index: 0, dev_opened: false, surface: None, opened: Arc::new(Mutex::new(None)), finger: None, down_sampled: false, pending_up: false, changed: false, parts: Vec::new(), video_label: (String::new(), None, false, 0, false), video_drawn: std::time::Instant::now(), ui_pass: std::time::Instant::now(), frame_seen: 0, knobs: dev_input().0, lut, probe: Probe::new(), gpu_asked: false, menu_fresh: true, own: None, own_changed: None, relayout: false, relaids: 0, relaid_us: 0, mount_seen: 0, camera_live: sys::held(CAMERA), rights_seen: rights::rings(), hits: paint::HitMap::default(), layers: None, develop: None, develop_last: None, tile_rects: None }
     }
 
     /// The screen's controls claimed into the hit map over `rects` (the frame's damage, where the host cleared the map), front to back as lumis_core lists them (`ui::hits::hit_rects`, `MainMenu::hit_rects`): the first claim at a pixel wins, as the first test in the touch path does. Ids are each rect's index in the list plus one (0 is nobody's).
@@ -2764,6 +2769,21 @@ impl Lumis {
                 }
             }
         }
+    }
+
+    /// The rights' bell rang, or an ask found the right held: the camera slot filled by the person's yes (no relaunch; the owner, 2026-12-22: "the permission ask could happen when needed rather than at start and not restart the kist") lists the cameras, puts them on the menu in place of CAMERA IS OFF FOR LUMIS and opens the ranger's session, as a start with the camera does. Bluetooth is the mount thread's (mount.rs `connect`), which waits for its own answer.
+    fn rights_rang(&mut self) {
+        if self.camera_live || !sys::held(CAMERA) {
+            return;
+        }
+        self.camera_live = true;
+        println!("lumis: the camera given while Lumis runs");
+        self.cameras = list();
+        if let Some(menu) = self.menu.as_mut() {
+            app::menu_given_cameras(menu, camera_infos(&self.cameras));
+            self.menu_dirty = true;
+        }
+        ranger_open();
     }
 
     /// The menu asked to open camera `index` (its place in the list).
@@ -2880,6 +2900,11 @@ fn video_label_moved(label: &mut (String, Option<String>, bool, u64, bool), draw
 impl FluorApp<G2t16> for Lumis {
     type UserEvent = ();
 
+    /// The host's wake for Lumis's own threads: the rights' bell wakes the tick with it (`rights`).
+    fn set_event_proxy(&mut self, proxy: Arc<dyn fluor::host::WakeSender<()>>) {
+        rights::set_ui(proxy);
+    }
+
     fn init(&mut self, _ctx: &mut Context) {}
 
     fn on_resize(&mut self, width: u32, height: u32, ctx: &mut Context) {
@@ -2984,6 +3009,14 @@ impl FluorApp<G2t16> for Lumis {
                 let Some(menu) = self.menu.as_mut() else { return EventResponse::Pass };
                 let touch = app::menu_touch(menu, action, at.0, at.1);
                 self.menu_dirty |= touch.redraw;
+                // CAMERA IS OFF FOR LUMIS tapped: the camera right asked for in this tap's handling (docs/KISTS.md "Asking at use": the question is put only with the finger's landing behind it); a yes comes on the rights' bell (`rights_rang`).
+                if touch.ask_camera {
+                    match sys::ask(sys::RIGHT_CAMERA) {
+                        Some(true) => println!("lumis: the camera asked for at the person's tap"),
+                        Some(false) => self.rights_rang(),
+                        None => println!("lumis: the camera not given, and the kernel takes no ask"),
+                    }
+                }
                 if let Some(index) = touch.open {
                     self.open(index, touch.calibration);
                 }
@@ -3007,6 +3040,12 @@ impl FluorApp<G2t16> for Lumis {
     }
 
     fn tick(&mut self, _ctx: &mut Context) -> bool {
+        // The rights' bell rang (`rights`): a slot filled by a yes is taken up.
+        let rings = rights::rings();
+        if rings != self.rights_seen {
+            self.rights_seen = rings;
+            self.rights_rang();
+        }
         // Lumis stopped (`stopped`, the camera thread waiting for the end): the menu as why, whatever screen was up, drawn whole as after Back; its EXIT ends Lumis.
         if let Some(why) = STOPPED.lock().unwrap().take() {
             ranger_want(false);
@@ -3454,6 +3493,8 @@ fn main() {
     lumis_core::clips::set_hold(lumis_core::clips::Hold { list: hold::list_clips, remove: hold::remove_clip });
     println!("lumis: the hold (your things) {}", if hold::held() { format!("in slot {}", hold::ITEMS) } else { format!("not given (slot {} empty): stills kept in Lumis's own domain, no RAW clips", hold::ITEMS) });
     let vault = open_vault();
+    // The rights' bell (rights.rs): a right said yes to at a tap comes to the running Lumis.
+    rights::start();
     // The camera mount over Bluetooth (mount.rs), when Lumis declares the right: its menu row from then, Bluetooth untouched until CONNECT MOUNT is tapped.
     mount::start();
     if let Some(v) = &vault {
