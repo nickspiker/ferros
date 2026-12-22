@@ -107,7 +107,7 @@ fn cores(why: Why) -> bool {
             Why::Off => &b"the GPU compose is off or not ready"[..],
             Why::Capture => b"a capture is being taken",
             Why::Layered => b"a layered window the GPU is not ready for (its view, its kernel, a failed job)",
-            Why::Kind => b"a window with a blend mode, or of a format the kernel does not read",
+            Why::Kind => b"a window of a format the kernel does not read",
             Why::View => b"a window's surface is not in the GPU's view yet (asked for)",
             Why::Job => b"a GPU job did not end done",
         });
@@ -701,6 +701,9 @@ fn present_words(c: &Ctx, u: &mut [u64; 64], light: u8, code: u8, set: Option<u8
     }
 }
 
+/// Whether a window's blend mode was said to be a stub (`eligible`), once a display's life.
+static BLEND_SAID: AtomicBool = AtomicBool::new(false);
+
 /// The windows up, frontmost first, if step 2 composes them: as many as are up (the kernel walks a table of them, `table_put`), each `BAKED` (g2t codes), working values or fluor's G2t16, in Normal. They may overlap (owner, 2026-12-22, of where a window over another is composed: "GPU"): the kernel folds them front to back.
 fn eligible(width: usize, height: usize) -> Result<([Wn; TABLE_MOST], usize), Why> {
     let (ord, n) = front_order();
@@ -715,8 +718,12 @@ fn eligible(width: usize, height: usize) -> Result<([Wn; TABLE_MOST], usize), Wh
     for &(k, w) in &ord[..n] {
         // A window of the panel's own codes (`PANEL`, Cal's sweep) is NEON's: the kernel presents every pixel.
         let layered = w.format == crate::layered::FORMAT;
-        if (w.format != BAKED && w.format != G2T16 && w.format != ferros_sys::window::WORKING && !layered) || w.mode & MODE_MASK != 0 {
+        if w.format != BAKED && w.format != G2T16 && w.format != ferros_sys::window::WORKING && !layered {
             return Err(Why::Kind);
+        }
+        // A blend mode other than Normal is a stub (owner, 2026-12-22, of the modes no program shows a window with: "Stub them in until needed"): the window's mode is kept and taken, and its pixels are folded in Normal, said once.
+        if w.mode & MODE_MASK != 0 && !BLEND_SAID.swap(true, Ordering::AcqRel) {
+            ferros_sys::console_flash(unsafe { GRANTS }, b"display: a window asks for a blend mode other than Normal: the modes are a stub on the GPU, the window is composed in Normal\n");
         }
         let rect = w.rect.clip(width, height);
         // A window with no pixel on the screen composes nothing.
@@ -855,40 +862,51 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     u[slot::RESERVED as usize..nu].copy_from_slice(kernel::CONSTS);
     // The frame alone is one job, into the check's buffer (`CHECK_AT`), row `r.y0` at its start: the kernel stores pixel (x, y) at eight bytes times y · width + x from `PHASE`, so `PHASE` is the buffer less the rows above the rect (the caller keeps the rect's rows inside `SCENE_ROOM`).
     let mask = if scene_only { 1 } else { mask };
-    for k in 0..crate::PHASES {
-        if mask >> k & 1 == 0 {
-            continue;
-        }
-        u[slot::PHASE as usize] = if scene_only { (va + CHECK_AT as u64).wrapping_sub((r.y0 as usize * width * 8) as u64) } else { ferros_sys::gpu::PHASES_VA + (k << 24) as u64 };
-        u[slot::SCREEN as usize] = width as u64 | (crate::neon::TURN[k] as u64 | (scene_only as u64) << 4 | on(0) << 8 | on(1) << 16 | on(2) << 24) << 32;
-        match c.q.submit(&Job { kernel: c.kernel, groups: (rows * blocks, 1), uniforms: &u[..nu] }) {
-            Some(j) => {
-                jobs[nj] = j;
-                nj += 1;
+    // The frame's jobs, and once more after a failure (owner, 2026-12-22, of a failed GPU job: "I guess try a restart? otherwise no UI"): a job that did not end done ended the queue, so the queue is opened again and the same jobs are sent a second time, every phase of them (each writes its phase whole over the rect, so a phase written twice holds the same words).
+    let (mut ok, mut t_sub) = (false, t0);
+    for again in [false, true] {
+        nj = 0;
+        for k in 0..crate::PHASES {
+            if mask >> k & 1 == 0 {
+                continue;
             }
-            None => break,
+            u[slot::PHASE as usize] = if scene_only { (va + CHECK_AT as u64).wrapping_sub((r.y0 as usize * width * 8) as u64) } else { ferros_sys::gpu::PHASES_VA + (k << 24) as u64 };
+            u[slot::SCREEN as usize] = width as u64 | (crate::neon::TURN[k] as u64 | (scene_only as u64) << 4 | on(0) << 8 | on(1) << 16 | on(2) << 24) << 32;
+            match c.q.submit(&Job { kernel: c.kernel, groups: (rows * blocks, 1), uniforms: &u[..nu] }) {
+                Some(j) => {
+                    jobs[nj] = j;
+                    nj += 1;
+                }
+                None => break,
+            }
         }
-    }
-    let t_sub = ferros_sys::now();
-    let mut ok = nj == (mask & 15).count_ones() as usize;
-    for &j in &jobs[..nj] {
-        let e = c.q.wait(j);
-        ok &= e.status == S_DONE;
-        JOB_US.fetch_add(e.gpu_ticks().unwrap_or(0) * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
-        ROUND_US.fetch_add(e.round_ticks() * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
-    }
-    if !ok {
+        t_sub = ferros_sys::now();
+        ok = nj == (mask & 15).count_ones() as usize;
+        for &j in &jobs[..nj] {
+            let e = c.q.wait(j);
+            ok &= e.status == S_DONE;
+            JOB_US.fetch_add(e.gpu_ticks().unwrap_or(0) * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
+            ROUND_US.fetch_add(e.round_ticks() * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
+        }
+        if ok {
+            break;
+        }
+        // The service itself gone: its whole GPU side is set up again (`service_ended`), and the frame is asked again once that is done.
         if service_ended(c) {
             return false;
         }
-        // A job that did not end done ended the queue: open again for the next frame, this one on NEON.
         let reopened = c.q.reopen();
         let mut l = crate::Log { grants: unsafe { GRANTS }, buf: [0; 256], n: 0 };
         l.s(b"display: a GPU compose job failed; the queue opened again: ");
         l.s(if reopened { &b"yes"[..] } else { &b"no"[..] });
-        l.s(b"\n");
+        l.s(if again { &b"; the second try of this frame, which is given up\n"[..] } else if reopened { &b"; the frame's jobs are sent once more\n"[..] } else { &b"\n"[..] });
         l.flush();
-        return cores(Why::Job);
+        if !reopened {
+            break;
+        }
+    }
+    if !ok {
+        return if scene_only { false } else { cores(Why::Job) };
     }
     // A capture's job changed nothing on the glass: no frame counted, no hit row, no card shown by it.
     if scene_only {
