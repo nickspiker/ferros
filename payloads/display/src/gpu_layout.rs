@@ -75,8 +75,9 @@ pub const BLOCK_LOG2: u32 = 26;
 
 /// The deck's layers in the block (GPU-COMPOSE.md step 6, 2026-12-05): the canvas, an open circle's front layer (the sprite arena when no region is up), the wallpaper with its record, a scrolled page's ring (6.14), the wallpaper's second buffer (2026-12-11, main.rs `WALL_BACK`: a wallpaper is read into the one not shown and the layer flips to it) and the input windows docked under the deck (2026-12-11, main.rs `DOCK_BUF`: the system keyboard's pixels as the canvas holds a pixel, in front of everything of the deck's on its rows), in that order (`DECK_LAYERS` of them), where the GPU reads what the CPU draws.
 /// With no region up the ring's layer is the deck's overlay (main.rs `over_frame`, docs/PUCK-LAYERS.md "The deck's overlay"): what the map draws in front of the deck (its drop targets), read as the text layer, in front of the pucks' circles.
-pub const DECK_LAYERS: usize = 7 + CIRCLE_LAYERS;
-/// The layers that are the circles' own buffers' room (sized.rs), past the seven above.
+pub const DECK_LAYERS: usize = 8 + CIRCLE_LAYERS;
+/// One more since 2026-12-22, past the circles' room: the permission card's (main.rs `CARD_BUF`, docs/WINDOWS.md "The card"), a screen of canvas pixels the windows' kernel reads as a window between the input windows and the app's.
+/// The layers that are the circles' own buffers' room (sized.rs), past the seven first.
 /// WHY three: a circle's buffer is its square, and circles packed as close as circles go (0.9069 of the glass) have squares of 1.155 screens; each circle is drawn anew into room no arrow points at before the old is given back, so twice that at the worst moment, 2.31 screens. Three hold it. A view that still asks for more (a circle zoomed past the glass) is refused its sharper buffer and keeps the one it has: a refusal, not a ceiling on the deck.
 pub const CIRCLE_LAYERS: usize = 3;
 
@@ -98,6 +99,8 @@ pub struct DeckLayout {
     pub input: usize,
     /// The open page's text (main.rs `PAGE_BUF`; owner, 2026-12-13, of the circles going back to their icons round a page: "Can we make sure that goes to the current puck buffer?"): a layer of its own, so the circles' buffers keep the arena (`text`) while a page is up and a flight samples both.
     pub page: usize,
+    /// The permission card's layer (main.rs `CARD_BUF`), past the circles' room.
+    pub card: usize,
     pub layer: usize,
     /// The tile lists (`tiles_bytes`), after the layers.
     pub tiles: usize,
@@ -200,7 +203,7 @@ pub fn deck_layout(width: usize, height: usize, extra: usize) -> DeckLayout {
     let tiles = base + DECK_LAYERS * layer;
     let hit = tiles + tiles_bytes(width, height).next_multiple_of(frame);
     let end = hit + (width * height * 4).next_multiple_of(frame);
-    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, page: base + 6 * layer, circles: base + 7 * layer, layer, tiles, hit, log2: usize::BITS - (end - 1).leading_zeros() }
+    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, page: base + 6 * layer, circles: base + 7 * layer, card: base + (7 + CIRCLE_LAYERS) * layer, layer, tiles, hit, log2: usize::BITS - (end - 1).leading_zeros() }
 }
 
 
@@ -224,7 +227,7 @@ pub mod slot {
     pub const GRID: u8 = 4;
     /// [the screen's width][the phase's turn of the thresholds (neon.rs `TURN`) | the channels' masks << 8 (a byte each, R G B: G#FF on, 0 off)].
     pub const SCREEN: u8 = 5;
-    /// Window w's four slots from `WIN + 4 w`: its pixel 0's address, [x0 | y0 << 16][x1 | y1 << 16] its rect, [x0 | x1 << 16][y0 | y1 << 16] its ring's rect, [the ring's origin][bit 0 opaque, bit 1 absolute (ferros_sys `window::ABSOLUTE`), bit 2 fluor's G2t16 (α and darkness) rather than g2t codes, bit 3 working values (ferros_sys `window::WORKING`), each channel read thru `WBAKE`'s table].
+    /// Window w's four slots from `WIN + 4 w`: its pixel 0's address, [x0 | y0 << 16][x1 | y1 << 16] its rect, [x0 | x1 << 16][y0 | y1 << 16] its ring's rect, [the ring's origin][bit 0 opaque, bit 1 absolute (ferros_sys `window::ABSOLUTE`), bit 2 fluor's G2t16 (α and darkness) rather than g2t codes, bit 3 working values (ferros_sys `window::WORKING`), each channel read thru `WBAKE`'s table, bit 4 canvas pixels (draw.rs `Px`: codes premultiplied, α in the top 16 bits), the permission card's layer].
     pub const WIN: u8 = 6;
     /// The present (present.rs, gpu_kernel.rs `Present`): the light table (`P_LIGHT_AT`), the code table (`P_CODE_AT`), the room's set's words and the absolute windows' (`set_words`, `SET_SLOTS` each).
     pub const PLIGHT: u8 = WIN + 4 * super::WINDOWS as u8;

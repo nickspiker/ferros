@@ -561,3 +561,4 @@ The owner, 2026-12-22, asked whether a window over another (a keyboard over an a
 - **What NEON still composes** (`eligible`): a blend mode other than Normal, a window of the panel's own codes, more than four windows, a layered window with another up, a capture.
 - **Checked** (tools/compose-check): four windows overlapping (codes with every transparency, fluor's pixels not opaque, a ring, an opaque one behind) and then the three that do not, both presents: 0 of 6956 words differ each time, none written outside the rect. The kernel is 799 words at a peak of 25 registers.
 - **Not measured**: the GPU's time for a frame with a keyboard up, on a device.
+- **The permission card** (WINDOWS.md "The card") is one more of the kernel's windows, of canvas pixels (flag bit 4: codes premultiplied, α where fluor's is), read from the display's own block. With it the kernel is 823 words at 26 registers; compose-check runs it among four windows, 0 words differ.

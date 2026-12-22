@@ -533,6 +533,8 @@ struct Wn {
     g2t: bool,
     /// Working values (ferros_sys `window::WORKING`), each channel read thru the table at `W_BAKE_AT`.
     working: bool,
+    /// The permission card's layer and not a window: where its pixel 0 lies in the block (canvas pixels, a screen of them); `slot` is then no surface.
+    card: Option<usize>,
 }
 
 impl Wn {
@@ -540,10 +542,13 @@ impl Wn {
     fn words(&self) -> [u64; 4] {
         let xy = |x: i32, y: i32| (x as u64) | (y as u64) << 16;
         [
-            ferros_sys::gpu::SURFACES_VA + ferros_sys::SURFACES_WINDOW + (self.slot * ferros_sys::SURFACE_BYTES) as u64 - ferros_sys::gpu::SURFACES_PA + crate::PORCH as u64,
+            match self.card {
+                Some(at) => ferros_sys::gpu::ARENA_VA + at as u64,
+                None => ferros_sys::gpu::SURFACES_VA + ferros_sys::SURFACES_WINDOW + (self.slot * ferros_sys::SURFACE_BYTES) as u64 - ferros_sys::gpu::SURFACES_PA + crate::PORCH as u64,
+            },
             xy(self.rect.x0, self.rect.y0) | xy(self.rect.x1, self.rect.y1) << 32,
             (self.ring.x0 as u64 | (self.ring.x1 as u64) << 16) | (self.ring.y0 as u64 | (self.ring.y1 as u64) << 16) << 32,
-            self.ring.o as u64 | (self.opaque as u64 | (self.absolute as u64) << 1 | (self.g2t as u64) << 2 | (self.working as u64) << 3) << 32,
+            self.ring.o as u64 | (self.opaque as u64 | (self.absolute as u64) << 1 | (self.g2t as u64) << 2 | (self.working as u64) << 3 | (self.card.is_some() as u64) << 4) << 32,
         ]
     }
 }
@@ -626,11 +631,12 @@ fn present_words(c: &Ctx, u: &mut [u64; 64], light: u8, code: u8, set: Option<u8
 /// The windows up, frontmost first, if step 2 composes them: at most `WINDOWS`, each `BAKED` (g2t codes), working values or fluor's G2t16, in Normal. They may overlap (owner, 2026-12-22, of where a window over another is composed: "GPU"): the kernel folds them front to back.
 fn eligible(width: usize, height: usize) -> Result<([Wn; WINDOWS], usize), Why> {
     let (ord, n) = front_order();
-    if n > WINDOWS {
-        return Err(Why::Many);
-    }
-    let mut out = [Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false }; WINDOWS];
+    // The permission card (main.rs `CARD`), a layer of its own between the input windows and the app's: one of the kernel's windows while it is up.
+    let card = crate::card_layer().zip(unsafe { DECK }).map(|(rect, d)| Wn { slot: 0, rect, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: Some(d.card) });
+    let none = Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: None };
+    let mut out = [none; WINDOWS];
     let mut i = 0;
+    let mut carded = card.is_none();
     for &(k, w) in &ord[..n] {
         // A window of the panel's own codes (`PANEL`, Cal's sweep) is NEON's: the kernel presents every pixel.
         if (w.format != BAKED && w.format != G2T16 && w.format != ferros_sys::window::WORKING) || w.mode & MODE_MASK != 0 || w.mode & crate::PANEL != 0 {
@@ -641,10 +647,18 @@ fn eligible(width: usize, height: usize) -> Result<([Wn; WINDOWS], usize), Why> 
         if rect.is_empty() {
             continue;
         }
-        // A system window over the whole screen is the only thing on the glass, whatever its pixels say (main.rs `layout_build`): opaque here as there, so nothing behind it is read.
-        let alone = w.level == ferros_sys::window::SYSTEM && w.rect == draw::Rect::full(width, height);
-        out[i] = Wn { slot: unsafe { PIXELS[k] } as usize, rect, ring: unsafe { RINGS[k] }, opaque: alone || w.mode & OPAQUE != 0, absolute: w.mode & ABSOLUTE != 0, g2t: w.format == G2T16, working: w.format == ferros_sys::window::WORKING };
-        i += 1;
+        // The card goes in before the first app window, behind every window of a level above.
+        for e in card.filter(|_| !carded && w.level == ferros_sys::window::APP).into_iter().chain(core::iter::once(Wn { slot: unsafe { PIXELS[k] } as usize, rect, ring: unsafe { RINGS[k] }, opaque: false, absolute: w.mode & ABSOLUTE != 0, g2t: w.format == G2T16, working: w.format == ferros_sys::window::WORKING, card: None })) {
+            // WHY the test: the kernel takes `WINDOWS` windows and the stack may hold more; one more is NEON's frame, never a write past the array.
+            if i == WINDOWS {
+                return Err(Why::Many);
+            }
+            carded |= e.card.is_some();
+            // A system window over the whole screen is the only thing on the glass, whatever its pixels say (main.rs `layout_build`): opaque here as there, so nothing behind it is read.
+            let alone = w.level == ferros_sys::window::SYSTEM && w.rect == draw::Rect::full(width, height);
+            out[i] = Wn { opaque: e.card.is_none() && (alone || w.mode & OPAQUE != 0), ..e };
+            i += 1;
+        }
     }
     Ok((out, i))
 }
@@ -684,10 +698,10 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     // Every window's surface named by the view under its generation; else asked for (with what is named and still live) and this frame on NEON.
     let named = VIEW_NAMED.load(Ordering::Acquire);
     let mut need = 0u64;
-    for w in &wins[..n] {
+    for w in wins[..n].iter().filter(|w| w.card.is_none()) {
         need |= (live_gen(w.slot) as u64) << (4 * w.slot);
     }
-    if wins[..n].iter().any(|w| (named >> (4 * w.slot)) & 15 != (need >> (4 * w.slot)) & 15 || (need >> (4 * w.slot)) & 15 == 0) {
+    if wins[..n].iter().filter(|w| w.card.is_none()).any(|w| (named >> (4 * w.slot)) & 15 != (need >> (4 * w.slot)) & 15 || (need >> (4 * w.slot)) & 15 == 0) {
         let want = live_of(named) | need;
         if want != VIEW_WANT.load(Ordering::Acquire) {
             VIEW_WANT.store(want, Ordering::Release);
@@ -720,7 +734,9 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
         u[s..s + 4].copy_from_slice(&w.words());
         // The window's surface said as written, a screen of it (ferros_sys::gpu `wrote`, nothing on a device): its owner writes it and this job reads it.
         #[cfg(target_arch = "wasm32")]
-        ferros_sys::gpu::wrote(unsafe { (crate::SURFS + w.slot * ferros_sys::SURFACE_BYTES + crate::PORCH) as *const u8 }, width * height * 8);
+        if w.card.is_none() {
+            ferros_sys::gpu::wrote(unsafe { (crate::SURFS + w.slot * ferros_sys::SURFACE_BYTES + crate::PORCH) as *const u8 }, width * height * 8);
+        }
     }
     present_words(c, &mut u, slot::PLIGHT, slot::PCODE, Some(slot::SET), Some(slot::SET_ABS), None);
     let nu = slot::RESERVED as usize + kernel::CONSTS.len();
@@ -770,6 +786,10 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     }
     CPU_US.fetch_add((t_sub - t0 + ferros_sys::now() - t_hits) * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
     GPU_FRAMES.fetch_add(1, Ordering::Relaxed);
+    // The card's frame: its layer was one of this job's windows (main.rs `card_end` reads it after the publish it asked for).
+    if wins[..n].iter().any(|w| w.card.is_some()) {
+        crate::CARD_COMPOSED.store(true, Ordering::Release);
+    }
     true
 }
 

@@ -40,6 +40,7 @@
 //! - 73 `puck bind [count u8][count x (developer 32, option 32, icon u8)]`: the deck's pucks in order, the j-th drawn for scene icon G#90 + j from the list its kist sends on the `puck` endpoint (slot 9; puck.rs, docs/PUCKS.md), each with its own icon as a scene icon (a slot of the icon cache as a kist's circle names one, 0 none: what its circle shows until its first square is ready, 2026-12-11); the system's alone. A scene circle with icon G#90 + j is that puck's circle; op 25 with that icon is its focus, its fuller face, still at the 10 Hz flips.
 //! - 92 `white` → [0][v f32]: the white in force in 32nds of a stop below the brightest (ambient.rs `WHITE_V`); the map reads it leaving paper.
 //! - 102 `absolute watch [seen u32]` → `[0][count u32][white f32][peak f32][k f32]`: what an absolute window (`window::ABSOLUTE`) is presented with, as a doorbell held until it changed past `seen` (absolute.rs): a working value g is shown at peak · tanh²(k g) cd/m² of E, white the light of g = 1.
+//! - 103 `card [x i16][y i16][w u16][h u16][surface u8][generation u8][serial u32]`, inside a batch, the system's alone (docs/WINDOWS.md "The card"): the permission card over the app window in front, its region in glass pixels; the page's drawing ops after it in that batch draw it, and the batch's end publishes its frame and posts `EV_CARD_SHOWN` with the serial on the deck's events (op 100) once that frame has started. A w or h of 0 takes it down. → `[0]`, `[1]` malformed, a region not wholly on the glass or a batch with a camera op, `[2]` no card can be shown now, `[3]` that window is not the app in front, `[4]` not the system's
 //! - 94 `screen` (2026-12-08, docs/FLEET-SESSION.md "The screen"): the finished frame for a fleet session, the identity service's alone: [94][0] takes one fresh → [0][number u32][width u16][height u16]; [94][1][number u32][byte u64] → its bytes from there on.
 //! - 95 to 98, a picture on a page (2026-12-10, docs/DEVICE-PAGE.md "The picture op"; ferros_kept::picture), the system's alone: texels of 3 bytes (red, green, blue, the codes a page op's colour carries), row by row, named by their BLAKE3, held one picture at a time and drawn one texel a panel pixel.
 //!   - 95 `picture have [name 32]` → [1] held whole, [0] not.
@@ -3584,6 +3585,73 @@ fn flight_end(width: usize, height: usize, log: &mut Log) {
 
 /// Whether any window is up (WINDOWS.md): the whole screen while one is, `None` while the map has it. The widgets and the map's frames check it.
 static mut APP: Option<draw::Rect> = None;
+
+/// The permission card (docs/WINDOWS.md "The card"; KISTS.md "Asking at use"; owner, 2026-12-22): the system's question drawn over the app in front, a layer of the display's own and no window, so the app never leaves the front for it.
+/// `rect` its region on the glass, `base` and `generation` the app window it is over, `serial` the map's name for it, `shown` once a frame holding it has started on the panel (`EV_CARD_SHOWN` posted).
+/// In the picture and on the hit map alike it lies behind the system's and the input windows and in front of the app's; nothing is drawn around it (owner: "0 nothing"), and the GPU alone composes it (owner: "GPU").
+#[derive(Clone, Copy)]
+struct Card {
+    rect: draw::Rect,
+    base: usize,
+    generation: u8,
+    serial: u32,
+    shown: bool,
+}
+static mut CARD: Option<Card> = None;
+/// The card's layer (gpu_layout.rs `deck_layout`'s `card`), a full screen of canvas pixels in the GPU block; 0 with no block, where no card is taken.
+static mut CARD_BUF: usize = 0;
+/// Inside a batch after its op 103: the page's drawing ops go into the card's layer, cut to its region.
+static mut CARD_DRAW: bool = false;
+/// A frame is owed for the card (taken or taken down by op 103): published and armed as the batch ends (`handle`'s 103 end).
+static mut CARD_DUE: bool = false;
+/// The GPU composed a frame with the card's layer in it (gpu.rs `compose`), since the card's op cleared it.
+static CARD_COMPOSED: AtomicBool = AtomicBool::new(false);
+
+/// The card's region, for the GPU's window list (gpu.rs `eligible`).
+fn card_layer() -> Option<draw::Rect> {
+    unsafe { (*(&raw const CARD)).map(|c| c.rect) }
+}
+
+/// The card's region on the hit map with the windows in front of it as they stand (hit.rs `card`), and the map's rows owed again.
+fn card_hits() {
+    let Some(c) = (unsafe { *(&raw const CARD) }) else {
+        hit::card(None);
+        return;
+    };
+    let (ord, n) = front_order();
+    let mut above = [(0u8, 0u8, draw::Rect::EMPTY); SURFACES];
+    let mut na = 0;
+    for &(k, w) in ord[..n].iter().filter(|(_, w)| w.level != ferros_sys::window::APP) {
+        above[na] = (k as u8, w.format, w.rect);
+        na += 1;
+    }
+    hit::card(Some((c.rect, above, na)));
+    unsafe { HITS_STALE = true };
+}
+
+/// The card taken down: its region the app's again on the map, every phase owing the whole screen. `gone` when the display took it down by itself, said to the map (`EV_CARD_GONE` with its serial); the map's own taking down (op 103 with no size) is not said back to it.
+fn card_down(gone: bool, width: usize, height: usize) {
+    let Some(c) = (unsafe { (*(&raw mut CARD)).take() }) else { return };
+    hit::card(None);
+    unsafe {
+        HITS_STALE = true;
+        PHASE_DIRTY = [draw::Rect::full(width, height); PHASES];
+    }
+    if gone {
+        events::deck_post((ferros_sys::window::EV_CARD_GONE as u16) << 8, &c.serial.to_le_bytes());
+    }
+}
+
+/// The card follows the windows (`layout_build`): it stays only while the window it was asked over is the app in front under the same owner, since a card over another kist is the one thing it must never be; else it is taken down and the map told. While it stays, the windows in front of it are named again for the hit map.
+fn card_follow(width: usize, height: usize) {
+    let Some(c) = (unsafe { *(&raw const CARD) }) else { return };
+    let stays = front_app() == Some(c.base) && unsafe { WINS[c.base] }.is_some_and(|w| w.generation == c.generation) && live_gen(c.base) == c.generation;
+    if stays {
+        card_hits();
+    } else {
+        card_down(true, width, height);
+    }
+}
 /// The keyboard docked under the deck (WINDOWS.md "The deck's text fields"): the first row of the input windows while the deck is the one that wants the keyboard, else the screen's height (nothing docked).
 /// A third state beside the deck's glass and the windows': `APP` stays None, the rows above this one are the deck's and published as the deck's are, the rows from it down are the input windows' and published as windows' rows are (`publish10x4` splits there; hit.rs `stripe` likewise).
 /// Written by the render thread alone (`keys_follow`); the publish workers read it as they read `APP`.
@@ -4073,6 +4141,7 @@ fn layout_build(width: usize, height: usize) {
         unsafe { ORDER[i] = (k as u8, w.format, w.mode) };
     }
     unsafe { NBANDS = fluor::layout::layout(&layers[..n], width, height, core::slice::from_raw_parts_mut(&raw mut BANDS as *mut Band, 2 * SURFACES + 1)) };
+    card_follow(width, height);
 }
 
 /// A working pixel's transparency, Q14: 0 opaque, 16384 clear (bit 63, the see-through bit every working surface may set), between from bits 49-62 (a decoded fluor surface's alpha; a working surface's own clients declare only the bit, and the display's text ops leave a glyph's fringe over a clear pixel there, premultiplied as a decoded fluor pixel is).
@@ -4730,6 +4799,11 @@ fn publish_app_mask(r: draw::Rect, tabs: &neon::Odt, mask: u32, width: usize, he
     if check.is_none() && gpu::compose(r, mask, width, height, hits) {
         fps_dot(mask, width, height);
         return;
+    }
+    // The card is the GPU's alone (owner, 2026-12-22: "GPU"): a frame NEON composes holds none, so the card is taken down before its rows are written, never left owning touches on a glass that does not show it. A capture composes no glass and a check is NEON's frame composed again, so neither takes it down.
+    if check.is_none() && unsafe { CAPTURE } == 0 {
+        let shown = unsafe { (*(&raw const CARD)).is_some_and(|c| c.shown) };
+        card_down(shown, width, height);
     }
     let t_neon = now();
     // The rows by stripes across the publish workers and this thread, as `publish10x4` splits the deck's (2026-11-11: an app's whole-screen frame, Mahere's map from the GPU every frame, took 28 ms of one thread a show on the Pro). Each row is its own: its composition, its codes (`codes_row`, a scratch a thread), its hit map row and its phases' words. A capture (op 30) stays on this thread.
@@ -9683,6 +9757,7 @@ fn server(grants: u64) -> ! {
             WALL_ROOM = d.layer;
             DOCK_BUF = b + d.input;
             PAGE_BUF = b + d.page;
+            CARD_BUF = b + d.card;
         } else if sprites != 0 && sprites != ferros_sys::ERR {
             // The region's lower 32 MiB are the sprites', its upper 32 MiB the wallpaper's (a full screen of baked pixels, 1344 × 2992 × 8 bytes, just fits).
             ARENA = sprites as usize;
@@ -10133,6 +10208,16 @@ fn server(grants: u64) -> ! {
                 }
                 // A picture (98) is the system's alone, as its texels are (ops 95 to 97): [4] (`NOT_YOURS`) from another caller, alone or inside a batch, and nothing drawn.
                 Some(98) if !system(unsafe { HOLDS }) => out[0] = NOT_YOURS,
+                // After op 103 in its batch: the op drawn into the card's layer under what the batch drew there before, cut to the card's region.
+                Some(2 | 3 | 16 | 19 | 47 | 48 | 49 | 50 | 77 | 91 | 98) if unsafe { CARD_DRAW } => {
+                    // SAFETY: `CARD_BUF` is a layer of the display's block, which holds a full screen (`deck_layout`), the render thread's alone, and no job is in flight while it draws (each is waited for); `CARD_DRAW` is set only with a card up and the layer there.
+                    let (card, rect) = unsafe { (core::slice::from_raw_parts_mut(CARD_BUF as *mut Px, width * height), (*(&raw const CARD)).map_or(draw::Rect::EMPTY, |c| c.rect)) };
+                    let held = unsafe { core::mem::replace(&mut *(&raw mut draw::CLIP), rect) };
+                    if page_op(m, Some(card), width, height).is_none() {
+                        out[0] = 1;
+                    }
+                    unsafe { draw::CLIP = held };
+                }
                 Some(2 | 3 | 16 | 19 | 47 | 48 | 49 | 50 | 77 | 91 | 98) => {
                     let collect = unsafe { { REGION_REQ }.is_some() } && front_layer(width, height).is_some();
                     let band = unsafe { PAGE_BAND };
@@ -11633,6 +11718,87 @@ fn server(grants: u64) -> ! {
                     len = 2;
                     last_interaction = 0;
                 }
+                // 103 `card [x i16][y i16][w u16][h u16][surface u8][generation u8][serial u32]` (docs/WINDOWS.md "The card"), the system's alone: the permission card over the app window shown on that surface under that generation, its region in glass pixels. The page ops after it in the same batch draw the card; the batch's end publishes its frame, waits for that frame's start and posts `EV_CARD_SHOWN` with the serial on the deck's events (op 100).
+                // With w or h 0 the card is taken down (the surface, generation and serial not read).
+                // → [0], [1] malformed or a region not wholly on the glass, [2] no card can be shown now (no GPU block, the screen dark, the GPU did not compose its frame), [3] that window is not the app in front, [4] not the system's.
+                Some(103) if m.len() >= 15 => {
+                    let i16le = |i: usize| i16::from_le_bytes([m[i], m[i + 1]]) as i32;
+                    let u16le = |i: usize| u16::from_le_bytes([m[i], m[i + 1]]) as i32;
+                    let (x, y, w, h) = (i16le(1), i16le(3), u16le(5), u16le(7));
+                    let (sk, g) = (m[9] as usize, m[10]);
+                    let rect = draw::Rect { x0: x, y0: y, x1: x + w, y1: y + h };
+                    let up = unsafe { (*(&raw const CARD)).is_some() };
+                    if !system(unsafe { HOLDS }) {
+                        out[0] = NOT_YOURS;
+                    } else if w == 0 || h == 0 {
+                        if up {
+                            card_down(false, width, height);
+                            unsafe { CARD_DUE = true };
+                        }
+                    } else if rect.clip(width, height) != rect {
+                        out[0] = 1;
+                    } else if unsafe { CARD_BUF } == 0 || screen_off || !(ten && unsafe { TEMPORAL }) {
+                        out[0] = 2;
+                    } else if !(sk < SURFACES && front_app() == Some(sk) && unsafe { WINS[sk] }.is_some_and(|w| w.generation == g) && live_gen(sk) == g && g != 0) {
+                        out[0] = 3;
+                    } else {
+                        // SAFETY: as the page ops' arm above; the layer's rows of the card before and of this one emptied, so the batch draws from nothing.
+                        let card = unsafe { core::slice::from_raw_parts_mut(CARD_BUF as *mut Px, width * height) };
+                        if let Some(old) = unsafe { *(&raw const CARD) } {
+                            draw::clear(card, width, old.rect);
+                        }
+                        draw::clear(card, width, rect);
+                        unsafe {
+                            CARD = Some(Card { rect, base: sk, generation: g, serial: u32::from_le_bytes([m[11], m[12], m[13], m[14]]), shown: false });
+                            PHASE_DIRTY = [draw::Rect::full(width, height); PHASES];
+                            CARD_DRAW = true;
+                            CARD_DUE = true;
+                        }
+                        card_hits();
+                    }
+                }
+                // 103's end, run by the display itself when the batch that held an op 103 ends (never a client's: it does nothing without `CARD_DUE`): the frame owed for the card published and armed as a show's is, and for a card taken its frame's start waited for before the map is told it shows.
+                Some(103) if m.len() == 2 && m[1] == 1 => {
+                    unsafe { CARD_DRAW = false };
+                    if unsafe { core::mem::replace(&mut *(&raw mut CARD_DUE), false) } && !screen_off && ten && unsafe { TEMPORAL } && unsafe { (*(&raw const APP)).is_some() } {
+                        CARD_COMPOSED.store(false, Ordering::Release);
+                        // A card taken by this message (not one taken down): what the publish must leave standing.
+                        let taken = unsafe { (*(&raw const CARD)).is_some() };
+                        // The card's layer said as written, a screen of it (ferros_sys::gpu `wrote`, nothing on a device): this thread drew it and the job reads it.
+                        #[cfg(target_arch = "wasm32")]
+                        ferros_sys::gpu::wrote(unsafe { CARD_BUF as *const u8 }, width * height * 8);
+                        let k = unsafe { (CUR_PHASE + 1) % PHASES };
+                        let dirty = unsafe { PHASE_DIRTY[k] };
+                        publish_app(dirty, &tabs, k, width, height, hit::Write::Rows);
+                        pipe.settle(&mut armed, true);
+                        unsafe {
+                            if dirty.clip(width, height) == draw::Rect::full(width, height) {
+                                HITS_STALE = false;
+                            }
+                            PHASE_DIRTY[k] = draw::Rect::EMPTY;
+                            CUR_PHASE = k;
+                            PHASE_HOLDS = true;
+                        }
+                        ferros_sys::dma_barrier();
+                        pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
+                        armed = Some(pipe.arm(win));
+                        frames += 1;
+                        FRAMES.store(frames, Ordering::Relaxed);
+                        // A card taken: shown only if the GPU composed it into that frame (NEON's frame took it down, `publish_app_mask`); then the frame's start is waited for, so the map hears only once the card is on the panel, and marks the fingers down before that as dead for it.
+                        if let Some(c) = unsafe { (*(&raw mut CARD)).as_mut() } {
+                            if CARD_COMPOSED.load(Ordering::Acquire) {
+                                pipe.settle(&mut armed, true);
+                                c.shown = true;
+                                events::deck_post((ferros_sys::window::EV_CARD_SHOWN as u16) << 8, &c.serial.to_le_bytes());
+                            } else {
+                                card_down(false, width, height);
+                                out[0] = 2;
+                            }
+                        } else if taken {
+                            out[0] = 2;
+                        }
+                    }
+                }
                 Some(59) if m.len() >= 3 => {
                     // Front (WINDOWS.md "The helm"): [surface u8][generation u8] → [0], or [3] with no such window: the window shown on that surface under that generation to the front of its level, out from behind if it was (a running kist's circle tapped, back's swipe flipping to it), and told so (`EV_FRONT`). Every phase owes the whole screen; the next is published now, as a show's.
                     let sk = m[1] as usize;
@@ -12555,7 +12721,8 @@ fn server(grants: u64) -> ! {
                 let (mut at, mut fail, mut len) = (1usize, 0u8, 1usize);
                 while at + 2 <= m.len() {
                     let l = u16::from_le_bytes([m[at], m[at + 1]]) as usize;
-                    if at + 2 + l > m.len() || m.get(at + 2) == Some(&15) {
+                    // A card's op in a batch with a camera op is refused with the rest of that batch: such a batch is kept and run again as the deck's last frame (`replay`), and a card is taken once, by its own batch.
+                    if at + 2 + l > m.len() || m.get(at + 2) == Some(&15) || (m.get(at + 2) == Some(&103) && batch_has_camera(m)) {
                         fail = 1;
                         break;
                     }
@@ -12572,6 +12739,16 @@ fn server(grants: u64) -> ! {
                 len
             } else {
                 handle(m, &mut out)
+            };
+            // A card's op was in that message: its frame goes out now, with everything its batch drew (`handle`'s 103 end), and its refusal there is the reply's status if nothing before it failed.
+            let len = if unsafe { CARD_DUE || CARD_DRAW } {
+                let was = out[0];
+                let mut o = [0u8; 16];
+                handle(&[103, 1], &mut o);
+                out[0] = if was != 0 { was } else { o[0] };
+                len
+            } else {
+                len
             };
             unsafe {
                 CUR_OP = 0xEE;

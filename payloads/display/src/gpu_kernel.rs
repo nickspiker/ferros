@@ -173,16 +173,18 @@ pub fn record() -> Compiled {
                 let al = hi >> 16;
                 let sub = |d: U| U::select(al.ge(d), al - d, zero);
                 let g2t = (flags & U::splat(4)).ne(zero);
+                // The card's layer (canvas pixels, draw.rs `Px`): its channels the codes as they are, premultiplied, its α where fluor's is, no flags.
+                let canvas = (flags & U::splat(16)).ne(zero);
                 let gt = whole - (al >> 2);
                 // An opaque window's pixel covers whole, whatever its bits say; a transparency of one step is opaque too (fluor's α 65535 has no Q14 form; main.rs `PARTIAL`).
-                let tp = U::select(g2t, gt, ct);
+                let tp = U::select(g2t | canvas, gt, ct);
                 let tp = U::select(opaque | tp.lt(U::splat(2)), zero, tp);
-                let keep = U::from_mask(opaque | !clear);
+                let keep = U::from_mask(opaque | canvas | !clear);
                 let cr = U::select(g2t, sub(hi & low), lo & low & keep);
                 let cg = U::select(g2t, sub(lo >> 16), (lo >> 16) & keep);
                 let cb = U::select(g2t, sub(lo & low), hi & low & keep);
                 // The frontmost pixel that is not see-through gives the no-dither bit; the frontmost window covering the pixel says whether it is absolute.
-                let first = U::from_mask(p.3.eq(whole) & tp.ne(whole) & !g2t);
+                let first = U::from_mask(p.3.eq(whole) & tp.ne(whole) & !g2t & !canvas);
                 let absolute = U::from_mask((flags & U::splat(2)).ne(zero) & p.6.eq(zero));
                 let under = |a: U, c: U| a + (c.wrapping_mul(p.3) >> 14);
                 (under(p.0, cr), under(p.1, cg), under(p.2, cb), p.3.wrapping_mul(tp) >> 14, p.4 | ((hi >> 16) & U::splat(1) & first), p.5 | absolute, U::splat(1))

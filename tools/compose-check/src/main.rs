@@ -85,6 +85,8 @@ struct Win {
     absolute: bool,
     /// fluor's G2t16 (α and darkness) rather than g2t codes (bit 2).
     g2t: bool,
+    /// Canvas pixels (bit 4): the permission card's layer.
+    canvas: bool,
 }
 
 /// One set of the present as present.rs builds it: the matrix, the roll-off on the pixel's norm (rollfit.rs, the display's own file) or paper's clip, as gpu.rs writes its words.
@@ -599,9 +601,10 @@ fn main() {
     }
     for paper in [false, true] {
         println!("the room's set: {}", if paper { "paper's clip" } else { "a roll-off" });
-        // The windows that overlap (the first of them left out, the kernel takes `WINDOWS`), then the three that do not.
-        bad |= check(&Pres::new(paper), paper, 1);
+        // The windows that overlap with the card's layer among them (the kernel takes `WINDOWS`: the first four, then the card over the last three), then the three that do not.
+        bad |= check(&Pres::new(paper), paper, 0);
         bad |= check(&Pres::new(paper), paper, 2);
+        bad |= check(&Pres::new(paper), paper, 3);
     }
     steps_say();
     std::process::exit(bad as i32);
@@ -639,21 +642,28 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
     for y in 0..16 {
         mem.bytes[BLUE + 16 * y..BLUE + 16 * y + 16].copy_from_slice(&BLUE_T[y]);
     }
-    // Frontmost first: a see-through window of codes over the others' corners, a fluor window that is not opaque over the middle, then the three that do not overlap each other.
+    // Frontmost first: a see-through window of codes over the others' corners, a fluor window that is not opaque over the middle, the card's layer (canvas pixels), then the three that do not overlap each other.
     let wins = [
-        Win { rect: (40, 5, 75, 30), ring: (0, 0, 0, 0, 0), opaque: false, absolute: false, g2t: false },
-        Win { rect: (10, 15, 90, 35), ring: (0, 0, 0, 0, 0), opaque: false, absolute: true, g2t: true },
-        Win { rect: (0, 0, 60, 25), ring: (5, 55, 3, 23, 7), opaque: false, absolute: false, g2t: false },
-        Win { rect: (60, 10, 100, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: true, g2t: false },
-        Win { rect: (0, 25, 60, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: false, g2t: true },
+        Win { rect: (40, 5, 75, 30), ring: (0, 0, 0, 0, 0), opaque: false, absolute: false, g2t: false, canvas: false },
+        Win { rect: (10, 15, 90, 35), ring: (0, 0, 0, 0, 0), opaque: false, absolute: true, g2t: true, canvas: false },
+        Win { rect: (20, 8, 70, 33), ring: (0, 0, 0, 0, 0), opaque: false, absolute: false, g2t: false, canvas: true },
+        Win { rect: (0, 0, 60, 25), ring: (5, 55, 3, 23, 7), opaque: false, absolute: false, g2t: false, canvas: false },
+        Win { rect: (60, 10, 100, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: true, g2t: false, canvas: false },
+        Win { rect: (0, 25, 60, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: false, g2t: true, canvas: false },
     ];
-    let wins = &wins[skip..];
+    // `skip` 0: the first four (the card among them); 2: the card over the three that do not overlap; 3: those three.
+    let wins = if skip == 0 { &wins[..WINDOWS] } else { &wins[skip..] };
     // The surfaces: g2t codes, some see-through (bit 63), some with the no-dither bit, channels up to the field's top; the fluor window's α and darkness, a few pixels breaking darkness ≤ α.
     let mut surf = vec![vec![0u64; W * H]; wins.len()];
     for (j, sf) in surf.iter_mut().enumerate() {
         for (i, p) in sf.iter_mut().enumerate() {
             let r = rng(&mut s);
-            *p = if wins[j].g2t {
+            *p = if wins[j].canvas {
+                // A canvas pixel: α whole (the marker), none or between, each channel at most α (premultiplied).
+                let a = match r & 7 { 0 => 0, 1 | 2 => 0xFFFF, _ => r >> 48 };
+                let c = |sh: u32| ((r >> sh) & 0xFFFF) * a >> 16;
+                a << 48 | c(0) | c(16) << 16 | c(32) << 32
+            } else if wins[j].g2t {
                 let a = (r >> 48) | if r & 3 == 0 { 0 } else { 0xF000 };
                 let d = |sh: u32| if (r >> 40) & 31 == 0 { (r >> sh) & 0xFFFF } else { ((r >> sh) & 0xFFFF) * a >> 16 };
                 a << 48 | d(0) << 32 | d(16) << 16 | d(32)
@@ -684,7 +694,7 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
             u[b] = VA + (SURF + i * SURF_BYTES) as u64;
             u[b + 1] = (w.rect.0 as u64 | (w.rect.1 as u64) << 16) | (w.rect.2 as u64 | (w.rect.3 as u64) << 16) << 32;
             u[b + 2] = (w.ring.0 as u64 | (w.ring.1 as u64) << 16) | (w.ring.2 as u64 | (w.ring.3 as u64) << 16) << 32;
-            u[b + 3] = w.ring.4 as u64 | (w.opaque as u64 | (w.absolute as u64) << 1 | (w.g2t as u64) << 2) << 32;
+            u[b + 3] = w.ring.4 as u64 | (w.opaque as u64 | (w.absolute as u64) << 1 | (w.g2t as u64) << 2 | (w.canvas as u64) << 4) << 32;
         }
         u[slot::PLIGHT as usize] = VA + LIGHT as u64;
         u[slot::PCODE as usize] = VA + CODE as u64;
@@ -713,7 +723,9 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
                         let (rx0, rx1, ry0, ry1, o) = w.ring;
                         let sy = if x >= rx0 && x < rx1 && y >= ry0 && y < ry1 { let (r, h) = (y - ry0 + o, ry1 - ry0); ry0 + if r >= h { r - h } else { r } } else { y };
                         let v = surf[j][sy * W + x];
-                        let (c, tp, fl) = if w.g2t {
+                        let (c, tp, fl) = if w.canvas {
+                            ([v & 0xFFFF, v >> 16 & 0xFFFF, v >> 32 & 0xFFFF], 16384 - (v >> 50), None)
+                        } else if w.g2t {
                             let a = v >> 48;
                             let c = |sh: u32| a.saturating_sub(v >> sh & 0xFFFF);
                             ([c(32), c(16), c(0)], 16384 - (a >> 2), None)

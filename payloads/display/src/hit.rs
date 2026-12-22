@@ -298,6 +298,47 @@ fn claim_ids(free: &mut Free, out: &mut [u32], ids: &[u16], xa: usize, xb: usize
     }
 }
 
+/// The permission card's region on the map (main.rs `CARD`, docs/WINDOWS.md "The card"): its rectangle on the glass and the windows in front of it (every window of a level above the app's, as (surface, format, rect)), frontmost first.
+/// Written by the render thread while no publish runs (`card`), read by the rows' writers.
+static mut CARD: Option<(draw::Rect, [(u8, u8, draw::Rect); SURFACES], usize)> = None;
+/// The system's code for the card's region (op 41 answers it): every pixel of the region is the system's, drawn or see-through, so a touch beside one of its controls is never the app's.
+pub const CARD_CODE: u16 = 15;
+
+/// The card's region set or taken away, with the windows in front of it; the caller has the map's rows written again (`HITS_STALE`, `refresh`).
+pub fn card(c: Option<(draw::Rect, [(u8, u8, draw::Rect); SURFACES], usize)>) {
+    unsafe { CARD = c };
+}
+
+/// The card's share of a row, in front of the app's windows and behind those of the levels above: its columns but where a window in front of it has a pixel that is not see-through, claimed as the system's (`CARD_CODE`) before the windows' spans are walked.
+fn card_row(y: usize, free: &mut Free, out: &mut [u32], width: usize, height: usize) {
+    let Some((r, above, n)) = (unsafe { CARD }) else { return };
+    if (y as i32) < r.y0 || (y as i32) >= r.y1 {
+        return;
+    }
+    // Whether a window in front of the card shows at column x: the same test the spans' walk makes (`windows`).
+    let covered = |x: usize| {
+        above[..n].iter().any(|&(k, f, w)| {
+            (x as i32) >= w.x0 && (x as i32) < w.x1 && (y as i32) >= w.y0 && (y as i32) < w.y1 && {
+                let p = window_pixels(k as usize, width, height)[src_row(k as usize, y, x) * width + x];
+                if f == G2T16 { p >> 48 != 0 } else { p >> 63 == 0 }
+            }
+        })
+    };
+    let (xa, xb) = (r.x0 as usize, r.x1 as usize);
+    let mut x = xa;
+    while x < xb {
+        let c = covered(x);
+        let mut e = x + 1;
+        while e < xb && covered(e) == c {
+            e += 1;
+        }
+        if !c {
+            free.claim(x, e, |a, z| out[a..z].fill(word(SYS + CARD_CODE)));
+        }
+        x = e;
+    }
+}
+
 /// The windows' share of a row: the layer stack's spans (`layout_build`), each chain frontmost first; a pixel is the first window's that is not see-through there, its word the window in the owner half and the window's plane at the same pixel in the local half (0 without a plane).
 fn windows(y: usize, free: &mut Free, out: &mut [u32], width: usize) {
     let bands = unsafe { core::slice::from_raw_parts(&raw const BANDS as *const Band, NBANDS) };
@@ -305,6 +346,7 @@ fn windows(y: usize, free: &mut Free, out: &mut [u32], width: usize) {
     let height = unsafe { SCREEN_WH.1 } as usize;
     // Each surface's plane row shown now, looked up once a row (a surface without a plane costs one load, `plane`).
     let planes: [Option<&[u16]>; SURFACES] = core::array::from_fn(|k| plane(k).map(|p| plane_row(p, y, width)));
+    card_row(y, free, out, width, height);
     if let Some(band) = bands.iter().find(|b| (y as u16) >= b.y0 && (y as u16) < b.y1) {
         for sp in band.spans() {
             let chain = sp.chain();

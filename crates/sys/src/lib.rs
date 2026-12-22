@@ -4075,6 +4075,12 @@ pub mod window {
     pub const SAFE_BOTTOM: u8 = 2;
     /// The display asks the window for its hit ids now (docs/HITMAP.md "A second finger is drawn on demand"): its next frame writes them whatever is moving and shows with `IDS`. A payload kind with no bytes, so a reader that does not know it steps over it. fluor's ferros host answers it; the display posts it once it routes touches itself (HITMAP.md Stages, 4), the one place it learns of a second finger.
     pub const EV_IDS: u8 = 9;
+    /// The permission card is on the panel (display op 103; WINDOWS.md "The card"), on the deck's events (op 100) alone: the frame holding the card with this serial has started. Its payload the serial, a u32.
+    pub const EV_CARD_SHOWN: u8 = 10;
+    /// The display took the card with this serial down by itself (the window it was over left the front or ended, or a frame came that the GPU did not compose), on the deck's events alone. Its payload the serial, a u32. Not posted for a card the map took down or replaced.
+    pub const EV_CARD_GONE: u8 = 11;
+    /// The display's op for the card, inside a batch (op 15): `[103][x i16][y i16][w u16][h u16][surface u8][generation u8][serial u32]`, the page's drawing ops after it in that batch drawn into the card. A w or h of 0 takes the card down.
+    pub const OP_CARD: u8 = 103;
     /// Kinds from this one up carry a payload: the low byte is its length, and the payloads follow the reply's events, in the events' order. A kind a reader does not know is stepped over by its length.
     pub const PAYLOAD_KINDS: u8 = 6;
     /// The most bytes one event's payload holds (a typed word, a key's text); longer text is sent in pieces.
