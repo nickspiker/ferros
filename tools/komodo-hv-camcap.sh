@@ -6,7 +6,8 @@
 # Usage: tools/komodo-hv-camcap.sh build [controller, default 108C] [target, default 3D]   host only: target/komodo-camcap/i2c.img
 #        tools/komodo-hv-camcap.sh capture <out prefix> [seconds open, default 12]         from ferros or fastboot: the session, the reset, the ring read into <out>.bin and <out>.txt
 #        tools/komodo-hv-camcap.sh decode <out prefix> [controller] [target]               host only: the transfers and, when whole, the init table
-# CAM_CMD: the command that opens the camera on Android (default Pixel Camera's still intent).
+#        tools/komodo-hv-camcap.sh build isp                                              host only: target/komodo-camcap/isp.img, the camera block's own registers (G#1C00_0000 to G#1C3F_FFFF: the links, their PHYs, the front end, the PDMA) armed late, with the PDMA's lists read mid-stream
+# CAM_CMD: the command that opens the camera on Android (default Pixel Camera's still intent). IMG: the image `capture` starts (default i2c; isp after `build isp`).
 set -u
 cd "$(dirname "$0")/.."
 . tools/lib/devices.sh
@@ -17,18 +18,20 @@ ORACLE=$W/oracle-i2c/release/oracle-i2c
 wait_s() { read -t "$1" -r _ < /dev/zero || true; }
 case ${1:-} in
 build)
-    ctrl=${2:-108C}; target=${3:-3D}
+    ctrl=${2:-108C}; target=${3:-3D}; img=i2c
     mkdir -p "$W"
     cargo build -q -p ferros-mkimg -p ferros-bridge
     [ -f "$W/Image" ] || target/debug/ferros-mkimg unpack-kernel --boot "$GOOGLE" -o "$W/Image"
     q=""
     for o in 0000 0004 0008 0020 0024 0030 0040 0048 0050; do q="$q,G#${ctrl}_$o"; done
     for v in $(env | grep -o '^FERROS_HV_[A-Z0-9_]*' || true); do unset "$v"; done
-    env FERROS_HV_ORACLE_CAP=$((1 << 15)) FERROS_HV_ORACLE_ARM_AFTER_MS=60000 FERROS_HV_ORACLE_PAGES=G#${ctrl}_0000 FERROS_HV_ORACLE_I2C_TARGET=G#$target FERROS_HV_ORACLE_QUIET=${q#,} FERROS_HV_BOARD=komodo FERROS_HV_CORE=1 FERROS_HV_STAGE2=1 FERROS_HV_ORACLE=1 FERROS_HV_NO_PMU_READ=1 \
+    what="FERROS_HV_ORACLE_PAGES=G#${ctrl}_0000 FERROS_HV_ORACLE_I2C_TARGET=G#$target FERROS_HV_ORACLE_QUIET=${q#,}"
+    [ "$ctrl" = isp ] && { img=isp; what="FERROS_HV_ORACLE_PAGES=G#1C00_0000-G#1C3F_F000 FERROS_HV_ORACLE_LATE=1 FERROS_HV_PDMA_DUMP=1"; }
+    env FERROS_HV_ORACLE_CAP=$((1 << 15)) FERROS_HV_ORACLE_ARM_AFTER_MS=60000 $what FERROS_HV_BOARD=komodo FERROS_HV_CORE=1 FERROS_HV_STAGE2=1 FERROS_HV_ORACLE=1 FERROS_HV_NO_PMU_READ=1 \
         CARGO_TARGET_DIR=$W/cargo cargo build -q -p ferros_hv --target aarch64-unknown-none-softfloat --release || exit 1
-    aarch64-linux-gnu-objcopy -O binary "$W/cargo/aarch64-unknown-none-softfloat/release/ferros_hv" "$W/hv-i2c.bin"
-    target/debug/ferros-mkimg gate --hv "$W/hv-i2c.bin" --image "$W/Image" --cmdline "loglevel=4 ferros_cap.image=i2c" -o "$W/i2c.bare.img" >/dev/null || exit 1
-    target/debug/ferros-mkimg avb-footer --key /mnt/Harbor/Code/keys/avb.vsf --google-boot "$GOOGLE" --image "$W/i2c.bare.img" -o "$W/i2c.img" | tail -1
+    aarch64-linux-gnu-objcopy -O binary "$W/cargo/aarch64-unknown-none-softfloat/release/ferros_hv" "$W/hv-$img.bin"
+    target/debug/ferros-mkimg gate --hv "$W/hv-$img.bin" --image "$W/Image" --cmdline "loglevel=4 ferros_cap.image=$img" -o "$W/$img.bare.img" >/dev/null || exit 1
+    target/debug/ferros-mkimg avb-footer --key /mnt/Harbor/Code/keys/avb.vsf --google-boot "$GOOGLE" --image "$W/$img.bare.img" -o "$W/$img.img" | tail -1
     CARGO_TARGET_DIR=$W/oracle-i2c cargo build -q --release --manifest-path tools/oracle-i2c/Cargo.toml
     ;;
 capture)
@@ -37,7 +40,7 @@ capture)
     lsusb -d 1209:4665 >/dev/null 2>&1 && timeout 60 $B reboot fastboot >/dev/null 2>&1
     for i in $(seq 0 40); do command fastboot devices 2>/dev/null | grep -q "$S" && break; wait_s 2; done
     device_pin komodo >/dev/null 2>&1 || { echo "komodo is not in fastboot"; exit 1; }
-    fastboot boot "$W/i2c.img" 2>&1 | grep -i "booting\|fail"
+    fastboot boot "$W/${IMG:-i2c}.img" 2>&1 | grep -i "booting\|fail"
     for i in $(seq 0 60); do [ "$(adb -s "$S" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && break; wait_s 3; done
     # The oracle arms at 60 s: the camera service's own probe of every sensor at boot stays out of the log.
     until adb -s "$S" shell 'test $(cut -d. -f1 /proc/uptime) -ge 75' 2>/dev/null; do wait_s 3; done

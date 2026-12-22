@@ -2106,3 +2106,14 @@ What was captured, Pixel Camera's default photo mode, 12 s open (keys/komodo/cap
 The mode as the sensor's own registers say it: output 4080 by 3072 at 10 bits, the array G#0010 to G#3FCF by G#0010 to G#300F (16320 by 12288 in its own coordinates), line length G#18B0, frame length G#2958, the external clock word G#1800 (24 MHz), PLL words 0300 = 8, 0302 = 1, 0304 = 3, 0306 = G#F5, 0308 = 8, 030A = 2, 030C = 1, 030E = 3, 0310 = G#A6, lane word 0114 = G#0301.
 Open against that: the tree names 26 MHz for the master clock and the sensor is told 24, so the clock ferros gives it (CIS_CLK3 with mux 0 and divider 0) is to be read under Android before a stream is tried.
 Not captured yet: which CSI link and its PHY settings, the front end's and the PDMA's programs, the other three cameras, any mode but this one.
+
+## komodo: the camera block's own registers, captured (2026-12-22)
+`tools/komodo-hv-camcap.sh build isp`, then `IMG=isp tools/komodo-hv-camcap.sh capture <out>`: every page from G#1C00_0000 to G#1C3F_FFFF trapped late (60 s after the start, past the camera service's own probe), Pixel Camera's photo mode open 12 s, the PDMA's lists read mid-stream.
+One run, the ring kept whole: 12639 writes and 19556 reads logged, under the cap of 2^15, and the PDMA's lists (keys/komodo/captures-2026-12-22/ring-isp-main-0, blake3 of the ring e96028284db98350; the vendor's values stay there, never the repository).
+What it says, by the tree's own names for the block (`lwis_isp_fe`: isp-fe G#1C30_0000, csis-link-phy G#1C04_0000, isp-fe-sysreg G#1C02_0000, pdma G#1C39_0000):
+- **The main sensor is on link 0, G#1C04_0000.** That page takes 40 writes, a whole bring-up twice (the camera opened its stream twice in the session); every other link's page (G#1C05_0000 to G#1C0F_0000) takes 7 or 8, a reset and no more.
+- **Its PHY is the first in the tree, `dcphy` at G#1C10_1200**, programmed thru G#1C10_1000 to G#1C10_1AFF: a common block at G#1C10_1000, then lane blocks a G#100 apart from G#1C10_1300. The other PHY pages (G#1C10_2000, G#1C10_3000) take 12 writes each.
+- **The front end** is programmed in G#1C32_0000 to G#1C35_0FFF and the PDMA in G#1C39_0000 to G#1C39_5FFF, the same pages as the 8a's and the Pro's, so the driver's shape carries over and its tables do not.
+- **Pages the 8a's sessions did not show:** G#1C11_0000 to G#1C19_FFFF take about 2000 writes (the tree's `s2mpu_s0_ispfe` to `s2mpu_s2_ispfe` at G#1C14_0000, G#1C18_0000, G#1C1C_0000 and the pages under them): the block's own memory protection, which Android's kernel programs with pKVM as shipped. Whether a cold ferros has to program them before the front end may write memory is not known and is the first thing to measure.
+Not captured yet: the master clock's words under Android (CMU_TOP at G#2604_0000 was not trapped), the other three cameras, any mode but this one.
+
