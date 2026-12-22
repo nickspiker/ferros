@@ -240,7 +240,12 @@ fn set_kv_block_held(now: &[u8; 32], want: &[u8]) -> u32 {
         return CHANGED;
     }
     ufs.data_buffer_mut().copy_from_slice(want);
-    if ufs.write_block_lun(DEVINFO_LUN, DEVINFO_KV_LBA) != 0 || ufs.last_response_status() != 0 || !ufs.sync_cache_lun(DEVINFO_LUN) {
+    // Where writes are ruled to one named block (komodo: the slot words' block, main.rs), this write names its own block for its length and puts the name back; the storage lock is held throughout.
+    // Measured on komodo, 2026-12-22: without it the driver refused the write (G#30) and the bootloader's EIO record stayed.
+    let named = ferros_hal::ufs::WRITE_BLOCK.swap(1 << 63 | (DEVINFO_LUN as u64) << 32 | DEVINFO_KV_LBA as u64, core::sync::atomic::Ordering::Relaxed);
+    let wrote = ufs.write_block_lun(DEVINFO_LUN, DEVINFO_KV_LBA) == 0 && ufs.last_response_status() == 0 && ufs.sync_cache_lun(DEVINFO_LUN);
+    ferros_hal::ufs::WRITE_BLOCK.store(named, core::sync::atomic::Ordering::Relaxed);
+    if !wrote {
         return WRITE_FAILED;
     }
     if !matches!(read(&ufs), Some(back) if back == want) {
