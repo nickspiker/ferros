@@ -8,7 +8,7 @@
 //!
 //! No Porter-Duff over: `under` only, front to back (AGENT.md "Compositing"). Each phase word is written once by one job (feedback_painters_needs_proof).
 
-use crate::gpu_layout::{slot, WINDOWS};
+use crate::gpu_layout::{slot, win};
 use valhall::ssa::{self, Compiled, F, H, M, U};
 
 /// Where a set's words are (gpu_layout.rs `set_words`): in uniform slots from this one, or in the block at the address in this uniform slot (the layered kernel's, which has no slots to spare).
@@ -136,29 +136,34 @@ pub fn record() -> Compiled {
     let w = ssa::uniform(slot::SCREEN, 0);
     let at = y.wrapping_mul(w) + x;
     ssa::when(x.lt(x1), (), || {
-        // 0. The front.
-        let (flo, fhi) = (ssa::load(slot::FRONT, at, 3, 0), ssa::load(slot::FRONT, at, 3, 4));
-        // 1. The scene: the windows covering the pixel folded front to back (window 0 is frontmost, gpu.rs `eligible`), and whether the frontmost one covering it is absolute (all ones) or not.
+        // 1. The scene: the windows covering the pixel folded front to back (entry 0 is frontmost, gpu.rs `eligible`), and whether the frontmost one covering it is absolute (all ones) or not.
         // Each window's pixel goes under what is in front of it: its channels by what still shows (`t`, Q14), and what shows after it is the product with its own transparency.
         // A pixel nothing shows behind (`t` 0) reads no window further back.
         let zero = U::splat(0);
         let whole = U::splat(16384);
-        // (red, green, blue, what still shows, the no-dither bit, absolute, a window covers the pixel).
-        let mut p = (zero, zero, zero, whole, zero, zero, zero);
-        for k in 0..WINDOWS as u8 {
-            let s = slot::WIN + 4 * k;
-            let (a, c) = (ssa::uniform(s + 1, 0), ssa::uniform(s + 1, 1));
+        // The windows are a table in the block (`slot::WINS`, `win::*`, eight words each, frontmost first) walked by a loop, as many as are up (`slot::COUNT`): no count is built into the kernel (owner, 2026-12-22: "Can we not do five hundred layers on the GPU?").
+        // The walk ends at the table's end or where nothing shows behind.
+        let count = ssa::uniform(slot::COUNT, 0);
+        // (red, green, blue, what still shows, [bit 0 the no-dither bit, bit 1 absolute, bit 2 a window covers the pixel], the next entry): the three bits in one word, a register for the three across the loop.
+        let init = (zero, zero, zero, whole, zero, zero);
+        let fold = |p: (U, U, U, U, U, U)| {
+            let k = p.5;
+            let e = |n: i16| ssa::load(slot::WINS, k, 5, 4 * n);
+            let (a, c) = (e(win::RECT0), e(win::RECT1));
             let inside: M = x.ge(a & low) & y.ge(a >> 16) & x.lt(c & low) & y.lt(c >> 16);
-            p = ssa::when(inside & p.3.ne(zero), p, || {
-                let (ra, rc) = (ssa::uniform(s + 2, 0), ssa::uniform(s + 2, 1));
-                let (o, flags) = (ssa::uniform(s + 3, 0), ssa::uniform(s + 3, 1));
+            let q = ssa::when(inside, (p.0, p.1, p.2, p.3, p.4), || {
+                let (ra, rc) = (e(win::RING0), e(win::RING1));
+                let (o, flags) = (e(win::ORIGIN), e(win::FLAGS));
                 let (rx0, rx1, ry0, ry1) = (ra & low, ra >> 16, rc & low, rc >> 16);
                 let ringed = x.ge(rx0) & x.lt(rx1) & y.ge(ry0) & y.lt(ry1);
                 // `src_row`: (y − y0 + o) mod H, the sum under 2H.
                 let (r, h) = (y - ry0 + o, ry1 - ry0);
                 let sy = U::select(ringed, ry0 + U::select(r.ge(h), r - h, r), y);
-                let i = sy.wrapping_mul(w) + x;
-                let (lo, hi) = (ssa::load(s, i, 3, 0), ssa::load(s, i, 3, 4));
+                // The pixel, by its place from the entry's pixel 0: an app's surface from the surfaces' base, a layer of the display's own (bit 5: the card, the keys) from its block's. Each load runs only for its own kind, so neither reads at the other's place.
+                let i = e(win::PIXEL0) + sy.wrapping_mul(w) + x;
+                let own = (flags & U::splat(32)).ne(zero);
+                let px = ssa::when(!own, (zero, zero), || (ssa::load(slot::SURF, i, 3, 0), ssa::load(slot::SURF, i, 3, 4)));
+                let (lo, hi) = ssa::when(own, px, || (ssa::load(slot::OWN, i, 3, 0), ssa::load(slot::OWN, i, 3, 4)));
                 // A window of working values (bit 3): each channel's g2t code by the table (bake.rs `working_row`, one 16-bit load a channel), its fourth lane as it is; a warp with no such pixel loads nothing.
                 let (lo, hi) = ssa::when((flags & U::splat(8)).ne(zero), (lo, hi), || {
                     let code = |v: U| ssa::load16(slot::WBAKE, v, 1, 0);
@@ -173,7 +178,7 @@ pub fn record() -> Compiled {
                 let al = hi >> 16;
                 let sub = |d: U| U::select(al.ge(d), al - d, zero);
                 let g2t = (flags & U::splat(4)).ne(zero);
-                // The card's layer (canvas pixels, draw.rs `Px`): its channels the codes as they are, premultiplied, its α where fluor's is, no flags.
+                // A layer of canvas pixels (bit 4, draw.rs `Px`: the card's, the keys'): its channels the codes as they are, premultiplied, its α where fluor's is, no flags.
                 let canvas = (flags & U::splat(16)).ne(zero);
                 let gt = whole - (al >> 2);
                 // An opaque window's pixel covers whole, whatever its bits say; a transparency of one step is opaque too (fluor's α 65535 has no Q14 form; main.rs `PARTIAL`).
@@ -185,14 +190,20 @@ pub fn record() -> Compiled {
                 let cb = U::select(g2t, sub(lo & low), hi & low & keep);
                 // The frontmost pixel that is not see-through gives the no-dither bit; the frontmost window covering the pixel says whether it is absolute.
                 let first = U::from_mask(p.3.eq(whole) & tp.ne(whole) & !g2t & !canvas);
-                let absolute = U::from_mask((flags & U::splat(2)).ne(zero) & p.6.eq(zero));
+                let absolute = U::from_mask((p.4 & U::splat(4)).eq(zero)) & flags & U::splat(2);
                 let under = |a: U, c: U| a + (c.wrapping_mul(p.3) >> 14);
-                (under(p.0, cr), under(p.1, cg), under(p.2, cb), p.3.wrapping_mul(tp) >> 14, p.4 | ((hi >> 16) & U::splat(1) & first), p.5 | absolute, U::splat(1))
+                (under(p.0, cr), under(p.1, cg), under(p.2, cb), p.3.wrapping_mul(tp) >> 14, p.4 | ((hi >> 16) & U::splat(1) & first) | absolute | U::splat(4))
             });
-        }
+            let k1 = k + U::splat(1);
+            ((q.0, q.1, q.2, q.3, q.4, k1), k1.lt(count) & q.3.ne(zero))
+        };
+        // WHY the pass count: the loop's own counter is an f32 (valhall::ssa `iterate`), exact to 2^24; the table's count ends the walk, and a display holds far fewer surfaces than that (gpu.rs `table_put` holds the count under it).
+        let p = ssa::when(count.ne(zero), init, || ssa::iterate(1 << 24, init, |_, p| fold(p), |_, s| s));
         // WHY the selects: the windows' pixels are other processes', and a premultiplied pixel's channel at most its α's share is their invariant, not one the display can prove; a sum past the field's top is held at it, never an index past the light table.
         let top = |c: U| U::select(c.ge(low), low, c);
-        let p = (top(p.0) | (top(p.1) << 16), top(p.2) | (p.4 << 16), U::from_mask(p.5.ne(zero)));
+        let p = (top(p.0) | (top(p.1) << 16), top(p.2) | ((p.4 & U::splat(1)) << 16), U::from_mask((p.4 & U::splat(2)).ne(zero)));
+        // 0. The front, read here, after the walk, so its two words are not held across the loop.
+        let (flo, fhi) = (ssa::load(slot::FRONT, at, 3, 0), ssa::load(slot::FRONT, at, 3, 4));
         // 2. Under the front: `PASS` sends the scene out whole, its own no-dither bit kept; else each channel the front's plus the scene's by what shows (Q14), the front's no-dither bit.
         let t = fhi >> 17;
         let pass = t.eq(U::splat(0x7FFF));

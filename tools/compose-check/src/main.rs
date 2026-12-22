@@ -39,7 +39,7 @@ mod tables;
 #[path = "../../../payloads/display/src/rollfit.rs"]
 mod rollfit;
 
-use gpu_layout::{slot, PASS, WINDOWS};
+use gpu_layout::{slot, PASS};
 use valhall::sim::{run, Memory};
 
 const W: usize = 100;
@@ -604,10 +604,11 @@ fn main() {
     }
     for paper in [false, true] {
         println!("the room's set: {}", if paper { "paper's clip" } else { "a roll-off" });
-        // The windows that overlap with the card's layer among them (the kernel takes `WINDOWS`: the first four, then the card over the last three), then the three that do not.
+        // All six windows, overlapping, the card's layer among them (the kernel walks a table, as many as are up); the card over the three that do not overlap; those three; and none at all.
         bad |= check(&Pres::new(paper), paper, 0);
         bad |= check(&Pres::new(paper), paper, 2);
         bad |= check(&Pres::new(paper), paper, 3);
+        bad |= check(&Pres::new(paper), paper, 6);
     }
     steps_say();
     std::process::exit(bad as i32);
@@ -622,7 +623,9 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
     const SETS: usize = (1 << 20) + (384 << 10);
     // The frame alone's buffer (`slot::SCREEN` bit 4 of its second word, the capture's job): eight bytes a pixel past the sets.
     const CAP: usize = SETS + (1 << 10);
-    let mut mem = Memory { base: VA, bytes: vec![0; CAP + 8 * W * H] };
+    // The windows' table past it: eight words an entry.
+    const TABLE: usize = CAP + 8 * W * H;
+    let mut mem = Memory { base: VA, bytes: vec![0; TABLE + (1 << 10)] };
     pres.put(&mut mem, LIGHT, CODE, SETS);
     let mut s = 0x9E37_79B9_7F4A_7C15u64;
     // The front: a quarter nothing in front, an eighth the mask whole (with and without its no-dither bit), the rest partly covering with what of the scene shows from 0 to 2^14.
@@ -656,8 +659,8 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
         Win { rect: (60, 10, 100, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: true, g2t: false, canvas: false },
         Win { rect: (0, 25, 60, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: false, g2t: true, canvas: false },
     ];
-    // `skip` 0: the first four (the card among them); 2: the card over the three that do not overlap; 3: those three.
-    let wins = if skip == 0 { &wins[..WINDOWS] } else { &wins[skip..] };
+    // `skip` 0: all six; 2: the card over the three that do not overlap; 3: those three; 6: none.
+    let wins = &wins[skip..];
     // The surfaces: g2t codes, some see-through (bit 63), some with the no-dither bit, channels up to the field's top; the fluor window's α and darkness, a few pixels breaking darkness ≤ α.
     let mut surf = vec![vec![0u64; W * H]; wins.len()];
     for (j, sf) in surf.iter_mut().enumerate() {
@@ -698,19 +701,31 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
         u[slot::RECT as usize] = (x0 as u64 | (y0 as u64) << 16) | (x1 as u64 | (y1 as u64) << 16) << 32;
         u[slot::GRID as usize] = blocks as u64 | ((1. / blocks as f32).to_bits() as u64) << 32;
         u[slot::SCREEN as usize] = W as u64 | (TURN[phase] as u64 | (alone as u64) << 4 | on(0) << 8 | on(1) << 16 | on(2) << 24) << 32;
+        // The table: an app's surface reckoned from the surfaces' base, the card's layer (a layer of the display's own, bit 5) from the block's, which here is the memory's start.
         for (i, w) in wins.iter().enumerate() {
-            let b = slot::WIN as usize + 4 * i;
-            u[b] = VA + (SURF + i * SURF_BYTES) as u64;
-            u[b + 1] = (w.rect.0 as u64 | (w.rect.1 as u64) << 16) | (w.rect.2 as u64 | (w.rect.3 as u64) << 16) << 32;
-            u[b + 2] = (w.ring.0 as u64 | (w.ring.1 as u64) << 16) | (w.ring.2 as u64 | (w.ring.3 as u64) << 16) << 32;
-            u[b + 3] = w.ring.4 as u64 | (w.opaque as u64 | (w.absolute as u64) << 1 | (w.g2t as u64) << 2 | (w.canvas as u64) << 4) << 32;
+            use gpu_layout::win;
+            let at = SURF + i * SURF_BYTES;
+            let mut e = [0u32; gpu_layout::WIN_WORDS];
+            e[win::PIXEL0 as usize] = if w.canvas { at / 8 } else { i * SURF_BYTES / 8 } as u32;
+            e[win::FLAGS as usize] = w.opaque as u32 | (w.absolute as u32) << 1 | (w.g2t as u32) << 2 | (w.canvas as u32) << 4 | (w.canvas as u32) << 5;
+            e[win::RECT0 as usize] = w.rect.0 as u32 | (w.rect.1 as u32) << 16;
+            e[win::RECT1 as usize] = w.rect.2 as u32 | (w.rect.3 as u32) << 16;
+            e[win::RING0 as usize] = w.ring.0 as u32 | (w.ring.1 as u32) << 16;
+            e[win::RING1 as usize] = w.ring.2 as u32 | (w.ring.3 as u32) << 16;
+            e[win::ORIGIN as usize] = w.ring.4 as u32;
+            for (j, x) in e.iter().enumerate() {
+                mem.bytes[TABLE + 32 * i + 4 * j..TABLE + 32 * i + 4 * j + 4].copy_from_slice(&x.to_le_bytes());
+            }
         }
+        u[slot::WINS as usize] = VA + TABLE as u64;
+        u[slot::SURF as usize] = VA + SURF as u64;
+        u[slot::OWN as usize] = VA;
+        u[slot::COUNT as usize] = wins.len() as u64;
         u[slot::PLIGHT as usize] = VA + LIGHT as u64;
         u[slot::PCODE as usize] = VA + CODE as u64;
         let n = gpu_layout::SET_SLOTS as usize;
         u[slot::SET as usize..slot::SET as usize + n].copy_from_slice(&pres.words(0));
         u[slot::SET_ABS as usize..slot::SET_ABS as usize + n].copy_from_slice(&pres.words(1));
-        assert!(wins.len() <= WINDOWS);
         let n = slot::RESERVED as usize + k.consts.len();
         u[slot::RESERVED as usize..n].copy_from_slice(&k.consts);
         let rows = (y1 - y0) as u32;

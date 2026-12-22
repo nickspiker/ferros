@@ -3,7 +3,7 @@
 //! The display is a GPU client like any other (GPU-COMPOSE.md 1.2): its own block (slot 28, grown to 64 MiB), its own queue there, its kernel recorded on the host (gpu_kernel.rs, build.rs). The kernel stamps its calls on `gpu` with its view (the phases read-write, the windows it names read-only), so its GPU space maps nothing of anyone's it does not compose, and nothing writable but its block and the phases.
 //! Two threads: the render thread composes (`compose`: one job a phase, waited for, so the phases' rules are NEON's: a phase is written only while it is neither on the glass nor armed); the GPU thread (`gpu_thread`) makes the calls (the block, the queue, the kernel, the view), so a call never holds the render thread.
 //! The present stage is the kernel's last step since 2026-12-04 (present.rs, gpu_kernel.rs `present`): the windows and the front in g2t codes, each pixel's light by its white's table, the 3 by 3 (the ODT after the room's adaptation, or the ODT alone for an absolute window), the panel's code, the dither; its tables and matrices copied into the block when the present changes (`present_update`), no compile.
-//! What step 2 leaves to NEON (`eligible`): blend modes, a window of the panel's own codes, more than `WINDOWS` windows, the screencap, a window whose surface the view does not name yet (named for the next frame), and anything while the GPU is not ready. Each of those windows' frames is published as before, so a window never waits on the GPU; the deck's frames are the GPU's alone (step 6, `deck`).
+//! What step 2 leaves to NEON (`eligible`): blend modes, a window of the panel's own codes, the screencap, a window whose surface the view does not name yet (named for the next frame), and anything while the GPU is not ready. Each of those windows' frames is published as before, so a window never waits on the GPU; the deck's frames are the GPU's alone (step 6, `deck`).
 
 use crate::gpu_layout::*;
 use crate::{bar_line, draw, edge_cols, edge_mask, front_order, hit, live_gen, q16, scale_q16, trans, under_pm, GlassRow, ABSOLUTE, BAKED, CLEAR, G2T16, MODE_MASK, OPAQUE, PIXELS, RINGS, SURFACES};
@@ -91,7 +91,6 @@ enum Why {
     Off,
     Capture,
     Layered,
-    Many,
     Kind,
     View,
     Job,
@@ -108,7 +107,6 @@ fn cores(why: Why) -> bool {
             Why::Off => &b"the GPU compose is off or not ready"[..],
             Why::Capture => b"a capture is being taken",
             Why::Layered => b"a layered window with another window up, or one the GPU is not ready for (its view, its kernel)",
-            Why::Many => b"more windows up than the kernel takes",
             Why::Kind => b"a window in the panel's own codes or with a blend mode",
             Why::View => b"a window's surface is not in the GPU's view yet (asked for)",
             Why::Job => b"a GPU job did not end done",
@@ -572,19 +570,40 @@ struct Wn {
 }
 
 impl Wn {
-    /// Its four uniform slots (gpu_layout.rs `slot::WIN`).
-    fn words(&self) -> [u64; 4] {
-        let xy = |x: i32, y: i32| (x as u64) | (y as u64) << 16;
-        [
-            match self.card {
-                Some(at) => ferros_sys::gpu::ARENA_VA + at as u64,
-                None => ferros_sys::gpu::SURFACES_VA + ferros_sys::SURFACES_WINDOW + (self.slot * ferros_sys::SURFACE_BYTES) as u64 - ferros_sys::gpu::SURFACES_PA + crate::PORCH as u64,
-            },
-            xy(self.rect.x0, self.rect.y0) | xy(self.rect.x1, self.rect.y1) << 32,
-            (self.ring.x0 as u64 | (self.ring.x1 as u64) << 16) | (self.ring.y0 as u64 | (self.ring.y1 as u64) << 16) << 32,
-            self.ring.o as u64 | (self.opaque as u64 | (self.absolute as u64) << 1 | (self.g2t as u64) << 2 | (self.working as u64) << 3 | (self.card.is_some() as u64) << 4) << 32,
-        ]
+    /// Its entry in the windows' table (gpu_layout.rs `win::*`): its pixel 0 as a u64 index from its base, the surfaces' for a window (surface `slot`'s pixels past its porch) or the block's for a layer of the display's own.
+    fn entry(&self) -> [u32; WIN_WORDS] {
+        let mut e = [0u32; WIN_WORDS];
+        e[win::PIXEL0 as usize] = match self.card {
+            Some(at) => (at / 8) as u32,
+            None => ((self.slot * ferros_sys::SURFACE_BYTES + crate::PORCH) / 8) as u32,
+        };
+        e[win::FLAGS as usize] = self.opaque as u32 | (self.absolute as u32) << 1 | (self.g2t as u32) << 2 | (self.working as u32) << 3 | (self.card.is_some() as u32) << 4 | (self.card.is_some() as u32) << 5;
+        e[win::RECT0 as usize] = self.rect.x0 as u32 | (self.rect.y0 as u32) << 16;
+        e[win::RECT1 as usize] = self.rect.x1 as u32 | (self.rect.y1 as u32) << 16;
+        e[win::RING0 as usize] = self.ring.x0 as u32 | (self.ring.x1 as u32) << 16;
+        e[win::RING1 as usize] = self.ring.y0 as u32 | (self.ring.y1 as u32) << 16;
+        e[win::ORIGIN as usize] = self.ring.o as u32;
+        e
     }
+}
+
+/// The most entries a frame's table holds: every surface a window, and the display's two layers (the card's, the keys').
+const TABLE_MOST: usize = SURFACES + 2;
+// The table's room in the block holds them all, their pixels lie within a u64 index of 32 bits from their base (the surfaces' window, the block at its largest, 2^32 pixels being 32 GiB), and the kernel's walk counts them exactly (its counter an f32, to 2^24).
+const _: () = assert!(TABLE_MOST * WIN_WORDS * 4 <= WIN_TABLE_ROOM && TABLE_MOST < 1 << 24 && SURFACES * ferros_sys::SURFACE_BYTES <= 1 << 35);
+
+/// The windows' table written into the block for a job (`wins`, frontmost first) and the kernel's four slots that name it: the table, the two bases its entries' pixels are reckoned from, the count.
+fn table_put(c: &Ctx, wins: &[Wn], u: &mut [u64; 64]) {
+    // SAFETY: the table's room lies in the block (gpu_layout.rs `WIN_TABLE_AT`), `wins` is at most `TABLE_MOST` entries (`eligible`'s array), which the room holds (the assert above); this thread its one writer, no job in flight.
+    let table = unsafe { core::slice::from_raw_parts_mut((c.block + WIN_TABLE_AT) as *mut [u32; WIN_WORDS], wins.len()) };
+    for (t, w) in table.iter_mut().zip(wins) {
+        *t = w.entry();
+    }
+    ferros_sys::gpu::wrote((c.block + WIN_TABLE_AT) as *const u8, wins.len() * WIN_WORDS * 4);
+    u[slot::WINS as usize] = ferros_sys::gpu::ARENA_VA + WIN_TABLE_AT as u64;
+    u[slot::SURF as usize] = ferros_sys::gpu::SURFACES_VA + ferros_sys::SURFACES_WINDOW - ferros_sys::gpu::SURFACES_PA;
+    u[slot::OWN as usize] = ferros_sys::gpu::ARENA_VA;
+    u[slot::COUNT as usize] = wins.len() as u64;
 }
 
 /// The present's tables in the block (`P_LIGHT_AT`: each canvas code's light, `P_CODE_AT`: the code by a light's f16 bits) and its sets' words (`set_words`: in `sets` for the uniforms, and the room's at `P_SETS_AT` for the layered kernel), when the present changed since they were copied (present.rs `set`: a brightness, a white preference or the room's light). No job reads them while the render thread writes: each job is waited for.
@@ -662,15 +681,15 @@ fn present_words(c: &Ctx, u: &mut [u64; 64], light: u8, code: u8, set: Option<u8
     }
 }
 
-/// The windows up, frontmost first, if step 2 composes them: at most `WINDOWS`, each `BAKED` (g2t codes), working values or fluor's G2t16, in Normal. They may overlap (owner, 2026-12-22, of where a window over another is composed: "GPU"): the kernel folds them front to back.
-fn eligible(width: usize, height: usize) -> Result<([Wn; WINDOWS], usize), Why> {
+/// The windows up, frontmost first, if step 2 composes them: as many as are up (the kernel walks a table of them, `table_put`), each `BAKED` (g2t codes), working values or fluor's G2t16, in Normal. They may overlap (owner, 2026-12-22, of where a window over another is composed: "GPU"): the kernel folds them front to back.
+fn eligible(width: usize, height: usize) -> Result<([Wn; TABLE_MOST], usize), Why> {
     let (ord, n) = front_order();
     // The permission card (main.rs `CARD`), a layer of its own between the input windows and the app's: one of the kernel's windows while it is up.
     let card = crate::card_layer().zip(unsafe { DECK }).map(|(rect, d)| Wn { slot: 0, rect, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: Some(d.card), keys: false });
     // The keys (main.rs `GKEYS`; docs/GPU.md "The keys"): their layer directly in front of the keyboard's own window.
     let gkeys = crate::gkeys_layer().zip(unsafe { DECK }).map(|((rect, base), d)| (base, Wn { slot: 0, rect, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: Some(d.keys_layer), keys: true }));
     let none = Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: None, keys: false };
-    let mut out = [none; WINDOWS];
+    let mut out = [none; TABLE_MOST];
     let mut i = 0;
     let mut carded = card.is_none();
     for &(k, w) in &ord[..n] {
@@ -685,10 +704,6 @@ fn eligible(width: usize, height: usize) -> Result<([Wn; WINDOWS], usize), Why> 
         }
         // The card goes in before the first app window, behind every window of a level above.
         for e in gkeys.filter(|g| g.0 == k).map(|g| g.1).into_iter().chain(card.filter(|_| !carded && w.level == ferros_sys::window::APP)).chain(core::iter::once(Wn { slot: unsafe { PIXELS[k] } as usize, rect, ring: unsafe { RINGS[k] }, opaque: false, absolute: w.mode & ABSOLUTE != 0, g2t: w.format == G2T16, working: w.format == ferros_sys::window::WORKING, card: None, keys: false })) {
-            // WHY the test: the kernel takes `WINDOWS` windows and the stack may hold more; one more is NEON's frame, never a write past the array.
-            if i == WINDOWS {
-                return Err(Why::Many);
-            }
             carded |= e.card.is_some() && !e.keys;
             // A system window over the whole screen is the only thing on the glass, whatever its pixels say (main.rs `layout_build`): opaque here as there, so nothing behind it is read.
             let alone = w.level == ferros_sys::window::SYSTEM && w.rect == draw::Rect::full(width, height);
@@ -776,14 +791,11 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     let xy = |x: i32, y: i32| (x as u64) | (y as u64) << 16;
     u[slot::RECT as usize] = xy(r.x0, r.y0) | xy(r.x1, r.y1) << 32;
     u[slot::GRID as usize] = blocks as u64 | ((1. / blocks as f32).to_bits() as u64) << 32;
-    for (i, w) in wins.iter().enumerate() {
-        let s = slot::WIN as usize + 4 * i;
-        u[s..s + 4].copy_from_slice(&w.words());
-        // The window's surface said as written, a screen of it (ferros_sys::gpu `wrote`, nothing on a device): its owner writes it and this job reads it.
-        #[cfg(target_arch = "wasm32")]
-        if w.card.is_none() {
-            ferros_sys::gpu::wrote(unsafe { (crate::SURFS + w.slot * ferros_sys::SURFACE_BYTES + crate::PORCH) as *const u8 }, width * height * 8);
-        }
+    table_put(c, &wins[..n], &mut u);
+    // Each window's surface said as written, a screen of it (ferros_sys::gpu `wrote`, nothing on a device): its owner writes it and this job reads it.
+    #[cfg(target_arch = "wasm32")]
+    for w in wins[..n].iter().filter(|w| w.card.is_none()) {
+        ferros_sys::gpu::wrote(unsafe { (crate::SURFS + w.slot * ferros_sys::SURFACE_BYTES + crate::PORCH) as *const u8 }, width * height * 8);
     }
     present_words(c, &mut u, slot::PLIGHT, slot::PCODE, Some(slot::SET), Some(slot::SET_ABS), None);
     let nu = slot::RESERVED as usize + kernel::CONSTS.len();
@@ -1614,7 +1626,7 @@ pub fn check(k: usize, width: usize, height: usize) -> Option<(u64, u64, u32, u3
     }
     let (wins, n) = eligible(width, height).ok()?;
     let named = VIEW_NAMED.load(Ordering::Acquire);
-    if wins[..n].iter().any(|w| (named >> (4 * w.slot)) & 15 != live_gen(w.slot) as u64) {
+    if wins[..n].iter().filter(|w| w.card.is_none()).any(|w| (named >> (4 * w.slot)) & 15 != live_gen(w.slot) as u64) {
         return None;
     }
     front_update(width, height);
@@ -1631,11 +1643,9 @@ pub fn check(k: usize, width: usize, height: usize) -> Option<(u64, u64, u32, u3
     u[slot::RECT as usize] = (width as u64 | (height as u64) << 16) << 32;
     u[slot::GRID as usize] = blocks as u64 | ((1. / blocks as f32).to_bits() as u64) << 32;
     u[slot::SCREEN as usize] = width as u64 | (crate::neon::TURN[k] as u64 | on(0) << 8 | on(1) << 16 | on(2) << 24) << 32;
-    for (i, w) in wins.iter().enumerate() {
-        let s = slot::WIN as usize + 4 * i;
-        u[s..s + 4].copy_from_slice(&w.words());
-        // The window's surface said as written, a screen of it (ferros_sys::gpu `wrote`, nothing on a device): its owner writes it and this job reads it.
-        #[cfg(target_arch = "wasm32")]
+    table_put(c, &wins[..n], &mut u);
+    #[cfg(target_arch = "wasm32")]
+    for w in wins[..n].iter().filter(|w| w.card.is_none()) {
         ferros_sys::gpu::wrote(unsafe { (crate::SURFS + w.slot * ferros_sys::SURFACE_BYTES + crate::PORCH) as *const u8 }, width * height * 8);
     }
     present_words(c, &mut u, slot::PLIGHT, slot::PCODE, Some(slot::SET), Some(slot::SET_ABS), None);

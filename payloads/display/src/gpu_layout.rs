@@ -257,8 +257,21 @@ pub fn deck_layout(width: usize, height: usize, extra: usize, keys_page: usize) 
 /// A front pixel with nothing in front of the scene: the scene goes out as it came, its own no-dither bit kept (main.rs `glass_front`'s early return).
 pub const PASS: u64 = 0x7FFF << 49;
 
-/// The windows a job composes: at most this many, frontmost first, folded front to back where they overlap (`gpu.rs` `eligible`).
-pub const WINDOWS: usize = 4;
+/// The windows' table (gpu_kernel.rs step 1; owner, 2026-12-22: "Can we not do five hundred layers on the GPU?"): an entry a window or layer a job composes, frontmost first, `WIN_WORDS` u32 each (`win::*`), as many as are up; the kernel walks it, so no count is built into it.
+/// In the block from `WIN_TABLE_AT`, past the thresholds and under the layered kernel's words: room for 3872 entries, which gpu.rs holds against the surfaces a display has (`table_put`).
+pub const WIN_TABLE_AT: usize = BLUE_AT + (4 << 10);
+pub const WIN_TABLE_ROOM: usize = L_AT - WIN_TABLE_AT;
+pub const WIN_WORDS: usize = 1 << 3;
+/// An entry's words: its pixel 0 as a u64 index from its base (an app's surface from `slot::SURF`, a layer of the display's own from `slot::OWN`); its flags (bit 0 opaque, bit 1 absolute (ferros_sys `window::ABSOLUTE`), bit 2 fluor's G2t16 (α and darkness) rather than g2t codes, bit 3 working values (ferros_sys `window::WORKING`), each channel read thru `WBAKE`'s table, bit 4 canvas pixels (draw.rs `Px`: the card's layer, the keys'), bit 5 a layer of the display's own); its rect [x0 | y0 << 16], [x1 | y1 << 16]; its ring's rect [x0 | x1 << 16], [y0 | y1 << 16]; the ring's origin.
+pub mod win {
+    pub const PIXEL0: i16 = 0;
+    pub const FLAGS: i16 = 1;
+    pub const RECT0: i16 = 2;
+    pub const RECT1: i16 = 3;
+    pub const RING0: i16 = 4;
+    pub const RING1: i16 = 5;
+    pub const ORIGIN: i16 = 6;
+}
 
 /// The kernel's uniform slots (the caller's: the kernel's own constants follow from `RESERVED`).
 pub mod slot {
@@ -274,10 +287,15 @@ pub mod slot {
     pub const GRID: u8 = 4;
     /// [the screen's width][the phase's turn of the thresholds (neon.rs `TURN`) | bit 4 the frame alone (the capture's job, gpu.rs `SCENE_ONLY`: each pixel as it stands before the present, its g2t codes and its no-dither bit, two words at `PHASE`, eight bytes a pixel, and no phase word) | the channels' masks << 8 (a byte each, R G B: G#FF on, 0 off)].
     pub const SCREEN: u8 = 5;
-    /// Window w's four slots from `WIN + 4 w`: its pixel 0's address, [x0 | y0 << 16][x1 | y1 << 16] its rect, [x0 | x1 << 16][y0 | y1 << 16] its ring's rect, [the ring's origin][bit 0 opaque, bit 1 absolute (ferros_sys `window::ABSOLUTE`), bit 2 fluor's G2t16 (α and darkness) rather than g2t codes, bit 3 working values (ferros_sys `window::WORKING`), each channel read thru `WBAKE`'s table, bit 4 canvas pixels (draw.rs `Px`: codes premultiplied, α in the top 16 bits), the permission card's layer].
-    pub const WIN: u8 = 6;
+    /// The windows' table's word 0 (`WIN_TABLE_AT`).
+    pub const WINS: u8 = 6;
+    /// The bases an entry's pixel 0 is reckoned from: the apps' surfaces' (surface 0's first byte in the GPU's view) and the display's own block's.
+    pub const SURF: u8 = 7;
+    pub const OWN: u8 = 8;
+    /// [the table's entries][0].
+    pub const COUNT: u8 = 9;
     /// The present (present.rs, gpu_kernel.rs `Present`): the light table (`P_LIGHT_AT`), the code table (`P_CODE_AT`), the room's set's words and the absolute windows' (`set_words`, `SET_SLOTS` each).
-    pub const PLIGHT: u8 = WIN + 4 * super::WINDOWS as u8;
+    pub const PLIGHT: u8 = 10;
     pub const PCODE: u8 = PLIGHT + 1;
     pub const SET: u8 = PCODE + 1;
     pub const SET_ABS: u8 = SET + super::SET_SLOTS;
