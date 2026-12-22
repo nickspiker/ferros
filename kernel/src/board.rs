@@ -66,7 +66,7 @@ pub fn keys() -> Keys {
 
 /// The hv's reserved 64 MiB (ferros_hv main.rs HV_BASE, the same per-board choice there): husky's the last of its 12 GB; akita's at G#9_0000_0000, since on its August boot chain the top of DRAM hangs the core that touches it at the handoff (2026-11-06), even a read. The words the hv leaves for ferros sit at fixed offsets in it.
 pub fn hv_base() -> usize {
-    if akita() { 0x9_0000_0000 } else { 0xA_FC00_0000 }
+    if akita() { 0x9_0000_0000 } else if komodo() { 0xB_FC00_0000 } else { 0xA_FC00_0000 }
 }
 /// The hv's gate mark ("GATEFORR", then its telemetry word), in its report page (ferros_hv gate.rs GATE_MARK_ADDR).
 pub fn hv_gate_mark() -> usize {

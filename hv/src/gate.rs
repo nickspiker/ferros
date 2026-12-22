@@ -586,6 +586,10 @@ pub fn android_from_slot_a(dtb: usize) -> bool {
     if cfg!(hv_akita) {
         return false;
     }
+    // komodo: Android lives on slot b, the slot ferros starts from, and its slot a is marked unbootable. Rewritten to _a (four runs, 2026-12-22) Android was handed slot a's partitions and each run ended at the bootloader's red screen with its EIO record set.
+    if cfg!(hv_komodo) {
+        return false;
+    }
     let Some((data, size, csum_at)) = bootconfig(dtb) else { return false };
     let le32 = |a: usize| u32::from_le_bytes(unsafe { read_volatile(a as *const [u8; 4]) });
     // Every assignment of slot b, in each form bootconfig allows. ABL writes the override form, `androidboot.slot_suffix:=_b`, after an `_a` from vendor_boot's own bootconfig, and the last assignment wins (read from RAM after an Android boot, 2026-10-28: the gate had matched only `= "_b"`, so Android launched from slot b ran on slot b's partitions). The `_b` is the key's last byte but one or its last byte.

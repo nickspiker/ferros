@@ -6,9 +6,15 @@ fn main() {
     if akita {
         println!("cargo:rustc-cfg=hv_akita");
     }
+    // komodo (FERROS_HV_BOARD=komodo): the last 64 MiB of its 16 GB, G#B_FC00_0000, as husky's is the last of its 12 GB. Its Android kernel of cp1a.260505.005 declares G#229_0000, which with the pad rounds up to the same G#260_0000.
+    println!("cargo:rustc-check-cfg=cfg(hv_komodo)");
+    let komodo = std::env::var("FERROS_HV_BOARD").map(|v| v == "komodo").unwrap_or(false);
+    if komodo {
+        println!("cargo:rustc-cfg=hv_komodo");
+    }
     let out_dir = std::env::var("OUT_DIR").unwrap();
     // With it the image size its headers declare (the ARM64 header and the PE stub's three fields, header.s): the pad (G#18_0000) and the board's Android kernel's image_size, rounded up to 2 MiB (husky's kernel of cp1a.260505.005, the build the Pro runs since 2026-12-10, gives G#260_0000, where its October kernel's G#226_0000 gave G#240_0000; akita's G#22A_0000 gives G#260_0000). One number for all four fields: an ARM64 size that disagrees with the PE stub's hangs akita's bootloader before the hv's first instruction (2026-11-06). `ferros-mkimg gate` checks it against the Image it packs.
-    std::fs::write(std::path::Path::new(&out_dir).join("hv_base.ld"), if akita { "HV_BASE = 0x900000000;\n__hv_image_size = 0x2600000;\n" } else { "HV_BASE = 0xAFC000000;\n__hv_image_size = 0x2600000;\n" }).unwrap();
+    std::fs::write(std::path::Path::new(&out_dir).join("hv_base.ld"), if akita { "HV_BASE = 0x900000000;\n__hv_image_size = 0x2600000;\n" } else if komodo { "HV_BASE = 0xBFC000000;\n__hv_image_size = 0x2600000;\n" } else { "HV_BASE = 0xAFC000000;\n__hv_image_size = 0x2600000;\n" }).unwrap();
     println!("cargo:rustc-link-arg=-L{out_dir}");
     println!("cargo:rustc-link-arg=-Thv/hv.ld");
     println!("cargo:rerun-if-changed=hv/hv.ld");

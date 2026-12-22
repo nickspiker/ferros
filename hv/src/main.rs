@@ -14,7 +14,7 @@ use core::ptr::{read_volatile, write_volatile};
 
 /// 64 MiB in the LOW DRAM bank, just under the secure carveout at G#B620_0000 and clear of where ABL stages the boot images (G#A000_0000..G#AA00_0000) and keeps its heap (G#F8B3_C000). It was the last 64 MiB of DRAM (G#A_FC00_0000) first: the high bank reads as decayed cells after every reset, and Android under the hv lost cores to silent hangs after a minute of idling with nothing in the hv's log — consistent with that bank, or the hv's part of it, not being kept refreshed under deep idle either (2026-10-17).
 /// The board (build.rs, FERROS_HV_BOARD): the last 64 MiB of husky's 12 GB, or akita's middle of the high bank (the top of its DRAM is out of reach at the handoff on its August boot chain, build.rs). Every other address in the reservation below is an offset from it, and ferros reads the same offsets (ferros_kernel board.rs hv_base).
-const HV_BASE: u64 = if cfg!(hv_akita) { 0x9_0000_0000 } else { 0xA_FC00_0000 };
+const HV_BASE: u64 = if cfg!(hv_akita) { 0x9_0000_0000 } else if cfg!(hv_komodo) { 0xB_FC00_0000 } else { 0xA_FC00_0000 };
 const HV_SIZE: u64 = 0x400_0000;
 /// Where the patched DTB goes: the megabyte below the reserved region, ordinary RAM that Linux reserves itself once it has read the tree from there.
 const DTB_COPY: u64 = HV_BASE - 0x10_0000;
@@ -1471,6 +1471,10 @@ fn trap(frame: &mut [u64; 32]) {
                     return;
                 }
             }
+            // komodo's capture builds: Linux's reset (PSCI SYSTEM_RESET, SYSTEM_RESET2) is done by the watchdogs, the reboot mode Linux stamped left as it is, so the ring with the oracle's lines is still there at the next start (`chord::watchdog_reset`).
+            if cfg!(hv_komodo) && cfg!(hv_oracle) && (fid == 0x8400_0009 || fid == 0xC400_0012) {
+                chord::watchdog_reset(b"\nferros hv: Linux asked for a reset -- by the watchdogs, the ring kept\n", false);
+            }
             // Every trapped SMC is forwarded to EL3 from here and the guest resumed past it. The three PSCI calls that carry a re-entry point have it rewritten to `_secondary`; everything else passes through untouched. (The native-SMC re-execution window, breakpoint-stepped from EL1, was removed 2026-10-19: it existed to chase a caller-EL theory that the memory-corruption root cause disproved, and plain forwarding from EL2 booted Android before the window was ever written.)
             match fid {
                 SMC_CMD_PREPARE_PD_ONOFF => {
@@ -1900,6 +1904,12 @@ mod chord {
 
     /// The bootloader's fastboot, by the path measured to land there: the fastboot reboot mode stamped through EL3, the reset marked clean in the DSS header, the cluster watchdogs fired (~20 s). Never returns.
     pub fn to_fastboot(why: &[u8]) -> ! {
+        watchdog_reset(why, true)
+    }
+
+    /// The reset alone, the reboot mode left as it stands when `stamp` is false: the reset marked clean in the DSS header and the cluster watchdogs fired. Never returns.
+    /// komodo's capture builds answer Linux's own reset call with it (the SMC trap): measured on ferros there, a reset by the firmware loses the RAM log and one by the watchdogs keeps it, and the next start from the slot is ferros, which reads the ring (`ferros-bridge read FD3FF000 200000`).
+    pub fn watchdog_reset(why: &[u8], stamp: bool) -> ! {
         super::pstore::log(&[why]);
         unsafe {
             write_volatile((DSS_HEADER + 0x300) as *mut u32, 0xCAFE);
@@ -1908,8 +1918,10 @@ mod chord {
                 write_volatile((DSS_HEADER + 0x500 + cpu * 4) as *mut u32, 0);
             }
             asm!("dsb sy");
-            asm!("smc #0", inout("x0") SMC_CMD_PRIV_REG => _, inout("x1") PMU_REBOOT_CMD => _, inout("x2") 1u64 => _, inout("x3") REBOOT_MODE_BOOTLOADER => _,
-                out("x4") _, out("x5") _, out("x6") _, out("x7") _, out("x8") _, out("x9") _, out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _, out("x15") _, out("x16") _, out("x17") _);
+            if stamp {
+                asm!("smc #0", inout("x0") SMC_CMD_PRIV_REG => _, inout("x1") PMU_REBOOT_CMD => _, inout("x2") 1u64 => _, inout("x3") REBOOT_MODE_BOOTLOADER => _,
+                    out("x4") _, out("x5") _, out("x6") _, out("x7") _, out("x8") _, out("x9") _, out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _, out("x15") _, out("x16") _, out("x17") _);
+            }
             for &wdt in &WATCHDOGS {
                 write_volatile(wdt as *mut u32, 0);
                 ms(1);
@@ -2093,7 +2105,7 @@ mod fdt {
         let head = insert_at - src;
         copy(dst, src, head);
         let mut q = dst + head;
-        for (name, base, size) in [(if cfg!(hv_akita) { b"hv@900000000\0\0\0\0" } else { b"hv@afc000000\0\0\0\0" }, super::HV_BASE, super::HV_SIZE)] {
+        for (name, base, size) in [(if cfg!(hv_akita) { b"hv@900000000\0\0\0\0" } else if cfg!(hv_komodo) { b"hv@bfc000000\0\0\0\0" } else { b"hv@afc000000\0\0\0\0" }, super::HV_BASE, super::HV_SIZE)] {
             wr32(q, BEGIN_NODE);
             q += 4;
             for (k, &c) in name.iter().enumerate() {

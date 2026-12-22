@@ -2090,3 +2090,19 @@ What differs from husky, measured:
 Read: the sensor's word at G#0000 is G#08EF. The actuator acknowledges. The lens and OIS controller does not acknowledge, unexplained.
 Not known yet, and each needs a capture of Android's own start under the hypervisor: the sensor's register program, which CSI link it is on, the PHY's settings, the front end's and the PDMA's programs. The hypervisor has not run on komodo.
 The other three (`taotie-front` on hsi2c_3 at G#1A, `taotie-uw` on hsi2c_2 at G#1A, `taotie-tele` on hsi2c_1 at G#33) are not tried.
+
+## komodo: the capture session (2026-12-22)
+Android on komodo runs its camera under an oracle hv, and the main sensor's bus traffic is read back: tools/komodo-hv-camcap.sh (`build`, `capture <out>`, `decode <out>`).
+How it differs from the 8a's and the Pro's sessions:
+- Nothing is flashed. The image ([hv | komodo's own Android kernel], hv board `komodo`, its 64 MiB at G#B_FC00_0000) goes by `fastboot boot`, and Android runs from slot b's own partitions beside the seed in `boot_b`.
+- The hv leaves Android's slot as the bootloader gave it. Husky's rule (rewrite to _a) handed Android slot a's partitions: four runs ended at the bootloader's red screen with its EIO record set in devinfo (cleared from ferros, `diag "devinfo kv ..."`).
+- pKVM as shipped, enabled: Android runs under the hv so (its kernel at EL1, KVM absent), which husky and the 8a were never tried with. The setting lives in devinfo's second block: `fastboot oem pkvm disable` was undone by restoring that block's copy of 2026-12-16. ferros starts and opens its identity the same either way.
+- No root. The log does not come from Android's next boot: Linux's reset call is done by the hv's watchdogs (hv main.rs `watchdog_reset`), the next start from the slot is ferros, and `ferros-bridge read FD3FF000 200000` reads the ring.
+- The bootloader keeps the ring on some of those starts and writes its own log over it on others (3 kept of 5). Why is not known. A capture that comes back with no oracle lines is run again.
+What was captured, Pixel Camera's default photo mode, 12 s open (keys/komodo/captures-2026-12-22):
+- 3206 transfers to G#3D on hsi2c_5: the identity read (G#08EF, as ferros read it), 1338 transfers before the stream on (G#0100 = G#0103), the exposure and gain writes of the stream, the stream off.
+- One firmware upload of 6618 bytes. Each capture lost one of its bytes to a kernel line landing on the hv's line in the ring; the two captures lost different bytes and agree on every other, so the whole upload was put together from the two (blake3 83ad7208eb34d176 of the transfer). A later capture by the tool held it whole, three times in one session, with that same hash.
+- The init table (22669 bytes, blake3 00a68f39...) is in the keys folder, not the repository.
+The mode as the sensor's own registers say it: output 4080 by 3072 at 10 bits, the array G#0010 to G#3FCF by G#0010 to G#300F (16320 by 12288 in its own coordinates), line length G#18B0, frame length G#2958, the external clock word G#1800 (24 MHz), PLL words 0300 = 8, 0302 = 1, 0304 = 3, 0306 = G#F5, 0308 = 8, 030A = 2, 030C = 1, 030E = 3, 0310 = G#A6, lane word 0114 = G#0301.
+Open against that: the tree names 26 MHz for the master clock and the sensor is told 24, so the clock ferros gives it (CIS_CLK3 with mux 0 and divider 0) is to be read under Android before a stream is tried.
+Not captured yet: which CSI link and its PHY settings, the front end's and the PDMA's programs, the other three cameras, any mode but this one.
