@@ -2925,6 +2925,10 @@ impl FluorApp<G2t16> for Lumis {
         });
         self.changed = true;
         self.menu = Some(app::menu_new(width, height, DENSITY_DPI, camera_infos(&self.cameras)));
+        // The camera right refused (its slot empty, `list`): the menu says so, and the mount still works (the owner, 2026-12-22: "if they deny cam and allow bluetooth technically they could connect to the mount").
+        if let Some(menu) = self.menu.as_mut() {
+            menu.set_camera_off(!sys::held(CAMERA));
+        }
         self.menu_dirty = true;
         self.menu_fresh = true;
         ctx.window.request_redraw();
