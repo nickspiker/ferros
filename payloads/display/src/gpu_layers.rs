@@ -170,7 +170,18 @@ pub fn record() -> Compiled {
         let j = U::splat(q * wg) + i;
         let x = U::select(is_left, axis - U::splat(1) - j, axis + j);
         let inside = j.lt(n) & x.ge(x0) & x.lt(x1);
-        ssa::when(inside, (), || {
+        // The noise alone (`slot::SCREEN` bit 4 of its second word, gpu.rs `noise_job`): the window stands among others, the windows' kernel folds its pixel layers and reads this pixel's noise as an opaque window behind them.
+        // Each pixel of the rect inside the clip: its baked noise as g2t codes, two words at `PHASE` (the noise's layer), its no-dither bit 0.
+        let alone: M = (ssa::uniform(slot::SCREEN, 1) & U::splat(16)).ne(zero);
+        ssa::when(inside & alone & x.ge(c0 & low) & y.ge(c0 >> 16) & x.lt(c1 & low) & y.lt(c1 >> 16), (), || {
+            let at = y.wrapping_mul(w) + x;
+            let (nlo, nhi) = (ssa::shared_load(j, 3, scan_bytes as i16), ssa::shared_load(j, 3, scan_bytes as i16 + 4));
+            let nz = bake(nlo, nhi, &odt);
+            // The bake's codes are the code table's entries, at most the panel's top (2^16 − 1), so each stays in its field.
+            ssa::store_at(slot::PHASE, at, 3, 0, nz[0] | (nz[1] << 16));
+            ssa::store_at(slot::PHASE, at, 3, 4, nz[2]);
+        });
+        ssa::when(inside & !alone, (), || {
             let at = y.wrapping_mul(w) + x;
             // 0. The pixel layers, front to back, in codes.
             let mut acc = [zero; 3];

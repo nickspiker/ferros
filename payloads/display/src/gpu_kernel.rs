@@ -185,12 +185,14 @@ pub fn record() -> Compiled {
                 // An opaque window's pixel covers whole, whatever its bits say; a transparency of one step is opaque too (fluor's α 65535 has no Q14 form; main.rs `PARTIAL`).
                 let tp = U::select(g2t | canvas, gt, ct);
                 let tp = U::select(opaque | tp.lt(U::splat(2)), zero, tp);
-                let keep = U::from_mask(opaque | canvas | !clear);
+                // A layered window's own entries (gpu.rs `eligible`): a pixel layer (bit 8), where a see-through pixel adds nothing though the layer is opaque (layered.rs `row`), and the black past its noise (bit 7), whose channels are nothing whatever the entry's pixels hold.
+                let layer = (flags & U::splat(256)).ne(zero);
+                let keep = U::from_mask((opaque & !layer) | canvas | !clear) & U::from_mask((flags & U::splat(128)).eq(zero));
                 let cr = U::select(g2t, sub(hi & low), lo & low & keep);
                 let cg = U::select(g2t, sub(lo >> 16), (lo >> 16) & keep);
                 let cb = U::select(g2t, sub(lo & low), hi & low & keep);
-                // The frontmost pixel that is not see-through gives the no-dither bit; the frontmost window covering the pixel says whether it is absolute.
-                let first = U::from_mask(p.3.eq(whole) & tp.ne(whole) & !g2t & !canvas);
+                // The frontmost pixel that is not see-through gives the no-dither bit (a window of codes alone: fluor's, a canvas layer and a layered window's entries carry none); the frontmost window covering the pixel says whether it is absolute.
+                let first = U::from_mask(p.3.eq(whole) & tp.ne(whole) & (flags & U::splat(4 | 16 | 128 | 256)).eq(zero));
                 // Absolute (the entry's bit 1) to the word's bit 1, the panel's own codes (its bit 6) to bit 3, each only from the frontmost window covering the pixel.
                 let absolute = U::from_mask((p.4 & U::splat(4)).eq(zero)) & ((flags & U::splat(2)) | ((flags >> 3) & U::splat(8)));
                 let under = |a: U, c: U| a + (c.wrapping_mul(p.3) >> 14);

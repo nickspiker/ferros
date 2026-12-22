@@ -91,7 +91,16 @@ struct Win {
     canvas: bool,
     /// The panel's own codes (bit 6): past the present where nothing stands in front.
     panel: bool,
+    /// A layered window's pixel layer (bit 8).
+    layer: bool,
+    /// Black, whatever the entry's pixels hold (bit 7): a layered window past its noise.
+    black: bool,
+    /// A layer of the display's own that is not canvas pixels (bit 5 without bit 4): a layered window's noise.
+    own: bool,
 }
+
+/// The most a channel of the noise alone may be off the scalar bake, of 65536: one step, the bake's f32 rounding (the kernel's sum of three products against the reference's fused ones), as measured (5 of 6490 pixels, each by 1).
+const NOISE_FAR: u64 = 1;
 
 /// One set of the present as present.rs builds it: the matrix, the roll-off on the pixel's norm (rollfit.rs, the display's own file) or paper's clip, as gpu.rs writes its words.
 struct PSet {
@@ -607,11 +616,12 @@ fn main() {
     }
     for paper in [false, true] {
         println!("the room's set: {}", if paper { "paper's clip" } else { "a roll-off" });
-        // All six windows, overlapping, the card's layer among them (the kernel walks a table, as many as are up); the card over the three that do not overlap; those three; and none at all.
+        // All six windows, overlapping, the card's layer among them, over a layered window's four entries (the kernel walks a table, as many as are up); the card over the three that do not overlap; those three; the layered window alone; and none at all.
         bad |= check(&Pres::new(paper), paper, 0);
         bad |= check(&Pres::new(paper), paper, 2);
         bad |= check(&Pres::new(paper), paper, 3);
         bad |= check(&Pres::new(paper), paper, 6);
+        bad |= check(&Pres::new(paper), paper, 10);
     }
     steps_say();
     std::process::exit(bad as i32);
@@ -655,14 +665,19 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
     }
     // Frontmost first: a see-through window of codes over the others' corners, a fluor window that is not opaque over the middle, the card's layer (canvas pixels), then the three that do not overlap each other.
     let wins = [
-        Win { rect: (40, 5, 75, 30), ring: (0, 0, 0, 0, 0), opaque: false, absolute: false, g2t: false, canvas: false, panel: false },
-        Win { rect: (10, 15, 90, 35), ring: (0, 0, 0, 0, 0), opaque: false, absolute: true, g2t: true, canvas: false, panel: false },
-        Win { rect: (20, 8, 70, 33), ring: (0, 0, 0, 0, 0), opaque: false, absolute: false, g2t: false, canvas: true, panel: false },
-        Win { rect: (0, 0, 60, 25), ring: (5, 55, 3, 23, 7), opaque: false, absolute: false, g2t: false, canvas: false, panel: true },
-        Win { rect: (60, 10, 100, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: true, g2t: false, canvas: false, panel: false },
-        Win { rect: (0, 25, 60, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: false, g2t: true, canvas: false, panel: false },
+        Win { rect: (40, 5, 75, 30), ring: (0, 0, 0, 0, 0), opaque: false, absolute: false, g2t: false, canvas: false, panel: false, layer: false, black: false, own: false },
+        Win { rect: (10, 15, 90, 35), ring: (0, 0, 0, 0, 0), opaque: false, absolute: true, g2t: true, canvas: false, panel: false, layer: false, black: false, own: false },
+        Win { rect: (20, 8, 70, 33), ring: (0, 0, 0, 0, 0), opaque: false, absolute: false, g2t: false, canvas: true, panel: false, layer: false, black: false, own: false },
+        Win { rect: (0, 0, 60, 25), ring: (5, 55, 3, 23, 7), opaque: false, absolute: false, g2t: false, canvas: false, panel: true, layer: false, black: false, own: false },
+        Win { rect: (60, 10, 100, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: true, g2t: false, canvas: false, panel: false, layer: false, black: false, own: false },
+        Win { rect: (0, 25, 60, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: false, g2t: true, canvas: false, panel: false, layer: false, black: false, own: false },
+        // A layered window behind them all, as gpu.rs `eligible` enters one: a pixel layer with a ring, an opaque pixel layer, its noise (codes in a layer of the display's own, opaque) and the black past it.
+        Win { rect: (0, 0, 100, 30), ring: (10, 90, 2, 28, 5), opaque: false, absolute: false, g2t: false, canvas: false, panel: false, layer: true, black: false, own: false },
+        Win { rect: (0, 0, 50, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: false, g2t: false, canvas: false, panel: false, layer: true, black: false, own: false },
+        Win { rect: (55, 0, 100, 36), ring: (0, 0, 0, 0, 0), opaque: true, absolute: false, g2t: false, canvas: false, panel: false, layer: false, black: false, own: true },
+        Win { rect: (0, 0, 100, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: false, g2t: false, canvas: false, panel: false, layer: false, black: true, own: true },
     ];
-    // `skip` 0: all six; 2: the card over the three that do not overlap; 3: those three; 6: none.
+    // `skip` 0: all six over the layered window; 2: the card over the three that do not overlap; 3: those three; 6: the layered window alone; 10: none.
     let wins = &wins[skip..];
     // The surfaces: g2t codes, some see-through (bit 63), some with the no-dither bit, channels up to the field's top; the fluor window's α and darkness, a few pixels breaking darkness ≤ α.
     let mut surf = vec![vec![0u64; W * H]; wins.len()];
@@ -709,8 +724,8 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
             use gpu_layout::win;
             let at = SURF + i * SURF_BYTES;
             let mut e = [0u32; gpu_layout::WIN_WORDS];
-            e[win::PIXEL0 as usize] = if w.canvas { at / 8 } else { i * SURF_BYTES / 8 } as u32;
-            e[win::FLAGS as usize] = w.opaque as u32 | (w.absolute as u32) << 1 | (w.g2t as u32) << 2 | (w.canvas as u32) << 4 | (w.canvas as u32) << 5 | (w.panel as u32) << 6;
+            e[win::PIXEL0 as usize] = if w.canvas || w.own { at / 8 } else { i * SURF_BYTES / 8 } as u32;
+            e[win::FLAGS as usize] = w.opaque as u32 | (w.absolute as u32) << 1 | (w.g2t as u32) << 2 | (w.canvas as u32) << 4 | ((w.canvas || w.own) as u32) << 5 | (w.panel as u32) << 6 | (w.black as u32) << 7 | (w.layer as u32) << 8;
             e[win::RECT0 as usize] = w.rect.0 as u32 | (w.rect.1 as u32) << 16;
             e[win::RECT1 as usize] = w.rect.2 as u32 | (w.rect.3 as u32) << 16;
             e[win::RING0 as usize] = w.ring.0 as u32 | (w.ring.1 as u32) << 16;
@@ -758,7 +773,13 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
                         let (rx0, rx1, ry0, ry1, o) = w.ring;
                         let sy = if x >= rx0 && x < rx1 && y >= ry0 && y < ry1 { let (r, h) = (y - ry0 + o, ry1 - ry0); ry0 + if r >= h { r - h } else { r } } else { y };
                         let v = surf[j][sy * W + x];
-                        let (c, tp, fl) = if w.canvas {
+                        let (c, tp, fl) = if w.black {
+                            // Black past a layered window's noise: nothing of the entry's pixels.
+                            ([0; 3], 0, None)
+                        } else if w.layer {
+                            // A layered window's pixel layer (layered.rs `row`): see-through adds nothing though the layer is opaque, and no no-dither bit.
+                            if v >> 63 != 0 { ([0; 3], 16384, None) } else { ([v & 0xFFFF, v >> 16 & 0xFFFF, v >> 32 & 0xFFFF], v >> 49 & 0x3FFF, None) }
+                        } else if w.canvas {
                             ([v & 0xFFFF, v >> 16 & 0xFFFF, v >> 32 & 0xFFFF], 16384 - (v >> 50), None)
                         } else if w.g2t {
                             let a = v >> 48;
@@ -898,19 +919,24 @@ fn layered(pres: &Pres) -> (usize, u32, usize) {
     let marker = 0xA5A5_A5A5u32;
     let mut far = 0u32;
     let (mut wrong, mut outside) = (0usize, 0usize);
-    for (phase, cm) in [(1usize, 0b111u32), (3, 0b011)] {
+    // The noise alone (`lslot::SCREEN` bit 4, gpu.rs `noise_job`), the third run: its buffer past the phase's, each pixel's baked noise against the same scalar bake, the most a channel is off in 16-bit codes, and what was written outside the rect's share of the clip or into the phase.
+    let noise_at = 7usize << 20;
+    const UNWRITTEN: u64 = 0x1234_5678_9ABC_DEF0;
+    let (mut nwrong, mut nfar, mut noutside, mut ntotal) = (0usize, 0u64, 0usize, 0usize);
+    for (phase, cm, alone) in [(1usize, 0b111u32, false), (3, 0b011, false), (1, 0b111, true)] {
         for i in 0..LW * LH {
             mem.bytes[phase_at + 4 * i..phase_at + 4 * i + 4].copy_from_slice(&marker.to_le_bytes());
+            put64(&mut mem, noise_at + 8 * i, UNWRITTEN);
         }
         let on = |b: u32| if cm >> b & 1 == 1 { 0xFFu64 } else { 0 };
         let mut u = [0u64; 64];
         let pair = |a: u64, b: u64| a | b << 32;
         let xy = |x: usize, y: usize| (x | y << 16) as u64;
-        u[ls::PHASE as usize] = VA + phase_at as u64;
+        u[ls::PHASE as usize] = VA + if alone { noise_at } else { phase_at } as u64;
         u[ls::FRONT as usize] = VA + front_at as u64;
         u[ls::BLUE as usize] = VA + blue_at as u64;
         u[ls::RECT as usize] = pair(xy(x0, y0), xy(x1, y1));
-        u[ls::SCREEN as usize] = pair(LW as u64, TURN[phase] as u64 | on(0) << 8 | on(1) << 16 | on(2) << 24);
+        u[ls::SCREEN as usize] = pair(LW as u64, TURN[phase] as u64 | (alone as u64) << 4 | on(0) << 8 | on(1) << 16 | on(2) << 24);
         let rows = (y1 - y0) as u32;
         // Both sides: right first; each reaches from the axis to the rect's far edge on its side.
         u[ls::SIDE as usize] = pair(0, rows as u64);
@@ -957,6 +983,22 @@ fn layered(pres: &Pres) -> (usize, u32, usize) {
             for x in 0..LW {
                 let i = y * LW + x;
                 let got = u32::from_le_bytes(mem.bytes[phase_at + 4 * i..phase_at + 4 * i + 4].try_into().unwrap());
+                let got_noise = u64::from_le_bytes(mem.bytes[noise_at + 8 * i..noise_at + 8 * i + 8].try_into().unwrap());
+                if alone {
+                    // No phase word, and a pixel only inside the rect and the clip.
+                    noutside += (got != marker) as usize;
+                    if !(x >= x0 && x < x1 && y >= y0 && y < y1 && x >= clip.0 && x < clip.2 && y >= clip.1 && y < clip.3) {
+                        noutside += (got_noise != UNWRITTEN) as usize;
+                        continue;
+                    }
+                    let nb = tables::bake_px(nzr[x], &light, &code, &odt, valhall::f16_to_f32);
+                    ntotal += 1;
+                    let d = (0..3).map(|c| (got_noise >> (16 * c) & 0xFFFF).abs_diff(nb[c] as u64)).max().unwrap();
+                    nfar = nfar.max(d).max(got_noise >> 48);
+                    nwrong += (d != 0 || got_noise >> 48 != 0) as usize;
+                    continue;
+                }
+                outside += (got_noise != UNWRITTEN) as usize;
                 if !(x >= x0 && x < x1 && y >= y0 && y < y1) {
                     outside += (got != marker) as usize;
                     continue;
@@ -999,7 +1041,8 @@ fn layered(pres: &Pres) -> (usize, u32, usize) {
         }
     }
     println!("layered: {wrong} words of the owed rects differ (the most by {far} 8-bit codes: the bake's f32 rounding and f16's order), {outside} written outside them");
-    (wrong, far, outside)
+    println!("layered, the noise alone: {nwrong} of {ntotal} pixels differ from the scalar bake (the most by {nfar} of 65536), {noutside} words written outside the rect's share of the clip or into the phase");
+    (wrong, far, outside + noutside + (nfar > NOISE_FAR) as usize)
 }
 
 /// neon.rs `under2` on one pixel (R, G, B, α at 16 bits): `f` in front of `b`, fluor's kernel (one whole 65536, floored, a plain add).

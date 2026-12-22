@@ -78,7 +78,8 @@ pub const BLOCK_LOG2: u32 = 26;
 
 /// The deck's layers in the block (GPU-COMPOSE.md step 6, 2026-12-05): the canvas, an open circle's front layer (the sprite arena when no region is up), the wallpaper with its record, a scrolled page's ring (6.14), the wallpaper's second buffer (2026-12-11, main.rs `WALL_BACK`: a wallpaper is read into the one not shown and the layer flips to it) and the input windows docked under the deck (2026-12-11, main.rs `DOCK_BUF`: the system keyboard's pixels as the canvas holds a pixel, in front of everything of the deck's on its rows), in that order (`DECK_LAYERS` of them), where the GPU reads what the CPU draws.
 /// With no region up the ring's layer is the deck's overlay (main.rs `over_frame`, docs/PUCK-LAYERS.md "The deck's overlay"): what the map draws in front of the deck (its drop targets), read as the text layer, in front of the pucks' circles.
-pub const DECK_LAYERS: usize = 9 + CIRCLE_LAYERS;
+pub const DECK_LAYERS: usize = 10 + CIRCLE_LAYERS;
+/// And one past the keys', 2026-12-22: the layered windows' noise (gpu.rs `noise_job`), a screen of g2t codes the layered kernel writes alone (`lslot::SCREEN` bit 4) and the windows' kernel reads as an opaque window behind a layered window's pixel layers, so a layered window composes among other windows on the GPU.
 /// And one past the card's, the same day: the keys' (main.rs `GKEYS_BUF`, docs/GPU.md "The keys"), a screen of canvas pixels the keys' kernel writes and the windows' kernel reads as a window in front of the keyboard's own.
 /// One more since 2026-12-22, past the circles' room: the permission card's (main.rs `CARD_BUF`, docs/WINDOWS.md "The card"), a screen of canvas pixels the windows' kernel reads as a window between the input windows and the app's.
 /// The layers that are the circles' own buffers' room (sized.rs), past the seven first.
@@ -108,6 +109,8 @@ pub struct DeckLayout {
     pub card: usize,
     /// The keys' layer (main.rs `GKEYS_BUF`), past the card's.
     pub keys_layer: usize,
+    /// The layered windows' noise (gpu.rs `noise_job`), past the keys'.
+    pub noise_layer: usize,
     pub layer: usize,
     /// The tile lists (`tiles_bytes`), after the layers.
     pub tiles: usize,
@@ -250,7 +253,7 @@ pub fn deck_layout(width: usize, height: usize, extra: usize, keys_page: usize) 
     let hit = tiles + tiles_bytes(width, height).next_multiple_of(frame);
     let keys = hit + (width * height * 4).next_multiple_of(frame);
     let end = keys_layout(keys, width, keys_page).end;
-    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, page: base + 6 * layer, circles: base + 7 * layer, card: base + (7 + CIRCLE_LAYERS) * layer, keys_layer: base + (8 + CIRCLE_LAYERS) * layer, layer, tiles, hit, keys, log2: usize::BITS - (end - 1).leading_zeros() }
+    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, page: base + 6 * layer, circles: base + 7 * layer, card: base + (7 + CIRCLE_LAYERS) * layer, keys_layer: base + (8 + CIRCLE_LAYERS) * layer, noise_layer: base + (9 + CIRCLE_LAYERS) * layer, layer, tiles, hit, keys, log2: usize::BITS - (end - 1).leading_zeros() }
 }
 
 
@@ -262,7 +265,7 @@ pub const PASS: u64 = 0x7FFF << 49;
 pub const WIN_TABLE_AT: usize = BLUE_AT + (4 << 10);
 pub const WIN_TABLE_ROOM: usize = L_AT - WIN_TABLE_AT;
 pub const WIN_WORDS: usize = 1 << 3;
-/// An entry's words: its pixel 0 as a u64 index from its base (an app's surface from `slot::SURF`, a layer of the display's own from `slot::OWN`); its flags (bit 0 opaque, bit 1 absolute (ferros_sys `window::ABSOLUTE`), bit 2 fluor's G2t16 (α and darkness) rather than g2t codes, bit 3 working values (ferros_sys `window::WORKING`), each channel read thru `WBAKE`'s table, bit 4 canvas pixels (draw.rs `Px`: the card's layer, the keys'), bit 5 a layer of the display's own, bit 6 the panel's own codes (ferros_sys `window::PANEL`): where nothing stands in front, its codes go to the panel past the present); its rect [x0 | y0 << 16], [x1 | y1 << 16]; its ring's rect [x0 | x1 << 16], [y0 | y1 << 16]; the ring's origin.
+/// An entry's words: its pixel 0 as a u64 index from its base (an app's surface from `slot::SURF`, a layer of the display's own from `slot::OWN`); its flags (bit 0 opaque, bit 1 absolute (ferros_sys `window::ABSOLUTE`), bit 2 fluor's G2t16 (α and darkness) rather than g2t codes, bit 3 working values (ferros_sys `window::WORKING`), each channel read thru `WBAKE`'s table, bit 4 canvas pixels (draw.rs `Px`: the card's layer, the keys'), bit 5 a layer of the display's own, bit 6 the panel's own codes (ferros_sys `window::PANEL`): where nothing stands in front, its codes go to the panel past the present, bit 7 nothing but black (a layered window past its noise: its channels 0 whatever the entry's pixels hold), bit 8 a layered window's pixel layer (layered.rs: a see-through pixel adds nothing though the layer is opaque, and its pixels carry no no-dither bit)); its rect [x0 | y0 << 16], [x1 | y1 << 16]; its ring's rect [x0 | x1 << 16], [y0 | y1 << 16]; the ring's origin.
 pub mod win {
     pub const PIXEL0: i16 = 0;
     pub const FLAGS: i16 = 1;
@@ -666,6 +669,7 @@ pub mod fill {
 #[allow(dead_code)]
 pub mod lslot {
     /// As the step 2 kernel's: the phase, the front layer, the thresholds, the owed rect, [the screen's width][the turn | the channels' masks << 8].
+    /// With bit 4 of `SCREEN`'s second word, the noise alone (gpu.rs `noise_job`): each pixel of the owed rect inside the noise's clip gets its baked noise, g2t codes, eight bytes a pixel at `PHASE` (the noise's layer), and nothing else is read or written: no pixel layer, no front, no phase word.
     pub const PHASE: u8 = 0;
     pub const FRONT: u8 = 1;
     pub const BLUE: u8 = 2;

@@ -106,7 +106,7 @@ fn cores(why: Why) -> bool {
         l.s(match why {
             Why::Off => &b"the GPU compose is off or not ready"[..],
             Why::Capture => b"a capture is being taken",
-            Why::Layered => b"a layered window with another window up, or one the GPU is not ready for (its view, its kernel)",
+            Why::Layered => b"a layered window the GPU is not ready for (its view, its kernel, a failed job)",
             Why::Kind => b"a window with a blend mode, or of a format the kernel does not read",
             Why::View => b"a window's surface is not in the GPU's view yet (asked for)",
             Why::Job => b"a GPU job did not end done",
@@ -550,6 +550,23 @@ pub fn view(k: usize, map: usize, seed: u32, mask: u32, width: usize, height: us
     Some(e.gpu_ticks().unwrap_or(0) * 1_000_000 / ferros_sys::freq())
 }
 
+/// What an entry of the windows' table is.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// An app's window, its pixels a surface.
+    Window,
+    /// The permission card's layer (main.rs `CARD`).
+    Card,
+    /// The keys' layer (main.rs `GKEYS`).
+    Keys,
+    /// A layered window's pixel layer (layered.rs `Pix`), its pixels a surface.
+    Layer,
+    /// A layered window's noise inside its clip (the noise's layer, written by `noise_job`); `slot` is then the window, not a surface.
+    Noise,
+    /// A layered window past its layers and its noise: black, opaque (layered.rs `row`).
+    Black,
+}
+
 /// A window as a job reads it.
 #[derive(Clone, Copy)]
 struct Wn {
@@ -565,8 +582,8 @@ struct Wn {
     working: bool,
     /// The permission card's layer and not a window: where its pixel 0 lies in the block (canvas pixels, a screen of them); `slot` is then no surface.
     card: Option<usize>,
-    /// The layer is the keys' (main.rs `GKEYS`) and not the card's: `card` then names the keys' layer.
-    keys: bool,
+    /// What the entry is: a window, or which layer (`card` then names that layer's place).
+    kind: Kind,
     /// Its pixels are the panel's own codes (ferros_sys `window::PANEL`, Cal's sweep): past the present where nothing stands in front.
     panel: bool,
 }
@@ -579,7 +596,7 @@ impl Wn {
             Some(at) => (at / 8) as u32,
             None => ((self.slot * ferros_sys::SURFACE_BYTES + crate::PORCH) / 8) as u32,
         };
-        e[win::FLAGS as usize] = self.opaque as u32 | (self.absolute as u32) << 1 | (self.g2t as u32) << 2 | (self.working as u32) << 3 | (self.card.is_some() as u32) << 4 | (self.card.is_some() as u32) << 5 | (self.panel as u32) << 6;
+        e[win::FLAGS as usize] = self.opaque as u32 | (self.absolute as u32) << 1 | (self.g2t as u32) << 2 | (self.working as u32) << 3 | ((self.kind == Kind::Card || self.kind == Kind::Keys) as u32) << 4 | (self.card.is_some() as u32) << 5 | (self.panel as u32) << 6 | ((self.kind == Kind::Black) as u32) << 7 | ((self.kind == Kind::Layer) as u32) << 8;
         e[win::RECT0 as usize] = self.rect.x0 as u32 | (self.rect.y0 as u32) << 16;
         e[win::RECT1 as usize] = self.rect.x1 as u32 | (self.rect.y1 as u32) << 16;
         e[win::RING0 as usize] = self.ring.x0 as u32 | (self.ring.x1 as u32) << 16;
@@ -589,8 +606,8 @@ impl Wn {
     }
 }
 
-/// The most entries a frame's table holds: every surface a window, and the display's two layers (the card's, the keys').
-const TABLE_MOST: usize = SURFACES + 2;
+/// The most entries a frame's table holds: every surface a window, each a layered one of `layered::PIX` pixel layers, its noise and its black, and the display's two layers (the card's, the keys').
+const TABLE_MOST: usize = SURFACES * (crate::layered::PIX + 2) + 2;
 // The table's room in the block holds them all, and the kernel's walk counts them exactly (its counter an f32, to 2^24).
 // An entry's pixels are reached by 32 bits of arithmetic on its base's low word (valhall's loads; the page's shader works an address out the same way): the surfaces' base's low word is 0, so every surface must lie within 2^32 bytes of it, and the block's is `ARENA_VA`'s, 2^31, which leaves a block of 2^31 bytes (`block_early` refuses a larger one).
 const _: () = assert!(TABLE_MOST * WIN_WORDS * 4 <= WIN_TABLE_ROOM && TABLE_MOST < 1 << 24 && (SURFACES * ferros_sys::SURFACE_BYTES) as u64 <= 1u64 << 32 && (ferros_sys::gpu::SURFACES_VA + ferros_sys::SURFACES_WINDOW - ferros_sys::gpu::SURFACES_PA) as u32 == 0 && ferros_sys::gpu::ARENA_VA == 1 << 31);
@@ -688,16 +705,17 @@ fn present_words(c: &Ctx, u: &mut [u64; 64], light: u8, code: u8, set: Option<u8
 fn eligible(width: usize, height: usize) -> Result<([Wn; TABLE_MOST], usize), Why> {
     let (ord, n) = front_order();
     // The permission card (main.rs `CARD`), a layer of its own between the input windows and the app's: one of the kernel's windows while it is up.
-    let card = crate::card_layer().zip(unsafe { DECK }).map(|(rect, d)| Wn { slot: 0, rect, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: Some(d.card), keys: false, panel: false });
+    let card = crate::card_layer().zip(unsafe { DECK }).map(|(rect, d)| Wn { slot: 0, rect, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: Some(d.card), kind: Kind::Card, panel: false });
     // The keys (main.rs `GKEYS`; docs/GPU.md "The keys"): their layer directly in front of the keyboard's own window.
-    let gkeys = crate::gkeys_layer().zip(unsafe { DECK }).map(|((rect, base), d)| (base, Wn { slot: 0, rect, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: Some(d.keys_layer), keys: true, panel: false }));
-    let none = Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: None, keys: false, panel: false };
+    let gkeys = crate::gkeys_layer().zip(unsafe { DECK }).map(|((rect, base), d)| (base, Wn { slot: 0, rect, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: Some(d.keys_layer), kind: Kind::Keys, panel: false }));
+    let none = Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: None, kind: Kind::Window, panel: false };
     let mut out = [none; TABLE_MOST];
     let mut i = 0;
     let mut carded = card.is_none();
     for &(k, w) in &ord[..n] {
         // A window of the panel's own codes (`PANEL`, Cal's sweep) is NEON's: the kernel presents every pixel.
-        if (w.format != BAKED && w.format != G2T16 && w.format != ferros_sys::window::WORKING) || w.mode & MODE_MASK != 0 {
+        let layered = w.format == crate::layered::FORMAT;
+        if (w.format != BAKED && w.format != G2T16 && w.format != ferros_sys::window::WORKING && !layered) || w.mode & MODE_MASK != 0 {
             return Err(Why::Kind);
         }
         let rect = w.rect.clip(width, height);
@@ -706,11 +724,32 @@ fn eligible(width: usize, height: usize) -> Result<([Wn; TABLE_MOST], usize), Wh
             continue;
         }
         // The card goes in before the first app window, behind every window of a level above.
-        for e in gkeys.filter(|g| g.0 == k).map(|g| g.1).into_iter().chain(card.filter(|_| !carded && w.level == ferros_sys::window::APP)).chain(core::iter::once(Wn { slot: unsafe { PIXELS[k] } as usize, rect, ring: unsafe { RINGS[k] }, opaque: false, absolute: w.mode & ABSOLUTE != 0, g2t: w.format == G2T16, working: w.format == ferros_sys::window::WORKING, card: None, keys: false, panel: w.mode & crate::PANEL != 0 })) {
-            carded |= e.card.is_some() && !e.keys;
+        for e in gkeys.filter(|g| g.0 == k).map(|g| g.1).into_iter().chain(card.filter(|_| !carded && w.level == ferros_sys::window::APP)).chain((!layered).then(|| Wn { slot: unsafe { PIXELS[k] } as usize, rect, ring: unsafe { RINGS[k] }, opaque: false, absolute: w.mode & ABSOLUTE != 0, g2t: w.format == G2T16, working: w.format == ferros_sys::window::WORKING, card: None, kind: Kind::Window, panel: w.mode & crate::PANEL != 0 })) {
+            carded |= e.kind == Kind::Card;
             // A system window over the whole screen is the only thing on the glass, whatever its pixels say (main.rs `layout_build`): opaque here as there, so nothing behind it is read.
             let alone = w.level == ferros_sys::window::SYSTEM && w.rect == draw::Rect::full(width, height);
             out[i] = Wn { opaque: e.card.is_none() && (alone || w.mode & OPAQUE != 0), ..e };
+            i += 1;
+        }
+        // A layered window (layered.rs): its pixel layers front to back, each an entry of its own surface inside the window's rect; its noise inside its clip, opaque (the noise's layer, which `noise_job` writes before the frame's jobs); and black past both, opaque, as NEON's row of it is (`layered::row`).
+        if layered {
+            let Some(d) = (unsafe { DECK }) else { return Err(Why::Layered) };
+            if let Some(s) = unsafe { crate::layered::STACKS[k] } {
+                for p in &s.pix[..s.n] {
+                    let pr = p.rect.intersect(rect);
+                    if pr.is_empty() {
+                        continue;
+                    }
+                    out[i] = Wn { slot: p.slot, rect: pr, ring: p.ring, opaque: p.opaque, kind: Kind::Layer, ..none };
+                    i += 1;
+                }
+                let nr = s.noise.map_or(draw::Rect::EMPTY, |nz| nz.clip.intersect(rect));
+                if !nr.is_empty() {
+                    out[i] = Wn { slot: k, rect: nr, opaque: true, kind: Kind::Noise, card: Some(d.noise_layer), ..none };
+                    i += 1;
+                }
+            }
+            out[i] = Wn { slot: k, rect, opaque: true, kind: Kind::Black, card: Some(d.noise_layer), ..none };
             i += 1;
         }
     }
@@ -718,7 +757,7 @@ fn eligible(width: usize, height: usize) -> Result<([Wn; TABLE_MOST], usize), Wh
 }
 
 /// Rect `r` (clipped to the screen) of the phases `mask` names composed on the GPU, one job a phase, waited for; the hit map's share of its rows with it on the CPU, as `hits` says (hit.rs `Write`). False when step 2 does not compose this frame (`eligible`, the switch, the view, a failed job): the caller publishes it on NEON as before.
-/// With `SCENE_ONLY` in `mask` (the capture's job, main.rs `frame_capture`): one job writes rect `r`'s frame as it stands before the present (the windows folded, the card among them, under the bars and the glass's edge; g2t codes and the no-dither bit, eight bytes a pixel) into the check's buffer, row `r.y0` at its start, and nothing else: no phase, no hit row, no count of a frame. False where the frame is not this kernel's (`eligible`, a layered window, the view), with nothing written.
+/// With `SCENE_ONLY` in `mask` (the capture's job, main.rs `frame_capture`): one job writes rect `r`'s frame as it stands before the present (the windows folded, the card among them, under the bars and the glass's edge; g2t codes and the no-dither bit, eight bytes a pixel) into the check's buffer, row `r.y0` at its start, and nothing else: no phase, no hit row, no count of a frame. False where the frame is not this kernel's (`eligible`, the view, a layered window's noise not written), with nothing written.
 pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit::Write) -> bool {
     let scene_only = mask & SCENE_ONLY != 0;
     // The hit map's development view (hit.rs): its phase is painted whole from the map as it comes round (`hit::on_layer`), never here; the phases written are the others, as NEON's publish leaves it out (main.rs `publish_app_rows`).
@@ -739,17 +778,12 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     if unsafe { crate::CAPTURE } != 0 {
         return cores(Why::Capture);
     }
-    // A layered window (step 4): the layered kernel when it is the only window up, else NEON's.
+    // A layered window (step 4) that is the only thing up, no card and no keys' layer with it: the layered kernel composes it whole, one job a phase.
+    // Among other windows (owner, 2026-12-22: "ZERO CPU fallbacks"), or for the frame alone, it is entries of the windows' table as any window is (`eligible`), its noise written first (`noise_job`).
     let (ord, nw) = front_order();
-    if ord[..nw].iter().any(|&(_, w)| w.format == crate::layered::FORMAT) {
-        // The layered kernel has no frame alone: a capture of a layered window is the cores'.
-        if scene_only {
-            return false;
-        }
-        if nw == 1 && compose_layered(ord[0].0, r, mask, width, height, hits) {
-            return true;
-        }
-        return cores(Why::Layered);
+    let layered = ord[..nw].iter().any(|&(_, w)| w.format == crate::layered::FORMAT);
+    if layered && !scene_only && nw == 1 && crate::card_layer().is_none() && crate::gkeys_layer().is_none() {
+        return compose_layered(ord[0].0, r, mask, width, height, hits) || cores(Why::Layered);
     }
     let (wins, n) = match eligible(width, height) {
         Ok(e) => e,
@@ -781,6 +815,22 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     // SAFETY: `READY` was read above (Acquire), and only this thread uses the context after it.
     let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return false };
     present_update(c);
+    // The layered windows' noise, into its layer, before the jobs that read it.
+    // WHY rearmost first, each waited for, and the last writer of a pixel standing (feedback_painters_needs_proof): the layer is one screen for every layered window up, and a pixel of it is read for one of them alone, the frontmost whose clip holds it.
+    // PROOF: a layered window's entries are opaque over its whole rect (its noise, then its black), so the walk at a pixel inside a front one's rect never reaches a rear one's noise entry; a rear one's noise is read only outside every front one's rect, where no front one's job writes (a job writes inside its own clip, which lies inside its window's rect).
+    // A rear window's noise wholly inside a front one's rect is never read, so its job is not run.
+    if layered {
+        for (i, w) in wins[..n].iter().enumerate().rev().filter(|(_, w)| w.kind == Kind::Noise) {
+            let nr = w.rect.intersect(r);
+            let hidden = wins[..i].iter().any(|f| f.kind == Kind::Black && f.slot != w.slot && f.rect.intersect(nr) == nr);
+            if nr.is_empty() || hidden {
+                continue;
+            }
+            if !noise_job(c, w.slot, nr, width, height) {
+                return if scene_only { false } else { cores(Why::Layered) };
+            }
+        }
+    }
     let va = ferros_sys::gpu::ARENA_VA;
     let blocks = (r.x1 - r.x0 + 15) as u32 >> 4;
     let rows = (r.y1 - r.y0) as u32;
@@ -855,7 +905,7 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     CPU_US.fetch_add((t_sub - t0 + ferros_sys::now() - t_hits) * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
     GPU_FRAMES.fetch_add(1, Ordering::Relaxed);
     // The card's frame: its layer was one of this job's windows (main.rs `card_end` reads it after the publish it asked for).
-    if wins[..n].iter().any(|w| w.card.is_some() && !w.keys) {
+    if wins[..n].iter().any(|w| w.kind == Kind::Card) {
         crate::CARD_COMPOSED.store(true, Ordering::Release);
     }
     true
@@ -1632,6 +1682,10 @@ pub fn check(k: usize, width: usize, height: usize) -> Option<(u64, u64, u32, u3
         return None;
     }
     let (wins, n) = eligible(width, height).ok()?;
+    // A layered window's frame is not checked here: its noise on the GPU is another generator than NEON's (layered.rs), so the two frames differ by design.
+    if wins[..n].iter().any(|w| w.kind == Kind::Noise || w.kind == Kind::Black) {
+        return None;
+    }
     let named = VIEW_NAMED.load(Ordering::Acquire);
     if wins[..n].iter().filter(|w| w.card.is_none()).any(|w| (named >> (4 * w.slot)) & 15 != live_gen(w.slot) as u64) {
         return None;
@@ -1794,6 +1848,70 @@ fn widen_base(b8: u32) -> u64 {
     (lane(16) << 32) | (lane(8) << 16) | lane(0)
 }
 
+/// The layered kernel's words for rect `r` and noise `nz` into `u` (gpu_layout.rs `lslot`): the rect, the grid's sides and reach about the noise's axis, the noise's parameters (or none: its clip empty, its axis the screen's middle, which the kernel's sides still follow) and the bake's tables. → the job's workgroups, a row a side.
+fn noise_words(u: &mut [u64; 64], nz: Option<crate::layered::Noise>, r: draw::Rect, width: usize, height: usize) -> u32 {
+    use crate::gpu_layout::lslot as ls;
+    let va = ferros_sys::gpu::ARENA_VA;
+    let pair = |a: u64, b: u64| a | b << 32;
+    let xy = |x: i32, y: i32| (x as u64) | (y as u64) << 16;
+    u[ls::RECT as usize] = pair(xy(r.x0, r.y0), xy(r.x1, r.y1));
+    let axis = nz.map_or(width / 2, |n| n.axis) as i32;
+    let rows = (r.y1 - r.y0) as u64;
+    // Each side of the axis the owed rect reaches, and how far from it.
+    let (right, left) = (r.x1 > axis, r.x0 < axis);
+    let steps = (if right { (r.x1 - axis) as u64 } else { 0 }, if left { (axis - r.x0) as u64 } else { 0 });
+    let sides = right as u64 + left as u64;
+    u[ls::SIDE as usize] = pair(!right as u64, rows);
+    u[ls::STEPS as usize] = pair(steps.0, steps.1);
+    u[ls::AXIS as usize] = pair(axis as u64, nz.map_or(0, |n| n.scroll) as u64);
+    u[ls::TEX as usize] = pair(height as u64, nz.map_or(0, |n| n.frame) as u64);
+    u[ls::MASK as usize] = widen_mask(fluor::theme::BG_MASK);
+    u[ls::SPECKLE as usize] = widen_mask(fluor::theme::BG_SPECKLE);
+    u[ls::BASE as usize] = widen_base(nz.map_or(fluor::theme::BG_BASE, |n| n.base));
+    u[ls::SHIMMER as usize] = (nz.map_or(0, |n| n.shimmer) as u64) << 8;
+    u[ls::CLIP as usize] = nz.map_or(0, |n| pair(xy(n.clip.x0, n.clip.y0), xy(n.clip.x1, n.clip.y1)));
+    u[ls::LIGHT as usize] = va + LIGHT_AT as u64;
+    u[ls::CODE as usize] = va + CODE_AT as u64;
+    // The ODT over the light table's scale (2^14 at the E peak, odt.rs `F16_SCALE`).
+    let m = crate::bake::now().m;
+    let odt: [f32; 9] = core::array::from_fn(|i| m[i / 3][i % 3] * (1. / (1 << 14) as f32));
+    for i in 0..5 {
+        let w = |j: usize| if j < 9 { odt[j].to_bits() as u64 } else { 0 };
+        u[ls::ODT as usize + i] = pair(w(2 * i), w(2 * i + 1));
+    }
+    (rows * sides) as u32
+}
+
+/// Layered window `k`'s noise over rect `r` (inside its clip) into the noise's layer, one job of the layered kernel's noise alone (gpu_layers.rs; `lslot::SCREEN` bit 4), waited for: the windows' kernel then reads it as the window's opaque entry behind its pixel layers. False when it was not written (no such stack, the kernel not loaded, a failed job).
+fn noise_job(c: &mut Ctx, k: usize, r: draw::Rect, width: usize, height: usize) -> bool {
+    use crate::gpu_layout::lslot as ls;
+    let Some(nz) = (unsafe { crate::layered::STACKS[k] }).and_then(|s| s.noise) else { return false };
+    let (Some(lk), Some(d)) = (c.lkernel, unsafe { DECK }) else { return false };
+    tables_update(c);
+    let mut u = [0u64; 64];
+    let groups = noise_words(&mut u, Some(nz), r, width, height);
+    u[ls::PHASE as usize] = ferros_sys::gpu::ARENA_VA + d.noise_layer as u64;
+    u[ls::SCREEN as usize] = width as u64 | 16 << 32;
+    let nu = ls::RESERVED as usize + kernel::L_CONSTS.len();
+    u[ls::RESERVED as usize..nu].copy_from_slice(kernel::L_CONSTS);
+    let Some(j) = c.q.submit(&Job { kernel: lk, groups: (groups, 1), uniforms: &u[..nu] }) else { return false };
+    let e = c.q.wait(j);
+    JOB_US.fetch_add(e.gpu_ticks().unwrap_or(0) * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
+    ROUND_US.fetch_add(e.round_ticks() * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
+    if e.status != S_DONE {
+        if !service_ended(c) {
+            let reopened = c.q.reopen();
+            let mut l = crate::Log { grants: unsafe { GRANTS }, buf: [0; 256], n: 0 };
+            l.s(b"display: a layered window's noise job failed; the queue opened again: ");
+            l.s(if reopened { &b"yes"[..] } else { &b"no"[..] });
+            l.s(b"\n");
+            l.flush();
+        }
+        return false;
+    }
+    true
+}
+
 /// Window `k` (a layered one, the only window up) over rect `r` of the phases `mask` names, on the GPU: its pixel layers, the noise under them, the front, the present (gpu_layers.rs), one job a phase, waited for. False when it does not take this frame (the kernel not loaded, the view not yet naming its layers' surfaces, the crossover, a failed job): NEON's then.
 fn compose_layered(k: usize, r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit::Write) -> bool {
     let Some(s) = (unsafe { crate::layered::STACKS[k] }) else { return false };
@@ -1828,33 +1946,7 @@ fn compose_layered(k: usize, r: draw::Rect, mask: u32, width: usize, height: usi
     let mut u = [0u64; 64];
     u[ls::FRONT as usize] = va + FRONT_AT as u64;
     u[ls::BLUE as usize] = va + BLUE_AT as u64;
-    u[ls::RECT as usize] = pair(xy(r.x0, r.y0), xy(r.x1, r.y1));
-    // The noise's parameters, or none: its clip empty, its axis the screen's middle (the kernel's sides still follow it).
-    let nz = s.noise;
-    let axis = nz.map_or(width / 2, |n| n.axis) as i32;
-    let rows = (r.y1 - r.y0) as u64;
-    // Each side of the axis the owed rect reaches, and how far from it.
-    let (right, left) = (r.x1 > axis, r.x0 < axis);
-    let steps = (if right { (r.x1 - axis) as u64 } else { 0 }, if left { (axis - r.x0) as u64 } else { 0 });
-    let sides = right as u64 + left as u64;
-    u[ls::SIDE as usize] = pair(!right as u64, rows);
-    u[ls::STEPS as usize] = pair(steps.0, steps.1);
-    u[ls::AXIS as usize] = pair(axis as u64, nz.map_or(0, |n| n.scroll) as u64);
-    u[ls::TEX as usize] = pair(height as u64, nz.map_or(0, |n| n.frame) as u64);
-    u[ls::MASK as usize] = widen_mask(fluor::theme::BG_MASK);
-    u[ls::SPECKLE as usize] = widen_mask(fluor::theme::BG_SPECKLE);
-    u[ls::BASE as usize] = widen_base(nz.map_or(fluor::theme::BG_BASE, |n| n.base));
-    u[ls::SHIMMER as usize] = (nz.map_or(0, |n| n.shimmer) as u64) << 8;
-    u[ls::CLIP as usize] = nz.map_or(0, |n| pair(xy(n.clip.x0, n.clip.y0), xy(n.clip.x1, n.clip.y1)));
-    u[ls::LIGHT as usize] = va + LIGHT_AT as u64;
-    u[ls::CODE as usize] = va + CODE_AT as u64;
-    // The ODT over the light table's scale (2^14 at the E peak, odt.rs `F16_SCALE`).
-    let m = crate::bake::now().m;
-    let odt: [f32; 9] = core::array::from_fn(|i| m[i / 3][i % 3] * (1. / (1 << 14) as f32));
-    for i in 0..5 {
-        let w = |j: usize| if j < 9 { odt[j].to_bits() as u64 } else { 0 };
-        u[ls::ODT as usize + i] = pair(w(2 * i), w(2 * i + 1));
-    }
+    let groups = noise_words(&mut u, s.noise, r, width, height);
     for (i, p) in s.pix[..s.n].iter().enumerate() {
         let b = ls::LAYER as usize + 4 * i;
         u[b] = ferros_sys::gpu::SURFACES_VA + ferros_sys::SURFACES_WINDOW + (p.slot * ferros_sys::SURFACE_BYTES) as u64 - ferros_sys::gpu::SURFACES_PA + crate::PORCH as u64;
@@ -1873,7 +1965,7 @@ fn compose_layered(k: usize, r: draw::Rect, mask: u32, width: usize, height: usi
         }
         u[ls::PHASE as usize] = ferros_sys::gpu::PHASES_VA + (ph << 24) as u64;
         u[ls::SCREEN as usize] = pair(width as u64, crate::neon::TURN[ph] as u64 | on(0) << 8 | on(1) << 16 | on(2) << 24);
-        match c.q.submit(&Job { kernel: lk, groups: ((rows * sides) as u32, 1), uniforms: &u[..nu] }) {
+        match c.q.submit(&Job { kernel: lk, groups: (groups, 1), uniforms: &u[..nu] }) {
             Some(j) => {
                 jobs[nj] = j;
                 nj += 1;
