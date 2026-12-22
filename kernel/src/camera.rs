@@ -74,10 +74,15 @@ pub fn buses_up(rep: &mut Vec<u8>) {
     line(rep, alloc::format!("gpp16 CON G#{:X} PUD G#{:X} DAT G#{:X}; gpp2 CON G#{:X} PUD G#{:X} DAT G#{:X}; USI muxes 14 G#{:X} 1 G#{:X}\n", rd(gpp16), rd(gpp16 + 8), rd(gpp16 + 4), rd(gpp2), rd(gpp2 + 8), rd(gpp2 + 4), rd(USI14_MUX), rd(USI1_MUX)));
 }
 
+/// This board's camera PMIC bus: its controller and its USI mode word (komodo's is hsi2c_4, `KOMODO_PMIC_BUS`; husky's and akita's USI14).
+pub fn pmic_bus() -> (usize, usize) {
+    if crate::board::komodo() { (KOMODO_PMIC_BUS, KOMODO_PMIC_MODE) } else { (PMIC_BUS.base, PMIC_BUS.usi_mode) }
+}
+
 /// Read one camera-PMIC register.
 pub fn pmic_read(reg: u16) -> Result<u8, u32> {
     let mut v = [0u8; 1];
-    crate::hsi2c::write_read(PMIC_BUS.base, PMIC_ADDR, &reg.to_be_bytes(), &mut v)?;
+    crate::hsi2c::write_read(pmic_bus().0, PMIC_ADDR, &reg.to_be_bytes(), &mut v)?;
     Ok(v[0])
 }
 
@@ -108,6 +113,79 @@ fn spin_us(us: u64) {
 pub const KOMODO_PMIC_BUS: usize = 0x108B_0000;
 const KOMODO_PMIC_MODE: usize = SYSREG_PERIC0 + 0xC;
 const KOMODO_PMIC_MUX: usize = CMU_PERIC0 + 0x680;
+
+/// komodo's camera PMIC bus up from cold: its pins at function 3 with no pull, its USI's clock from the oscillator (the I2C timing `FS_DIV` is counted on it), the controller brought up.
+fn komodo_pmic_bus_up() {
+    let bank = GPIO_PERIC0 + GPP8;
+    for pin in 0..2 {
+        pin_field(bank, pin, 3);
+        pin_field(bank + 8, pin, 0);
+    }
+    wr(KOMODO_PMIC_MUX, rd(KOMODO_PMIC_MUX) & !(1 << 4));
+    spin_us(100);
+    crate::hsi2c::bring_up(KOMODO_PMIC_BUS, KOMODO_PMIC_MODE, FS_DIV, 0xFF_FFFF);
+}
+
+/// komodo's buck-boost (the RT6160 at G#77 on the PMIC's bus, the supply of the PMIC's LDO1 to 5 inputs) set as its device tree asks once its enable is high: 3.2 V and forced PWM (zuma-caimito-camera-pmic.dtsi: 3200000 both ends, `regulator-initial-mode` 1).
+/// Out of its enable it holds 3.2 V in one select register and 3.45 V in the other (read 2026-12-22: VSELL G#2F, VSELH G#39; 2025 mV + 25 mV a step, rt6160-regulator.c), and which one its select pin picks on this board is not known: both are written to 3.2 V, so the output is the tree's either way.
+fn komodo_buck_boost(rep: &mut Vec<u8>) {
+    let b = KOMODO_PMIC_BUS;
+    let get = |reg: u8| -> Result<u8, u32> {
+        let mut v = [0u8; 1];
+        crate::hsi2c::write_read(b, 0x77, &[reg], &mut v)?;
+        Ok(v[0])
+    };
+    let r = (|| -> Result<alloc::string::String, u32> {
+        let (l0, h0, c0) = (get(4)?, get(5)?, get(1)?);
+        // The select fields are bits 0 to 6; bit 7 is kept as read.
+        crate::hsi2c::write_bytes(b, 0x77, &[4, l0 & 0x80 | 0x2F])?;
+        crate::hsi2c::write_bytes(b, 0x77, &[5, h0 & 0x80 | 0x2F])?;
+        crate::hsi2c::write_bytes(b, 0x77, &[1, c0 | 1 << 3])?;
+        Ok(alloc::format!("VSELL G#{l0:02X} -> G#{:02X}, VSELH G#{h0:02X} -> G#{:02X}, control G#{c0:02X} -> G#{:02X}, status G#{:02X}", get(4)?, get(5)?, get(1)?, get(2)?))
+    })();
+    line(rep, alloc::format!("RT6160 buck-boost to 3.2 V, forced PWM: {}\n", r.unwrap_or_else(|e| alloc::format!("FAILED G#{e:X}"))));
+}
+
+/// komodo's camera bring-up, step 1 (`diag "cam id"`, development builds): the main module powered by its device-tree sequence (`power_module`: the PMIC's supplies, the rails programmed and verified with all off, each step with its delay), its sensor's identity read at G#0000 (husky's main answers G#08EF there), then everything down again.
+/// The companions on its bus are asked for one byte each too (the lens and OIS controller at G#24, the actuator at G#0C), which says who acknowledges and nothing more.
+pub fn komodo_main_id(rep: &mut Vec<u8>) {
+    if !crate::board::komodo() {
+        line(rep, alloc::format!("cam id: komodo's probe, and this board is not komodo\n"));
+        return;
+    }
+    let m = &KOMODO_MAIN;
+    // The master clock's words in CMU_TOP as the boot left them (cmucal-sfr.c, zuma's table: CIS_CLK3's mux G#101C, divider G#181C, gate G#2044, and its pad's request word G#3010), read before anything is powered: the sensor answers nothing without its clock.
+    let clk = |rep: &mut Vec<u8>, when: &str| line(rep, alloc::format!("CIS_CLK3 {when}: mux G#{:X}, divider G#{:X}, gate G#{:X} ({}), pad request G#{:X}\n", rd(CMU_TOP + 0x101C), rd(CMU_TOP + 0x181C), rd(CMU_TOP + 0x2044), if gate_open(rd(CMU_TOP + 0x2044)) { "open" } else { "shut" }, rd(CMU_TOP + 0x3010)));
+    clk(rep, "cold");
+    // The device tree names two clocks for this sensor, CIS_CLK3 and GATE_DFTMUX_CMU_CIS_CLK3, and Linux enables both at the sensor's power-up: the second is the pad's request word's enable (bit 0), which the boot leaves clear on komodo (read 2026-12-22: G#2, and with it clear the sensor acknowledged nothing while its actuator did).
+    // Set for the probe and cleared at its end.
+    const PAD: usize = CMU_TOP + 0x3010;
+    wr(PAD, rd(PAD) | 1);
+    if !power_module(m, rep) {
+        wr(PAD, rd(PAD) & !1);
+        return;
+    }
+    clk(rep, "with the module on");
+    // The sensor's bus brought up now its pads are powered (before, its lines read low and its master busy, as husky's).
+    module_bus_up(m);
+    let bank = GPIO_PERIC0 + m.bus_bank;
+    line(rep, alloc::format!("hsi2c_5: ready {} (USI mode G#{:X}, CTL G#{:X}, CONF G#{:X}, TRANS_STATUS G#{:X}); gpp10 CON G#{:X} PUD G#{:X} DAT G#{:X}; gpp9 CON G#{:X} DAT G#{:X}\n", crate::hsi2c::ready(m.bus, m.usi_mode), rd(m.usi_mode), rd(m.bus), rd(m.bus + 0x40), rd(m.bus + 0x50), rd(bank), rd(bank + 8), rd(bank + 4), rd(GPIO_PERIC0 + GPP9), rd(GPIO_PERIC0 + GPP9 + 4)));
+    if crate::hsi2c::ready(m.bus, m.usi_mode) {
+        let mut id = [0u8; 2];
+        match crate::hsi2c::write_read(m.bus, SENSOR_ADDR, &[0, 0], &mut id) {
+            Ok(()) => line(rep, alloc::format!("sensor (G#3D) identity at G#0000: G#{:02X}{:02X}\n", id[0], id[1])),
+            Err(e) => line(rep, alloc::format!("sensor (G#3D) identity: error G#{e:X} (TRANS_STATUS G#{:X}, INT_STATUS G#{:X})\n", rd(m.bus + 0x50), rd(m.bus + 0x24))),
+        }
+        for (addr, what) in [(0x24u8, "lens and OIS controller"), (0x0Cu8, "actuator")] {
+            crate::hsi2c::bring_up(m.bus, m.usi_mode, FS_DIV, 0x2_0000);
+            let mut v = [0u8; 1];
+            let r = crate::hsi2c::write_read(m.bus, addr, &[0], &mut v);
+            line(rep, alloc::format!("{what} (G#{addr:02X}): {}\n", match r { Ok(()) => alloc::format!("acknowledged, first byte G#{:02X}", v[0]), Err(e) => alloc::format!("no answer (G#{e:X})") }));
+        }
+    }
+    power_down_module(m, rep);
+    wr(PAD, rd(PAD) & !1);
+}
 
 /// komodo's camera bring-up, step 0 (`diag "cam pmic"`, development builds; owner, 2026-12-22: "start working on camera bringup"): the camera PMIC found on its bus, nothing powered.
 /// The chip select raised (sub GPIO0, where Android leaves it; cold it reads low), the bus's pins and clock set, the controller brought up, the buck-boost enable raised for the reads and dropped after, then reads alone: the pattern ID (REVISION_AB is 03 31 B1, what its own Android's log says of it), the enable matrix and every rail's cold voltage code.
@@ -192,26 +270,34 @@ pub fn komodo_pmic_probe(rep: &mut Vec<u8>) {
 /// Power the camera PMIC. Its I2C interface needs chip select (sub GPIO0) high: Android keeps it high whenever the camera is closed and the chip does not acknowledge without it (measured 2026-10-19: debugfs gpio shows cs hi / bb lo / buck lo closed, all hi open; ferros cold had cs low and every address NACKed). Then the driver's `slg51002_power_on`: buck-boost enable (sub GPIO1) high, 2 ms, buck enable (sub GPIO3) high, 2 ms. Then read its pattern ID.
 /// akita's device tree names only the chip select (sub GPIO0) and the buck-boost (sub GPIO1, its RT6160 at G#77 on hsi2c_9, 3.2 V under Linux) for its camera PMIC, no buck enable: its sub GPIO3 is nobody's, so it is never driven there.
 pub fn pmic_power_on(rep: &mut Vec<u8>) {
-    let supplies: &[(u32, &str)] = if crate::board::akita() { &[(0, "GPIO0 chip select"), (1, "GPIO1 buck-boost")] } else { &[(0, "GPIO0 chip select"), (1, "GPIO1 buck-boost"), (3, "GPIO3 buck")] };
+    // komodo's device tree, as akita's, names the chip select and the buck-boost enable alone for the PMIC; its sub GPIO2 is the 1.35 V buck's enable, a step of each module's own sequence, and it names no sub GPIO3.
+    let supplies: &[(u32, &str)] = if crate::board::akita() || crate::board::komodo() { &[(0, "GPIO0 chip select"), (1, "GPIO1 buck-boost")] } else { &[(0, "GPIO0 chip select"), (1, "GPIO1 buck-boost"), (3, "GPIO3 buck")] };
+    let (pmic_base, pmic_mode) = pmic_bus();
+    if crate::board::komodo() {
+        komodo_pmic_bus_up();
+    }
     for &(n, label) in supplies {
         let r = sub_gpio_high(n);
         let v = acpm::read(acpm::SUB, acpm::T_GPIO, 0x08 + n);
         line(rep, alloc::format!("{label}: set {:?}, reads {:?}\n", r.map_err(|e| alloc::format!("G#{e:X}")), v.map(|x| alloc::format!("G#{x:X}")).map_err(|e| alloc::format!("G#{e:X}"))));
         spin_us(2000);
     }
-    if !crate::hsi2c::ready(PMIC_BUS.base, PMIC_BUS.usi_mode) {
+    if !crate::hsi2c::ready(pmic_base, pmic_mode) {
         line(rep, alloc::format!("PMIC bus not up (`buses_up` first)\n"));
         return;
     }
     // A failed attempt on the unpowered chip leaves bytes in the TX FIFO: reset the controller before the first real transfer, and give the chip a few more milliseconds (the first read straight after the driver's 2 ms delays was not acknowledged).
-    crate::hsi2c::bring_up(PMIC_BUS.base, PMIC_BUS.usi_mode, FS_DIV, 0xFF_FFFF);
+    crate::hsi2c::bring_up(pmic_base, pmic_mode, FS_DIV, 0xFF_FFFF);
     spin_us(5000);
+    if crate::board::komodo() {
+        komodo_buck_boost(rep);
+    }
     let mut s = alloc::string::String::from("SLG51002 pattern ID:");
     for r in 0x1105u16..=0x1107 {
         match pmic_read(r) {
             Ok(v) => s.push_str(&alloc::format!(" G#{v:02X}")),
             Err(e) => {
-                let b = PMIC_BUS.base;
+                let b = pmic_base;
                 s.push_str(&alloc::format!(" error G#{e:X}: TRANS_STATUS G#{:X} INT_STATUS G#{:X} FIFO_STATUS G#{:X}", rd(b + 0x50), rd(b + 0x24), rd(b + 0x30)));
                 break;
             }
@@ -268,9 +354,29 @@ const RAILS_AKITA: [Rail; 8] = [
     Rail { name: "LDO8 1.10 V", vsel: 0x3200, code: 0x8C, range: 0x3260, base_mv: 400, step_mv: 5, target_mv: 1100 },
 ];
 
+/// komodo's rails, from its device tree (zuma-komodo-camera.dtsi, each with its minimum equal to its maximum; its own live tree reads the same): LDO1 2.25 V (the main's analogue), LDO2 and 3 2.85 V, LDO4 2.95 V, LDO5 2.9 V, LDO6 and 7 1.15 V.
+/// Cold the chip holds LDO1 at 2.85 V, LDO3 at 1.8 V, LDO4 at 2.9 V and LDO5 at 2.85 V (read 2026-12-22), so they are programmed before any enable, as husky's.
+/// LDO8 has no consumer on komodo and is never enabled: its row is its cold code, so the programming pass writes what is there.
+const RAILS_KOMODO: [Rail; 8] = [
+    Rail { name: "LDO1 2.25 V", vsel: 0x2000, code: 0x69, range: 0x2060, base_mv: 1200, step_mv: 10, target_mv: 2250 },
+    Rail { name: "LDO2 2.85 V", vsel: 0x2200, code: 0xA5, range: 0x2260, base_mv: 1200, step_mv: 10, target_mv: 2850 },
+    Rail { name: "LDO3 2.85 V", vsel: 0x2300, code: 0xA5, range: 0x2360, base_mv: 1200, step_mv: 10, target_mv: 2850 },
+    Rail { name: "LDO4 2.95 V", vsel: 0x2500, code: 0xAF, range: 0x2560, base_mv: 1200, step_mv: 10, target_mv: 2950 },
+    Rail { name: "LDO5 2.90 V", vsel: 0x2700, code: 0xAA, range: 0x2760, base_mv: 1200, step_mv: 10, target_mv: 2900 },
+    Rail { name: "LDO6 1.15 V", vsel: 0x2900, code: 0x96, range: 0x2960, base_mv: 400, step_mv: 5, target_mv: 1150 },
+    Rail { name: "LDO7 1.15 V", vsel: 0x3100, code: 0x96, range: 0x3160, base_mv: 400, step_mv: 5, target_mv: 1150 },
+    Rail { name: "LDO8 1.10 V", vsel: 0x3200, code: 0x8C, range: 0x3260, base_mv: 400, step_mv: 5, target_mv: 1100 },
+];
+
 /// This board's rails.
 fn rails() -> &'static [Rail; 8] {
-    if crate::board::akita() { &RAILS_AKITA } else { &RAILS }
+    if crate::board::akita() {
+        &RAILS_AKITA
+    } else if crate::board::komodo() {
+        &RAILS_KOMODO
+    } else {
+        &RAILS
+    }
 }
 
 
@@ -290,7 +396,7 @@ fn check_rail(r: &Rail, code: u8) -> Result<u32, alloc::string::String> {
 
 fn pmic_write(reg: u16, val: u8) -> Result<(), u32> {
     let r = reg.to_be_bytes();
-    crate::hsi2c::write_bytes(PMIC_BUS.base, PMIC_ADDR, &[r[0], r[1], val])
+    crate::hsi2c::write_bytes(pmic_bus().0, PMIC_ADDR, &[r[0], r[1], val])
 }
 
 /// Set one LDO's enable bit and read the matrix back.
@@ -469,6 +575,8 @@ pub enum Step {
     SubLdo(u32),
     /// A sub-PMIC GPIO driven high (over ACPM).
     SubGpio(u32),
+    /// A main-PMIC GPIO driven high (over ACPM; the S2MPG14's GPIO block is laid out as the sub's): komodo's main sensor's digital buck enable (GPIO0) and its OIS motor supply's (GPIO1).
+    MainGpio(u32),
     /// A camera-PMIC load switch (`slg51002_gpioN`), by its control register: gpio1 G#1710 .. gpio4 G#1713, bit 0.
     Switch(u16),
     /// The module's master clock out on its pin (`mclk_on`: function 2, no pull, the drive the board's device tree gives it).
@@ -604,8 +712,36 @@ pub const AKITA_FRONT: Module = Module {
 /// akita's sub LDO12 (L12S_CAMIO): 1.8 V in its device tree; LDO12S's code is bits 0-5 of its control register, 0.7 V + 25 mV a step (s2mpg15-regulator.c group 6).
 const AKITA_LDO12_MV: u32 = 1800;
 
+// komodo (Pixel 9 Pro XL), from its device tree (zuma-komodo-camera.dtsi, `rear_main_camera_power_seq`): the main's sequence as written there, with its delays. The buck-boost (pp3200_bb) is the PMIC's own supply step (`pmic_power_on`).
+// Its sensor is at husky's main's address with husky's module name (boitata); its bus is hsi2c_5, which no other board uses, its reset gpp10-2, its master clock husky's pin (gpp9-0, CIS_CLK3) at drive X3. Its digital supply is a buck enabled by a main-PMIC GPIO, where husky's is a camera-PMIC LDO.
+// The other three (front, ultrawide, tele: "taotie" sensors ferros has never driven) are not here yet.
+
+/// komodo's sub LDO12 (the modules' I/O), by its device tree.
+const KOMODO_LDO12_MV: u32 = 1850;
+/// GPP10 inside GPIO_PERIC0 (komodo's main sensor's bus pins 0 and 1 and its reset, pin 2).
+const GPP10: usize = 0x140;
+
+pub const KOMODO_MAIN: Module = Module {
+    name: "main",
+    bus: 0x108C_0000,
+    bus_bank: GPP10,
+    usi_mode: SYSREG_PERIC0 + 0x10,
+    usi_mux: CMU_PERIC0 + 0x690,
+    reset: (GPP10, 2),
+    mclk: (GPP9, 2),
+    // pp1350's 2 ms is its regulator's own ramp (zuma-caimito-camera-pmic.dtsi), which Linux waits before the next step.
+    up: &[(Step::SubGpio(2), 2000), (Step::Ldo(0), 1000), (Step::MainGpio(0), 1000), (Step::SubLdo(0x3A), 1000), (Step::Ldo(4), 0), (Step::Ldo(3), 0), (Step::Reset, 1000), (Step::MainGpio(1), 0), (Step::Mclk, 9000)],
+    down: &[(Step::Mclk, 0), (Step::MainGpio(1), 0), (Step::Reset, 0), (Step::Ldo(3), 0), (Step::Ldo(4), 0), (Step::SubLdo(0x3A), 0), (Step::MainGpio(0), 0), (Step::Ldo(0), 0), (Step::SubGpio(2), 0)],
+};
+
 /// The module the `camera` switch powers for camera `id` (ferros_cam cams). husky: 0 the main, whose own `power_up` runs (none here); 1 the ultrawide, 2 the front, 3 the tele. akita: 0 the main, 1 the ultrawide, 2 the front, every one a `Module`.
 pub fn module(id: u8) -> Option<&'static Module> {
+    if crate::board::komodo() {
+        return match id {
+            0 => Some(&KOMODO_MAIN),
+            _ => None,
+        };
+    }
     if crate::board::akita() {
         return match id {
             0 => Some(&AKITA_MAIN),
@@ -645,12 +781,14 @@ fn module_step(m: &Module, s: Step, on: bool) -> Result<alloc::string::String, a
         }
         Step::SubLdo(reg) => {
             // akita: the rail's own voltage read and held to the guard's tenth over its device tree's 1.8 V before its enable (the code is the boot's, never written here: nothing on ferros has set it, and it is the modules' I/O alone).
-            if on && reg == 0x3A && crate::board::akita() {
+            // komodo the same against its tree's 1.85 V (cold it reads G#2E, 1.85 V, 2026-12-22).
+            if on && reg == 0x3A && (crate::board::akita() || crate::board::komodo()) {
+                let want = if crate::board::akita() { AKITA_LDO12_MV } else { KOMODO_LDO12_MV };
                 let c = acpm::read(acpm::SUB, acpm::T_PMIC, reg).map_err(hex)?;
                 let mv = 700 + (c & 0x3F) as u32 * 25;
-                let ceiling = AKITA_LDO12_MV + AKITA_LDO12_MV / 10;
+                let ceiling = want + want / 10;
                 if mv > ceiling {
-                    return Err(alloc::format!("REFUSED: sub LDO12 reads G#{c:02X}, A#{mv} mV, over the A#{ceiling} mV ceiling for its A#{AKITA_LDO12_MV} mV"));
+                    return Err(alloc::format!("REFUSED: sub LDO12 reads G#{c:02X}, A#{mv} mV, over the A#{ceiling} mV ceiling for its A#{want} mV"));
                 }
             }
             acpm::update(acpm::SUB, acpm::T_PMIC, reg, if on { 0x80 } else { 0 }, 0x80).map_err(hex)?;
@@ -664,6 +802,13 @@ fn module_step(m: &Module, s: Step, on: bool) -> Result<alloc::string::String, a
                 acpm::update(acpm::SUB, acpm::T_GPIO, 0x08 + n, 0x40, 0x60).map_err(hex)?;
             }
             Ok(alloc::format!("sub GPIO{n} {}: G#{before:02X} -> G#{:02X}", if on { "high" } else { "low" }, acpm::read(acpm::SUB, acpm::T_GPIO, 0x08 + n).map_err(hex)?))
+        }
+        Step::MainGpio(n) => {
+            // The main PMIC's pin words start at G#05 (S2MPG14_GPIO0_SET), the sub PMIC's at G#08.
+            // Measured on komodo: with G#08 here the main sensor's digital buck stayed off and the sensor never acknowledged.
+            let before = acpm::read(acpm::MAIN, acpm::T_GPIO, 0x05 + n).map_err(hex)?;
+            acpm::update(acpm::MAIN, acpm::T_GPIO, 0x05 + n, if on { GPIO_OEN_OUT } else { 0x40 }, 0x60).map_err(hex)?;
+            Ok(alloc::format!("main GPIO{n} {}: G#{before:02X} -> G#{:02X}", if on { "high" } else { "low" }, acpm::read(acpm::MAIN, acpm::T_GPIO, 0x05 + n).map_err(hex)?))
         }
         Step::Switch(reg) => {
             let v = pmic_read(reg).map_err(hex)?;
@@ -694,7 +839,7 @@ fn module_step(m: &Module, s: Step, on: bool) -> Result<alloc::string::String, a
 pub fn power_module(m: &Module, rep: &mut Vec<u8>) -> bool {
     pmic_power_on(rep);
     // akita's camera PMIC has never been driven from ferros: only the revision husky's is (REVISION_AB, pattern ID 03 31 B1) goes on. REVISION_AA wants Linux's startup and current-limit writes in the chip's test mode first (slg51002-core.c `slg51002_set_revision_specific_regs`), which ferros does not make.
-    if crate::board::akita() {
+    if crate::board::akita() || crate::board::komodo() {
         let id: Result<alloc::vec::Vec<u8>, u32> = (0x1105u16..=0x1107).map(pmic_read).collect();
         if id.as_deref() != Ok(&[0x03, 0x31, 0xB1][..]) {
             line(rep, alloc::format!("  {}: FAILED the camera PMIC's pattern ID {:?} is not REVISION_AB (03 31 B1); nothing enabled\n", m.name, id.map_err(|e| alloc::format!("G#{e:X}"))));
@@ -729,8 +874,8 @@ pub fn power_down_module(m: &Module, rep: &mut Vec<u8>) {
         spin_us(us);
     }
     let left = pmic_read(MATRIX_A);
-    // akita's sub GPIO3 is nobody's (`pmic_power_on`): left as the boot has it.
-    if !crate::board::akita() {
+    // akita's sub GPIO3 is nobody's (`pmic_power_on`), and komodo's tree names none: left as the boot has it.
+    if !crate::board::akita() && !crate::board::komodo() {
         let _ = acpm::update(acpm::SUB, acpm::T_GPIO, 0x0B, 0x40, 0x60);
     }
     let _ = acpm::update(acpm::SUB, acpm::T_GPIO, 0x09, 0x40, 0x60);

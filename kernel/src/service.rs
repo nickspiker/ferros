@@ -6058,9 +6058,14 @@ pub fn run(mut b: Boot) -> ! {
                 }
                 // `diag "cam pmic"` (development builds): komodo's camera bring-up, step 0 (camera.rs `komodo_pmic_probe`): the camera PMIC found on its bus, nothing powered.
                 #[cfg(not(ferros_production))]
-                if cmd.params == b"cam pmic" {
+                if cmd.params == b"cam pmic" || cmd.params == b"cam id" {
                     let mut rep = alloc::vec::Vec::new();
-                    crate::camera::komodo_pmic_probe(&mut rep);
+                    // `cam id`: step 1, the main module powered, its sensor's identity read, everything down again (camera.rs `komodo_main_id`).
+                    if cmd.params == b"cam id" {
+                        crate::camera::komodo_main_id(&mut rep);
+                    } else {
+                        crate::camera::komodo_pmic_probe(&mut rep);
+                    }
                     resp.extend_from_slice(&rep);
                     queue_pt_response(&mut pt_out_data, &resp);
                     continue;
