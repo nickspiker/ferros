@@ -1381,6 +1381,13 @@ async fn cmd_kist_stow(path: &str) {
     let i = list.stow(addr, developer, option, &decl);
     // When it was stowed: its fact's stamp in the person's space, so a stow after an unstow wins over the unstow (ferros_space). Its source stays as it was: a capsule from the bridge has no URL to fetch again.
     list.kists[i].stowed = vsf::eagle_time_oscillations();
+    // Its version and channel as its signed declaration gives them, as the device's own stower sets them (payloads/kists): without these the list held none for a capsule from the bridge, and the page had nothing to compare a listed version against (Lumis 0.2.132 on komodo, 2026-12-22, listed with no version).
+    let read = |what: &str, e: &str| -> ! {
+        eprintln!("the capsule's {what} does not read: {e}");
+        std::process::exit(1);
+    };
+    list.kists[i].version = ferros_kist::version_of(&capsule).unwrap_or_else(|e| read("version", e));
+    list.kists[i].channel = ferros_kist::channel_of(&capsule).unwrap_or_else(|e| read("channel", e));
     let doc = list.build(vsf::eagle_time_oscillations()).unwrap_or_else(|e| {
         eprintln!("the list does not build: {e}");
         std::process::exit(1);
