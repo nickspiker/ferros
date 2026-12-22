@@ -665,21 +665,24 @@ fn a_session_opens_over_the_address_a_punch_proved_between_two_homes() {
         public[1 - k]
     }).collect();
 
-    // A probe, signed by the device key over its own provenance; the wire is fgtw's (`PunchMessage`), what is signed is this test's, as it is each app's today.
-    let probe = |k: usize| {
-        let hash = [k as u8 + 1; 32];
-        PunchMessage::Probe { timestamp: 0, sender_pubkey: pk(keys[k]), provenance_hash: hash, signature: keys[k].sign(&hash).to_bytes() }.to_vsf_bytes().unwrap()
-    };
+    // A probe, a whole file signed by the device key (fgtw's `PunchMessage`, a signed frame since 2026-12-22); `ask` is the value its acknowledgement echoes.
+    let probe = |k: usize| PunchMessage::Probe { timestamp: 0, sender_pubkey: pk(keys[k]), ask: [k as u8 + 1; 32] }.to_vsf_bytes(keys[k]).unwrap();
     // The origin's first probe is dropped at the far router (no hole yet), and opens the origin's own hole.
     assert_eq!(homes.send(0, toward[0]), None);
     // The far device's probe passes thru that hole, and opens its own.
     let seen = homes.send(1, toward[1]).expect("the far device's probe passes the hole the origin opened");
-    let Some(PunchMessage::Probe { sender_pubkey, provenance_hash, signature, .. }) = PunchMessage::from_vsf_bytes(&probe(1)).unwrap() else { panic!("not a probe") };
-    // The origin holds the probe to the chain: a current member's device key, and its signature.
+    // The reader verifies the file's signature and names its signer as the sender.
+    let Some(PunchMessage::Probe { sender_pubkey, ask, .. }) = PunchMessage::from_vsf_bytes(&probe(1)).unwrap() else { panic!("not a probe") };
+    // The origin holds the probe to the chain: a current member's device key.
+    assert_eq!(sender_pubkey, pk(keys[1]));
     assert!(chain.fold().unwrap().contains(&sender_pubkey));
-    assert!(ed25519_dalek::VerifyingKey::from_bytes(&sender_pubkey).unwrap().verify_strict(&provenance_hash, &ed25519_dalek::Signature::from_bytes(&signature)).is_ok());
-    // Its acknowledgement says where the probe came from, and goes back the way it came.
-    let ack = PunchMessage::ProbeAck { timestamp: 0, responder_pubkey: pk(keys[0]), provenance_hash, signature: keys[0].sign(&provenance_hash).to_bytes(), observed_addr: seen }.to_vsf_bytes().unwrap();
+    // A probe with a byte changed is refused.
+    let mut bent = probe(1);
+    let last = bent.len() - 1;
+    bent[last] ^= 1;
+    assert!(!matches!(PunchMessage::from_vsf_bytes(&bent), Ok(Some(_))));
+    // Its acknowledgement echoes the probe's `ask`, says where the probe came from, and goes back the way it came.
+    let ack = PunchMessage::ProbeAck { timestamp: 0, responder_pubkey: pk(keys[0]), ask, observed_addr: seen }.to_vsf_bytes(keys[0]).unwrap();
     assert!(homes.send(0, seen).is_some(), "the acknowledgement passes the hole the far device opened");
     let Some(PunchMessage::ProbeAck { observed_addr, responder_pubkey, .. }) = PunchMessage::from_vsf_bytes(&ack).unwrap() else { panic!("not an acknowledgement") };
     // The far device learns its own public address from a member of its fleet.
