@@ -92,19 +92,23 @@ enum Stroke {
 /// The strokes `keys` has read and the main loop has not taken yet, oldest first, and their count for the main loop's look.
 static STROKES: ferros_heap::SpinLock<Vec<Stroke>> = ferros_heap::SpinLock::new(Vec::new());
 static STROKES_N: AtomicU64 = AtomicU64::new(0);
+/// The display's words about the permission card (its op 100's `EV_CARD_SHOWN` and `EV_CARD_GONE`, docs/WINDOWS.md "The card") that `keys` has read and the main loop has not taken: the kind and the card's serial, oldest first, and their count for the main loop's look.
+pub static CARDS: ferros_heap::SpinLock<Vec<(u8, u32)>> = ferros_heap::SpinLock::new(Vec::new());
+pub static CARDS_N: AtomicU64 = AtomicU64::new(0);
 
 /// The deck's events, on a thread of its own: the display's op 100 held (a doorbell: answered when the system keyboard types for the deck or the keyboard's place changes), each answer's events queued for the main loop (`STROKES`), which takes them at its next pass.
 /// The reply's bytes are zeroed after each answer: they may hold typed characters.
 /// A display that does not answer (started again, or one from before op 100): asked again after a doubling wait, from 1/64 s up to a second, as `watch` asks a driver that is not serving; no doorbell rings when a display starts.
 pub extern "C" fn keys(grants: u64) -> ! {
     use core::sync::atomic::Ordering;
-    use ferros_sys::window::{EV_INSET, EV_KEY, EV_TEXT, PIECE};
+    use ferros_sys::window::{EV_CARD_GONE, EV_CARD_SHOWN, EV_INSET, EV_KEY, EV_TEXT, PIECE};
     let display = cap(grants, S_DISPLAY);
     let mut seen = 0u32;
     let mut absent = freq() >> 6;
     let mut reply = [0u8; ferros_sys::window::EVENTS_REPLY];
     loop {
         let mut got: Vec<Stroke> = Vec::new();
+        let mut cards: Vec<(u8, u32)> = Vec::new();
         let count = ferros_sys::window::deck_events(display, seen, &mut reply, |kind, low, payload| match kind {
             EV_TEXT => {
                 let mut t = [0u8; PIECE];
@@ -115,6 +119,8 @@ pub extern "C" fn keys(grants: u64) -> ! {
             }
             EV_KEY => got.push(Stroke::Key(low)),
             EV_INSET if payload.len() >= 2 => got.push(Stroke::Inset(u16::from_le_bytes([payload[0], payload[1]]))),
+            // WHY the length: the payload is the display's word; a card's event carries its serial, four bytes.
+            EV_CARD_SHOWN | EV_CARD_GONE if payload.len() >= 4 => cards.push((kind, u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]))),
             _ => {}
         });
         for b in reply.iter_mut() {
@@ -130,6 +136,10 @@ pub extern "C" fn keys(grants: u64) -> ! {
         };
         absent = freq() >> 6;
         seen = count;
+        if !cards.is_empty() {
+            CARDS.lock().append(&mut cards);
+            CARDS_N.fetch_add(1, Ordering::AcqRel);
+        }
         if !got.is_empty() {
             STROKES.lock().append(&mut got);
             STROKES_N.fetch_add(1, Ordering::AcqRel);

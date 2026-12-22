@@ -54,6 +54,7 @@ members = [
     "payloads/clock",
     "payloads/cal",
     "payloads/aliastest",
+    "payloads/asktest",
     "payloads/removedry",
     "payloads/tidetest",
     "payloads/pucks",

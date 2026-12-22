@@ -211,6 +211,8 @@ pub mod launch {
     pub const OP_RELAUNCH: u8 = 1;
     /// [OP_STOP][address]: the person's Stop on the kist's card (owner, 2026-11-12; docs/KISTS.md "The deck and the card"): a running kist killed (one shot dead) and nothing launched, no record kept (the person's own act, as a relaunch's kill). STOPPED when it was running; NOT_RUNNING when it was not (nothing done); NOT_STOWED, REFUSED, UNREADABLE as for a launch.
     pub const OP_STOP: u8 = 2;
+    /// [OP_GRANT][address]: the person said yes to a right while the kist runs (docs/KISTS.md "Asking at use": "A yes goes live"): the kernel fills each slot of the running kist that was empty and that the person's list now grants, and rings the kist's own bell. Nothing is killed or launched, and nothing is taken (a revoke is OP_RELAUNCH). GRANTED when a slot was filled; NOT_RUNNING when it was not running, does not listen for its rights' bell, or held everything already (nothing done: the asker relaunches it, as before); NOT_STOWED, UNREADABLE, REFUSED as for a launch.
+    pub const OP_GRANT: u8 = 3;
     /// Queued: the kernel streams the capsule from the vault and starts it.
     pub const STARTED: u8 = 0;
     /// A process of that kist is alive, or starting. Followed by [surface u8][generation u8] when it runs on a surface of its own: its window, which the map brings to the front (display op 59, ferros_sys::window::front; owner, 2026-11-11: a running kist's circle tapped raises it).
@@ -227,6 +229,8 @@ pub mod launch {
     pub const STOPPED: u8 = 6;
     /// OP_STOP: it was not running; nothing done.
     pub const NOT_RUNNING: u8 = 7;
+    /// OP_GRANT: a slot of the running kist was filled.
+    pub const GRANTED: u8 = 8;
 
     /// Why a launch init answered STARTED did not start after all (owner, 2026-11-11: Mahere's circle tapped, nothing opened, and only the console said "the arc pool has no room for the kist"). The kernel's kist job keeps the reason per capsule until that kist next starts, and rings the Settings holder's word (ferros_sys::not_started).
     pub mod why {
@@ -1444,6 +1448,11 @@ impl Kist {
     /// Whether any asked want is still unanswered (the first-launch question is due). An implicit want needs no answer.
     pub fn unanswered(&self) -> bool {
         self.wants.iter().any(|w| w.asked() && w.answer.is_none())
+    }
+
+    /// The codes of a live grant ([`launch::OP_GRANT`]), one a declared want as [`Kist::launch_codes`] gives them, but with an empty slot for a want never answered: a grant waits on no answer, it hands what the person has said yes to.
+    pub fn live_codes(&self) -> Vec<u8> {
+        self.wants.iter().map(|w| if !w.asked() || w.answer.is_some_and(|a| a.0) { w.right } else { EMPTY }).collect()
     }
 
     /// The launch's codes for init, one a declared want: an implicit want's right always, an asked want's right where the person granted it, `EMPTY` where they did not. None while an asked want is unanswered: nothing launches before its question. The kernel lays the slots out from these ([`slots`]) and hands the implicit set itself whatever init sends for it.

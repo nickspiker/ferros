@@ -1874,6 +1874,31 @@ pub mod claim {
     pub fn seen(settings: u64) -> bool {
         svc(nr::CLAIM, 7, 0, settings, 0, 0) == 0
     }
+    /// A record of `asks` (kernel op 9): the asking kist's capsule address, the right's code, then the surface slot its window is on and that slot's generation (G#FF and 0 for a kist with no surface, a puck), as the display's ops name a window.
+    pub const ASK_REC: usize = 35;
+
+    /// A kist asks the person for right `right` (its code in ferros_kist::RIGHTS; kernel ≥ 2026-12-22, op 8; docs/KISTS.md "Asking at use"), one its capsule declares and whose slot is empty. The question is put only when a gesture of the person's in this kist stands behind it, and by the system alone, on the kist's own permission card.
+    /// Some(true): asked; the end comes on the kist's rights' bell ([`super::BELL_RIGHTS`]), whatever it is, and the slot then holds the right or is empty still (refused, never put, or the person stopped this kist's asking). Some(false): the kist holds the right already, nothing asked. None: not a kist, not a want it declares, or a kernel from before.
+    pub fn ask(right: u64) -> Option<bool> {
+        match svc(nr::CLAIM, 8, right, 0, 0, 0) {
+            0 => Some(true),
+            1 => Some(false),
+            _ => None,
+        }
+    }
+    /// The questions kists have put and the map has not settled (kernel op 9), given Settings: records of `ASK_REC` bytes into `buf` (whole ones, as many as fit), and how many there are; None without the capability.
+    pub fn asks(settings: u64, buf: &mut [u8]) -> Option<usize> {
+        let r = svc(nr::CLAIM, 9, 0, settings, off(buf.as_mut_ptr()), buf.len() as u64);
+        (r != ERR).then_some(r as usize)
+    }
+    /// The question of the kist whose capsule is `capsule` is settled (kernel op 10), given Settings: dropped from the questions waiting, and the kist's rights' bell rung, so it reads its slot. Called once for every question read, whatever became of it. False with none of that capsule waiting, or without the capability.
+    pub fn settle(settings: u64, capsule: &[u8; 32]) -> bool {
+        svc(nr::CLAIM, 10, 0, settings, off(capsule.as_ptr()), 0) == 0
+    }
+    /// The questions' doorbell (kernel op 11), given Settings: a count written into `word` now and each time a kist puts a question or one waiting goes with its kist. False without the capability.
+    pub fn asks_doorbell(settings: u64, word: &core::sync::atomic::AtomicU64) -> bool {
+        svc(nr::CLAIM, 11, off(word as *const _ as *const u8), settings, 0, 0) == 0
+    }
     /// The claims' doorbell (kernel op 4), given Settings: the kernel writes GPS's claims (`FACT`'s word: the count, and a change count above bit 16) into `word` now and whenever they change, waking whatever waitson it (`wait_world`). False without the capability.
     pub fn doorbell(settings: u64, word: &core::sync::atomic::AtomicU64) -> bool {
         svc(nr::CLAIM, 4, off(word as *const _ as *const u8), settings, 0, 0) == 0
@@ -2195,6 +2220,9 @@ pub const BELL_CONSOLE: u64 = 18;
 pub const BELL_SESSION: u64 = 19;
 /// The update's write's bell source (`bell`; kernel ≥ 2026-12-09), for an Unlock holder that is not a kist (the attest screen): a count, one more at each move of an approved update's write, whose numbers are `update::progress`'s. False from a kernel before, which writes its own line on the glass.
 pub const BELL_UPDATE: u64 = 20;
+
+/// A kist's own rights' bell source (`bell`; kernel ≥ 2026-12-22, docs/KISTS.md "Asking at use"), for any kist: a count of the rights the kernel granted it while it ran, rung into its own word alone when the person's yes fills a slot that was empty at its spawn. A kist that waits on the word reads its slots again (`cap`): the token is there by the time the bell rings.
+pub const BELL_RIGHTS: u64 = 21;
 
 /// The fleet session's kernel gate (kernel SYS_SESSION, session.rs; docs/FLEET-SESSION.md "The first slice"), for the identity service alone (the process named `fgtw`): what a session it verified reaches in the kernel.
 /// The kernel takes its word that a verified session asks; in this slice the log and the restart also need a person present on the device.
@@ -3121,6 +3149,11 @@ pub fn spawn_kist(grants: u64, kists: u64, name: &[u8], capsule: &[u8; 32], code
 /// Stop a running kist (`SYS_SPAWN` kist mode, x2 bit 5; the person's Stop on its card, docs/KISTS.md "The deck and the card"): its live process of that name killed, one shot dead, and nothing launched; no record kept, as for a relaunch's kill (the person's own act). 0 stopped, NOTHING not running (nothing done), ERR refused (no Kists right at grant `kists`).
 pub fn stop_kist(grants: u64, kists: u64, name: &[u8], capsule: &[u8; 32]) -> u64 {
     kist_call(grants, kists, name, capsule, &[], 2 | 1 << 5)
+}
+
+/// Grant a running kist what the person just said yes to (`SYS_SPAWN` kist mode, x2 bit 6; kernel ≥ 2026-12-22, docs/KISTS.md "Asking at use": "A yes goes live"): `codes` as a launch's, one a declared want as the answers now stand; each asked want's slot that has been empty since the kist's spawn and whose code now names its right is filled, and the kist's rights' bell rung ([`BELL_RIGHTS`]). Nothing is killed, nothing launched and nothing taken: a revoke is a relaunch. 0 granted, NOTHING not running, not listening for its rights' bell (it registered no word for it) or nothing to fill, ERR refused (no Kists right, or codes that are not the capsule's declaration; a kernel from before starts nothing either, it queues a launch that is already running).
+pub fn grant_kist(grants: u64, kists: u64, name: &[u8], capsule: &[u8; 32], codes: &[u8]) -> u64 {
+    kist_call(grants, kists, name, capsule, codes, 2 | 1 << 6)
 }
 
 fn kist_call(grants: u64, kists: u64, name: &[u8], capsule: &[u8; 32], codes: &[u8], flags: u64) -> u64 {

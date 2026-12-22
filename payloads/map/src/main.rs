@@ -1220,6 +1220,43 @@ impl Batch {
     }
 }
 
+/// What a row of the permission card does when tapped (`Card`).
+#[derive(Clone, Copy, PartialEq)]
+enum CardRow {
+    /// The switch of the kist's want at this index of its list.
+    Want(u8),
+    /// "May ask me again".
+    Again,
+    Ok,
+}
+
+/// A kist's question on the glass (docs/KISTS.md "Asking at use": "The question is the kist's own permission card"; docs/WINDOWS.md "The card"): the kist's permission card drawn over its window in the display's card layer, the right asked now first.
+struct Card {
+    /// The kist: its capsule as it asked, and its identity, by which it is found again in the list.
+    capsule: [u8; 32],
+    developer: [u8; 32],
+    option: [u8; 32],
+    /// The right asked now.
+    right: u8,
+    /// The window it is over, as the display names one.
+    surface: u8,
+    generation: u8,
+    /// Its number to the display, which says it back when the card is on the glass or taken down.
+    serial: u32,
+    /// The switches as they stand on the card, a bit a want of the kist's list: on where the person granted it before, off otherwise, then as they turn them.
+    on: u64,
+    again: bool,
+    /// The card's disc on the glass, and its rows (top, bottom, what) as last drawn.
+    cx: i64,
+    cy: i64,
+    r: i64,
+    rows: Vec<(i64, i64, CardRow)>,
+    /// On the glass (the display's `EV_CARD_SHOWN`).
+    shown: bool,
+    /// A touch may act on it: false until it is on the glass and every finger that was down then has lifted, so a touch begun before the card showed does nothing on it.
+    armed: bool,
+}
+
 /// An open page's frames while something moves (`Map::draw`): [frames, build ticks, call ticks, worst build, worst call].
 static mut PAGE_FRAMES: [u64; 5] = [0; 5];
 
@@ -2413,6 +2450,16 @@ struct Map {
     kists_ready: bool,
     /// The kists' bell count of the newest record already taken (`kists_rang`): a record at or under it was said or passed over before.
     kists_read: u64,
+    /// The one-shot ticket of the person's last gesture in a kist or on a puck (ferros_kist::ask; docs/KISTS.md "Asking at use"), with that kist's capsule: handed when a finger lands on the window of the app in front or on a puck, spent by the one question it lets thru. A gesture in another kist replaces it.
+    ticket: Option<([u8; 32], ferros_kist::ask::Ticket)>,
+    /// Where the gesture that handed the ticket landed: no control of the card it raises lies under it.
+    ticket_at: (i64, i64),
+    /// The question on the glass, if any (`Card`), the number its next one takes, and the row a finger pressed on it this session.
+    qcard: Option<Card>,
+    qcard_serial: u32,
+    qcard_press: Option<CardRow>,
+    /// The display's card events taken so far (wifi.rs `CARDS_N`).
+    qcards_seen: u64,
     /// The kists alive as the kernel last said (ferros_sys::not_started::live, at each ring of the kists' bell), by capsule; None until it has (a kernel without op 2), when kist circles show no state.
     live: Option<alloc::vec::Vec<[u8; 32]>>,
     /// The kists the kernel keeps a record for (ferros_sys::not_started::list: a start that did not happen, or a stop by a fault, a panic or a kill from outside), by capsule: stopped on their circles until they start again, each with its reason (ferros_kist::launch::why) for its card on the Deck.
@@ -2604,6 +2651,8 @@ static GPS_HEARD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64:
 static CLAIMS_WORD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// The kists' bell as the kernel writes it here (SYS_NOT_STARTED op 1, ferros_sys::not_started::doorbell): its count moves when a kist launch init answered "started" did not start after all, or a kist that had not starts; the main loop then looks for the launch it asked (`kists_rang`), nothing asked on a timer.
 static KISTS_WORD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The questions' bell's word (ferros_sys::claim::asks_doorbell): a count, one more each time a kist puts a question (docs/KISTS.md "Asking at use").
+static ASKS_WORD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// The kernel's bells (ferros_sys::bell, SYS_BELL): each link's change count in LINKS' order (its measures, tracks and detail), then the facts' (`ferros_sys::BELL_FACTS`: the battery, the processes, the vault's keys, the chip's heat), written here by the kernel at every change. The main loop draws the page that shows one again when it moves, nothing asked on a timer (owner, 2026-11-10: "1s poll can desync too").
 static BELLS: [core::sync::atomic::AtomicU64; ferros_sys::BELL_FACTS as usize + 1] = [const { core::sync::atomic::AtomicU64::new(0) }; ferros_sys::BELL_FACTS as usize + 1];
 /// The console's bell (`ferros_sys::BELL_CONSOLE`): the kernel writes the console's write position into it at every change, so the Log page draws again as lines come.
@@ -3132,6 +3181,275 @@ impl Map {
         }
     }
 
+    /// A gesture of the person's landed in the kist `capsule` (its window in front, or its puck): one ticket for it, whatever was held before.
+    fn gesture(&mut self, capsule: [u8; 32]) {
+        let mut t = ferros_kist::ask::Ticket::default();
+        t.hand();
+        self.ticket = Some((capsule, t));
+        self.ticket_at = self.land;
+    }
+
+    /// A question put: the kist's permission card raised over its window (docs/KISTS.md "Asking at use"), its switches as the person left them, the right asked now first. False when it cannot be shown (the kist has no window, or the display refused the card): the question is then unanswered.
+    fn qcard_open(&mut self, ki: usize, right: u8, surface: u8, generation: u8) -> bool {
+        // A puck's question is the deck's own page, not this layer; until that is built it is unanswered.
+        if surface == 0xFF {
+            return false;
+        }
+        let k = &self.kists.kists[ki];
+        let on = k.wants.iter().enumerate().fold(0u64, |m, (j, w)| m | (w.answer.is_some_and(|a| a.0) as u64) << j);
+        self.qcard_serial += 1;
+        self.qcard = Some(Card { capsule: k.capsule, developer: k.developer, option: k.option, right, surface, generation, serial: self.qcard_serial, on, again: k.asks_again(), cx: 0, cy: 0, r: 0, rows: Vec::new(), shown: false, armed: false });
+        self.qcard_press = None;
+        if self.qcard_draw() {
+            return true;
+        }
+        self.qcard = None;
+        false
+    }
+
+    /// The card drawn, or drawn again after a switch turned: one batch, the display's op 103 naming its region and its window, then the card's controls front to back and its ground last. The region is the square about the card's disc. False when the display refused it or the kist left the list; the card is then no longer held.
+    fn qcard_draw(&mut self) -> bool {
+        let Some(mut c) = self.qcard.take() else { return false };
+        let Some(k) = self.kists.kists.iter().find(|k| k.developer == c.developer && k.option == c.option).cloned() else { return false };
+        // The page's unit as an open page takes it (`page_frame`): a 48th of the width, by the person's scale.
+        let uq = ((self.w << 8) as f32 / 48. * libm::exp2f(ferros_sys::ui_scale() as f32 / 64.)) as i64;
+        let uu = |n: i64, d: i64| n * uq / (d << 8);
+        // The asked wants, the one asked now first.
+        let mut order: Vec<usize> = (0..k.wants.len()).filter(|&j| k.wants[j].asked()).collect();
+        order.sort_by_key(|&j| k.wants[j].right != c.right);
+        let pitch = uu(7, 2);
+        let h = uu(4, 1) + order.len() as i64 * pitch + uu(3, 1) + uu(4, 1);
+        // The disc: seven sixteenths of the width its radius, or two thirds of the rows' height when they are taller than that holds. WHY the max: a layout rule between two sizes of the map's own, no bound on anything read.
+        let r = (self.w * 7 / 16).max(h * 2 / 3);
+        let (cx, mut cy) = (self.w / 2, self.h / 2);
+        // No control lies under the tap that raised it (docs/KISTS.md): a card that would cover where that finger landed stands below it, or above when there is no room below.
+        let (lx, ly) = self.ticket_at;
+        if (lx - cx).abs() <= r && (ly - cy).abs() <= r {
+            cy = if ly + 2 * r < self.h { ly + r } else { ly - r };
+        }
+        let mut b = Batch::new();
+        let mut m = [0u8; 15];
+        m[0] = ferros_sys::window::OP_CARD;
+        // The region is laid out from the glass's own size; one that leaves the glass is refused by the display, never drawn.
+        m[1..3].copy_from_slice(&((cx - r) as i16).to_le_bytes());
+        m[3..5].copy_from_slice(&((cy - r) as i16).to_le_bytes());
+        m[5..7].copy_from_slice(&((2 * r) as u16).to_le_bytes());
+        m[7..9].copy_from_slice(&((2 * r) as u16).to_le_bytes());
+        m[9] = c.surface;
+        m[10] = c.generation;
+        m[11..15].copy_from_slice(&c.serial.to_le_bytes());
+        b.op(&m);
+        let mut y = cy - h / 2 + uu(2, 1);
+        b.text(cx, y, uu(2, 1) as u16, white(), 1, &k.name);
+        y += uu(4, 1);
+        c.rows.clear();
+        let lk = look::look(look::Family::Device);
+        for &j in &order {
+            let w = &k.wants[j];
+            let on = c.on >> j & 1 == 1;
+            let now = w.right == c.right;
+            let (sw, colours, tick) = mark_look(uu(5, 4), lk.accent);
+            // The right asked now reads white; the ones it may ask for later grey until they are on.
+            b.mark(50, cx, y - uu(1, 2), uu(5, 4), uu(1, 1), sw, on as u8 | ((on && tick) as u8) << 1, [colours[0], colours[1], if now || on { white() } else { grey() }, colours[3]], right_name(w.right as usize));
+            b.text(cx, y + uu(3, 2), uu(7, 8) as u16, dim(), 1, &w.reason);
+            c.rows.push((y - uu(2, 1), y + uu(3, 2), CardRow::Want(j as u8)));
+            y += pitch;
+        }
+        let (sw, colours, tick) = mark_look(uu(1, 1), lk.accent);
+        b.mark(50, cx, y - uu(1, 2), uu(1, 1), uu(1, 1), sw, c.again as u8 | ((c.again && tick) as u8) << 1, [colours[0], colours[1], if c.again { white() } else { grey() }, colours[3]], tr(Msg::MayAskAgain));
+        c.rows.push((y - uu(3, 2), y + uu(1, 1), CardRow::Again));
+        y += uu(7, 2);
+        let plain = ferros_sys::theme::current().button[0];
+        b.button(cx, y - uu(1, 2), uu(10, 1), uu(2, 1), uu(3, 2), [if self.qcard_press == Some(CardRow::Ok) { plain } else { lk.control }, lk.rim, lk.ground, white()], tr(Msg::Ok));
+        c.rows.push((y - uu(2, 1), y + uu(1, 1), CardRow::Ok));
+        b.disc(cx, cy, r, lk.ground);
+        (c.cx, c.cy, c.r) = (cx, cy, r);
+        let mut reply = [0xFFu8; 4];
+        call(self.display, &b.b, &mut reply);
+        if reply[0] != 0 {
+            let mut l = Line::new();
+            let _ = write!(l, "map: the display refused the card over {} (status {}): its question is unanswered\n", k.name, reply[0]);
+            console(self.grants, l.as_str().as_bytes());
+            ferros_sys::claim::settle(cap(self.grants, S_SETTINGS), &c.capsule);
+            return false;
+        }
+        self.qcard = Some(c);
+        true
+    }
+
+    /// The card taken down by the map (an op 103 of no size) and its question settled, so the kist hears an end on its own bell. Nothing with no card held.
+    fn qcard_close(&mut self) {
+        let Some(c) = self.qcard.take() else { return };
+        let mut b = Batch::new();
+        let mut m = [0u8; 15];
+        m[0] = ferros_sys::window::OP_CARD;
+        m[9] = c.surface;
+        m[10] = c.generation;
+        m[11..15].copy_from_slice(&c.serial.to_le_bytes());
+        b.op(&m);
+        b.send(self.display);
+        self.qcard_press = None;
+        ferros_sys::claim::settle(cap(self.grants, S_SETTINGS), &c.capsule);
+    }
+
+    /// The display's words about the card (wifi.rs `CARDS`): on the glass, so touches that begin from now may act on it (`down`: a finger is on the glass now, and that touch is dead for the card); or taken down by the display (its window left the front, or a frame the GPU did not compose), which leaves the question unanswered.
+    fn qcard_events(&mut self, down: bool) {
+        let n = wifi::CARDS_N.load(Ordering::Acquire);
+        if n == self.qcards_seen {
+            return;
+        }
+        self.qcards_seen = n;
+        let got = core::mem::take(&mut *wifi::CARDS.lock());
+        for (kind, serial) in got {
+            let Some(c) = self.qcard.as_mut().filter(|c| c.serial == serial) else { continue };
+            if kind == ferros_sys::window::EV_CARD_SHOWN {
+                if !c.shown {
+                    c.shown = true;
+                    c.armed = !down;
+                }
+            } else {
+                let capsule = c.capsule;
+                self.qcard = None;
+                self.qcard_press = None;
+                console(self.grants, b"map: the display took the card down: its question is unanswered\n");
+                ferros_sys::claim::settle(cap(self.grants, S_SETTINGS), &capsule);
+            }
+        }
+    }
+
+    /// The card's row at a point of the glass, inside its disc.
+    fn qcard_row(&self, x: i64, y: i64) -> Option<CardRow> {
+        let c = self.qcard.as_ref()?;
+        if (x - c.cx) * (x - c.cx) + (y - c.cy) * (y - c.cy) > c.r * c.r {
+            return None;
+        }
+        c.rows.iter().find(|r| y >= r.0 && y < r.1).map(|r| r.2)
+    }
+
+    /// A row of the card tapped: a switch turned and the card drawn again, or OK.
+    /// OK writes the answers (the right asked now as its switch stands, so OK with it off is a no; any other switch the person turned; "may ask me again" if it changed), then hands what was granted live, or relaunches the kist if a right it held was turned off (a revoke is kill and relaunch), and settles the question.
+    fn qcard_tap(&mut self, row: CardRow) {
+        let Some(c) = self.qcard.as_mut() else { return };
+        match row {
+            CardRow::Want(j) => {
+                c.on ^= 1 << j;
+                self.qcard_draw();
+            }
+            CardRow::Again => {
+                c.again = !c.again;
+                self.qcard_draw();
+            }
+            CardRow::Ok => {
+                let (developer, option, right, on, again) = (c.developer, c.option, c.right, c.on, c.again);
+                self.refresh_circles();
+                let now = ferros_detail::eagle_now();
+                let Some(ki) = self.kists.kists.iter().position(|k| k.developer == developer && k.option == option) else {
+                    self.qcard_close();
+                    return;
+                };
+                let (mut revoked, mut yes) = (false, false);
+                for (j, w) in self.kists.kists[ki].wants.iter_mut().enumerate().filter(|(_, w)| w.asked()) {
+                    let (had, has) = (w.answer.is_some_and(|a| a.0), on >> j & 1 == 1);
+                    // The right asked now is answered whatever its switch says; another only where the person turned it.
+                    if w.right == right || had != has {
+                        w.answer = Some((has, now));
+                        revoked |= had && !has;
+                    }
+                    yes |= w.right == right && has;
+                }
+                let name = self.kists.kists[ki].name.clone();
+                let saved = self.save_kists();
+                if saved && again != self.kists.kists[ki].asks_again() && self.save_again(&developer, &option, (again, now)) {
+                    self.kists.kists[ki].again = Some((again, now));
+                }
+                let mut l = Line::new();
+                let _ = write!(l, "map: {} answered on its card: {}{}\n", name, if !saved { "not kept (the list was not written)" } else if yes { "yes" } else { "no" }, if revoked { ", a right turned off: relaunched" } else { "" });
+                console(self.grants, l.as_str().as_bytes());
+                if saved {
+                    if revoked {
+                        self.relaunch(ki);
+                    } else {
+                        self.grant(ki);
+                    }
+                }
+                self.qcard_close();
+            }
+        }
+    }
+
+    /// The questions' bell rang (ASKS_WORD): each question a kist put (ferros_sys::claim::asks) taken under the rule (ferros_kist::ask::ask) with the ticket its kist's last gesture left, then settled, so the kist hears an end on its own bell whatever became of it.
+    /// A right the person granted already is handed live (init's OP_GRANT). A question to put raises the kist's card (`qcard_open`), and is settled when the card is answered or goes.
+    fn asks_rang(&mut self) {
+        let mut buf = [0u8; ferros_sys::claim::ASK_REC << 3];
+        self.refresh_circles();
+        // Read again until none waits: every question read is settled below, so each pass takes the next ones and the loop ends with the last.
+        loop {
+            let Some(n) = ferros_sys::claim::asks(cap(self.grants, S_SETTINGS), &mut buf) else { return };
+            if n == 0 {
+                return;
+            }
+            // WHY the bound: the count is how many wait, the buffer how many came (whole records, as many as fit).
+            for rec in buf.chunks_exact(ferros_sys::claim::ASK_REC).take(n) {
+                let capsule: [u8; 32] = rec[..32].try_into().unwrap();
+                let (right, surface, generation) = (rec[32], rec[33], rec[34]);
+                use ferros_kist::ask::Ask;
+                let mut none = ferros_kist::ask::Ticket::default();
+                let ki = self.kists.kists.iter().position(|k| k.capsule == capsule);
+                let what = match ki {
+                    Some(ki) => {
+                        let ticket = match self.ticket.as_mut() {
+                            Some((c, t)) if *c == capsule => t,
+                            _ => &mut none,
+                        };
+                        let a = ferros_kist::ask::ask(&self.kists.kists[ki], right, ticket);
+                        if a == Ask::Held {
+                            self.grant(ki);
+                        }
+                        if matches!(a, Ask::Put { .. }) {
+                            // A card standing for another question goes first, unanswered.
+                            self.qcard_close();
+                            if self.qcard_open(ki, right, surface, generation) {
+                                let mut l = Line::new();
+                                l.s("map: ");
+                                l.s(&self.kists.kists[ki].name);
+                                l.s(" asked for ");
+                                // WHY the get: the right is the kernel's record; a kernel newer than this map may name one past this build's vocabulary.
+                                l.s(ferros_kist::RIGHTS.get(right as usize).copied().unwrap_or("a right this build cannot name"));
+                                l.s(": its card is up\n");
+                                console(self.grants, l.as_str().as_bytes());
+                                // Settled when the card is answered or goes.
+                                continue;
+                            }
+                            // `qcard_draw` settled a card the display refused; a kist with no window is settled below.
+                            if surface != 0xFF {
+                                continue;
+                            }
+                        }
+                        match a {
+                            Ask::Held => "granted before, handed now",
+                            Ask::Put { .. } => "a question for its puck's page, which is not built: unanswered",
+                            Ask::Silent => "refused, and the person stopped its asking: nothing asked",
+                            Ask::NoGesture => "no gesture of the person's behind it: nothing asked",
+                            Ask::Never => "not a right it is asked for: nothing asked",
+                        }
+                    }
+                    None => "not in the person's list: nothing asked",
+                };
+                let mut l = Line::new();
+                l.s("map: ");
+                l.s(ki.map_or("a kist", |ki| self.kists.kists[ki].name.as_str()));
+                l.s(" asked for ");
+                // WHY the bound: the right is the kernel's record of a want the capsule declares; a kernel newer than this map may name one past this build's vocabulary.
+                l.s(ferros_kist::RIGHTS.get(right as usize).copied().unwrap_or("a right this build cannot name"));
+                l.s(": ");
+                l.s(what);
+                l.s("\n");
+                console(self.grants, l.as_str().as_bytes());
+                ferros_sys::claim::settle(cap(self.grants, S_SETTINGS), &capsule);
+            }
+        }
+    }
+
     /// The kists' bell rang (KISTS_WORD): the records the kernel keeps (ferros_sys::not_started) read, each one newer than the last taken (`kists_read`) taken once. The launch asked last (`asked`), rung after the ask, whether it did not start or started and then stopped: kept for its circle (`fault`) and shown once the plane is at rest (`show_fault`), the person having just tapped it or being in it. Any other kist that stopped abnormally (a fault, a panic, a kill from outside): said as its circle is next tapped, once (`stopped`). A start that failed for a launch this map did not ask (a relaunch) says nothing here. A stop the kernel no longer keeps (that kist started again since) is dropped unsaid. Then the kists alive read, and the circles' states sent where they changed (`state`, `send_states`).
     fn kists_rang(&mut self) {
         // The guess: the kernel keeps a record a kist at most, so the person's list (and one more) holds them; a longer list (a kist unstowed here, its record still kept) is read again whole (`read_whole`), never cut.
@@ -3227,6 +3545,17 @@ impl Map {
         self.leaving = false;
         self.fly(to);
         self.draw();
+    }
+
+    /// Init asked to grant a running kist what the person's list now says yes to (init's OP_GRANT): whether a slot was filled under it.
+    fn grant(&self, k: usize) -> bool {
+        let Some(kist) = self.kists.kists.get(k) else { return false };
+        let mut m = [0u8; 33];
+        m[0] = ferros_kist::launch::OP_GRANT;
+        m[1..].copy_from_slice(&kist.capsule);
+        let mut r = [ferros_kist::launch::REFUSED];
+        call(cap(self.grants, S_LAUNCH), &m, &mut r);
+        r[0] == ferros_kist::launch::GRANTED
     }
 
     /// A running kist relaunched with its answers as they now stand (owner, 2026-11-08: a revoke is a kill and a respawn without that right, and the kill is one shot dead): init's `OP_RELAUNCH`; nothing happens to a kist not running.
@@ -8117,6 +8446,8 @@ impl Map {
                                 return;
                             }
                             // WHY the casts: a tap that placed a finger on a circle is on the glass, so its pixel fits a u16.
+                            // The tap passed to the puck is a gesture in it: its one ticket.
+                            self.gesture(capsule);
                             let mut m = [0u8; 6];
                             m[0] = 74;
                             m[1] = i as u8;
@@ -8584,7 +8915,8 @@ impl Map {
                         if let Some((ki, w)) = ki.and_then(|ki| self.kists.kists[ki].wants.get_mut(j as usize).map(|w| (ki, w))) {
                             let on = !w.answer.is_some_and(|a| a.0);
                             w.answer = Some((on, ferros_detail::eagle_now()));
-                            if self.save_kists() {
+                            // A yes goes live (docs/KISTS.md "Asking at use"): a running kist that listens for its rights' bell has the slot filled under it, nothing killed. A no, or a yes to a kist that does not listen (it reads its slots once, at its start), is kill and relaunch as before.
+                            if self.save_kists() && !(on && self.grant(ki)) {
                                 self.relaunch(ki);
                             }
                         }
@@ -8980,6 +9312,12 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         drop: targets::Drop::default(),
         pucks_held: alloc::vec::Vec::new(),
         kists_read: 0,
+        ticket: None,
+        ticket_at: (0, 0),
+        qcard: None,
+        qcard_serial: 0,
+        qcard_press: None,
+        qcards_seen: 0,
         live: None,
         ended: alloc::vec::Vec::new(),
         waiting: alloc::vec::Vec::new(),
@@ -9201,6 +9539,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut prev = [(false, 0i64, 0i64); 16];
     // The touch session: from the first finger down to the last one up.
     let mut down = false;
+    // Where the first finger of the session last was, for a tap on the permission card.
+    let mut qcard_at = (0i64, 0i64);
     // The fingers held at the last pass, a bit each by its id (the ids are 0 to 15): a finger landing or lifting is an edge of the deck's undo (undo.rs).
     let mut fingers_was = 0u16;
     let mut most = 0usize;
@@ -9349,6 +9689,11 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     if !ferros_sys::not_started::doorbell(cap(grants, S_SETTINGS), &KISTS_WORD) {
         console(grants, b"map: the kernel has no kists' bell\n");
     }
+    // The questions' bell (SYS_CLAIM op 11; docs/KISTS.md "Asking at use"): a kist asked for a right. A kernel from before refuses it, and no kist can ask.
+    if !ferros_sys::claim::asks_doorbell(cap(grants, S_SETTINGS), &ASKS_WORD) {
+        console(grants, b"map: the kernel has no questions' bell\n");
+    }
+    let mut asks_seen = 0u64;
     // The notes' bell (SYS_NOTIFY op 4, docs/NOTIFY.md): a note posted, withdrawn, seen or past its deadline. A kernel from before refuses it, and nothing glows for you.
     if !ferros_sys::notify::doorbell(cap(grants, S_SETTINGS), &notes::WORD) {
         console(grants, b"map: the kernel has no notes' bell\n");
@@ -9740,6 +10085,13 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             kists_seen = kw;
             map.kists_rang();
         }
+        // The questions' bell rang (ASKS_WORD): each kist's question taken with its ticket (`asks_rang`). From zero, so a question put before this map started is taken at its first pass.
+        map.qcard_events(down);
+        let aw = ASKS_WORD.load(core::sync::atomic::Ordering::Acquire);
+        if aw != asks_seen {
+            asks_seen = aw;
+            map.asks_rang();
+        }
         if !down {
             map.show_fault();
         }
@@ -9973,6 +10325,14 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             let got = call(map.display, &[41, xb[0], xb[1], yb[0], yb[1]], &mut q);
             let hit = if got != ferros_sys::ERR && got >= 1 { q[0] } else { 0xFF };
             map.landed_front = map.app_front;
+            // A finger landed on the window of the app in front (nothing of the system's at the point, op 41's G#FF): a gesture in that kist, its one ticket (docs/KISTS.md "Asking at use").
+            if hit == 0xFF && map.app_front {
+                if let Some(c) = map.front_kist {
+                    map.gesture(c);
+                }
+            }
+            // A finger landed on the card (op 41's 15, docs/WINDOWS.md "The card"): the row under it is pressed, if the card may be touched yet.
+            map.qcard_press = if hit == 15 && map.qcard.as_ref().is_some_and(|c| c.armed) { map.qcard_row(f.1, f.2) } else { None };
             // A quick circle's disc on the glass (x, y, r), which the display answers after its id: a ring's drag counts from its bottom edge.
             let disc = (got != ferros_sys::ERR && got >= 7).then(|| {
                 let at = |i: usize| u16::from_le_bytes([q[i], q[i + 1]]) as f32;
@@ -10035,6 +10395,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             // One finger landed on the centred puck: said at once (owner, 2026-12-15: "Keys do not light when finger goes down"). A puck that hears presses takes the touch from here; for any other the display does nothing with it and the touch is a tap or a drag as before.
             if held == 1 && corner == 0 && !map.app_front && !map.landed_front && !matches!(map.view, View::Open(_)) {
                 if let Some(i) = map.grasp(f.1, f.2).filter(|&i| map.drags_puck(i)) {
+                    // A finger landed on the centred puck: a gesture in it, its one ticket.
+                    if let Some(c) = map.kist(i).map(|k| k.capsule) {
+                        map.gesture(c);
+                    }
                     if map.puck_drag(i, f.1, f.2, PUCK_DRAG_LANDED) == PUCK_HEARS_PRESSES {
                         puck_drag = Some((i, f.1, f.2));
                         puck_press = true;
@@ -10178,9 +10542,21 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 }
             }
         }
+        if held > 0 {
+            qcard_at = (cur[ids[0]].1, cur[ids[0]].2);
+        }
         if held == 0 && down {
             down = false;
             map.touching = false;
+            // The card: a touch that began after it showed and lifts on the row it pressed is that row's tap; every lift arms a card that is on the glass, since each finger down when it showed is up now.
+            if let Some(row) = map.qcard_press.take() {
+                if map.qcard_row(qcard_at.0, qcard_at.1) == Some(row) {
+                    map.qcard_tap(row);
+                }
+            }
+            if let Some(c) = map.qcard.as_mut().filter(|c| c.shown) {
+                c.armed = true;
+            }
             // A drag on the centred puck lifted: its end where the finger last was. It moved, so no tap follows (`moved`).
             if let Some((i, x, y)) = puck_drag.take() {
                 map.puck_drag(i, x, y, PUCK_DRAG_UP);

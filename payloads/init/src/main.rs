@@ -174,6 +174,8 @@ extern "C" fn launcher(grants: u64) -> ! {
             launch(grants, msg[1..33].try_into().unwrap(), msg[0] == OP_RELAUNCH)
         } else if n >= 33 && msg[0] == OP_STOP {
             [stop(grants, msg[1..33].try_into().unwrap()), 0, 0, 1]
+        } else if n >= 33 && msg[0] == OP_GRANT {
+            [grant(grants, msg[1..33].try_into().unwrap()), 0, 0, 1]
         } else {
             [REFUSED, 0, 0, 1]
         };
@@ -220,6 +222,29 @@ fn stop(grants: u64, capsule: [u8; 32]) -> u8 {
             console(grants, name);
             console(grants, b"\n");
             STOPPED
+        }
+        ferros_sys::NOTHING => NOT_RUNNING,
+        _ => REFUSED,
+    }
+}
+
+/// A yes while the kist runs (docs/KISTS.md "Asking at use": "A yes goes live"): the kist found in the person's list by its capsule, its codes from their answers as a launch's (an unanswered want an empty slot), handed to the kernel, which fills the running kist's empty slots and rings its bell. Answers alone (ferros_kist::launch): GRANTED, NOT_RUNNING, NOT_STOWED, UNREADABLE or REFUSED.
+fn grant(grants: u64, capsule: [u8; 32]) -> u8 {
+    use ferros_kist::launch::*;
+    let Some(list) = ferros_kist::store::read(cap(grants, S_KIST_LIST)) else { return UNREADABLE };
+    let Some(k) = list.by_capsule(&capsule) else { return NOT_STOWED };
+    let codes = k.live_codes();
+    // WHY: as a launch's: the name is the stower's ASCII, and a request holds 64 bytes of it and 64 slots.
+    let name = &k.name.as_bytes()[..k.name.len().min(64)];
+    if codes.len() > 64 {
+        return REFUSED;
+    }
+    match ferros_sys::grant_kist(grants, S_KISTS, name, &capsule, &codes) {
+        0 => {
+            console(grants, b"init: granted live to ");
+            console(grants, name);
+            console(grants, b"\n");
+            GRANTED
         }
         ferros_sys::NOTHING => NOT_RUNNING,
         _ => REFUSED,

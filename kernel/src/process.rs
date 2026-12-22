@@ -1464,6 +1464,12 @@ struct Process {
     capsule: Option<[u8; 32]>,
     /// The hold's right (`Object::Items`): the kinds it makes and opens, stamped on its every items call (`items_forward`). None without the right.
     items: Option<alloc::boxed::Box<ItemRight>>,
+    /// A kist's wants as its capsule declares them, by code in slot order (`spawn_kist`): what a live grant is checked against (`kist_grant`). Empty for a process that is no kist.
+    wants: Vec<u8>,
+    /// The kinds of the hold a kist's capsule declares, kept whether or not the person granted `items` at its launch, for a grant that comes while it runs (`kist_grant`).
+    item_decl: Option<alloc::boxed::Box<ItemRight>>,
+    /// How many live grants the kernel made this process (`kist_grant`): its rights' bell's word (`BELL_RIGHTS`).
+    granted: u64,
     /// The arc's top at spawn (its size): a shrink (SYS_ARC) never goes under it, so the grants page, the code, the input and the first stack stay.
     floor: usize,
     /// SYS_ARC grows and shrinks granted so far (`diag arcs`).
@@ -8476,6 +8482,59 @@ fn el0_trap(f: &mut Frame) -> u64 {
                     log.len() as u64
                 }
                 // The person looked (the permissions page shown), for Settings: the log cleared, so fact 90's "used since you last looked" bits go dark; never on a timer.
+                // A kist asks the person for a right it declares (docs/KISTS.md "Asking at use"; ferros_sys::claim::ask): kept for the map (`ASKS`), whose bell rings; the map holds the gesture's ticket and puts the question or not. The kist hears the end on its rights' bell either way (`rights_ring`) and reads its slot. 0 asked; 1 it holds the right already, nothing asked; ERR not a kist, or not a want its capsule declares and the person is asked for.
+                8 if p.kist => {
+                    // WHY the bound: the right is the caller's; past a byte it names no right.
+                    let want = if f.x[1] < 1 << 8 { p.wants.iter().position(|&w| w == f.x[1] as u8 && ferros_kist::asked_right(w)) } else { None };
+                    match (want, p.capsule) {
+                        (Some(i), Some(capsule)) => {
+                            // Its slot by the layout its launch laid out (`ferros_kist::slots`), the console slot 0 before it.
+                            let at = 1 + ferros_kist::slots(&p.wants).iter().position(|s| *s == ferros_kist::Slot::Asked(i)).unwrap();
+                            if p.cspace[at].object != Object::Empty {
+                                1
+                            } else {
+                                let asks = unsafe { &mut *(&raw mut ASKS) };
+                                asks.retain(|a| a.0 != p.epoch);
+                                let slots = unsafe { &*(&raw const SLOTS) };
+                                let (surface, generation) = slots.iter().position(|s| s.owner == p.epoch).map_or((0xFF, 0), |s| (s as u8, slots[s].generation as u8));
+                                asks.push((p.epoch, capsule, f.x[1] as u8, surface, generation));
+                                bell_count(BELL_ASKS);
+                                0
+                            }
+                        }
+                        _ => ERR,
+                    }
+                }
+                // The questions waiting, for the map (Settings, not a kist): [capsule 32][right][surface][generation] each, whole records as fit, the count how many there are.
+                9 if !p.kist && matches!(held(f.x[2]), Some(Object::Settings)) => {
+                    let asks = unsafe { &*(&raw const ASKS) };
+                    // WHY the bound: the buffer is the caller's; whole records only, and the count says how many there are.
+                    let fit = (f.x[4] as usize / ASK_REC).min(asks.len());
+                    let mut out = Vec::with_capacity(fit * ASK_REC);
+                    for a in &asks[..fit] {
+                        out.extend_from_slice(&a.1);
+                        out.extend_from_slice(&[a.2, a.3, a.4]);
+                    }
+                    p.write(f.x[3], &out);
+                    asks.len() as u64
+                }
+                // The map settled a kist's question (answered, refused, or never put): the capsule's 32 bytes at x3. Dropped from the questions waiting, and the asker's rights' bell rung, so it reads its slot: filled by a live grant before this, or empty still. 0, or NOTHING with no question of that capsule waiting.
+                10 if !p.kist && matches!(held(f.x[2]), Some(Object::Settings)) => {
+                    let capsule = p.read(f.x[3], 32);
+                    let asks = unsafe { &mut *(&raw mut ASKS) };
+                    match asks.iter().position(|a| a.1[..] == capsule[..]) {
+                        Some(i) => {
+                            let epoch = asks.remove(i).0;
+                            if let Some(qi) = k().procs.iter().position(|q| matches!(q, Some(q) if q.epoch == epoch && !q.dying)) {
+                                rights_ring(qi);
+                            }
+                            0
+                        }
+                        None => NOTHING,
+                    }
+                }
+                // The questions' doorbell for the map: a word in its arc (x1), the count written now and at every question put.
+                11 if !p.kist && matches!(held(f.x[2]), Some(Object::Settings)) => bell_register(p, pi, BELL_ASKS, f.x[1], BELL_COUNT[BELL_ASKS].load(core::sync::atomic::Ordering::Acquire)),
                 7 if matches!(held(f.x[2]), Some(Object::Settings)) => {
                     unsafe { (*(&raw mut USED)).clear() };
                     claims_publish();
@@ -8520,6 +8579,8 @@ fn el0_trap(f: &mut Frame) -> u64 {
                 bell_register(p, pi, source, f.x[1], BELL_COUNT[source].load(core::sync::atomic::Ordering::Acquire))
             } else if source == BELL_SESSION && !p.kist && p.name.as_slice() == b"fgtw" {
                 bell_register(p, pi, source, f.x[1], SESSION_RUNG.load(core::sync::atomic::Ordering::Acquire))
+            } else if source == BELL_RIGHTS && p.kist {
+                bell_register(p, pi, source, f.x[1], p.granted)
             } else if source == BELL_FRONT && holds_surfaces(p) {
                 // The display's own word, read by the kernel and never written (`BELL_FRONT`): kept with the bells' words for its process's life and for `held_in`, nothing written into it now.
                 match p.word(f.x[1]) {
@@ -9139,7 +9200,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
                 f.x[0] = ERR;
                 return 0;
             };
-            f.x[0] = kist_request(p, &req, f.x[2] & 4 != 0, f.x[2] & 32 != 0);
+            f.x[0] = kist_request(p, &req, f.x[2] & 4 != 0, f.x[2] & 32 != 0, f.x[2] & 64 != 0);
             0
         }
         SYS_SPAWN => {
@@ -9823,7 +9884,11 @@ pub const BELL_CONSOLE: usize = 18;
 pub const BELL_SESSION: usize = 19;
 /// The update's write (2026-12-09, update.rs "The write's progress"), for an Unlock holder that is not a kist (the attest screen): its word a count, one more at each move of the write (a program kept, a run written or read back, the switch, its end), whose numbers are op 33's.
 pub const BELL_UPDATE: usize = 20;
-const BELLS: usize = 21;
+/// A kist's own rights (2026-12-22, docs/KISTS.md "Asking at use": "A yes goes live"), for any kist: its word a count of the grants the kernel made it while it ran (`kist_grant`), rung into that process's word alone, so a kist asleep on it reads its slots again.
+const BELL_RIGHTS: usize = 21;
+/// The kists' questions (2026-12-22, SYS_CLAIM op 11, for a Settings holder that is not a kist: the map): a count, one more each time a kist puts a question (`ASKS`) or one waiting is dropped because its kist ended.
+const BELL_ASKS: usize = 22;
+const BELLS: usize = 23;
 /// The console's write position last rung into its bell (`console_bell`).
 static CONSOLE_RUNG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -10556,6 +10621,12 @@ const ROCKER_STEP: u64 = 1 << 3;
 
 /// A process ended (exit, fault, kill): its claims go with it, each use logged. A driver that ends takes the marks on its hardware it received with it (`ENDS_WITH`, `Claim::server`): a camera OPEN the driver refused, or a scan of a Bluetooth driver that died, lights nothing; an OPEN still on its way to the driver's next instance stays.
 fn claims_orphaned(epoch: u64) {
+    // A question the ended process put goes with it, and the map hears (its card for a kist that is gone comes down).
+    let asks = unsafe { &mut *(&raw mut ASKS) };
+    if asks.iter().any(|a| a.0 == epoch) {
+        asks.retain(|a| a.0 != epoch);
+        bell_count(BELL_ASKS);
+    }
     let c = unsafe { &mut *(&raw mut CLAIMS) };
     let driver = k().procs.iter().flatten().find(|q| q.epoch == epoch).and_then(|q| ENDS_WITH.iter().find(|(n, _)| q.name == *n)).map(|(_, r)| *r);
     // The audio service ended: nothing plays (the volume keys move the volume itself again, `rocker`).
@@ -11574,7 +11645,7 @@ fn kist_gpu(ruled: bool) -> [(Object, u32); 3] {
 }
 
 /// `SYS_SPAWN` in kist mode (x2 bit 1; bit 2, a relaunch: a live process of that name killed first, NOTHING with none alive; bit 5, a stop: a live process of that name killed and nothing launched, 0 or NOTHING with none alive): [name length][name][the capsule's 32-byte vault address][the caller's Kists token, 32 bytes][n][n right codes, one a declared want in its order: the right, or `EMPTY` for an asked want said no to; for an implicit want what is sent does not matter, the kernel hands it anyway]. Queued for the service loop, which streams the capsule from the vault and checks every slot against the capsule's own declaration before anything runs (`spawn_kist`). 0 queued, NOTHING already running or starting, ERR refused (the reason on the console): no Kists right, a code outside the vocabulary, nobody present (a kist's data and rights are the person's), or another launch still streaming.
-fn kist_request(p: &Process, req: &[u8], replace: bool, stop: bool) -> u64 {
+fn kist_request(p: &Process, req: &[u8], replace: bool, stop: bool, grant: bool) -> u64 {
     let mut at = 0usize;
     let mut take = |n: usize| -> Vec<u8> { let s = req[at.min(req.len())..(at + n).min(req.len())].to_vec(); at += n; s };
     let nl = take(1).first().copied().unwrap_or(0) as usize;
@@ -11611,6 +11682,13 @@ fn kist_request(p: &Process, req: &[u8], replace: bool, stop: bool) -> u64 {
         kill_locked(&name);
         return 0;
     }
+    // A live grant (x2 bit 6; docs/KISTS.md "Asking at use"): nothing killed and nothing launched, the running kist's empty slots filled from the codes as the person's answers now stand.
+    if grant {
+        return match kist_grant(&name, &capsule, &codes) {
+            Ok(r) => r,
+            Err(e) => refuse(e),
+        };
+    }
     let slot = unsafe { &mut *(&raw mut KIST_LAUNCH) };
     if slot.is_some() {
         return refuse("another kist is still starting");
@@ -11637,6 +11715,98 @@ fn kist_request(p: &Process, req: &[u8], replace: bool, stop: bool) -> u64 {
     QUEUED.fetch_or(QUEUED_LAUNCH, core::sync::atomic::Ordering::Relaxed);
     crate::machine::wake();
     0
+}
+
+/// A kist's rights' bell rung (`BELL_RIGHTS`): its count one more, written into the word it registered, and its threads asleep there woken. Its own bell alone, never another process's. Rung when a slot of its was filled (`kist_grant`) and when a question it put was settled without one (SYS_CLAIM op 10), so a kist that asked always hears an end and reads its slot again. Under the kernel lock.
+fn rights_ring(pi: usize) {
+    let kk = k();
+    let Some(q) = kk.procs[pi].as_mut() else { return };
+    q.granted += 1;
+    let (epoch, granted) = (q.epoch, q.granted);
+    let words = unsafe { &*(&raw const BELL_WORDS) };
+    for &(wp, we, addr, source) in words.iter() {
+        if wp != pi || we != epoch || source != BELL_RIGHTS {
+            continue;
+        }
+        // SAFETY: the word was resolved inside this process's arc at its registration (`bell_register`), and the process is alive (its slot holds it, under the lock that ends it).
+        unsafe { core::ptr::write_volatile(addr as *mut u64, granted) };
+        for (t, x) in kk.threads.iter_mut().enumerate() {
+            if let Some(x) = x {
+                if x.proc == pi && matches!(x.state, State::Waiting(a, _) if a == addr) {
+                    x.state = State::Runnable;
+                    x.frame.x[0] = 0;
+                    enqueue_back(t);
+                }
+            }
+        }
+    }
+}
+
+/// The questions kists have put and the map has not settled (SYS_CLAIM ops 8 to 10; docs/KISTS.md "Asking at use"): the asker's epoch, its capsule, the right, its surface slot and generation. One a kist: a second ask replaces its first. Dropped when the map settles it or the kist ends. Under the kernel lock.
+static mut ASKS: Vec<(u64, [u8; 32], u8, u8, u8)> = Vec::new();
+/// A record of SYS_CLAIM op 9: the capsule's address, the right, then the surface slot the asker's window is on and that slot's generation as it asked (G#FF and 0 for a kist with no surface, a puck), which name its window to the display (its op 59, its op 103).
+const ASK_REC: usize = 35;
+
+/// A yes goes live (the owner, 2026-12-22, docs/KISTS.md "Asking at use"): the running kist of that name and capsule has each asked want's slot that has been empty since its spawn filled with the right, where `codes` (one a declared want, as a launch's) now names it, a token minted for it and written where the kist reads its tokens, and its rights' bell rung once (`BELL_RIGHTS`).
+/// Nothing is ever taken here: a slot that holds a right is left as it is, whatever `codes` says, since a revoke is kill and relaunch (rule 7).
+/// 0 with at least one slot filled, NOTHING with no such kist alive, one that does not listen for its rights' bell, or nothing to fill; an error for codes that are not the capsule's own declaration.
+/// Under the kernel lock.
+fn kist_grant(name: &[u8], capsule: &[u8], codes: &[u8]) -> Result<u64, &'static str> {
+    let kk = k();
+    let Some(pi) = kk.procs.iter().position(|q| matches!(q, Some(q) if q.kist && !q.dying && q.name == name && q.capsule.is_some_and(|c| c[..] == *capsule))) else { return Ok(NOTHING) };
+    let q = kk.procs[pi].as_mut().unwrap();
+    // Only a kist that listens: one that registered a word for its rights' bell reads its slots again when it rings. A kist that never did reads them once at its start, so a slot filled under it would go unseen until its next launch; it is answered NOTHING, and whoever asked relaunches it as before.
+    if !unsafe { &*(&raw const BELL_WORDS) }.iter().any(|w| w.0 == pi && w.1 == q.epoch && w.3 == BELL_RIGHTS) {
+        return Ok(NOTHING);
+    }
+    // WHY: the codes are init's word. PROOF: without it a code for a slot the capsule did not declare would be handed, a right its developer never signed for.
+    if codes.len() != q.wants.len() || q.wants.iter().zip(codes).any(|(&w, &c)| c != ferros_kist::EMPTY && c != w) {
+        return Err("a live grant of a right the capsule does not declare in that slot");
+    }
+    let mut filled = false;
+    for (s, slot) in ferros_kist::slots(&q.wants).iter().enumerate() {
+        let ferros_kist::Slot::Asked(i) = *slot else { continue };
+        // The console is slot 0 of every process (`build_from`), the kist's own slots after it in the layout's order.
+        let at = 1 + s;
+        if codes[i] == ferros_kist::EMPTY || q.cspace[at].object != Object::Empty {
+            continue;
+        }
+        // Every code is in the vocabulary (checked at the request), so `kist_object` makes it.
+        let (object, rights) = kist_object(codes[i]).unwrap();
+        let token = mint(object, rights, q.epoch);
+        q.cspace[at] = CapEntry { token, object, rights };
+        // The grants page is read-only at every level once a process is built: opened for these writes, closed after (as `write_pref_all`).
+        // Left closed, the kernel's own write faulted: komodo, 2026-12-22, restarted cold at its first live grant.
+        crate::cachemap::grants_page(q.arc.base, true);
+        q.write_grants((q.fast.tokens + 4 + 32 * at) as u64, &token);
+        if at < 32 {
+            let (base, mask) = handle_of(object);
+            q.write_grants((HANDLES + 16 * at) as u64, &base.to_le_bytes());
+            q.write_grants((HANDLES + 16 * at + 8) as u64, &mask.to_le_bytes());
+        }
+        crate::cachemap::grants_page(q.arc.base, false);
+        // What a launch derives from its granted wants (`spawn_kist`), for this one: the facets, the sound classes, the hold's kinds.
+        match codes[i] {
+            ferros_kist::BE_YOU => q.facets |= 1,
+            ferros_kist::PEOPLE => q.facets |= 1 << 1,
+            ferros_kist::ALERT => q.sound |= 1,
+            ferros_kist::ALARM => q.sound |= 1 << 1,
+            ferros_kist::VOICE => q.sound |= 1 << 2,
+            ferros_kist::ITEMS => q.items = q.item_decl.as_ref().map(|d| alloc::boxed::Box::new(ItemRight { any: d.any, makes: d.makes.clone(), opens: d.opens.clone() })),
+            _ => {}
+        }
+        kk.console.extend_from_slice(b"kist: granted live to ");
+        kk.console.extend_from_slice(name);
+        kk.console.extend_from_slice(b": ");
+        kk.console.extend_from_slice(ferros_kist::RIGHTS[codes[i] as usize].as_bytes());
+        kk.console.push(b'\n');
+        filled = true;
+    }
+    if !filled {
+        return Ok(NOTHING);
+    }
+    rights_ring(pi);
+    Ok(0)
 }
 
 /// Whether a process is ending but not yet gone (a thread of it still on a core: its arc returns at that thread's next trap).
@@ -11873,7 +12043,10 @@ pub fn spawn_kist(l: &KistLaunch, arc: Arc, total: usize, sealed: &[u8], pre: Op
                     q.sound = sound;
                     // The hold's kinds as its capsule declares them, where the person granted `items` (its slot holds the right, not an empty one); none otherwise.
                     let granted = wants.iter().zip(l.codes.iter()).any(|(&w, &c)| w == c && c == ferros_kist::ITEMS);
-                    q.items = granted.then(|| alloc::boxed::Box::new(ItemRight { any: false, makes: items.makes.iter().map(|k| k.0).collect(), opens: items.opens.iter().map(|k| k.0).collect() }));
+                    let declared = || alloc::boxed::Box::new(ItemRight { any: false, makes: items.makes.iter().map(|k| k.0).collect(), opens: items.opens.iter().map(|k| k.0).collect() });
+                    q.items = granted.then(declared);
+                    q.item_decl = Some(declared());
+                    q.wants = wants.clone();
                 }
                 enqueue_back(me);
                 kist_started(&l.capsule);
@@ -12612,7 +12785,7 @@ fn build_from(name: &[u8], mut arc: Arc, code_len: usize, input: &[u8], objects:
     let fast = alloc::boxed::Box::new(Grants { hw, tokens, ended: core::sync::atomic::AtomicBool::new(false) });
     // The hold's right as a development spawn has it (`--items`: any kind); a kist's is set from its capsule's declaration once it is built (`spawn_kist`).
     let items = cspace.iter().any(|c| c.object == Object::Items).then(|| alloc::boxed::Box::new(ItemRight { any: true, makes: Vec::new(), opens: Vec::new() }));
-    let p = Process { arc, cspace, epoch, dying: false, name: name.to_vec(), line_start: true, con: ferros_console::KERNEL, words: Vec::with_capacity(WORDS_MAX), input: kept_input, born: crate::platform::cntpct(), pets: 0, last_pet: 0, gap_max: 0, gap_at: 0, start: 0, pet_thread: usize::MAX, paused_at: 0, paused: 0, domain, kist: false, warranted: false, gate: None, facets: 0, sound: 0, capsule: None, items, floor: arc.top() - arc.base, grows: 0, shrinks: 0, hold: None, moves: 0, holes: Vec::new(), guards: Vec::new(), fast, text_end: code_at + exec_len, code_at, panicked: None, copying: 0 };
+    let p = Process { arc, cspace, epoch, dying: false, name: name.to_vec(), line_start: true, con: ferros_console::KERNEL, words: Vec::with_capacity(WORDS_MAX), input: kept_input, born: crate::platform::cntpct(), pets: 0, last_pet: 0, gap_max: 0, gap_at: 0, start: 0, pet_thread: usize::MAX, paused_at: 0, paused: 0, domain, kist: false, warranted: false, gate: None, facets: 0, sound: 0, capsule: None, items, wants: Vec::new(), item_decl: None, granted: 0, floor: arc.top() - arc.base, grows: 0, shrinks: 0, hold: None, moves: 0, holes: Vec::new(), guards: Vec::new(), fast, text_end: code_at + exec_len, code_at, panicked: None, copying: 0 };
     PROCS_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
     vault_spawned(objects);
     // Grants page: the handle table, the count, then the tokens in slot order (or the count and the tokens on the pages after it, `tokens`). Then the code, then the input.
