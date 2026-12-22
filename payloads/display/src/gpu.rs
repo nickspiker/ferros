@@ -3,7 +3,7 @@
 //! The display is a GPU client like any other (GPU-COMPOSE.md 1.2): its own block (slot 28, grown to 64 MiB), its own queue there, its kernel recorded on the host (gpu_kernel.rs, build.rs). The kernel stamps its calls on `gpu` with its view (the phases read-write, the windows it names read-only), so its GPU space maps nothing of anyone's it does not compose, and nothing writable but its block and the phases.
 //! Two threads: the render thread composes (`compose`: one job a phase, waited for, so the phases' rules are NEON's: a phase is written only while it is neither on the glass nor armed); the GPU thread (`gpu_thread`) makes the calls (the block, the queue, the kernel, the view), so a call never holds the render thread.
 //! The present stage is the kernel's last step since 2026-12-04 (present.rs, gpu_kernel.rs `present`): the windows and the front in g2t codes, each pixel's light by its white's table, the 3 by 3 (the ODT after the room's adaptation, or the ODT alone for an absolute window), the panel's code, the dither; its tables and matrices copied into the block when the present changes (`present_update`), no compile.
-//! What step 2 leaves to NEON (`eligible`): blend modes, a window of the panel's own codes, the screencap, a window whose surface the view does not name yet (named for the next frame), and anything while the GPU is not ready. Each of those windows' frames is published as before, so a window never waits on the GPU; the deck's frames are the GPU's alone (step 6, `deck`).
+//! What step 2 leaves to NEON (`eligible`): blend modes, the screencap, a window whose surface the view does not name yet (named for the next frame), and anything while the GPU is not ready. Each of those windows' frames is published as before, so a window never waits on the GPU; the deck's frames are the GPU's alone (step 6, `deck`).
 
 use crate::gpu_layout::*;
 use crate::{bar_line, draw, edge_cols, edge_mask, front_order, hit, live_gen, q16, scale_q16, trans, under_pm, GlassRow, ABSOLUTE, BAKED, CLEAR, G2T16, MODE_MASK, OPAQUE, PIXELS, RINGS, SURFACES};
@@ -107,7 +107,7 @@ fn cores(why: Why) -> bool {
             Why::Off => &b"the GPU compose is off or not ready"[..],
             Why::Capture => b"a capture is being taken",
             Why::Layered => b"a layered window with another window up, or one the GPU is not ready for (its view, its kernel)",
-            Why::Kind => b"a window in the panel's own codes or with a blend mode",
+            Why::Kind => b"a window with a blend mode, or of a format the kernel does not read",
             Why::View => b"a window's surface is not in the GPU's view yet (asked for)",
             Why::Job => b"a GPU job did not end done",
         });
@@ -567,6 +567,8 @@ struct Wn {
     card: Option<usize>,
     /// The layer is the keys' (main.rs `GKEYS`) and not the card's: `card` then names the keys' layer.
     keys: bool,
+    /// Its pixels are the panel's own codes (ferros_sys `window::PANEL`, Cal's sweep): past the present where nothing stands in front.
+    panel: bool,
 }
 
 impl Wn {
@@ -577,7 +579,7 @@ impl Wn {
             Some(at) => (at / 8) as u32,
             None => ((self.slot * ferros_sys::SURFACE_BYTES + crate::PORCH) / 8) as u32,
         };
-        e[win::FLAGS as usize] = self.opaque as u32 | (self.absolute as u32) << 1 | (self.g2t as u32) << 2 | (self.working as u32) << 3 | (self.card.is_some() as u32) << 4 | (self.card.is_some() as u32) << 5;
+        e[win::FLAGS as usize] = self.opaque as u32 | (self.absolute as u32) << 1 | (self.g2t as u32) << 2 | (self.working as u32) << 3 | (self.card.is_some() as u32) << 4 | (self.card.is_some() as u32) << 5 | (self.panel as u32) << 6;
         e[win::RECT0 as usize] = self.rect.x0 as u32 | (self.rect.y0 as u32) << 16;
         e[win::RECT1 as usize] = self.rect.x1 as u32 | (self.rect.y1 as u32) << 16;
         e[win::RING0 as usize] = self.ring.x0 as u32 | (self.ring.x1 as u32) << 16;
@@ -686,16 +688,16 @@ fn present_words(c: &Ctx, u: &mut [u64; 64], light: u8, code: u8, set: Option<u8
 fn eligible(width: usize, height: usize) -> Result<([Wn; TABLE_MOST], usize), Why> {
     let (ord, n) = front_order();
     // The permission card (main.rs `CARD`), a layer of its own between the input windows and the app's: one of the kernel's windows while it is up.
-    let card = crate::card_layer().zip(unsafe { DECK }).map(|(rect, d)| Wn { slot: 0, rect, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: Some(d.card), keys: false });
+    let card = crate::card_layer().zip(unsafe { DECK }).map(|(rect, d)| Wn { slot: 0, rect, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: Some(d.card), keys: false, panel: false });
     // The keys (main.rs `GKEYS`; docs/GPU.md "The keys"): their layer directly in front of the keyboard's own window.
-    let gkeys = crate::gkeys_layer().zip(unsafe { DECK }).map(|((rect, base), d)| (base, Wn { slot: 0, rect, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: Some(d.keys_layer), keys: true }));
-    let none = Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: None, keys: false };
+    let gkeys = crate::gkeys_layer().zip(unsafe { DECK }).map(|((rect, base), d)| (base, Wn { slot: 0, rect, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: Some(d.keys_layer), keys: true, panel: false }));
+    let none = Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: None, keys: false, panel: false };
     let mut out = [none; TABLE_MOST];
     let mut i = 0;
     let mut carded = card.is_none();
     for &(k, w) in &ord[..n] {
         // A window of the panel's own codes (`PANEL`, Cal's sweep) is NEON's: the kernel presents every pixel.
-        if (w.format != BAKED && w.format != G2T16 && w.format != ferros_sys::window::WORKING) || w.mode & MODE_MASK != 0 || w.mode & crate::PANEL != 0 {
+        if (w.format != BAKED && w.format != G2T16 && w.format != ferros_sys::window::WORKING) || w.mode & MODE_MASK != 0 {
             return Err(Why::Kind);
         }
         let rect = w.rect.clip(width, height);
@@ -704,7 +706,7 @@ fn eligible(width: usize, height: usize) -> Result<([Wn; TABLE_MOST], usize), Wh
             continue;
         }
         // The card goes in before the first app window, behind every window of a level above.
-        for e in gkeys.filter(|g| g.0 == k).map(|g| g.1).into_iter().chain(card.filter(|_| !carded && w.level == ferros_sys::window::APP)).chain(core::iter::once(Wn { slot: unsafe { PIXELS[k] } as usize, rect, ring: unsafe { RINGS[k] }, opaque: false, absolute: w.mode & ABSOLUTE != 0, g2t: w.format == G2T16, working: w.format == ferros_sys::window::WORKING, card: None, keys: false })) {
+        for e in gkeys.filter(|g| g.0 == k).map(|g| g.1).into_iter().chain(card.filter(|_| !carded && w.level == ferros_sys::window::APP)).chain(core::iter::once(Wn { slot: unsafe { PIXELS[k] } as usize, rect, ring: unsafe { RINGS[k] }, opaque: false, absolute: w.mode & ABSOLUTE != 0, g2t: w.format == G2T16, working: w.format == ferros_sys::window::WORKING, card: None, keys: false, panel: w.mode & crate::PANEL != 0 })) {
             carded |= e.card.is_some() && !e.keys;
             // A system window over the whole screen is the only thing on the glass, whatever its pixels say (main.rs `layout_build`): opaque here as there, so nothing behind it is read.
             let alone = w.level == ferros_sys::window::SYSTEM && w.rect == draw::Rect::full(width, height);

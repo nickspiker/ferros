@@ -337,7 +337,7 @@ pub fn record(items: bool, fills: bool) -> Compiled {
         // 3. The present, the room's set.
         let pr = Present { light: slot::PLIGHT, code: slot::PCODE, set: Words::Uniform(slot::SET), set_abs: None, blue: slot::BLUE, screen: slot::SCREEN };
         // Measuring: bit 7 stores the red lane with no present (the glass shows nonsense while it is set).
-        let word = ssa::when((layers & U::splat(128)).eq(zero), cr, || present(&pr, [cr, cg, cb], flag, M::splat(false), x, y));
+        let word = ssa::when((layers & U::splat(128)).eq(zero), cr, || present(&pr, [cr, cg, cb], flag, M::splat(false), M::splat(false), x, y));
         ssa::store_at(slot::PHASE, at, 2, 0, word);
         });
     });

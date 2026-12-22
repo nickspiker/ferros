@@ -89,6 +89,8 @@ struct Win {
     g2t: bool,
     /// Canvas pixels (bit 4): the permission card's layer.
     canvas: bool,
+    /// The panel's own codes (bit 6): past the present where nothing stands in front.
+    panel: bool,
 }
 
 /// One set of the present as present.rs builds it: the matrix, the roll-off on the pixel's norm (rollfit.rs, the display's own file) or paper's clip, as gpu.rs writes its words.
@@ -172,7 +174,8 @@ impl Pres {
     }
 
     /// A composed pixel's g2t codes to its word, as the kernel works it: the light by the table (f16), the matrix in f16 (each product and sum rounded as v2f16 rounds it), each panel light widened and rolled off in f32 (gpu_kernel.rs `roll`, the special function unit's results as valhall's emulator gives them), narrowed to f16, the code by its bits, the dither and the pack.
-    fn word(&self, c: [u64; 3], flag: u64, abs: bool, x: usize, y: usize, phase: usize, cm: u32) -> u32 {
+    /// `raw`: the panel's own codes, past the light, the set and the code table.
+    fn word(&self, c: [u64; 3], flag: u64, abs: bool, raw: bool, x: usize, y: usize, phase: usize, cm: u32) -> u32 {
         let st = &self.sets[abs as usize];
         let h = |v: f32| valhall::f16_to_f32(valhall::f32_to_f16(v));
         // A code past 2^16 − 1 (the front's sum rounded up) reads the table's tail, the top's light.
@@ -215,7 +218,7 @@ impl Pres {
         };
         let o = p.map(|x| x * f);
         let code = |v: f32| self.code16[valhall::f32_to_f16(v) as usize] as u64;
-        let q = [code(o[0]), code(o[1]), code(o[2])];
+        let q = if raw { c } else { [code(o[0]), code(o[1]), code(o[2])] };
         let th = if flag == 1 { 0 } else { (BLUE_T[y & 15][x & 15] ^ TURN[phase]) as u64 };
         let on = |b: u32| if cm >> b & 1 == 1 { 0xFFu32 } else { 0 };
         let code8 = |i: usize| (((q[i] + th).min(0xFFFF) >> 8) as u32) & on(i as u32);
@@ -652,12 +655,12 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
     }
     // Frontmost first: a see-through window of codes over the others' corners, a fluor window that is not opaque over the middle, the card's layer (canvas pixels), then the three that do not overlap each other.
     let wins = [
-        Win { rect: (40, 5, 75, 30), ring: (0, 0, 0, 0, 0), opaque: false, absolute: false, g2t: false, canvas: false },
-        Win { rect: (10, 15, 90, 35), ring: (0, 0, 0, 0, 0), opaque: false, absolute: true, g2t: true, canvas: false },
-        Win { rect: (20, 8, 70, 33), ring: (0, 0, 0, 0, 0), opaque: false, absolute: false, g2t: false, canvas: true },
-        Win { rect: (0, 0, 60, 25), ring: (5, 55, 3, 23, 7), opaque: false, absolute: false, g2t: false, canvas: false },
-        Win { rect: (60, 10, 100, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: true, g2t: false, canvas: false },
-        Win { rect: (0, 25, 60, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: false, g2t: true, canvas: false },
+        Win { rect: (40, 5, 75, 30), ring: (0, 0, 0, 0, 0), opaque: false, absolute: false, g2t: false, canvas: false, panel: false },
+        Win { rect: (10, 15, 90, 35), ring: (0, 0, 0, 0, 0), opaque: false, absolute: true, g2t: true, canvas: false, panel: false },
+        Win { rect: (20, 8, 70, 33), ring: (0, 0, 0, 0, 0), opaque: false, absolute: false, g2t: false, canvas: true, panel: false },
+        Win { rect: (0, 0, 60, 25), ring: (5, 55, 3, 23, 7), opaque: false, absolute: false, g2t: false, canvas: false, panel: true },
+        Win { rect: (60, 10, 100, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: true, g2t: false, canvas: false, panel: false },
+        Win { rect: (0, 25, 60, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: false, g2t: true, canvas: false, panel: false },
     ];
     // `skip` 0: all six; 2: the card over the three that do not overlap; 3: those three; 6: none.
     let wins = &wins[skip..];
@@ -707,7 +710,7 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
             let at = SURF + i * SURF_BYTES;
             let mut e = [0u32; gpu_layout::WIN_WORDS];
             e[win::PIXEL0 as usize] = if w.canvas { at / 8 } else { i * SURF_BYTES / 8 } as u32;
-            e[win::FLAGS as usize] = w.opaque as u32 | (w.absolute as u32) << 1 | (w.g2t as u32) << 2 | (w.canvas as u32) << 4 | (w.canvas as u32) << 5;
+            e[win::FLAGS as usize] = w.opaque as u32 | (w.absolute as u32) << 1 | (w.g2t as u32) << 2 | (w.canvas as u32) << 4 | (w.canvas as u32) << 5 | (w.panel as u32) << 6;
             e[win::RECT0 as usize] = w.rect.0 as u32 | (w.rect.1 as u32) << 16;
             e[win::RECT1 as usize] = w.rect.2 as u32 | (w.rect.3 as u32) << 16;
             e[win::RING0 as usize] = w.ring.0 as u32 | (w.ring.1 as u32) << 16;
@@ -749,7 +752,7 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
                     continue;
                 }
                 // The scene: each window's pixel read as main.rs `src_row` reads it and folded front to back in codes (main.rs `fold` in Normal), a transparency of one step taken as none (`PARTIAL`); the frontmost window covering the pixel says whether it is absolute.
-                let (mut acc, mut t, mut flag, mut abs, mut seen) = ([0u64; 3], 16384u64, 0u64, false, false);
+                let (mut acc, mut t, mut flag, mut abs, mut raw, mut seen) = ([0u64; 3], 16384u64, 0u64, false, false, false);
                 for (j, w) in wins.iter().enumerate() {
                     if x >= w.rect.0 && x < w.rect.2 && y >= w.rect.1 && y < w.rect.3 && t != 0 {
                         let (rx0, rx1, ry0, ry1, o) = w.ring;
@@ -775,6 +778,7 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
                         }
                         t = t * tp >> 14;
                         abs |= w.absolute && !seen;
+                        raw |= w.panel && !seen;
                         seen = true;
                     }
                 }
@@ -796,7 +800,7 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
                     continue;
                 }
                 let c = [px & 0xFFFF, px >> 16 & 0xFFFF, px >> 32 & 0xFFFF];
-                let want = pres.word(c, px >> 48 & 1, abs && pass, x, y, phase, cm);
+                let want = pres.word(c, px >> 48 & 1, abs && pass, raw && pass, x, y, phase, cm);
                 total += 1;
                 if got != want {
                     let d = codes_apart(got, want);
@@ -982,7 +986,7 @@ fn layered(pres: &Pres) -> (usize, u32, usize) {
                 let f = front[i];
                 let ft = f >> 49;
                 let px = if ft == 0x7FFF { acc[0] | acc[1] << 16 | acc[2] << 32 } else { (0..3).fold(f & 1 << 48, |a, c| a | (((f >> (16 * c)) & 0xFFFF) + (acc[c] * ft >> 14)) << (16 * c)) };
-                let want = pres.word([px & 0xFFFF, px >> 16 & 0xFFFF, px >> 32 & 0xFFFF], px >> 48 & 1, false, x, y, phase, cm);
+                let want = pres.word([px & 0xFFFF, px >> 16 & 0xFFFF, px >> 32 & 0xFFFF], px >> 48 & 1, false, false, x, y, phase, cm);
                 if got != want {
                     let d = codes_apart(got, want);
                     far = far.max(d);
@@ -1809,7 +1813,7 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
                 let t = f >> 49;
                 let pass = t == 0x7FFF;
                 let px = if pass { p & ((1 << 48) - 1) } else { (0..3).fold(f & 1 << 48, |a, c| a | (((f >> (16 * c)) & 0xFFFF) + (((p >> (16 * c)) & 0xFFFF) * t >> 14)) << (16 * c)) };
-                let want = pres.word([px & 0xFFFF, px >> 16 & 0xFFFF, px >> 32 & 0xFFFF], px >> 48 & 1, false, x, y, phase, cm);
+                let want = pres.word([px & 0xFFFF, px >> 16 & 0xFFFF, px >> 32 & 0xFFFF], px >> 48 & 1, false, false, x, y, phase, cm);
                 if got != want {
                     let d = codes_apart(got, want);
                     far = far.max(d);

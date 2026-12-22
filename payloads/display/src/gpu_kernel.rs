@@ -93,7 +93,8 @@ fn ratio(t: F, clip: M, g: F, scale: F, lim: F, c: &[F; 7]) -> F {
 /// Then the set's matrix and roll-off (`stage`), the absolute windows' set where the pixel shows one (a block a warp runs only when one of its pixels does).
 /// The code: one 16-bit load a channel, the table indexed by the panel light's own f16 bits (present.rs `code16`: negative 0, the peak 65472).
 /// Then the dither and the pack as before.
-pub fn present(p: &Present, c: [U; 3], flag: U, abs: M, x: U, y: U) -> U {
+/// `raw`: the pixel shows a window of the panel's own codes (ferros_sys `window::PANEL`, Cal's sweep) with nothing in front: its three codes go to the dither as they are, Q16 of the panel's top, past the light, the set and the code table.
+pub fn present(p: &Present, c: [U; 3], flag: U, abs: M, raw: M, x: U, y: U) -> U {
     let low = U::splat(0xFFFF);
     let l: [U; 3] = core::array::from_fn(|i| ssa::load16(p.light, c[i], 1, 0));
     let lrg = H::from_bits(l[0] | (l[1] << 16));
@@ -105,7 +106,7 @@ pub fn present(p: &Present, c: [U; 3], flag: U, abs: M, x: U, y: U) -> U {
     };
     let (rgb, bb) = (H::pack(o[0], o[1]).to_bits(), H::pack(o[2], o[2]).to_bits());
     let code = |h: U| ssa::load16(p.code, h, 1, 0);
-    let (cr, cg, cb) = (code(rgb & low), code(rgb >> 16), code(bb & low));
+    let (cr, cg, cb) = (U::select(raw, c[0], code(rgb & low)), U::select(raw, c[1], code(rgb >> 16)), U::select(raw, c[2], code(bb & low)));
     let sc = ssa::uniform(p.screen, 1);
     let th = (ssa::load8(p.blue, ((y & U::splat(15)) << 4) | (x & U::splat(15)), 0, 0) ^ (sc & U::splat(3))) & (flag - U::splat(1));
     let dith = |c: U, m: U| {
@@ -144,7 +145,7 @@ pub fn record() -> Compiled {
         // The windows are a table in the block (`slot::WINS`, `win::*`, eight words each, frontmost first) walked by a loop, as many as are up (`slot::COUNT`): no count is built into the kernel (owner, 2026-12-22: "Can we not do five hundred layers on the GPU?").
         // The walk ends at the table's end or where nothing shows behind.
         let count = ssa::uniform(slot::COUNT, 0);
-        // (red, green, blue, what still shows, [bit 0 the no-dither bit, bit 1 absolute, bit 2 a window covers the pixel], the next entry): the three bits in one word, a register for the three across the loop.
+        // (red, green, blue, what still shows, [bit 0 the no-dither bit, bit 1 absolute, bit 2 a window covers the pixel, bit 3 the panel's own codes], the next entry): the three bits in one word, a register for the three across the loop.
         let init = (zero, zero, zero, whole, zero, zero);
         let fold = |p: (U, U, U, U, U, U)| {
             let k = p.5;
@@ -190,7 +191,8 @@ pub fn record() -> Compiled {
                 let cb = U::select(g2t, sub(lo & low), hi & low & keep);
                 // The frontmost pixel that is not see-through gives the no-dither bit; the frontmost window covering the pixel says whether it is absolute.
                 let first = U::from_mask(p.3.eq(whole) & tp.ne(whole) & !g2t & !canvas);
-                let absolute = U::from_mask((p.4 & U::splat(4)).eq(zero)) & flags & U::splat(2);
+                // Absolute (the entry's bit 1) to the word's bit 1, the panel's own codes (its bit 6) to bit 3, each only from the frontmost window covering the pixel.
+                let absolute = U::from_mask((p.4 & U::splat(4)).eq(zero)) & ((flags & U::splat(2)) | ((flags >> 3) & U::splat(8)));
                 let under = |a: U, c: U| a + (c.wrapping_mul(p.3) >> 14);
                 (under(p.0, cr), under(p.1, cg), under(p.2, cb), p.3.wrapping_mul(tp) >> 14, p.4 | ((hi >> 16) & U::splat(1) & first) | absolute | U::splat(4))
             });
@@ -201,7 +203,7 @@ pub fn record() -> Compiled {
         let p = ssa::when(count.ne(zero), init, || ssa::iterate(1 << 24, init, |_, p| fold(p), |_, s| s));
         // WHY the selects: the windows' pixels are other processes', and a premultiplied pixel's channel at most its α's share is their invariant, not one the display can prove; a sum past the field's top is held at it, never an index past the light table.
         let top = |c: U| U::select(c.ge(low), low, c);
-        let p = (top(p.0) | (top(p.1) << 16), top(p.2) | ((p.4 & U::splat(1)) << 16), U::from_mask((p.4 & U::splat(2)).ne(zero)));
+        let p = (top(p.0) | (top(p.1) << 16), top(p.2) | ((p.4 & U::splat(1)) << 16), U::from_mask((p.4 & U::splat(2)).ne(zero)), U::from_mask((p.4 & U::splat(8)).ne(zero)));
         // 0. The front, read here, after the walk, so its two words are not held across the loop.
         let (flo, fhi) = (ssa::load(slot::FRONT, at, 3, 0), ssa::load(slot::FRONT, at, 3, 4));
         // 2. Under the front: `PASS` sends the scene out whole, its own no-dither bit kept; else each channel the front's plus the scene's by what shows (Q14), the front's no-dither bit.
@@ -221,7 +223,7 @@ pub fn record() -> Compiled {
         // 3. The present: an absolute window's own set only where nothing stands in front of it (the glass and the bars are the room's).
         ssa::when(!cap, (), || {
             let pr = Present { light: slot::PLIGHT, code: slot::PCODE, set: Words::Uniform(slot::SET), set_abs: Some(Words::Uniform(slot::SET_ABS)), blue: slot::BLUE, screen: slot::SCREEN };
-            let word = present(&pr, [cr, cg, cb], flag, p.2.as_mask() & pass, x, y);
+            let word = present(&pr, [cr, cg, cb], flag, p.2.as_mask() & pass, p.3.as_mask() & pass, x, y);
             ssa::store_at(slot::PHASE, at, 2, 0, word);
         });
     });

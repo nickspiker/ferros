@@ -262,7 +262,7 @@ pub const PASS: u64 = 0x7FFF << 49;
 pub const WIN_TABLE_AT: usize = BLUE_AT + (4 << 10);
 pub const WIN_TABLE_ROOM: usize = L_AT - WIN_TABLE_AT;
 pub const WIN_WORDS: usize = 1 << 3;
-/// An entry's words: its pixel 0 as a u64 index from its base (an app's surface from `slot::SURF`, a layer of the display's own from `slot::OWN`); its flags (bit 0 opaque, bit 1 absolute (ferros_sys `window::ABSOLUTE`), bit 2 fluor's G2t16 (α and darkness) rather than g2t codes, bit 3 working values (ferros_sys `window::WORKING`), each channel read thru `WBAKE`'s table, bit 4 canvas pixels (draw.rs `Px`: the card's layer, the keys'), bit 5 a layer of the display's own); its rect [x0 | y0 << 16], [x1 | y1 << 16]; its ring's rect [x0 | x1 << 16], [y0 | y1 << 16]; the ring's origin.
+/// An entry's words: its pixel 0 as a u64 index from its base (an app's surface from `slot::SURF`, a layer of the display's own from `slot::OWN`); its flags (bit 0 opaque, bit 1 absolute (ferros_sys `window::ABSOLUTE`), bit 2 fluor's G2t16 (α and darkness) rather than g2t codes, bit 3 working values (ferros_sys `window::WORKING`), each channel read thru `WBAKE`'s table, bit 4 canvas pixels (draw.rs `Px`: the card's layer, the keys'), bit 5 a layer of the display's own, bit 6 the panel's own codes (ferros_sys `window::PANEL`): where nothing stands in front, its codes go to the panel past the present); its rect [x0 | y0 << 16], [x1 | y1 << 16]; its ring's rect [x0 | x1 << 16], [y0 | y1 << 16]; the ring's origin.
 pub mod win {
     pub const PIXEL0: i16 = 0;
     pub const FLAGS: i16 = 1;
