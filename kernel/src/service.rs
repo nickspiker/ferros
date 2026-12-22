@@ -6056,6 +6056,15 @@ pub fn run(mut b: Boot) -> ! {
                     queue_pt_response(&mut pt_out_data, &resp);
                     continue;
                 }
+                // `diag "cam pmic"` (development builds): komodo's camera bring-up, step 0 (camera.rs `komodo_pmic_probe`): the camera PMIC found on its bus, nothing powered.
+                #[cfg(not(ferros_production))]
+                if cmd.params == b"cam pmic" {
+                    let mut rep = alloc::vec::Vec::new();
+                    crate::camera::komodo_pmic_probe(&mut rep);
+                    resp.extend_from_slice(&rep);
+                    queue_pt_response(&mut pt_out_data, &resp);
+                    continue;
+                }
                 if cmd.params.starts_with(b"acpm ") {
                     // `diag acpm r <speedy> <type> <reg>` / `diag acpm u <speedy> <type> <reg> <val> <mask>` (hex): one PMIC transaction over the ACPM channel, for experiments without a rebuild.
                     let words: alloc::vec::Vec<&[u8]> = cmd.params[5..].split(|&c| c == b' ').filter(|w| !w.is_empty()).collect();

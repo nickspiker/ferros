@@ -103,6 +103,92 @@ fn spin_us(us: u64) {
     while crate::platform::cntpct() < t {}
 }
 
+/// komodo's camera PMIC bus: hsi2c_4 (husky's tele sensor's controller), its pins gpp8-0 and gpp8-1 at function 3 with no pull, its USI mode word and clock mux husky's `TELE` bus's (zuma-caimito-camera-pmic.dtsi; komodo's live device tree, `hsi2c4-bus`).
+/// husky's and akita's PMIC bus, USI14, is a disabled node on komodo.
+pub const KOMODO_PMIC_BUS: usize = 0x108B_0000;
+const KOMODO_PMIC_MODE: usize = SYSREG_PERIC0 + 0xC;
+const KOMODO_PMIC_MUX: usize = CMU_PERIC0 + 0x680;
+
+/// komodo's camera bring-up, step 0 (`diag "cam pmic"`, development builds; owner, 2026-12-22: "start working on camera bringup"): the camera PMIC found on its bus, nothing powered.
+/// The chip select raised (sub GPIO0, where Android leaves it; cold it reads low), the bus's pins and clock set, the controller brought up, the buck-boost enable raised for the reads and dropped after, then reads alone: the pattern ID (REVISION_AB is 03 31 B1, what its own Android's log says of it), the enable matrix and every rail's cold voltage code.
+/// No rail is enabled and no voltage written: the rail table for komodo is not in this build.
+pub fn komodo_pmic_probe(rep: &mut Vec<u8>) {
+    if !crate::board::komodo() {
+        line(rep, alloc::format!("cam pmic: komodo's probe, and this board is not komodo\n"));
+        return;
+    }
+    let hex = |r: Result<u8, u32>| r.map(|v| alloc::format!("G#{v:02X}")).map_err(|e| alloc::format!("G#{e:X}"));
+    let before = acpm::read(acpm::SUB, acpm::T_GPIO, 0x08);
+    let set = sub_gpio_high(0);
+    line(rep, alloc::format!("sub GPIO0 chip select: was {:?}, set {:?}, reads {:?}\n", hex(before), set.map_err(|e| alloc::format!("G#{e:X}")), hex(acpm::read(acpm::SUB, acpm::T_GPIO, 0x08))));
+    spin_us(2000);
+    let bank = GPIO_PERIC0 + GPP8;
+    for pin in 0..2 {
+        pin_field(bank, pin, 3);
+        pin_field(bank + 8, pin, 0);
+    }
+    wr(KOMODO_PMIC_MUX, rd(KOMODO_PMIC_MUX) & !(1 << 4));
+    spin_us(100);
+    crate::hsi2c::bring_up(KOMODO_PMIC_BUS, KOMODO_PMIC_MODE, FS_DIV, 0xFF_FFFF);
+    let b = KOMODO_PMIC_BUS;
+    line(rep, alloc::format!("hsi2c_4: ready {} (USI mode G#{:X}, USI_CON G#{:X}, CTL G#{:X}, CONF G#{:X}); gpp8 CON G#{:X} PUD G#{:X} DAT G#{:X}; mux G#{:X}\n", crate::hsi2c::ready(b, KOMODO_PMIC_MODE), rd(KOMODO_PMIC_MODE), rd(b + 0xC4), rd(b), rd(b + 0x40), rd(bank), rd(bank + 8), rd(bank + 4), rd(KOMODO_PMIC_MUX)));
+    if !crate::hsi2c::ready(b, KOMODO_PMIC_MODE) {
+        return;
+    }
+    spin_us(5000);
+    // With the chip select alone the PMIC did not acknowledge (komodo, 2026-12-22, error G#4 with both bus lines high): husky's and akita's ID reads have the buck-boost enable (sub GPIO1) high before them (`pmic_power_on`), so it is raised here too, for the probe alone, and dropped at its end.
+    // The buck-boost is the RT6160 at G#77 on this same bus: its six registers are read with its enable low and again high, which also says whether the bus itself answers. Its output feeds the PMIC's LDO inputs alone, and no LDO is enabled here.
+    let bb = |rep: &mut Vec<u8>, when: &str| {
+        let mut s = alloc::format!("RT6160 (G#77) {when}:");
+        for reg in 0u8..6 {
+            let mut v = [0u8; 1];
+            match crate::hsi2c::write_read(b, 0x77, &[reg], &mut v) {
+                Ok(()) => s.push_str(&alloc::format!(" G#{:02X}", v[0])),
+                Err(e) => s.push_str(&alloc::format!(" (G#{e:X})")),
+            }
+        }
+        s.push('\n');
+        line(rep, s);
+    };
+    bb(rep, "with its enable low");
+    crate::hsi2c::bring_up(KOMODO_PMIC_BUS, KOMODO_PMIC_MODE, FS_DIV, 0xFF_FFFF);
+    let set = sub_gpio_high(1);
+    line(rep, alloc::format!("sub GPIO1 buck-boost enable: set {:?}, reads {:?}\n", set.map_err(|e| alloc::format!("G#{e:X}")), hex(acpm::read(acpm::SUB, acpm::T_GPIO, 0x09))));
+    spin_us(5000);
+    bb(rep, "with its enable high");
+    crate::hsi2c::bring_up(KOMODO_PMIC_BUS, KOMODO_PMIC_MODE, FS_DIV, 0xFF_FFFF);
+    spin_us(5000);
+    let down = |rep: &mut Vec<u8>| {
+        let r = acpm::update(acpm::SUB, acpm::T_GPIO, 0x09, 0x40, 0x60);
+        line(rep, alloc::format!("sub GPIO1 buck-boost enable low again: {:?}, reads {:?}\n", r.map_err(|e| alloc::format!("G#{e:X}")), hex(acpm::read(acpm::SUB, acpm::T_GPIO, 0x09))));
+    };
+    let read = |reg: u16| -> Result<u8, u32> {
+        let mut v = [0u8; 1];
+        crate::hsi2c::write_read(b, PMIC_ADDR, &reg.to_be_bytes(), &mut v)?;
+        Ok(v[0])
+    };
+    let mut s = alloc::string::String::from("SLG51002 pattern ID:");
+    for r in 0x1105u16..=0x1107 {
+        match read(r) {
+            Ok(v) => s.push_str(&alloc::format!(" G#{v:02X}")),
+            Err(e) => {
+                s.push_str(&alloc::format!(" error G#{e:X}: TRANS_STATUS G#{:X} INT_STATUS G#{:X} FIFO_STATUS G#{:X}\n", rd(b + 0x50), rd(b + 0x24), rd(b + 0x30)));
+                line(rep, s);
+                down(rep);
+                return;
+            }
+        }
+    }
+    s.push('\n');
+    line(rep, s);
+    line(rep, alloc::format!("enable matrix (MATRIX_CONF_A): {:?}\n", hex(read(MATRIX_A))));
+    for rail in RAILS.iter() {
+        let n = &rail.name[..4];
+        line(rep, alloc::format!("  {n} cold: code {:?}, the chip's range {:?} to {:?} (base A#{} mV, step A#{} mV)\n", hex(read(rail.vsel)), hex(read(rail.range)), hex(read(rail.range + 1)), rail.base_mv, rail.step_mv));
+    }
+    down(rep);
+}
+
 /// Power the camera PMIC. Its I2C interface needs chip select (sub GPIO0) high: Android keeps it high whenever the camera is closed and the chip does not acknowledge without it (measured 2026-10-19: debugfs gpio shows cs hi / bb lo / buck lo closed, all hi open; ferros cold had cs low and every address NACKed). Then the driver's `slg51002_power_on`: buck-boost enable (sub GPIO1) high, 2 ms, buck enable (sub GPIO3) high, 2 ms. Then read its pattern ID.
 /// akita's device tree names only the chip select (sub GPIO0) and the buck-boost (sub GPIO1, its RT6160 at G#77 on hsi2c_9, 3.2 V under Linux) for its camera PMIC, no buck enable: its sub GPIO3 is nobody's, so it is never driven there.
 pub fn pmic_power_on(rep: &mut Vec<u8>) {
