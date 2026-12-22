@@ -2077,3 +2077,16 @@ Carrying them in a release is the owner's call for the cameras' captures, still 
 The way is general: a camera's inputs (`cam.<key>.idt`, `.init`, `.prog`, `.pdma` and their variants, `cam.frame`) would be files added to keys/husky/board-values/ under those names, with no code changed; every buffer this driver reads them into is within one `SYS_STORE` transfer, which is what a bound value's read is held to.
 
 Not built: the ranger's interrupt line (ldaf-irq), the zones' orientation on the glass (unmeasured: cover one side of the lens), and Lumis's mark (owner: "Possible. For lumis we may do a center laser range and show that position as a mark on the slider for now").
+
+## komodo, the main sensor's identity (2026-12-22)
+komodo (Pixel 9 Pro XL, Tensor G4) answers from ferros as far as the main sensor's identity. No frame yet.
+Run: `ferros-bridge diag "cam pmic"` (the camera PMIC and the buck-boost, nothing powered) and `ferros-bridge diag "cam id"` (the main module powered, its identity read, everything off again). Development builds only.
+What differs from husky, measured:
+- The camera PMIC (SLG51002, G#75) is on hsi2c_4 (G#108B_0000), with an RT6160 buck-boost (G#77) on the same bus. Neither acknowledges until the buck-boost enable (sub PMIC GPIO1) is high. The PMIC reads 03 31 B1.
+- The rails: LDO1 2.25 V, LDO2 and 3 2.85 V, LDO4 2.95 V, LDO5 2.90 V, LDO6 and 7 1.15 V, LDO8 unused; the buck-boost 3.2 V; sub LDO12 1.85 V.
+- The main module (`sensor-boitata`): hsi2c_5 (G#108C_0000), sensor G#3D, reset gpp10-2, master clock gpp9-0 (CIS_CLK3), the actuator G#0C, the lens and OIS controller G#24.
+- Its digital buck and its OIS motor supply are pins 0 and 1 of the main PMIC (S2MPG14), whose pin words start at G#05. The sub PMIC's start at G#08.
+- The order that works is the tree's (kernel/src/camera.rs `KOMODO_MAIN`).
+Read: the sensor's word at G#0000 is G#08EF. The actuator acknowledges. The lens and OIS controller does not acknowledge, unexplained.
+Not known yet, and each needs a capture of Android's own start under the hypervisor: the sensor's register program, which CSI link it is on, the PHY's settings, the front end's and the PDMA's programs. The hypervisor has not run on komodo.
+The other three (`taotie-front` on hsi2c_3 at G#1A, `taotie-uw` on hsi2c_2 at G#1A, `taotie-tele` on hsi2c_1 at G#33) are not tried.
