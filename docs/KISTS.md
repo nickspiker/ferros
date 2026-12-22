@@ -231,10 +231,18 @@ Nothing of it is built.
 - A want marked asked at use whose first use has no tap behind it is never asked (`NoGesture`), and the console says so with the kist's name and the right, so its developer sees why.
 - The card over a window is an exception to NOTIFY.md's "no popup", for a question that answers what the person just did; a question from the system about anything else is still the Deck button's.
 
-**Open, found while reading the code, for the owner**
-- **Front only needs an enforcer.** A grant is a send right on a service's endpoint, usable whenever the process runs. "A yes covers the front only" needs either each service to refuse a caller that is behind, or the kernel to take the right out of the slot when the window goes behind and put it back when it returns. Neither exists.
-- **The person's list needs the second answer** (allowed behind) and the marks beside each want, and the second answer must travel as an answer does: one more kind in the fgtw crate's registry, which is the Photon session's.
-- **Old capsules and old lists.** A capsule signed before this declares no marks: its wants are asked at use, front only. A list written before holds answers given on the first-start screen, which stand.
+**Decided the same day, on what was open**
+- **The kernel enforces front only** (the owner: "kernel should enforce"). When a kist leaves the front the kernel empties the slot of every asked right with no yes for behind and rings its bell; when it returns the kernel fills them again and rings. No service knows of it: an empty slot is how a no already looks to a kist.
+- **At once** (his: "at once"): no grace and no finishing of work in hand, as a stop is immediate. A kist that must finish something behind declares the mark and is granted it.
+- **The answer for behind is a kind of its own** (his: "Yup, new kind"): "kist answer behind" in the person's space, its id the answer's (developer, option, right), its value one unsigned, 1 or 0, the entry's stamp as when. The answer's own value is not widened: a build of today reads granted as exactly 1, so a third value would read as a no on an older device of the same fleet. Unset is a no. It follows the person as every answer does, is kept thru an unstow and forgotten with the others.
+  Behind with no yes for the front means nothing: the second switch is grey while the first is off, and turning the first off leaves the second where it was.
+  It is asked once, with the first, on the same card; a no for behind is never a question of its own, and the person changes it on the kist's card in Settings.
+- **A puck has one switch for a right** (his: "Pucks as one switch."): a puck is never in front, so its yes is a yes for behind, written as both answers; its switch says while its circle is on the deck.
+
+**Open**
+- **The kind is the fgtw crate's**, which is the Photon session's: asked of it 2026-12-22.
+- **The person's list on the device** holds the second answer and the marks beside each want. The first answer is already an unsigned in the want's field, so the form is to be shown to the owner before it is written on a device.
+- **Old capsules and old lists.** A capsule signed before this declares no marks: its wants are asked at use, front only. A list written before holds answers given on the first-start screen, which stand, for the front.
 
 **Order to build**
 0. The marks in the signed declaration (`ferros_kist`), in `ferros-bridge capsule --want` and `kistcat kist --want`, and in `ferros kist list`.
@@ -243,7 +251,7 @@ Nothing of it is built.
 2. The ticket handed (the display's op 27, the map's ops 74 and 90) and the kernel's ask call.
 3. The live grant: the kernel fills the slot of a running process and rings its bell.
 4. The card as the question, over the kist's window, with the fresh-touch rule.
-5. Used while behind: the second switch, the second answer, and whichever enforcer the owner picks.
+5. Used while behind: the second switch, the second answer, and the kernel emptying and filling slots as the kist leaves and takes the front.
 
 ## The implicit set (owner, 2026-11-12)
 
