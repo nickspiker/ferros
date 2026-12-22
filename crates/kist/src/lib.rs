@@ -450,6 +450,11 @@ pub struct Want {
     pub right: u8,
     pub reason: String,
     pub answer: Option<(bool, i64)>,
+    /// Its marks as the stowed capsule's signed declaration gives them ([`mark`]; the list's nested `marks` section, copied in at the stow): 0 for a want with none, and for a kist stowed before the list held them.
+    /// Kept as read, a bit a later build wrote with it.
+    pub mark: u8,
+    /// The person's answer for while the kist is behind (the list's nested `behind` section; docs/KISTS.md "Asking at use"): granted and when, None while never answered, which is a no.
+    pub behind: Option<(bool, i64)>,
 }
 
 /// The marks a want may carry in the signed capsule (docs/KISTS.md "Asking at use", the owner, 2026-12-22): bits of one unsigned, a field per marked right in the capsule's `marks` section.
@@ -655,6 +660,9 @@ pub struct Kist {
     pub icon: Option<ferros_thing::Hp>,
     /// The entry's fields this build does not read ([`Unread`]), each placed by how many of its wants came before it: a want of a right named after this build keeps its place in the slot order, its reason and the person's answer untouched.
     pub unread: Vec<Unread>,
+    /// The fields of its nested `marks` and `behind` sections this build cannot place (a right named after it was built, a right that is no want of this entry, a value it does not read), kept as read and written back in their section.
+    pub stray_marks: Vec<Unread>,
+    pub stray_behind: Vec<Unread>,
 }
 
 /// A field of the person's list this build does not read: a want or an answer of a right named after it was built, or a field a later build adds.
@@ -676,7 +684,11 @@ pub struct UnreadSection {
 }
 
 /// The fields of a `kist` entry this build reads besides its wants (each a right of [`RIGHTS`]): any other name is a field of a later build, carried as [`Unread`].
-const KIST_FIELDS: [&str; 10] = ["capsule", "developer", "option", "name", "source", "installed", VERSION, CHANNEL, ASK_AGAIN, ICON];
+const KIST_FIELDS: [&str; 12] = ["capsule", "developer", "option", "name", "source", "installed", VERSION, CHANNEL, ASK_AGAIN, ICON, MARKS, BEHIND];
+
+/// The nested section of a `kist` entry that holds the person's answers for while the kist is behind (owner, 2026-12-22, of this form: "Yes to the form"): a field per right answered, named by the right, the answer (1 or 0) and when, as a want's own answer is written. No field is never answered, a no.
+/// Beside it the nested [`MARKS`] section, a field per marked right as the signed capsule carries them. Neither widens a want's own values, so no reader tells a first answer from a second by its place.
+const BEHIND: &str = "behind";
 
 /// The field of a `kist` and of a `kept` section that says whether the kist may ask again for a refused right ([`Kist::again`]): 1 or 0, then when the person chose.
 const ASK_AGAIN: &str = "ask_again";
@@ -1042,7 +1054,31 @@ impl Kists {
                                 answer = Some(n == 1);
                             }
                         }
-                        wants.push(Want { right, reason, answer: answer.map(|a| (a, when)) });
+                        wants.push(Want { right, reason, answer: answer.map(|a| (a, when)), mark: 0, behind: None });
+                    }
+                    // The nested sections, each field by its name (the right) and each value by its type marker: a mark is one unsigned, an answer for behind an unsigned and an Eagle time.
+                    let (mut stray_marks, mut stray_behind) = (Vec::new(), Vec::new());
+                    for f in s.nested_section(MARKS).map_or(&[][..], |n| &n.fields[..]) {
+                        // WHY `try_from`: the value is the document's; one past a byte is no mark this form holds, and is kept as read.
+                        let bits = f.values.iter().find_map(|v| v.as_u64()).and_then(|b| u8::try_from(b).ok());
+                        match (code(&f.name).and_then(|r| wants.iter_mut().find(|w| w.right == r)), bits) {
+                            (Some(w), Some(b)) => w.mark = b,
+                            _ => stray_marks.push(Unread { after: 0, name: f.name.clone(), values: f.values.clone() }),
+                        }
+                    }
+                    for f in s.nested_section(BEHIND).map_or(&[][..], |n| &n.fields[..]) {
+                        let (mut answer, mut when) = (None, 0i64);
+                        for v in &f.values {
+                            if let VsfType::e(_) = v {
+                                when = v.as_eagle().unwrap_or(0);
+                            } else if let Some(n) = v.as_u64() {
+                                answer = Some(n == 1);
+                            }
+                        }
+                        match (code(&f.name).and_then(|r| wants.iter_mut().find(|w| w.right == r)), answer) {
+                            (Some(w), Some(a)) => w.behind = Some((a, when)),
+                            _ => stray_behind.push(Unread { after: 0, name: f.name.clone(), values: f.values.clone() }),
+                        }
                     }
                     let version = match s.get_field(VERSION) {
                         Some(f) => Some(Version::from_values(&f.values)?),
@@ -1057,7 +1093,7 @@ impl Kists {
                     let again = s.get_field(ASK_AGAIN).and_then(chosen);
                     // By its type marker: the icon's content identity is an `hp`; a field that holds none names no icon.
                     let icon = s.get_field(ICON).and_then(|f| f.values.first()).and_then(|v| ferros_thing::Hp::from_vsf(v).ok());
-                    out.kists.push(Kist { capsule, developer, option, name, wants, source, stowed, version, channel, again, icon, unread });
+                    out.kists.push(Kist { capsule, developer, option, name, wants, source, stowed, version, channel, again, icon, unread, stray_marks, stray_behind });
                 }
                 "kept" => {
                     let (Some(developer), Some(option)) = (s.bytes32("developer"), s.bytes32("option")) else {
@@ -1167,6 +1203,27 @@ impl Kists {
                 })
                 .collect();
             interleave(&mut s, wants, &k.unread);
+            // The nested sections, written only when they hold something: a list from before reads as no marks and no answers for behind, and says so by holding neither.
+            let mut marks = VsfSection::new(MARKS);
+            for w in k.wants.iter().filter(|w| w.mark != 0) {
+                marks.add_field(RIGHTS[w.right as usize], VsfType::u(w.mark as usize, false));
+            }
+            let mut behind = VsfSection::new(BEHIND);
+            for w in &k.wants {
+                if let Some((granted, when)) = w.behind {
+                    behind.add_field_multi(RIGHTS[w.right as usize], alloc::vec![VsfType::u(granted as usize, false), VsfType::e(EtType::e6(when))]);
+                }
+            }
+            for (n, stray) in [(&mut marks, &k.stray_marks), (&mut behind, &k.stray_behind)] {
+                for x in stray {
+                    n.fields.push(vsf::VsfField::with_values(x.name.clone(), x.values.clone()));
+                }
+            }
+            for n in [marks, behind] {
+                if !n.fields.is_empty() {
+                    s.add_nested_section(n);
+                }
+            }
             b = b.add_section_direct(s);
         }
         for k in &self.kept {
@@ -1242,7 +1299,9 @@ impl Kists {
             .map(|(right, reason)| {
                 let had = old.and_then(|i| self.kists[i].wants.iter().find(|w| w.right == *right)).and_then(|w| w.answer);
                 let answer = had.or_else(|| kept.and_then(|i| self.kept[i].answers.iter().find(|a| a.0 == *right)).map(|a| (a.1, a.2)));
-                Want { right: *right, reason: reason.clone(), answer }
+                // The marks are the new capsule's; the answer for behind is the person's and stays with the kist, as the answer does.
+                let behind = old.and_then(|i| self.kists[i].wants.iter().find(|w| w.right == *right)).and_then(|w| w.behind);
+                Want { right: *right, reason: reason.clone(), answer, mark: d.mark(*right), behind }
             })
             .collect();
         // Whether it may ask again is the kist's, not a capsule's: an update keeps it, and a stow again takes back the one kept at the unstow.
@@ -1267,7 +1326,10 @@ impl Kists {
         let channel = same.map_or(channel::RELEASE, |i| self.kists[i].channel);
         // The icon's identity, as the version: the new capsule's, which the stower sets from the capsule (`icon_hp`) and the space from its fact; the one before stays only while the capsule is the same.
         let icon = same.and_then(|i| self.kists[i].icon);
-        let k = Kist { capsule, developer, option, name: d.name.clone(), wants, source, stowed, version, channel, again, icon, unread };
+        // What this build could not place in the nested sections: a mark is the capsule's, so it stays only with the same capsule; an answer for behind is the person's and stays with the kist.
+        let stray_marks = same.map(|i| self.kists[i].stray_marks.clone()).unwrap_or_default();
+        let stray_behind = old.map(|i| self.kists[i].stray_behind.clone()).unwrap_or_default();
+        let k = Kist { capsule, developer, option, name: d.name.clone(), wants, source, stowed, version, channel, again, icon, unread, stray_marks, stray_behind };
         match old {
             Some(i) => {
                 self.kists[i] = k;
@@ -1414,6 +1476,11 @@ impl Want {
     pub fn asked(&self) -> bool {
         asked_right(self.right)
     }
+
+    /// Whether its question is due before the kist starts (docs/KISTS.md "Asking at use"): an asked want marked asked at launch ([`mark::LAUNCH`]) and never answered. Every other unanswered want is asked when it is used, and the kist starts with its slot empty.
+    pub fn due_at_launch(&self) -> bool {
+        self.asked() && self.answer.is_none() && self.mark & mark::LAUNCH != 0
+    }
 }
 
 impl Kists {
@@ -1445,9 +1512,9 @@ impl Kist {
         self.again.is_none_or(|a| a.0)
     }
 
-    /// Whether any asked want is still unanswered (the first-launch question is due). An implicit want needs no answer.
+    /// Whether a question is due before it starts: a want marked asked at launch is still unanswered ([`Want::due_at_launch`]). Until 2026-12-22 every unanswered asked want was.
     pub fn unanswered(&self) -> bool {
-        self.wants.iter().any(|w| w.asked() && w.answer.is_none())
+        self.wants.iter().any(|w| w.due_at_launch())
     }
 
     /// The codes of a live grant ([`launch::OP_GRANT`]), one a declared want as [`Kist::launch_codes`] gives them, but with an empty slot for a want never answered: a grant waits on no answer, it hands what the person has said yes to.
@@ -1455,9 +1522,9 @@ impl Kist {
         self.wants.iter().map(|w| if !w.asked() || w.answer.is_some_and(|a| a.0) { w.right } else { EMPTY }).collect()
     }
 
-    /// The launch's codes for init, one a declared want: an implicit want's right always, an asked want's right where the person granted it, `EMPTY` where they did not. None while an asked want is unanswered: nothing launches before its question. The kernel lays the slots out from these ([`slots`]) and hands the implicit set itself whatever init sends for it.
+    /// The launch's codes for init, one a declared want: an implicit want's right always, an asked want's right where the person granted it, `EMPTY` where they did not or were never asked (it is asked when it is used, [`ask`]). None while a want marked asked at launch is unanswered ([`Want::due_at_launch`]): that question comes before the start. The kernel lays the slots out from these ([`slots`]) and hands the implicit set itself whatever init sends for it.
     pub fn launch_codes(&self) -> Option<Vec<u8>> {
-        self.wants.iter().map(|w| if w.asked() { w.answer.map(|(g, _)| if g { w.right } else { EMPTY }) } else { Some(w.right) }).collect()
+        self.wants.iter().map(|w| if w.due_at_launch() { None } else if w.asked() { Some(if w.answer.is_some_and(|a| a.0) { w.right } else { EMPTY }) } else { Some(w.right) }).collect()
     }
 }
 
@@ -1658,7 +1725,7 @@ mod tests {
     /// Removing a device names every kist's own domain once: the stowed ones with their names, the kept ones (unstowed, answers kept) after them, a kist both stowed and kept once.
     #[test]
     fn domain_owners_names_each_kist_once() {
-        let k = |d: u8, o: u8, name: &str| Kist { capsule: [d ^ o; 32], developer: [d; 32], option: [o; 32], name: String::from(name), wants: Vec::new(), source: None, stowed: 0, version: None, channel: channel::RELEASE, again: None, icon: None, unread: Vec::new() };
+        let k = |d: u8, o: u8, name: &str| Kist { capsule: [d ^ o; 32], developer: [d; 32], option: [o; 32], name: String::from(name), wants: Vec::new(), source: None, stowed: 0, version: None, channel: channel::RELEASE, again: None, icon: None, unread: Vec::new(), stray_marks: Vec::new(), stray_behind: Vec::new() };
         let kept = |d: u8, o: u8| Kept { developer: [d; 32], option: [o; 32], answers: alloc::vec![(0, true, 1)], again: None, unread: Vec::new() };
         let list = Kists { kists: alloc::vec![k(1, 1, "Photon"), k(2, 1, "Lumis")], kept: alloc::vec![kept(2, 1), kept(3, 4)], ..Kists::default() };
         let owners = list.domain_owners();
@@ -1673,16 +1740,36 @@ mod tests {
     fn list_round_trips_and_updates_keep_answers() {
         let mut k = Kists::default();
         k.defaults = 1 << 7;
+        // No want marked asked at launch: nothing is asked before the start, and every asked want's slot is empty until it is asked for at use.
         let i = k.stow([1; 32], [2; 32], [3; 32], &decl());
+        assert!(!k.kists[i].unanswered());
+        assert_eq!(k.kists[i].launch_codes(), Some(k.kists[i].wants.iter().map(|w| if w.asked() { EMPTY } else { w.right }).collect()));
+        // The same capsule with its first asked want marked asked at launch: that question comes before the start, and its answer alone lets it start.
+        let first = k.kists[i].wants.iter().position(|w| w.asked()).unwrap();
+        let mut marked = decl();
+        marked.marks.push((marked.wants[first].0, mark::LAUNCH | mark::BEHIND));
+        let i = k.stow([1; 32], [2; 32], [3; 32], &marked);
+        assert_eq!(k.kists[i].wants[first].mark, mark::LAUNCH | mark::BEHIND);
         assert!(k.kists[i].unanswered());
         assert_eq!(k.kists[i].launch_codes(), None);
+        k.kists[i].wants[first].answer = Some((false, 4));
+        assert!(!k.kists[i].unanswered());
+        assert!(k.kists[i].launch_codes().is_some());
         k.kists[i].wants[0].answer = Some((true, 5));
         k.kists[i].wants[1].answer = Some((false, 6));
         assert_eq!(k.kists[i].launch_codes(), Some(alloc::vec![0, EMPTY]));
         k.kists[i].version = Some(Version(alloc::vec![0, 1, 0]));
+        // The marks and an answer for behind are nested sections of the entry, and come back as written; so does a field of either that this build cannot place.
+        k.kists[i].wants[first].behind = Some((true, 9));
+        k.kists[i].stray_behind.push(Unread { after: 0, name: String::from("a_right_of_later"), values: alloc::vec![VsfType::u3(1), VsfType::e(EtType::e6(3))] });
         let doc = k.build(7).unwrap();
         let back = Kists::parse(&doc).unwrap();
         assert_eq!(back, k);
+        // A stow of the same capsule keeps the answer for behind and the marks.
+        let mut again = back.clone();
+        let i = again.stow([1; 32], [2; 32], [3; 32], &marked);
+        assert_eq!((again.kists[i].wants[first].behind, again.kists[i].wants[first].mark), (Some((true, 9)), mark::LAUNCH | mark::BEHIND));
+        assert_eq!(again.kists[i].stray_behind, k.kists[i].stray_behind);
         assert_eq!(back.kists[i].version.as_ref().unwrap().0, alloc::vec![0, 1, 0]);
         // The same capsule again keeps its version; a new capsule's is its own, set by the stower.
         let mut same = back.clone();
@@ -1734,7 +1821,8 @@ mod tests {
         let photon = Decl { name: String::from("Photon"), wants: [0u8, 1, 2, 7, 4, 3, 5].iter().map(|&c| (c, String::from("why"))).collect(), marks: alloc::vec::Vec::new() };
         let mut k = Kists::default();
         let i = k.stow([1; 32], [2; 32], [3; 32], &photon);
-        assert!(k.kists[i].unanswered());
+        // It declares no marks, so nothing is asked before its start.
+        assert!(!k.kists[i].unanswered());
         assert_eq!(k.kists[i].wants.iter().filter(|w| w.asked()).count(), 1);
         // Only udp is asked; said no to, every implicit want is still handed, even one the person said no to before they were implicit.
         k.kists[i].wants[3].answer = Some((false, 1));
@@ -2067,7 +2155,7 @@ mod tests {
     fn the_update_follows_the_channel_asked() {
         use channel::{DEVELOPMENT as D, RELEASE as R};
         let (rel, dev) = ([1u8; 32], [2u8; 32]);
-        let kist = |capsule: [u8; 32], version: &str, channel: u8| Kist { capsule, developer: [9; 32], option: [8; 32], name: String::from("Photon"), wants: Vec::new(), source: None, stowed: 0, version: Some(v(version)), channel, again: None, icon: None, unread: Vec::new() };
+        let kist = |capsule: [u8; 32], version: &str, channel: u8| Kist { capsule, developer: [9; 32], option: [8; 32], name: String::from("Photon"), wants: Vec::new(), source: None, stowed: 0, version: Some(v(version)), channel, again: None, icon: None, unread: Vec::new(), stray_marks: Vec::new(), stray_behind: Vec::new() };
         let (v1, v2, v3) = (v("0.159.0"), v("0.160.0"), v("0.161.0"));
         // The directory: the release at 0.160.0 (index 0), a development build at 0.161.0 (index 1).
         let listed = [(0, &v2, R, &rel), (1, &v3, D, &dev)];

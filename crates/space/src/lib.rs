@@ -1728,7 +1728,8 @@ mod tests {
         // Stowed again on the other device: asked afresh.
         let mut lb = read_list(&mut b).unwrap();
         let p = lb.stow([0xB2; 32], PHOTON.0, PHOTON.1, &decl("Photon", &[(0, "to draw"), (7, "to reach your friends")]));
-        assert!(lb.kists[p].unanswered());
+        // No answer came back with it: each asked want is unanswered, and is asked when it is used.
+        assert!(lb.kists[p].wants.iter().filter(|w| w.asked()).all(|w| w.answer.is_none()));
         // Settled.
         assert_eq!(sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2500).unwrap().wrote, 0);
     }

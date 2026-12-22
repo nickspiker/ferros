@@ -1462,7 +1462,9 @@ async fn cmd_kist_answer(args: &[String]) {
         };
         println!("{} ({version}, capsule {})", k.name, k.capsule.iter().map(|b| format!("{b:02X}")).collect::<String>());
         for w in &k.wants {
-            println!("  {}: {}", ferros_kist::RIGHTS[w.right as usize], match w.answer { _ if !w.asked() => "always", None => "unanswered", Some((true, _)) => "granted", Some((false, _)) => "not granted" });
+            // Its marks as the list holds them (copied from the capsule at the stow) and the answer for behind, said only where the list holds one: none is a no.
+            let behind = match w.behind { None => "", Some((true, _)) => "; behind: granted", Some((false, _)) => "; behind: not granted" };
+            println!("  {}: {}{}{}", ferros_kist::RIGHTS[w.right as usize], match w.answer { _ if !w.asked() => "always", None => "unanswered", Some((true, _)) => "granted", Some((false, _)) => "not granted" }, mark_words(w.mark), behind);
         }
         // Whether it may ask again for a refused right (docs/KISTS.md "Asking again"): the person's switch, on while they never chose.
         if k.wants.iter().any(|w| w.asked()) {

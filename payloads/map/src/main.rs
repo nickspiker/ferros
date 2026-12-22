@@ -3382,16 +3382,20 @@ impl Map {
     fn asks_rang(&mut self) {
         let mut buf = [0u8; ferros_sys::claim::ASK_REC << 3];
         self.refresh_circles();
-        // Read again until none waits: every question read is settled below, so each pass takes the next ones and the loop ends with the last.
+        // Read again while a pass settles one: each pass takes the next ones, and the loop ends at a pass that settled none (none waits, or only the question the standing card is for).
+        // Read without that end, the card's own question came back in the next pass with its ticket spent and was settled as "no gesture" under the card (komodo, 2026-12-22, Lumis's first ask).
         loop {
             let Some(n) = ferros_sys::claim::asks(cap(self.grants, S_SETTINGS), &mut buf) else { return };
-            if n == 0 {
-                return;
-            }
+            let mut settled = false;
             // WHY the bound: the count is how many wait, the buffer how many came (whole records, as many as fit).
             for rec in buf.chunks_exact(ferros_sys::claim::ASK_REC).take(n) {
                 let capsule: [u8; 32] = rec[..32].try_into().unwrap();
                 let (right, surface, generation) = (rec[32], rec[33], rec[34]);
+                // The question the standing card is for waits on the card.
+                if self.qcard.as_ref().is_some_and(|c| c.capsule == capsule && c.right == right) {
+                    continue;
+                }
+                settled = true;
                 use ferros_kist::ask::Ask;
                 let mut none = ferros_kist::ask::Ticket::default();
                 let ki = self.kists.kists.iter().position(|k| k.capsule == capsule);
@@ -3446,6 +3450,9 @@ impl Map {
                 l.s("\n");
                 console(self.grants, l.as_str().as_bytes());
                 ferros_sys::claim::settle(cap(self.grants, S_SETTINGS), &capsule);
+            }
+            if !settled {
+                return;
             }
         }
     }
@@ -4944,7 +4951,8 @@ impl Map {
             }
             return;
         }
-        let open: alloc::vec::Vec<usize> = (0..k.wants.len()).filter(|&j| k.wants[j].asked() && k.wants[j].answer.is_none()).collect();
+        // The wants asked before it starts: those marked asked at launch and never answered (docs/KISTS.md "Asking at use"); every other is asked when it is used.
+        let open: alloc::vec::Vec<usize> = (0..k.wants.len()).filter(|&j| k.wants[j].due_at_launch()).collect();
         // Nothing left to ask (the question just answered, its circle flying back to the deck; or a page that went while the circle stayed open): its name alone, never the question with no switch and a start button, which reads as the person's answers lost.
         if open.is_empty() {
             if !region {
@@ -9113,7 +9121,7 @@ impl Map {
                             let now = ferros_detail::eagle_now();
                             if let Some(k) = i.checked_sub(1).and_then(|k| self.kists.kists.get_mut(k)) {
                                 for (j, w) in k.wants.iter_mut().enumerate() {
-                                    if w.asked() && w.answer.is_none() {
+                                    if w.due_at_launch() {
                                         w.answer = Some((ask >> j & 1 == 1, now));
                                     }
                                 }
