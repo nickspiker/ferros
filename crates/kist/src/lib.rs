@@ -448,11 +448,29 @@ pub struct Want {
     pub answer: Option<(bool, i64)>,
 }
 
-/// What a capsule declares: its app's name and its wants, in slot order.
+/// The marks a want may carry in the signed capsule (docs/KISTS.md "Asking at use", the owner, 2026-12-22): bits of one unsigned, a field per marked right in the capsule's `marks` section.
+pub mod mark {
+    /// Asked at launch: the tap that opens the kist is the gesture that asks.
+    pub const LAUNCH: u8 = 1 << 0;
+    /// Used while behind: a yes may cover the kist when it is not in front, by the card's second switch.
+    pub const BEHIND: u8 = 1 << 1;
+    /// Every mark this build reads.
+    pub const ALL: u8 = LAUNCH | BEHIND;
+}
+
+/// What a capsule declares: its app's name, its wants in slot order, and the marks of those that carry any ([`mark`]: the right, its bits; a want without an entry carries none).
 #[derive(Clone, PartialEq, Debug)]
 pub struct Decl {
     pub name: String,
     pub wants: Vec<(u8, String)>,
+    pub marks: Vec<(u8, u8)>,
+}
+
+impl Decl {
+    /// The marks of a right ([`mark`]), zero for a want that carries none.
+    pub fn mark(&self, right: u8) -> u8 {
+        self.marks.iter().find(|m| m.0 == right).map_or(0, |m| m.1)
+    }
 }
 
 /// The field of the capsule's `kist` section, and of a directory entry, that carries the version.
@@ -785,7 +803,45 @@ pub fn declaration(capsule: &[u8]) -> Result<Decl, &'static str> {
         Some(s) => wants_of(&s)?,
         None => Vec::new(),
     };
-    Ok(Decl { name, wants })
+    let marks = match section(capsule, MARKS)? {
+        Some(s) => marks_of(&s, &wants)?,
+        None => Vec::new(),
+    };
+    Ok(Decl { name, wants, marks })
+}
+
+/// The capsule's section that carries its wants' marks.
+pub const MARKS: &str = "marks";
+
+/// The marks of a `marks` section: each field's name a right the capsule wants and the person is asked for, its value the unsigned of its bits ([`mark`]). A right not wanted, never asked or marked twice, a value that is not an unsigned, no bit or a bit this build does not read refuses the whole declaration.
+/// A build from before 2026-12-22 never reads the section: it runs such a kist as it ran any, its marked wants as the others.
+fn marks_of(s: &VsfSection, wants: &[(u8, String)]) -> Result<Vec<(u8, u8)>, &'static str> {
+    let mut out: Vec<(u8, u8)> = Vec::with_capacity(s.fields.len());
+    for f in &s.fields {
+        let c = code(&f.name).filter(|c| asked_right(*c) && wants.iter().any(|w| w.0 == *c)).ok_or("a mark on a right the kist is not asked for")?;
+        if out.iter().any(|m| m.0 == c) {
+            return Err("a right marked twice");
+        }
+        let bits = f.values.iter().find_map(|v| v.as_u64()).ok_or("a mark that is not an unsigned")?;
+        // WHY: the bits are the capsule's own. PROOF: without it a bit of a later build would be dropped in silence, and a kist would run under marks its developer did not sign.
+        if bits == 0 || bits & !(mark::ALL as u64) != 0 {
+            return Err("a mark this build does not read");
+        }
+        out.push((c, bits as u8));
+    }
+    Ok(out)
+}
+
+/// The `marks` section a capsule's declaration adds after `wants`, for the signer, or None for a kist whose wants carry no mark.
+pub fn marks_section(d: &Decl) -> Option<VsfSection> {
+    if d.marks.is_empty() {
+        return None;
+    }
+    let mut s = VsfSection::new(MARKS);
+    for (c, bits) in &d.marks {
+        s.add_field(RIGHTS[*c as usize], VsfType::u(*bits as usize, false));
+    }
+    Some(s)
 }
 
 /// Just the codes of a capsule's wants, in slot order (the kernel's check at launch).
@@ -1512,8 +1568,38 @@ mod tests {
         assert_eq!(ups, at + 2);
     }
 
+    /// A capsule's marks (docs/KISTS.md "Asking at use") come back as they were signed; a declaration without any writes no section; a mark on a right not wanted, on one never asked, or of a bit this build does not read refuses the declaration.
+    #[test]
+    fn marks_round_trip_and_refuse() {
+        let file = |d: &Decl, marks: Option<VsfSection>| {
+            let (kist, wants) = declaration_sections(d, Some([5; 32]));
+            let mut b = vsf::VsfBuilder::new().provenance_only().add_section_direct(kist).add_section_direct(wants.unwrap());
+            if let Some(m) = marks {
+                b = b.add_section_direct(m);
+            }
+            b.build().unwrap()
+        };
+        let wants = alloc::vec![(CAMERA, String::from("to show what the camera sees")), (GPS, String::from("to show where you are"))];
+        let d = Decl { name: String::from("Lumis"), wants: wants.clone(), marks: alloc::vec![(CAMERA, mark::LAUNCH), (GPS, mark::LAUNCH | mark::BEHIND)] };
+        let back = declaration(&file(&d, marks_section(&d))).unwrap();
+        assert_eq!(back, d);
+        assert_eq!((back.mark(CAMERA), back.mark(GPS), back.mark(MIC)), (mark::LAUNCH, mark::LAUNCH | mark::BEHIND, 0));
+        let plain = Decl { name: String::from("Lumis"), wants, marks: Vec::new() };
+        assert!(marks_section(&plain).is_none());
+        assert_eq!(declaration(&file(&plain, None)).unwrap(), plain);
+        let bad = |right: u8, bits: usize| {
+            let mut s = VsfSection::new(MARKS);
+            s.add_field(RIGHTS[right as usize], VsfType::u(bits, false));
+            declaration(&file(&plain, Some(s)))
+        };
+        assert_eq!(bad(MIC, 1), Err("a mark on a right the kist is not asked for"));
+        assert_eq!(bad(0, 1), Err("a mark on a right the kist is not asked for"));
+        assert_eq!(bad(CAMERA, 0), Err("a mark this build does not read"));
+        assert_eq!(bad(CAMERA, 1 << 2), Err("a mark this build does not read"));
+    }
+
     fn decl() -> Decl {
-        Decl { name: String::from("Mahere"), wants: alloc::vec![(0, String::from("to draw the map")), (6, String::from("to show where you are"))] }
+        Decl { name: String::from("Mahere"), wants: alloc::vec![(0, String::from("to draw the map")), (6, String::from("to show where you are"))], marks: alloc::vec::Vec::new() }
     }
 
     /// A restore round on a list longer than the stower's job slots: the first pass takes what fits and says more are left, the next passes take the rest, no capsule is taken twice in a round (one that failed stays failed until the next round), and a fresh round takes every capsule still missing again.
@@ -1636,7 +1722,7 @@ mod tests {
     #[test]
     fn the_implicit_set_is_never_asked_and_always_handed() {
         // A capsule from before 2026-11-12, as Photon's: implicit wants beside an asked one, none answered.
-        let photon = Decl { name: String::from("Photon"), wants: [0u8, 1, 2, 7, 4, 3, 5].iter().map(|&c| (c, String::from("why"))).collect() };
+        let photon = Decl { name: String::from("Photon"), wants: [0u8, 1, 2, 7, 4, 3, 5].iter().map(|&c| (c, String::from("why"))).collect(), marks: alloc::vec::Vec::new() };
         let mut k = Kists::default();
         let i = k.stow([1; 32], [2; 32], [3; 32], &photon);
         assert!(k.kists[i].unanswered());
@@ -1647,7 +1733,7 @@ mod tests {
         assert!(!k.kists[i].unanswered());
         assert_eq!(k.kists[i].launch_codes(), Some(alloc::vec![0, 1, 2, EMPTY, 4, 3, 5]));
         // A kist that asks for nothing launches at once.
-        let j = k.stow([4; 32], [5; 32], [3; 32], &Decl { name: String::from("Clock"), wants: Vec::new() });
+        let j = k.stow([4; 32], [5; 32], [3; 32], &Decl { name: String::from("Clock"), wants: Vec::new(), marks: alloc::vec::Vec::new() });
         assert!(!k.kists[j].unanswered());
         assert_eq!(k.kists[j].launch_codes(), Some(Vec::new()));
         assert!(IMPLICIT[..LEADING].iter().enumerate().all(|(i, &c)| c as usize == i));
@@ -1657,7 +1743,7 @@ mod tests {
     #[test]
     fn a_puck_is_known_by_its_declaration_and_never_asked() {
         // The tide puck as declared: its circle, and GPS for its place (asked).
-        let tide = Decl { name: String::from("Tide"), wants: alloc::vec![(PUCK, String::from("its circle")), (6, String::from("the tide where you are"))] };
+        let tide = Decl { name: String::from("Tide"), wants: alloc::vec![(PUCK, String::from("its circle")), (6, String::from("the tide where you are"))], marks: alloc::vec::Vec::new() };
         let mut k = Kists::default();
         let i = k.stow([1; 32], [2; 32], [3; 32], &tide);
         assert!(k.kists[i].is_puck());
@@ -1667,7 +1753,7 @@ mod tests {
         k.kists[i].wants[1].answer = Some((false, 1));
         assert_eq!(k.kists[i].launch_codes(), Some(alloc::vec![PUCK, EMPTY]));
         // A kist named Clock that declares nothing is no puck: the name is no identity.
-        let j = k.stow([4; 32], [5; 32], [3; 32], &Decl { name: String::from("Clock"), wants: Vec::new() });
+        let j = k.stow([4; 32], [5; 32], [3; 32], &Decl { name: String::from("Clock"), wants: Vec::new(), marks: alloc::vec::Vec::new() });
         assert!(!k.kists[j].is_puck());
         assert_eq!(code("puck"), Some(PUCK));
     }
@@ -1774,7 +1860,7 @@ mod tests {
         assert_eq!(section_bytes(&after, "later_section", 0), section_bytes(&doc, "later_section", 0));
         assert_eq!(section_bytes(&after, "defaults", 0), section_bytes(&doc, "defaults", 0));
         // A restow of the same capsule (the stower's `--stored`, the space's copy): Photon's entry unchanged.
-        let decl = Decl { name: String::from("Photon"), wants: photon_decl() };
+        let decl = Decl { name: String::from("Photon"), wants: photon_decl(), marks: alloc::vec::Vec::new() };
         k.stow([1; 32], [2; 32], [3; 32], &decl);
         assert_eq!(section_bytes(&k.build(50).unwrap(), "kist", 0), section_bytes(&doc, "kist", 0));
         // Photon unstowed: the later right's answer is kept with the others, as a kept answer is written (the answer and when).
@@ -1885,7 +1971,7 @@ mod tests {
     fn bluetooth_is_an_asked_right_by_name() {
         assert_eq!(RIGHTS[BLUETOOTH as usize], "bluetooth");
         assert!(asked_right(BLUETOOTH));
-        let (kist, wants) = declaration_sections(&Decl { name: String::from("Lumis"), wants: alloc::vec![(BLUETOOTH, String::from("to drive your camera mount"))] }, Some([5; 32]));
+        let (kist, wants) = declaration_sections(&Decl { name: String::from("Lumis"), wants: alloc::vec![(BLUETOOTH, String::from("to drive your camera mount"))], marks: alloc::vec::Vec::new() }, Some([5; 32]));
         let file = vsf::VsfBuilder::new().provenance_only().add_section_direct(kist).add_section_direct(wants.unwrap()).build().unwrap();
         assert_eq!(want_codes(&file).unwrap(), alloc::vec![BLUETOOTH]);
     }
@@ -1896,7 +1982,7 @@ mod tests {
         assert_eq!((RIGHTS[ALERT as usize], RIGHTS[ALARM as usize], RIGHTS[VOICE as usize]), ("alert", "alarm", "voice"));
         assert!(asked_right(ALERT) && asked_right(ALARM) && asked_right(VOICE) && !asked_right(AUDIO));
         assert_eq!(RIGHTS.len(), MEANS.len());
-        let (kist, wants) = declaration_sections(&Decl { name: String::from("Timer"), wants: alloc::vec![(ALARM, String::from("to ring when the time is up")), (ALERT, String::from("a chime at each lap"))] }, Some([5; 32]));
+        let (kist, wants) = declaration_sections(&Decl { name: String::from("Timer"), wants: alloc::vec![(ALARM, String::from("to ring when the time is up")), (ALERT, String::from("a chime at each lap"))], marks: alloc::vec::Vec::new() }, Some([5; 32]));
         let file = vsf::VsfBuilder::new().provenance_only().add_section_direct(kist).add_section_direct(wants.unwrap()).build().unwrap();
         assert_eq!(want_codes(&file).unwrap(), alloc::vec![ALARM, ALERT]);
         assert_eq!(indicator::of_right(AUDIO), Some(indicator::SOUND));
@@ -1907,7 +1993,7 @@ mod tests {
     #[test]
     fn items_kinds_round_trip_in_a_capsule() {
         let d = ItemsDecl { makes: alloc::vec![([1; 32], String::from("the photos and clips you take"))], opens: alloc::vec![([1; 32], String::from("to show them")), ([2; 32], String::from("your scans"))] };
-        let (kist, wants) = declaration_sections(&Decl { name: String::from("Lumis"), wants: alloc::vec![(ITEMS, String::from("to keep what you shoot"))] }, Some([5; 32]));
+        let (kist, wants) = declaration_sections(&Decl { name: String::from("Lumis"), wants: alloc::vec![(ITEMS, String::from("to keep what you shoot"))], marks: alloc::vec::Vec::new() }, Some([5; 32]));
         let file = vsf::VsfBuilder::new().provenance_only().add_section_direct(kist).add_section_direct(wants.unwrap()).add_section_direct(items_section(&d).unwrap()).build().unwrap();
         assert_eq!(items_of(&file).unwrap(), d);
         assert_eq!(want_codes(&file).unwrap(), alloc::vec![ITEMS]);
@@ -2003,9 +2089,9 @@ mod tests {
         assert_eq!(back, list);
         // A restow of the same capsule keeps it; a new capsule's is the caller's to set (the release until then).
         let mut l = list.clone();
-        let i = l.stow(dev, [9; 32], [8; 32], &Decl { name: String::from("Photon"), wants: Vec::new() });
+        let i = l.stow(dev, [9; 32], [8; 32], &Decl { name: String::from("Photon"), wants: Vec::new(), marks: alloc::vec::Vec::new() });
         assert_eq!(l.kists[i].channel, D);
-        let i = l.stow([3; 32], [9; 32], [8; 32], &Decl { name: String::from("Photon"), wants: Vec::new() });
+        let i = l.stow([3; 32], [9; 32], [8; 32], &Decl { name: String::from("Photon"), wants: Vec::new(), marks: alloc::vec::Vec::new() });
         assert_eq!(l.kists[i].channel, R);
     }
 
@@ -2279,6 +2365,9 @@ pub mod capsule {
         if let Some(w) = w {
             b = b.add_section_direct(w);
         }
+        if let Some(s) = marks_section(d) {
+            b = b.add_section_direct(s);
+        }
         if let Some(s) = items_section(items) {
             b = b.add_section_direct(s);
         }
@@ -2370,7 +2459,7 @@ pub mod capsule {
         use fgtw::pq::{FleetSigner, SigningBundle};
 
         fn decl() -> Decl {
-            Decl { name: String::from("Clock"), wants: alloc::vec![(0, String::from("to draw the rings"))] }
+            Decl { name: String::from("Clock"), wants: alloc::vec![(0, String::from("to draw the rings"))], marks: alloc::vec::Vec::new() }
         }
 
         fn signed(key: &SigningBundle, name: Option<&str>) -> Vec<u8> {
@@ -2458,7 +2547,7 @@ pub mod capsule {
         fn the_items_kinds_are_signed_with_the_capsule() {
             let key = SigningBundle::developer(&[3; 32], "TEST_DEVELOPER");
             let code = Code { image: &[7u8; 256], masked: true, text: Some(128), fixed: None, bti: false };
-            let d = Decl { name: String::from("Lumis"), wants: alloc::vec![(ITEMS, String::from("to keep what you shoot"))] };
+            let d = Decl { name: String::from("Lumis"), wants: alloc::vec![(ITEMS, String::from("to keep what you shoot"))], marks: alloc::vec::Vec::new() };
             let items = ItemsDecl { makes: alloc::vec![([1; 32], String::from("the stills and clips you take"))], opens: alloc::vec![([2; 32], String::from("your scans"))] };
             let c = fgtw::release::sign_release(unsigned_with_items(&d, &items, [5; 32], None, channel::RELEASE, None, None, &key.public(), &code, 9).unwrap(), &key).unwrap();
             fgtw::release::verify_signed_by(&c, &key.public().ed25519(), &key.public()).unwrap();

@@ -1100,7 +1100,7 @@ fn apply(is: Is, w: Write, list: &mut Kists, list_changed: &mut bool, store: &mu
             let (Some(d), Some(o), Some((capsule, name, wants))) = (id.first().and_then(k32), id.get(1).and_then(k32), kist_of(&value)) else { return true };
             // A kist renamed on another device keeps its place here: the deck knows a circle by its thing, never its name.
             // The answers it had here, or kept from an unstow here (Kists::stow); its source the space's. Its stow time stays this device's own (none for a kist that only arrived): the stamp matters only to a stow made here, which sets it.
-            let decl = ferros_kist::Decl { name, wants };
+            let decl = ferros_kist::Decl { name, wants, marks: alloc::vec::Vec::new() };
             let i = list.stow(capsule, d, o, &decl);
             list.kists[i].source = source_of(&value);
             list.kists[i].version = version_of_fact(&value);
@@ -1450,7 +1450,7 @@ mod tests {
     const PHOTON: ([u8; 32], [u8; 32]) = ([0x50; 32], [0x02; 32]);
 
     fn decl(name: &str, wants: &[(u8, &str)]) -> ferros_kist::Decl {
-        ferros_kist::Decl { name: String::from(name), wants: wants.iter().map(|(r, s)| (*r, String::from(*s))).collect() }
+        ferros_kist::Decl { name: String::from(name), wants: wants.iter().map(|(r, s)| (*r, String::from(*s))).collect(), marks: alloc::vec::Vec::new() }
     }
 
     /// The Pro as the owner had it: Mahere and Photon stowed and answered, a default on, every circle moved and turned by hand, the view turned.

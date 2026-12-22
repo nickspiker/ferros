@@ -490,7 +490,7 @@ mod tests {
     #[test]
     fn the_rule_over_a_list() {
         let (developer, option) = ([1u8; 32], [2u8; 32]);
-        let decl = crate::Decl { name: String::from("Clock"), wants: Vec::new() };
+        let decl = crate::Decl { name: String::from("Clock"), wants: Vec::new(), marks: alloc::vec::Vec::new() };
         let mut list = crate::Kists::default();
         assert_eq!(rule_for(&list, &developer, &option, &version(&[1])), Err(why::NEEDS_PERSON));
         let k = list.stow([7; 32], developer, option, &decl);

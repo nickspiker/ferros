@@ -79,7 +79,7 @@ mod tests {
     /// A list with one kist that wants GPS, the network and the camera, all three answered as given.
     fn list(answers: [Option<bool>; 3]) -> Kists {
         let mut k = Kists::default();
-        let d = Decl { name: String::from("Mahere"), wants: [GPS, UDP, CAMERA].iter().map(|r| (*r, String::from("why"))).collect() };
+        let d = Decl { name: String::from("Mahere"), wants: [GPS, UDP, CAMERA].iter().map(|r| (*r, String::from("why"))).collect(), marks: alloc::vec::Vec::new() };
         let i = k.stow([1; 32], [2; 32], [3; 32], &d);
         for (w, a) in k.kists[i].wants.iter_mut().zip(answers) {
             w.answer = a.map(|g| (g, 5));
@@ -169,7 +169,7 @@ mod tests {
     #[test]
     fn only_a_declared_asked_right_is_asked_for() {
         let mut k = list([None, None, None]);
-        let d = Decl { name: String::from("Tide"), wants: [PUCK, GPS].iter().map(|r| (*r, String::from("why"))).collect() };
+        let d = Decl { name: String::from("Tide"), wants: [PUCK, GPS].iter().map(|r| (*r, String::from("why"))).collect(), marks: alloc::vec::Vec::new() };
         let p = k.stow([4; 32], [5; 32], [6; 32], &d);
         let mut t = gesture();
         // Display (0) is implicit, Bluetooth (14) undeclared, the puck's circle never asked.
@@ -194,7 +194,7 @@ mod tests {
         assert_eq!(back, k);
         assert_eq!(back.kists[0].again, Some((false, 40)));
         // An update (a new capsule of the same kist) keeps it.
-        let d = Decl { name: String::from("Mahere"), wants: [GPS, UDP].iter().map(|r| (*r, String::from("why"))).collect() };
+        let d = Decl { name: String::from("Mahere"), wants: [GPS, UDP].iter().map(|r| (*r, String::from("why"))).collect(), marks: alloc::vec::Vec::new() };
         let i = k.stow([9; 32], [2; 32], [3; 32], &d);
         assert_eq!(k.kists[i].again, Some((false, 40)));
         // An unstow keeps it with the answers, and it round trips there.

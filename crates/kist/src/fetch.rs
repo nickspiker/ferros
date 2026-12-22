@@ -651,7 +651,7 @@ mod tests {
 
     /// `signed`, its code in section `section` (`aarch64` native, `masked` masked).
     fn signed_as(section: &str, code: usize, key: &fgtw::pq::SigningBundle) -> Vec<u8> {
-        let d = crate::Decl { name: String::from("Test"), wants: vec![(0, String::from("to draw"))] };
+        let d = crate::Decl { name: String::from("Test"), wants: vec![(0, String::from("to draw"))], marks: alloc::vec::Vec::new() };
         let (k, w) = crate::declaration_sections(&d, Some([5; 32]));
         let mut c = vsf::file_format::VsfSection::new(section);
         c.add_field("code", VsfType::v(b'b', (0..code).map(|i| (i * 7 + i / 251) as u8).collect()));

@@ -119,7 +119,7 @@ mod tests {
     /// A signed capsule whose code is `code_len` bytes, carrying an icon of `av1_len` bytes.
     fn capsule(code_len: usize, av1_len: usize) -> (Vec<u8>, Icon, Hp) {
         let key = SigningBundle::developer(&[3; 32], "TEST_DEVELOPER");
-        let decl = Decl { name: String::from("Clock"), wants: alloc::vec![(0, String::from("to draw the rings"))] };
+        let decl = Decl { name: String::from("Clock"), wants: alloc::vec![(0, String::from("to draw the rings"))], marks: alloc::vec::Vec::new() };
         let image = alloc::vec![7u8; code_len];
         let code = Code { image: &image, masked: true, text: Some(128), fixed: None, bti: false };
         let av1: Vec<u8> = (0..av1_len).map(|i| (i * 31 + 5) as u8).collect();
@@ -173,7 +173,7 @@ mod tests {
         assert!(matches!(run(&bad, hp, 1 << 16).1, Step::Refused(_)));
         // No icon in the capsule.
         let key = SigningBundle::developer(&[3; 32], "TEST_DEVELOPER");
-        let decl = Decl { name: String::from("Clock"), wants: Vec::new() };
+        let decl = Decl { name: String::from("Clock"), wants: Vec::new(), marks: alloc::vec::Vec::new() };
         let code = Code { image: &[7u8; 256], masked: true, text: Some(128), fixed: None, bti: false };
         let none = fgtw::release::sign_release(unsigned(&decl, [5; 32], None, None, None, &key.public(), &code, 9).unwrap(), &key).unwrap();
         assert_eq!(run(&none, hp, 1 << 16).1, Step::Refused("that capsule carries no icon"));

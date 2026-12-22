@@ -725,7 +725,7 @@ mod tests {
 
     /// A capsule signed as `kistcat kist` and the bridge sign a kist: its declaration, its developer's bundle, its code, every egg.
     fn capsule(key: &SigningBundle, version: Option<Version>) -> Vec<u8> {
-        let d = ferros_kist::Decl { name: "Clock".into(), wants: vec![] };
+        let d = ferros_kist::Decl { name: "Clock".into(), wants: vec![], marks: Vec::new() };
         let image = [7u8; 64];
         let code = ferros_kist::capsule::Code { image: &image, masked: true, text: Some(64), fixed: None, bti: false };
         fgtw::release::sign_release(ferros_kist::capsule::unsigned(&d, [5; 32], version.as_ref(), Some("Test Developer"), None, &key.public(), &code, 3).unwrap(), key).unwrap()
@@ -768,7 +768,7 @@ mod tests {
     fn the_channel_comes_from_the_capsule() {
         let key = developer();
         let release = capsule(&key, Some(Version(vec![2])));
-        let d = ferros_kist::Decl { name: "Clock".into(), wants: vec![] };
+        let d = ferros_kist::Decl { name: "Clock".into(), wants: vec![], marks: Vec::new() };
         let image = [7u8; 64];
         let code = ferros_kist::capsule::Code { image: &image, masked: true, text: Some(64), fixed: None, bti: false };
         let dev = fgtw::release::sign_release(ferros_kist::capsule::unsigned_with_items(&d, &ferros_kist::ItemsDecl::default(), [5; 32], Some(&Version(vec![3])), ferros_kist::channel::DEVELOPMENT, Some("Test Developer"), None, &key.public(), &code, 3).unwrap(), &key).unwrap();
@@ -804,6 +804,7 @@ fn kist(args: &[String]) {
     let mut bti = false;
     let mut chan = ferros_kist::channel::RELEASE;
     let mut wants: Vec<(u8, String)> = Vec::new();
+    let mut marks: Vec<(u8, u8)> = Vec::new();
     let mut items = ferros_kist::ItemsDecl::default();
     // `--entry <out> --about TEXT --host <base>...`: the developer's signed entry written beside the capsule, with the same key, in the same run (KIST-DISTRIBUTION.md 1.0).
     let (mut entry_out, mut about, mut hosts) = (None::<PathBuf>, None::<String>, Vec::<String>::new());
@@ -831,6 +832,16 @@ fn kist(args: &[String]) {
                     fail(format!("--want {right} twice"));
                 }
                 wants.push((c, reason));
+            }
+            // A mark of a want given before it (docs/KISTS.md "Asking at use"): the right must be one the person is asked for.
+            "--asked-at-launch" | "--used-behind" => {
+                let right = val();
+                let bit = if flag == "--asked-at-launch" { ferros_kist::mark::LAUNCH } else { ferros_kist::mark::BEHIND };
+                let c = ferros_kist::code(&right).filter(|c| ferros_kist::asked_right(*c) && wants.iter().any(|w| w.0 == *c)).unwrap_or_else(|| fail(format!("{flag} {right}: a right given by an earlier --want, one the person is asked for")));
+                match marks.iter_mut().find(|m: &&mut (u8, u8)| m.0 == c) {
+                    Some(m) => m.1 |= bit,
+                    None => marks.push((c, bit)),
+                }
             }
             "--makes" | "--opens" => {
                 let k = val();
@@ -888,7 +899,7 @@ fn kist(args: &[String]) {
         let doc = std::fs::read(&p).unwrap_or_else(|e| fail(format!("{}: {e}", p.display())));
         ferros_kist::icon_document(&doc).unwrap_or_else(|e| fail(format!("{}: {e}", p.display())))
     });
-    let decl = ferros_kist::Decl { name, wants };
+    let decl = ferros_kist::Decl { name, wants, marks };
     let c = ferros_kist::capsule::Code { image: &code, masked: true, text: Some(text), fixed, bti };
     let unsigned = ferros_kist::capsule::unsigned_with_items(&decl, &items, option, Some(&version), chan, developer.as_deref(), icon.as_ref(), &public, &c, vsf::eagle_time_oscillations()).unwrap_or_else(|e| fail(e));
     let capsule = fgtw::release::sign_release(unsigned, &signer).unwrap_or_else(|e| fail(e));

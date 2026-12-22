@@ -472,6 +472,7 @@ fn kist_arg() -> Option<ferros_kist::Decl> {
     let name = args.iter().position(|a| a == "--kist").and_then(|i| args.get(i + 1)).cloned()?;
     let ascii = |s: &str| !s.is_empty() && s.bytes().all(|b| (0x20..0x7F).contains(&b));
     let mut wants = Vec::new();
+    let mut marks = Vec::new();
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--want" {
@@ -489,6 +490,17 @@ fn kist_arg() -> Option<ferros_kist::Decl> {
             }
             wants.push((c, why.clone()));
             i += 3;
+        } else if let Some(bit) = mark_flag(&args[i]) {
+            // A mark of a want given before it (docs/KISTS.md "Asking at use"): the right must be one the person is asked for.
+            let Some(c) = args.get(i + 1).and_then(|r| ferros_kist::code(r)).filter(|c| ferros_kist::asked_right(*c) && wants.iter().any(|w| w.0 == *c)) else {
+                eprintln!("{} takes a right given by an earlier --want, one the person is asked for", args[i]);
+                std::process::exit(1);
+            };
+            match marks.iter_mut().find(|m: &&mut (u8, u8)| m.0 == c) {
+                Some(m) => m.1 |= bit,
+                None => marks.push((c, bit)),
+            }
+            i += 2;
         } else {
             i += 1;
         }
@@ -497,7 +509,26 @@ fn kist_arg() -> Option<ferros_kist::Decl> {
         eprintln!("--kist: a name of printable ASCII");
         std::process::exit(1);
     }
-    Some(ferros_kist::Decl { name, wants })
+    Some(ferros_kist::Decl { name, wants, marks })
+}
+
+/// The mark a signer's flag names ([`ferros_kist::mark`]): `--asked-at-launch RIGHT` and `--used-behind RIGHT`, each after the `--want` of its right.
+fn mark_flag(flag: &str) -> Option<u8> {
+    match flag {
+        "--asked-at-launch" => Some(ferros_kist::mark::LAUNCH),
+        "--used-behind" => Some(ferros_kist::mark::BEHIND),
+        _ => None,
+    }
+}
+
+/// A want's marks in words, for the listings: empty for a want that carries none.
+fn mark_words(bits: u8) -> &'static str {
+    match (bits & ferros_kist::mark::LAUNCH != 0, bits & ferros_kist::mark::BEHIND != 0) {
+        (false, false) => "",
+        (true, false) => ", asked at launch",
+        (false, true) => ", used while behind",
+        (true, true) => ", asked at launch, used while behind",
+    }
 }
 
 /// A kist's kinds of the hold from the command line (docs/STORE.md part 1, its capsule's `items` section): each `--makes KIND REASON` and `--opens KIND REASON`, the kind by its first phrasing (`ferros-bridge items kinds`), the reason printable ASCII. They count only where the kist also wants `items` and the person granted it.
@@ -1371,7 +1402,7 @@ async fn cmd_kist_stow(path: &str) {
             Some((true, _)) => "granted",
             Some((false, _)) => "not granted",
         };
-        println!("  {}: {a} -- {}", ferros_kist::RIGHTS[w.right as usize], w.reason);
+        println!("  {}: {a}{} -- {}", ferros_kist::RIGHTS[w.right as usize], mark_words(decl.mark(w.right)), w.reason);
     }
 }
 
