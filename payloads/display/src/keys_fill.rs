@@ -53,8 +53,9 @@ fn px(c: [u64; 3]) -> u64 {
 }
 
 /// The fill for `kb` as it stands, the keys whose bit is set in `lit` drawn lit (bit `Keyboard::tint_index`), `code` a working value's code in the layer.
+/// `surround`: the black surround behind the keys (the system keyboard's, WINDOWS.md "The keyboard"); without it the gaps between the keys are empty and show what is behind the layer (the attest screen's own ground).
 /// None when the labels' glyphs outgrow `room.glyphs`: the labels are the host's words, and the room is what the caller had for them.
-pub fn fill(kb: &Keyboard, w: usize, lit: u64, face: &Face, code: &dyn Fn(u64) -> u64, room: Room) -> Option<Numbers> {
+pub fn fill(kb: &Keyboard, w: usize, lit: u64, surround: bool, face: &Face, code: &dyn Fn(u64) -> u64, room: Room) -> Option<Numbers> {
     let Room { keys, glyphs, cols, colt } = room;
     let q = |v: i64| v as f32 / 256.;
     let (pitch_x, pitch_y) = (q(kb.hex_at(1).0 - kb.hex_at(0).0), q(kb.hex_at(10).1 - kb.hex_at(0).1));
@@ -178,7 +179,8 @@ pub fn fill(kb: &Keyboard, w: usize, lit: u64, face: &Face, code: &dyn Fn(u64) -
     for x in 0..w {
         let fx = ((x as i64) << 8) + 128;
         colt[2 * x] = q(kb.sag(fx));
-        colt[2 * x + 1] = q(kb.surround_top(fx));
+        // No surround: its top a row no glass reaches (2^30), so its share is nothing in every pixel.
+        colt[2 * x + 1] = if surround { q(kb.surround_top(fx)) } else { (1u32 << 30) as f32 };
     }
     Some(Numbers { pitch_x: pair(pitch_x, 1. / pitch_x), pitch_y: pair(pitch_y, 1. / pitch_y), top: pair(cy0, a), foot: pair(bar1, 0.), mark: pair(mark[0], mark[1]), mark_size: pair(mark[2], 0.), mark_colour, missing })
 }

@@ -41,6 +41,7 @@
 //! - 92 `white` → [0][v f32]: the white in force in 32nds of a stop below the brightest (ambient.rs `WHITE_V`); the map reads it leaving paper.
 //! - 102 `absolute watch [seen u32]` → `[0][count u32][white f32][peak f32][k f32]`: what an absolute window (`window::ABSOLUTE`) is presented with, as a doorbell held until it changed past `seen` (absolute.rs): a working value g is shown at peak · tanh²(k g) cd/m² of E, white the light of g = 1.
 //! - 103 `card [x i16][y i16][w u16][h u16][surface u8][generation u8][serial u32]`, inside a batch, the system's alone (docs/WINDOWS.md "The card"): the permission card over the app window in front, its region in glass pixels; the page's drawing ops after it in that batch draw it, and the batch's end publishes its frame and posts `EV_CARD_SHOWN` with the serial on the deck's events (op 100) once that frame has started. A w or h of 0 takes it down. → `[0]`, `[1]` malformed, a region not wholly on the glass or a batch with a camera op, `[2]` no card can be shown now, `[3]` that window is not the app in front, `[4]` not the system's
+//! - 104 `keys [flags u8][base u64][layout u8][page u8][shift u8][lit u64]`, then the tints and the bar's words (ferros_sys `window::OP_KEYS`), the system's alone (docs/GPU.md "The keys"): the keyboard as its program says it stands, drawn on the GPU into the keys' layer and composed directly in front of the caller's window on that surface; the caller's next show publishes it. Without the up flag the keys are taken down.
 //! - 94 `screen` (2026-12-08, docs/FLEET-SESSION.md "The screen"): the finished frame for a fleet session, the identity service's alone: [94][0] takes one fresh → [0][number u32][width u16][height u16]; [94][1][number u32][byte u64] → its bytes from there on.
 //! - 95 to 98, a picture on a page (2026-12-10, docs/DEVICE-PAGE.md "The picture op"; ferros_kept::picture), the system's alone: texels of 3 bytes (red, green, blue, the codes a page op's colour carries), row by row, named by their BLAKE3, held one picture at a time and drawn one texel a panel pixel.
 //!   - 95 `picture have [name 32]` → [1] held whole, [0] not.
@@ -3677,6 +3678,103 @@ fn card_follow(width: usize, height: usize) {
         card_down(true, width, height);
     }
 }
+/// The keys on the GPU (docs/GPU.md "The keys"; op 104; owner, 2026-12-22: "I'd like as much as possible on the GPU unless timings say otherwise"): the keyboard as its program last said it, drawn by the keys' kernel into a layer of the display's own and composed directly in front of that program's window.
+/// `rect` the keyboard's rows on the glass, `base` and `generation` the window it is in front of.
+#[derive(Clone, Copy)]
+struct GKeys {
+    rect: draw::Rect,
+    base: usize,
+    generation: u8,
+}
+static mut GKEYS: Option<GKeys> = None;
+/// The keys' layer (gpu_layout.rs `deck_layout`'s `keys_layer`), a full screen of canvas pixels in the GPU block; 0 with no block, where no keys are taken.
+static mut GKEYS_BUF: usize = 0;
+/// The bar's words of the keys' last op, which its keyboard's labels point into while the op is handled.
+static mut GKEYS_TEXT: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+
+/// The keys' rows and the window they stand in front of, for the GPU's window list (gpu.rs `eligible`).
+fn gkeys_layer() -> Option<(draw::Rect, usize)> {
+    unsafe { (*(&raw const GKEYS)).map(|k| (k.rect, k.base)) }
+}
+
+/// The keys taken down: their layer's rows emptied, every phase owing them.
+fn gkeys_down(width: usize, height: usize) {
+    let Some(k) = (unsafe { (*(&raw mut GKEYS)).take() }) else { return };
+    // SAFETY: `GKEYS_BUF` is a layer of the display's block, which holds a full screen (`deck_layout`), the render thread's alone, and no job is in flight (each is waited for); keys were up, so it is not 0.
+    let layer = unsafe { core::slice::from_raw_parts_mut(GKEYS_BUF as *mut Px, width * height) };
+    draw::clear(layer, width, k.rect);
+    #[cfg(target_arch = "wasm32")]
+    ferros_sys::gpu::wrote(unsafe { GKEYS_BUF as *const u8 }, width * height * 8);
+    for d in unsafe { (*(&raw mut PHASE_DIRTY)).iter_mut() } {
+        *d = d.union(k.rect);
+    }
+}
+
+/// The keys follow the windows (`layout_build`): they stay while the window they were said for is shown under the same generation, else they are taken down.
+fn gkeys_follow(width: usize, height: usize) {
+    let Some(k) = (unsafe { *(&raw const GKEYS) }) else { return };
+    if !(unsafe { WINS[k.base] }.is_some_and(|w| w.generation == k.generation) && live_gen(k.base) == k.generation) {
+        gkeys_down(width, height);
+    }
+}
+
+/// The keys' op's keyboard (op 104's bytes past its flags): the glass's own honeycomb as the caller's stands, its bar fitted to the glass the eye sees as the caller fits its own (op 53's columns), and the keys lit. None for a message cut short, a layout, page or shift past honeycomb's, or words that are not UTF-8.
+/// The words are kept in `GKEYS_TEXT` and the keyboard's labels point into it: the keyboard is the handler's alone and gone before the next op replaces them.
+fn gkeys_keyboard(flags: u8, m: &[u8], width: usize, height: usize) -> Option<(honeycomb::Keyboard, u64)> {
+    use ferros_sys::window::{KEYS_ALT, KEYS_TINTS};
+    // WHY every length test here: the message is the caller's.
+    if m.len() < 11 {
+        return None;
+    }
+    let (layout, page) = (m[0] as usize, m[1] as usize);
+    if layout >= honeycomb::LAYOUTS || page >= honeycomb::PAGES.len() {
+        return None;
+    }
+    let shift = match m[2] {
+        0 => honeycomb::Shift::Off,
+        1 => honeycomb::Shift::Once,
+        2 => honeycomb::Shift::Lock,
+        _ => return None,
+    };
+    let lit = u64::from_le_bytes(m[3..11].try_into().unwrap());
+    let mut at = 11;
+    let mut kb = honeycomb::Keyboard::new(width, ferros_sys::active_circle(width, height));
+    (kb.layout, kb.page, kb.shift, kb.alt) = (layout, page, shift, flags & KEYS_ALT != 0);
+    if flags & KEYS_TINTS != 0 {
+        if m.len() < at + 64 * 6 {
+            return None;
+        }
+        kb.tint = Some(core::array::from_fn(|k| core::array::from_fn(|c| u16::from_le_bytes([m[at + 6 * k + 2 * c], m[at + 6 * k + 2 * c + 1]]))));
+        at += 64 * 6;
+    }
+    // The seven words: each checked whole before any is kept.
+    let mut spans = [(0usize, 0usize); 7];
+    for s in spans.iter_mut() {
+        let n = *m.get(at)? as usize;
+        if m.len() < at + 1 + n || core::str::from_utf8(&m[at + 1..at + 1 + n]).is_err() {
+            return None;
+        }
+        *s = (at + 1, n);
+        at += 1 + n;
+    }
+    // SAFETY: the render thread's alone; the labels made below are read by the caller's fill and dropped with its keyboard before any later op writes here.
+    let text = unsafe { &mut *(&raw mut GKEYS_TEXT) };
+    text.clear();
+    text.extend_from_slice(m);
+    let text: &'static [u8] = unsafe { core::slice::from_raw_parts(text.as_ptr(), text.len()) };
+    // Checked UTF-8 above, the same bytes.
+    let word = |k: usize| unsafe { core::str::from_utf8_unchecked(&text[spans[k].0..spans[k].0 + spans[k].1]) };
+    kb.left = word(0);
+    kb.bar = core::array::from_fn(|k| word(1 + k));
+    // The bar on the glass the eye sees (ahau `fit_bar`, op 53): the glass's first and last columns averaged over the bar's top and foot; left as made where either row is off the glass.
+    let (top, foot) = kb.bar_rows();
+    if top < height && foot < height {
+        let row = |y: usize| unsafe { &*(GLASS_ROWS as *const GlassRow).add(y) };
+        kb.fit_bar((row(top).mask_l as f32 + row(foot).mask_l as f32) * 0.5, (row(top).mask_r as f32 + row(foot).mask_r as f32) * 0.5);
+    }
+    Some((kb, lit))
+}
+
 /// The keyboard docked under the deck (WINDOWS.md "The deck's text fields"): the first row of the input windows while the deck is the one that wants the keyboard, else the screen's height (nothing docked).
 /// A third state beside the deck's glass and the windows': `APP` stays None, the rows above this one are the deck's and published as the deck's are, the rows from it down are the input windows' and published as windows' rows are (`publish10x4` splits there; hit.rs `stripe` likewise).
 /// Written by the render thread alone (`keys_follow`); the publish workers read it as they read `APP`.
@@ -4167,6 +4265,7 @@ fn layout_build(width: usize, height: usize) {
     }
     unsafe { NBANDS = fluor::layout::layout(&layers[..n], width, height, core::slice::from_raw_parts_mut(&raw mut BANDS as *mut Band, 2 * SURFACES + 1)) };
     card_follow(width, height);
+    gkeys_follow(width, height);
 }
 
 /// A working pixel's transparency, Q14: 0 opaque, 16384 clear (bit 63, the see-through bit every working surface may set), between from bits 49-62 (a decoded fluor surface's alpha; a working surface's own clients declare only the bit, and the display's text ops leave a glyph's fringe over a clear pixel there, premultiplied as a decoded fluor pixel is).
@@ -9783,6 +9882,7 @@ fn server(grants: u64) -> ! {
             DOCK_BUF = b + d.input;
             PAGE_BUF = b + d.page;
             CARD_BUF = b + d.card;
+            GKEYS_BUF = b + d.keys_layer;
         } else if sprites != 0 && sprites != ferros_sys::ERR {
             // The region's lower 32 MiB are the sprites', its upper 32 MiB the wallpaper's (a full screen of baked pixels, 1344 × 2992 × 8 bytes, just fits).
             ARENA = sprites as usize;
@@ -11780,6 +11880,44 @@ fn server(grants: u64) -> ! {
                             CARD_DUE = true;
                         }
                         card_hits();
+                    }
+                }
+                // 104 `keys` (ferros_sys `window::OP_KEYS`, docs/GPU.md "The keys"), the system's alone: the keyboard as its program says it stands, drawn by the keys' kernel into the keys' layer, which the GPU composes directly in front of the caller's window on the surface it names by its base. Nothing is published here: the caller's next show of its window is the frame.
+                // → [0], [1] malformed, [2] the keys cannot be drawn now (they are taken down), [3] no window is shown on that surface, [4] not the system's or not the caller's surface.
+                Some(104) if m.len() >= 10 => {
+                    let flags = m[1];
+                    // Only the caller's own surface, as every op that names one.
+                    let mine = surface_of(u64::from_le_bytes(m[2..10].try_into().unwrap())).filter(|&k| holds(unsafe { HOLDS }, k));
+                    let shown = mine.and_then(|k| unsafe { WINS[k] }.map(|w| (k, w.generation))).filter(|&(k, g)| live_gen(k) == g);
+                    if !system(unsafe { HOLDS }) || mine.is_none() {
+                        out[0] = NOT_YOURS;
+                    } else if flags & ferros_sys::window::KEYS_UP == 0 {
+                        gkeys_down(width, height);
+                    } else if unsafe { GKEYS_BUF } == 0 {
+                        out[0] = 2;
+                    } else if let (Some((sk, g)), Some((kb, lit))) = (shown, gkeys_keyboard(flags, &m[10..], width, height)) {
+                        let rect = draw::Rect { x0: 0, y0: kb.top as i32, x1: width as i32, y1: kb.bottom as i32 };
+                        // The rows of keys that stood elsewhere emptied first (another layout's, or another window's).
+                        if unsafe { *(&raw const GKEYS) }.is_some_and(|k| k.rect != rect) {
+                            gkeys_down(width, height);
+                        }
+                        if rect.clip(width, height) != rect {
+                            // A keyboard whose rows are not all on this glass: honeycomb's own for it, so never, and refused rather than written past the layer.
+                            gkeys_down(width, height);
+                            out[0] = 2;
+                        } else if gpu::keys(&kb, lit, flags & ferros_sys::window::KEYS_SURROUND != 0, width) {
+                            unsafe { GKEYS = Some(GKeys { rect, base: sk, generation: g }) };
+                            for d in unsafe { (*(&raw mut PHASE_DIRTY)).iter_mut() } {
+                                *d = d.union(rect);
+                            }
+                        } else {
+                            // The job may have written part of the rows: they are emptied as keys that stood there are.
+                            unsafe { GKEYS = Some(GKeys { rect, base: sk, generation: g }) };
+                            gkeys_down(width, height);
+                            out[0] = 2;
+                        }
+                    } else {
+                        out[0] = if shown.is_none() { 3 } else { 1 };
                     }
                 }
                 // 103's end, run by the display itself when the batch that held an op 103 ends (never a client's: it does nothing without `CARD_DUE`): the frame owed for the card published and armed as a show's is, and for a card taken its frame's start waited for before the map is told it shows.

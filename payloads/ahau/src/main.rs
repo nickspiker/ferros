@@ -894,6 +894,10 @@ struct Ahau {
     joining: bool,
     /// The network page's element under a finger, lit while it is held (0 the button, 1 `back`, 16 + k the list's row k): it acts when the finger lifts still on it (`net_release`), however it moved meanwhile, so a tap that wandered is not taken for a drag.
     pressed: core::cell::Cell<Option<u8>>,
+    /// The keys on the GPU (docs/GPU.md "The keys"; the display's op 104): the keys drawn lit (bit `Keyboard::tint_index`), whether the keyboard as it stands is owed to the display at the next show, and whether the display holds one.
+    keys_lit: core::cell::Cell<u64>,
+    keys_due: core::cell::Cell<bool>,
+    keys_sent: core::cell::Cell<bool>,
     /// The status's line count as last drawn (`status`), the join step's band below it (`words_band`): whether it holds the words, its scroll in pixels, the drag that moves it (landing row, scroll then), its last three frames' movements, the fling, its fraction of a pixel, the scroll's end, the panel frame last stepped; and this device's name in the fleet (fgtw op 19).
     status_lines: core::cell::Cell<usize>,
     words_shown: core::cell::Cell<bool>,
@@ -1949,6 +1953,8 @@ impl Ahau {
     }
 
     fn all(&self) {
+        // The screen is drawn again from nothing: the display's keys go with it, and a screen with the keyboard hands them back as it draws its board.
+        self.keys_gone();
         self.surf().fill(self.bg());
         Front::fill64(window::PORCH, (self.w * self.h) as u64, self.bg());
         // The bound screen: green, its one line, nothing to type or press.
@@ -2440,6 +2446,11 @@ impl Ahau {
         if (bottom - top) * self.w <= BOARD_PIXELS {
             self.lay_board(self.shown_board.get(), y0, y1);
         }
+        // The same to the display's keys, at this press's show.
+        // No key has no bit (`tint_index` gives it key 0's).
+        let bit = if matches!(key, Key::None) { 0 } else { 1u64 << Keyboard::tint_index(key) };
+        self.keys_lit.set(if lit { self.keys_lit.get() | bit } else { self.keys_lit.get() & !bit });
+        self.keys_due.set(true);
         unsafe { NLABELS = 0 };
         self.kb.draw_key(self.surf(), key, lit, &mut self.label());
         let (tb, _) = self.target();
@@ -2514,6 +2525,9 @@ impl Ahau {
 
     /// The keyboard on the glass as `self.kb` stands: its board (`board`), the rainbow laid on from the base in one pass (three multiplies a channel), the shift key drawn over it as it stands (off, once or lock; it has no label), then copied in whole, so the display never composes it half done. Its rows: the keyboard's, from its top to the bar's foot.
     fn show_board(&self) {
+        // The board whole and at rest to the display's keys, at the next show.
+        self.keys_lit.set(0);
+        self.keys_due.set(true);
         let (top, bottom) = self.kb_rows();
         let n = (bottom - top) * self.w;
         // WHY: the board's size follows the panel's; one too big for BOARDS is drawn tinted the slow way (every key and label again) instead of indexing past it.
@@ -2650,7 +2664,60 @@ impl Ahau {
     }
 
     /// Whether the display took the window.
+    /// The window shown, and the keyboard handed to the display when it is owed (`keys_send`): before the show where the display takes it (the window is on the glass), so the one frame holds the keys as they stand; else after the show that puts the window there, with a second show for the keys' frame.
+    /// In this step the keys are still drawn here too (`show_board`, `light`): a display that does not take the op leaves those on the glass.
     fn show(&self) -> bool {
+        let due = self.keys_due.replace(false);
+        if due && self.keys_send() {
+            return self.show_now();
+        }
+        let shown = self.show_now();
+        if due && self.keys_send() {
+            self.show_now();
+        }
+        shown
+    }
+
+    /// The keyboard as it stands to the display (op 104, ferros_sys `window::OP_KEYS`), which draws it on the GPU in front of this window: the layout, the page, shift, alt, the keys lit, the tints and the bar's words; on its black surround for the system keyboard. Whether the display took it.
+    fn keys_send(&self) -> bool {
+        let kb = &self.kb;
+        let mut m = alloc::vec::Vec::with_capacity(1 << 9);
+        let flags = window::KEYS_UP | if kb.alt { window::KEYS_ALT } else { 0 } | if self.mode == Mode::Keys { window::KEYS_SURROUND } else { 0 } | if kb.tint.is_some() { window::KEYS_TINTS } else { 0 };
+        m.extend_from_slice(&[window::OP_KEYS, flags]);
+        m.extend_from_slice(&self.base.to_le_bytes());
+        m.extend_from_slice(&[kb.layout as u8, kb.page as u8, kb.shift as u8]);
+        m.extend_from_slice(&self.keys_lit.get().to_le_bytes());
+        if let Some(t) = &kb.tint {
+            for c in t.iter().flatten() {
+                m.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for w in core::iter::once(kb.left).chain(kb.bar) {
+            // WHY the cut: a word's length is a byte in the op; the bar's words are a few letters, and one past 255 bytes is sent as nothing and not as part of a character.
+            let w = if w.len() < 256 { w } else { "" };
+            m.push(w.len() as u8);
+            m.extend_from_slice(w.as_bytes());
+        }
+        let mut r = [0u8; 4];
+        let taken = ferros_sys::call(self.display, &m, &mut r) >= 1 && r[0] == 0;
+        self.keys_sent.set(taken);
+        taken
+    }
+
+    /// The keyboard is no longer on this screen: the display's keys taken down (their rows are published by the next show).
+    fn keys_gone(&self) {
+        self.keys_due.set(false);
+        self.keys_lit.set(0);
+        if self.keys_sent.replace(false) {
+            let mut m = [0u8; 10];
+            (m[0], m[1]) = (window::OP_KEYS, 0);
+            m[2..10].copy_from_slice(&self.base.to_le_bytes());
+            let mut r = [0u8; 4];
+            ferros_sys::call(self.display, &m, &mut r);
+        }
+    }
+
+    fn show_now(&self) -> bool {
         // The system keyboard: its rows alone, from the keys' top to the screen's bottom, at the input level over the app in front; only they changed.
         if self.mode == Mode::Keys {
             let top = self.kb.top as u16;
@@ -3105,6 +3172,7 @@ impl Ahau {
         self.pressed.set(None);
         self.denied.set(false);
         // Everything under the mark cleared: the status, the entry, the button, the keyboard.
+        self.keys_gone();
         let (cx, cy, r) = self.mark_at();
         let top = cy + r + 2;
         self.surf()[top * self.w..].fill(self.bg());
@@ -4200,7 +4268,7 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         b if b == 0 || b == u64::MAX || b == base => 0,
         b => b,
     };
-    let mut a = Ahau { grants, display, base, w, h, kb, mode, bound, wall: None, roots_pending: false, roots_gen: 0, client_seen: 0, holder_seen: 0, holder: 0, marked: false, handle: [0; TEXT_BYTES], len: 0, chars: 0, caret: 0, scale: core::cell::Cell::new(ferros_sys::ui_scale() as f32), text_to: core::cell::Cell::new(base), status_text: core::cell::Cell::new(([0; 256], 0)), denied: core::cell::Cell::new(false), shredding: false, word_buf: [0; 512], word_len: 0, nets_seen: 0, back, boards: core::cell::Cell::new([None; 2]), shown_board: core::cell::Cell::new(0), wave_top: core::cell::Cell::new(true), blink_next: core::cell::Cell::new(0), blink_rng: core::cell::Cell::new(0xDEAD_BEEF), pan: core::cell::Cell::new(0), grab: core::cell::Cell::new(None), under: Mode::Fresh, stash: ([0; TEXT_BYTES], 0, 0, 0), nets: [0; 1 << 11], nets_len: 0, pick: ([0; 32], 0), filter: ([0; 128], 0, 0), joining: false, pressed: core::cell::Cell::new(None), status_lines: core::cell::Cell::new(0), words_shown: core::cell::Cell::new(false), words_scroll: core::cell::Cell::new(0), words_grab: core::cell::Cell::new(None), words_dys: core::cell::Cell::new([0; 3]), words_fling: core::cell::Cell::new(0.), words_fling_res: core::cell::Cell::new(0.), words_max: core::cell::Cell::new(0), words_frame: core::cell::Cell::new(None), dev_name: ([0; 48], 0), words_open: false, confirm_echo: false, approve, remove_keys: None, told: ferros_lang::Msg::RemoveNotStarted };
+    let mut a = Ahau { grants, display, base, w, h, kb, mode, bound, wall: None, roots_pending: false, roots_gen: 0, client_seen: 0, holder_seen: 0, holder: 0, marked: false, handle: [0; TEXT_BYTES], len: 0, chars: 0, caret: 0, scale: core::cell::Cell::new(ferros_sys::ui_scale() as f32), text_to: core::cell::Cell::new(base), status_text: core::cell::Cell::new(([0; 256], 0)), denied: core::cell::Cell::new(false), shredding: false, word_buf: [0; 512], word_len: 0, nets_seen: 0, back, boards: core::cell::Cell::new([None; 2]), shown_board: core::cell::Cell::new(0), wave_top: core::cell::Cell::new(true), blink_next: core::cell::Cell::new(0), blink_rng: core::cell::Cell::new(0xDEAD_BEEF), pan: core::cell::Cell::new(0), grab: core::cell::Cell::new(None), under: Mode::Fresh, stash: ([0; TEXT_BYTES], 0, 0, 0), nets: [0; 1 << 11], nets_len: 0, pick: ([0; 32], 0), filter: ([0; 128], 0, 0), joining: false, pressed: core::cell::Cell::new(None), keys_lit: core::cell::Cell::new(0), keys_due: core::cell::Cell::new(false), keys_sent: core::cell::Cell::new(false), status_lines: core::cell::Cell::new(0), words_shown: core::cell::Cell::new(false), words_scroll: core::cell::Cell::new(0), words_grab: core::cell::Cell::new(None), words_dys: core::cell::Cell::new([0; 3]), words_fling: core::cell::Cell::new(0.), words_fling_res: core::cell::Cell::new(0.), words_max: core::cell::Cell::new(0), words_frame: core::cell::Cell::new(None), dev_name: ([0; 48], 0), words_open: false, confirm_echo: false, approve, remove_keys: None, told: ferros_lang::Msg::RemoveNotStarted };
     console(grants, if back != 0 { b"ahau: the keyboard's back buffer is a second surface\n" } else { b"ahau: no second surface: the keyboard redraws in place\n" });
     // Unlocked at boot (above): straight to the keyboard, the attest screen never shown.
     if at_boot {

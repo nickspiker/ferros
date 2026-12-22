@@ -4114,6 +4114,14 @@ pub mod window {
     pub const EV_CARD_GONE: u8 = 11;
     /// The display's op for the card, inside a batch (op 15): `[103][x i16][y i16][w u16][h u16][surface u8][generation u8][serial u32]`, the page's drawing ops after it in that batch drawn into the card. A w or h of 0 takes the card down.
     pub const OP_CARD: u8 = 103;
+    /// The display's op for the keys (docs/GPU.md "The keys"), the system's alone: the keyboard as it stands, which the display draws on the GPU into a layer of its own in front of the caller's window shown on that surface. `[104][flags u8][base u64][layout u8][page u8][shift u8][lit u64]`, then 64 tints of three u16 (Q14, red green blue) when the flags say so, then seven words, each `[bytes u8][UTF-8]`: the bar's left key's, then the bar's six in honeycomb's `BAR_KEYS` order.
+    /// The flags: `KEYS_UP` (without it the keys are taken down and nothing after the surface's base is read), `KEYS_ALT`, `KEYS_SURROUND` (the black surround behind the keys), `KEYS_TINTS`. Shift: 0 off, 1 once, 2 lock. `lit`: bit `honeycomb::Keyboard::tint_index` of each key drawn lit.
+    /// The reply: [0] taken (the caller's next show of the window publishes it), [1] malformed, [2] the keys cannot be drawn now (no GPU side, or its job failed), [3] no window is shown on that surface, [4] not the system's or not the caller's surface.
+    pub const OP_KEYS: u8 = 104;
+    pub const KEYS_UP: u8 = 1;
+    pub const KEYS_ALT: u8 = 2;
+    pub const KEYS_SURROUND: u8 = 4;
+    pub const KEYS_TINTS: u8 = 8;
     /// Kinds from this one up carry a payload: the low byte is its length, and the payloads follow the reply's events, in the events' order. A kind a reader does not know is stepped over by its length.
     pub const PAYLOAD_KINDS: u8 = 6;
     /// The most bytes one event's payload holds (a typed word, a key's text); longer text is sent in pieces.

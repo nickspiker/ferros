@@ -78,7 +78,8 @@ pub const BLOCK_LOG2: u32 = 26;
 
 /// The deck's layers in the block (GPU-COMPOSE.md step 6, 2026-12-05): the canvas, an open circle's front layer (the sprite arena when no region is up), the wallpaper with its record, a scrolled page's ring (6.14), the wallpaper's second buffer (2026-12-11, main.rs `WALL_BACK`: a wallpaper is read into the one not shown and the layer flips to it) and the input windows docked under the deck (2026-12-11, main.rs `DOCK_BUF`: the system keyboard's pixels as the canvas holds a pixel, in front of everything of the deck's on its rows), in that order (`DECK_LAYERS` of them), where the GPU reads what the CPU draws.
 /// With no region up the ring's layer is the deck's overlay (main.rs `over_frame`, docs/PUCK-LAYERS.md "The deck's overlay"): what the map draws in front of the deck (its drop targets), read as the text layer, in front of the pucks' circles.
-pub const DECK_LAYERS: usize = 8 + CIRCLE_LAYERS;
+pub const DECK_LAYERS: usize = 9 + CIRCLE_LAYERS;
+/// And one past the card's, the same day: the keys' (main.rs `GKEYS_BUF`, docs/GPU.md "The keys"), a screen of canvas pixels the keys' kernel writes and the windows' kernel reads as a window in front of the keyboard's own.
 /// One more since 2026-12-22, past the circles' room: the permission card's (main.rs `CARD_BUF`, docs/WINDOWS.md "The card"), a screen of canvas pixels the windows' kernel reads as a window between the input windows and the app's.
 /// The layers that are the circles' own buffers' room (sized.rs), past the seven first.
 /// WHY three: a circle's buffer is its square, and circles packed as close as circles go (0.9069 of the glass) have squares of 1.155 screens; each circle is drawn anew into room no arrow points at before the old is given back, so twice that at the worst moment, 2.31 screens. Three hold it. A view that still asks for more (a circle zoomed past the glass) is refused its sharper buffer and keeps the one it has: a refusal, not a ceiling on the deck.
@@ -105,6 +106,8 @@ pub struct DeckLayout {
     pub page: usize,
     /// The permission card's layer (main.rs `CARD_BUF`), past the circles' room.
     pub card: usize,
+    /// The keys' layer (main.rs `GKEYS_BUF`), past the card's.
+    pub keys_layer: usize,
     pub layer: usize,
     /// The tile lists (`tiles_bytes`), after the layers.
     pub tiles: usize,
@@ -247,7 +250,7 @@ pub fn deck_layout(width: usize, height: usize, extra: usize, keys_page: usize) 
     let hit = tiles + tiles_bytes(width, height).next_multiple_of(frame);
     let keys = hit + (width * height * 4).next_multiple_of(frame);
     let end = keys_layout(keys, width, keys_page).end;
-    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, page: base + 6 * layer, circles: base + 7 * layer, card: base + (7 + CIRCLE_LAYERS) * layer, layer, tiles, hit, keys, log2: usize::BITS - (end - 1).leading_zeros() }
+    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, page: base + 6 * layer, circles: base + 7 * layer, card: base + (7 + CIRCLE_LAYERS) * layer, keys_layer: base + (8 + CIRCLE_LAYERS) * layer, layer, tiles, hit, keys, log2: usize::BITS - (end - 1).leading_zeros() }
 }
 
 

@@ -598,8 +598,9 @@ fn main() {
     let (_, lfar, lout) = letters();
     bad |= lfar > 1 || lout != 0;
     // The keys' kernel: the same allowance for its pixels; its keys and distances are honeycomb's own.
-    for (alt, shift) in [(false, honeycomb::Shift::Off), (true, honeycomb::Shift::Once)] {
-        bad |= keys(alt, shift);
+    // Letters, then each page of symbols: a label with no glyph in the face's table fails the check, since a key would stand blank.
+    for (alt, shift, sym) in [(false, honeycomb::Shift::Off, 0), (true, honeycomb::Shift::Once, 0), (true, honeycomb::Shift::Off, 1), (true, honeycomb::Shift::Lock, 2)] {
+        bad |= keys(alt, shift, sym);
     }
     for paper in [false, true] {
         println!("the room's set: {}", if paper { "paper's clip" } else { "a roll-off" });
@@ -1248,13 +1249,14 @@ fn letters() -> (usize, u64, usize) {
 
 /// The keys' kernel (gpu_keys.rs) in the emulator against the same pixels worked out here in the kernel's own order of arithmetic, and its keys and distances against crates/honeycomb's `nearest`, for a keyboard 320 pixels wide in the Pro's circle scaled to it, with Oxanium's table for the labels. `alt` and `shift` set the keyboard's face: with alt on, the chooser's blank keys and a page's symbols; with shift on, the mark.
 /// True when something is wrong: a lane more than one step of 65535 from the reference, a pixel written outside the rect, a point inside a key (a sixteenth of a pixel or more by honeycomb) given to another key, or a hex's distance more than a sixteenth of a pixel from honeycomb's.
-fn keys(alt: bool, shift: honeycomb::Shift) -> bool {
+fn keys(alt: bool, shift: honeycomb::Shift, sym: usize) -> bool {
     use gpu_layout::{key as kw, kslot as ks, KEY_WORDS};
     use honeycomb::{Key, Keyboard};
     use valhall::tex::{self, Format, Plane, Sampler, Texture, Wrap};
     const KW: usize = 320;
     let mut kb = Keyboard::new(KW, (160., 370.2, 342.1));
     kb.alt = alt;
+    kb.page = sym;
     kb.shift = shift;
     let kh = kb.bottom;
     let font = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/Oxanium-Regular+glyphs.ttf")).expect("the face");
@@ -1273,7 +1275,7 @@ fn keys(alt: bool, shift: honeycomb::Shift) -> bool {
     let mut grecs_flat = vec![0f32; 8 << 8];
     let mut cols = vec![0u16; 5 * KW];
     let mut colt_flat = vec![0f32; 2 * KW];
-    let nums = keys_fill::fill(&kb, KW, lit, &face, &code, keys_fill::Room { keys: &mut recs_flat, glyphs: &mut grecs_flat, cols: &mut cols, colt: &mut colt_flat }).expect("room for the labels' glyphs");
+    let nums = keys_fill::fill(&kb, KW, lit, true, &face, &code, keys_fill::Room { keys: &mut recs_flat, glyphs: &mut grecs_flat, cols: &mut cols, colt: &mut colt_flat }).expect("room for the labels' glyphs");
     let missing = nums.missing;
     let recs: Vec<[u32; KEY_WORDS as usize]> = recs_flat.chunks(KEY_WORDS as usize).map(|c| c.try_into().unwrap()).collect();
     let grecs: Vec<[f32; 8]> = grecs_flat.chunks(8).map(|c| c.try_into().unwrap()).collect();
@@ -1430,9 +1432,9 @@ fn keys(alt: bool, shift: honeycomb::Shift) -> bool {
             }
         }
     }
-    println!("keys (alt {alt}, shift {shift:?}): {wrong} of {} pixels of the rect differ (the most by {far} of 65535 in a lane), {keyed_px} on a key, {inked} lettered or marked, {outside} written outside it, {missing} labels with a character the face has not", (x1 - x0) * (y1 - y0));
+    println!("keys (alt {alt}, page {sym}, shift {shift:?}): {wrong} of {} pixels of the rect differ (the most by {far} of 65535 in a lane), {keyed_px} on a key, {inked} lettered or marked, {outside} written outside it, {missing} labels with a character the face has not", (x1 - x0) * (y1 - y0));
     println!("keys against honeycomb's nearest: {other_key} points a sixteenth of a pixel or more inside a key given to another; a hex's distance at most {hex_far:.4} px from honeycomb's, a bar key's {bar_far:.4} (its foot is measured down its column here, across the circle there)");
-    far > 1 || outside != 0 || other_key != 0 || hex_far > 1. / 16.
+    far > 1 || outside != 0 || other_key != 0 || hex_far > 1. / 16. || missing != 0
 }
 
 /// The deck's kernel (gpu_deck.rs, step 6) in the emulator against the same frame worked out on the CPU (main.rs `publish_band`'s order): the front layer, the text layer on its rows (an open circle's text, or the deck's overlay on its two bands) in front of the pucks' circles (docs/PUCK-LAYERS.md, by `Item`'s integer reference), the canvas, the wallpaper under all, the present; with the text, the wallpaper and the circles each on and off, both edges' curves. → (words that differ, the most by in 8-bit codes, words written outside the owed rect).

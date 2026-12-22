@@ -68,8 +68,7 @@ struct Ctx {
     dfkernel: Option<u32>,
     /// The hit map's view's kernel (gpu_view.rs), when it loaded.
     vkernel: Option<u32>,
-    /// The keys' kernel (gpu_keys.rs), when it loaded; run by nothing yet.
-    #[allow(dead_code)]
+    /// The keys' kernel (gpu_keys.rs), when it loaded (`keys`).
     kkernel: Option<u32>,
     /// The fade view's kernel (gpu_fade.rs), when it loaded.
     fkernel: Option<u32>,
@@ -568,6 +567,8 @@ struct Wn {
     working: bool,
     /// The permission card's layer and not a window: where its pixel 0 lies in the block (canvas pixels, a screen of them); `slot` is then no surface.
     card: Option<usize>,
+    /// The layer is the keys' (main.rs `GKEYS`) and not the card's: `card` then names the keys' layer.
+    keys: bool,
 }
 
 impl Wn {
@@ -665,8 +666,10 @@ fn present_words(c: &Ctx, u: &mut [u64; 64], light: u8, code: u8, set: Option<u8
 fn eligible(width: usize, height: usize) -> Result<([Wn; WINDOWS], usize), Why> {
     let (ord, n) = front_order();
     // The permission card (main.rs `CARD`), a layer of its own between the input windows and the app's: one of the kernel's windows while it is up.
-    let card = crate::card_layer().zip(unsafe { DECK }).map(|(rect, d)| Wn { slot: 0, rect, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: Some(d.card) });
-    let none = Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: None };
+    let card = crate::card_layer().zip(unsafe { DECK }).map(|(rect, d)| Wn { slot: 0, rect, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: Some(d.card), keys: false });
+    // The keys (main.rs `GKEYS`; docs/GPU.md "The keys"): their layer directly in front of the keyboard's own window.
+    let gkeys = crate::gkeys_layer().zip(unsafe { DECK }).map(|((rect, base), d)| (base, Wn { slot: 0, rect, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: Some(d.keys_layer), keys: true }));
+    let none = Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false, working: false, card: None, keys: false };
     let mut out = [none; WINDOWS];
     let mut i = 0;
     let mut carded = card.is_none();
@@ -681,12 +684,12 @@ fn eligible(width: usize, height: usize) -> Result<([Wn; WINDOWS], usize), Why> 
             continue;
         }
         // The card goes in before the first app window, behind every window of a level above.
-        for e in card.filter(|_| !carded && w.level == ferros_sys::window::APP).into_iter().chain(core::iter::once(Wn { slot: unsafe { PIXELS[k] } as usize, rect, ring: unsafe { RINGS[k] }, opaque: false, absolute: w.mode & ABSOLUTE != 0, g2t: w.format == G2T16, working: w.format == ferros_sys::window::WORKING, card: None })) {
+        for e in gkeys.filter(|g| g.0 == k).map(|g| g.1).into_iter().chain(card.filter(|_| !carded && w.level == ferros_sys::window::APP)).chain(core::iter::once(Wn { slot: unsafe { PIXELS[k] } as usize, rect, ring: unsafe { RINGS[k] }, opaque: false, absolute: w.mode & ABSOLUTE != 0, g2t: w.format == G2T16, working: w.format == ferros_sys::window::WORKING, card: None, keys: false })) {
             // WHY the test: the kernel takes `WINDOWS` windows and the stack may hold more; one more is NEON's frame, never a write past the array.
             if i == WINDOWS {
                 return Err(Why::Many);
             }
-            carded |= e.card.is_some();
+            carded |= e.card.is_some() && !e.keys;
             // A system window over the whole screen is the only thing on the glass, whatever its pixels say (main.rs `layout_build`): opaque here as there, so nothing behind it is read.
             let alone = w.level == ferros_sys::window::SYSTEM && w.rect == draw::Rect::full(width, height);
             out[i] = Wn { opaque: e.card.is_none() && (alone || w.mode & OPAQUE != 0), ..e };
@@ -837,11 +840,100 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     CPU_US.fetch_add((t_sub - t0 + ferros_sys::now() - t_hits) * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
     GPU_FRAMES.fetch_add(1, Ordering::Relaxed);
     // The card's frame: its layer was one of this job's windows (main.rs `card_end` reads it after the publish it asked for).
-    if wins[..n].iter().any(|w| w.card.is_some()) {
+    if wins[..n].iter().any(|w| w.card.is_some() && !w.keys) {
         crate::CARD_COMPOSED.store(true, Ordering::Release);
     }
     true
 }
+
+/// The keys drawn into their layer by the keys' kernel (gpu_keys.rs; docs/GPU.md "The keys"): `kb` as it stands with the keys of `lit` lit (bit `Keyboard::tint_index`), on its black surround or not, over the keyboard's rows of a glass `width` wide; one job, waited for. The fill (keys_fill.rs) goes into the block's tables first.
+/// False, with the layer as it was or part drawn, where the GPU side is not up, the kernel or the block's room is not there, the labels outgrow the glyphs' room, or the job did not end done. The render thread's, with no other job in flight.
+pub fn keys(kb: &honeycomb::Keyboard, lit: u64, surround: bool, width: usize) -> bool {
+    use crate::gpu_layout::kslot as ks;
+    use crate::keys_fill::{self, Face, Room};
+    if !ON.load(Ordering::Acquire) || STATE.load(Ordering::Acquire) != READY {
+        return false;
+    }
+    // SAFETY: `READY` was read above (Acquire), and only this thread uses the context after it.
+    let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return false };
+    let (Some(kk), Some(l), Some(d)) = (c.kkernel, unsafe { *(&raw const KEYS) }, unsafe { *(&raw const DECK) }) else { return false };
+    working_update(c);
+    let b = c.block;
+    // SAFETY: each table lies in the block where `keys_layout` put it for this glass's width (the keys' records, two f32 and five u16 a column, `glyph_room` records of glyphs), the working values' table 2^16 u16 at `W_BAKE_AT`; this thread their one writer, no job in flight.
+    let (recs, colt, cols, glyphs, table) = unsafe {
+        (
+            core::slice::from_raw_parts_mut((b + l.keys) as *mut u32, KEY_RECORDS * KEY_WORDS as usize),
+            core::slice::from_raw_parts_mut((b + l.colt) as *mut f32, 2 * width),
+            core::slice::from_raw_parts_mut((b + l.cols) as *mut u16, 5 * width),
+            core::slice::from_raw_parts_mut((b + l.glyphs) as *mut f32, l.glyph_room * LETTER_WORDS as usize),
+            core::slice::from_raw_parts((b + W_BAKE_AT) as *const u16, 1 << 16),
+        )
+    };
+    let face = Face { em: crate::keys::face::EM, span: crate::keys::face::SPAN, glyphs: &crate::keys::GLYPHS };
+    // A working value's code in the layer: the table a working window's channel is read thru. A grey is honeycomb's own, under 2^16 (its white is 2^14).
+    let code = |v: u64| table[v as usize] as u64;
+    let Some(nums) = keys_fill::fill(kb, width, lit, surround, &face, &code, Room { keys: recs, glyphs, cols, colt }) else { return false };
+    ferros_sys::gpu::wrote((b + l.keys) as *const u8, l.page - l.keys);
+    let va = ferros_sys::gpu::ARENA_VA;
+    let (y0, y1) = (kb.top as u32, kb.bottom as u32);
+    let blocks = (width as u32 + 15) >> 4;
+    let mut u = [0u64; 64];
+    u[ks::OUT as usize] = va + d.keys_layer as u64;
+    u[ks::RECT as usize] = (y0 as u64) << 16 | (width as u64 | (y1 as u64) << 16) << 32;
+    u[ks::GRID as usize] = blocks as u64 | ((1. / blocks as f32).to_bits() as u64) << 32;
+    u[ks::SCREEN as usize] = width as u64;
+    u[ks::COLS as usize] = va + l.cols as u64;
+    u[ks::GLYPHS as usize] = va + l.glyphs as u64;
+    u[ks::COLT as usize] = va + l.colt as u64;
+    u[ks::KEYS as usize] = va + l.keys as u64;
+    // The face's page: texture 0 of table 0 thru sampler 1 (keys.rs `load`).
+    u[ks::PAGE as usize] = valhall::tex_handle(0, 0, 0, 1);
+    u[ks::PITCH_X as usize] = nums.pitch_x;
+    u[ks::PITCH_Y as usize] = nums.pitch_y;
+    u[ks::TOP as usize] = nums.top;
+    u[ks::FOOT as usize] = nums.foot;
+    u[ks::MARK as usize] = nums.mark;
+    u[ks::MARK_SIZE as usize] = nums.mark_size;
+    u[ks::MARK_COLOUR as usize] = nums.mark_colour;
+    let nu = ks::RESERVED as usize + kernel::KEYS_CONSTS.len();
+    u[ks::RESERVED as usize..nu].copy_from_slice(kernel::KEYS_CONSTS);
+    let srt = valhall::tex::srt(va + l.table as u64, 1);
+    let Some(j) = c.q.submit_tabled(&Job { kernel: kk, groups: ((y1 - y0) * blocks, 1), uniforms: &u[..nu] }, Some(srt)) else { return false };
+    let e = c.q.wait(j);
+    if e.status != S_DONE {
+        // A job that did not end done ended the queue: opened again for the next frame, and said.
+        let reopened = !service_ended(c) && c.q.reopen();
+        let mut log = crate::Log { grants: unsafe { GRANTS }, buf: [0; 256], n: 0 };
+        log.s(b"display: the keys' job did not end done; the queue opened again: ");
+        log.s(if reopened { &b"yes"[..] } else { &b"no"[..] });
+        log.s(b"\n");
+        log.flush();
+        return false;
+    }
+    let us = e.gpu_ticks().unwrap_or(0) * 1_000_000 / ferros_sys::freq();
+    KEYS_US.fetch_add(us, Ordering::Relaxed);
+    // Said at the first job and at every power of two after: the job's GPU time, and the labels' characters the face's table has no glyph for (drawn as nothing).
+    let n = KEYS_JOBS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        let mut log = crate::Log { grants: unsafe { GRANTS }, buf: [0; 256], n: 0 };
+        log.s(b"display: the keys drawn on the GPU, job A#");
+        log.dec(n);
+        log.s(b": A#");
+        log.dec(us);
+        log.s(b" us on the GPU, A#");
+        log.dec(KEYS_US.load(Ordering::Relaxed) / n);
+        log.s(b" us a job so far, A#");
+        log.dec((y1 - y0) as u64);
+        log.s(b" rows, A#");
+        log.dec(nums.missing as u64);
+        log.s(b" characters with no glyph\n");
+        log.flush();
+    }
+    true
+}
+/// The keys' jobs done and their GPU µs in all, for `keys`'s line: a timing to hold the GPU's keys to (owner, 2026-12-22: "unless timings say otherwise").
+pub static KEYS_JOBS: AtomicU64 = AtomicU64::new(0);
+pub static KEYS_US: AtomicU64 = AtomicU64::new(0);
 
 /// The block's size, log 2, as the display's start set it (`block_early`: the deck's layers' `deck_layout`); `BLOCK_LOG2` until then.
 static BLOCK_LOG2_NOW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(BLOCK_LOG2);

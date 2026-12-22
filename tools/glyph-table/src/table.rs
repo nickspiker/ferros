@@ -16,6 +16,8 @@ const STEPS: usize = 1 << 4;
 pub fn characters() -> Vec<char> {
     let mut v: Vec<char> = (0x20u32..0x7F).chain(0x10..0x1C).chain(0xA1..0x100).filter_map(char::from_u32).collect();
     v.extend("ĀāĒēĪīŌōŪū‘’“”–…•€°×÷←↑→↓≤≥≠≈∞√µΩπ".chars());
+    // The keyboard's pages of symbols past those (crates/honeycomb `PAGES`): every character the keys can show has its glyph here, where the face has one.
+    v.extend("₽‹›™†‡∆∑∏∫∂‰".chars());
     v
 }
 
