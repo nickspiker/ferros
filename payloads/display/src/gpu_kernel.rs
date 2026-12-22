@@ -201,10 +201,18 @@ pub fn record() -> Compiled {
         let cg = ch(flo >> 16, p.0 >> 16);
         let cb = ch(fhi & low, p.1 & low);
         let flag = U::select(pass, p.1 >> 16, fhi >> 16) & U::splat(1);
+        // The frame alone (gpu_layout.rs `slot::SCREEN` bit 4 of its second word, the capture's job; owner, 2026-12-22, of a capture read back from a phase: the phases are the panel's own codes, the room, the brightness and the roll-off in them): the composed pixel as it stands before the present, its g2t codes and its no-dither bit, two words at `PHASE`, eight bytes a pixel, as NEON's capture leaves a row (main.rs `CAPTURE`).
+        let cap: M = (ssa::uniform(slot::SCREEN, 1) & U::splat(16)).ne(zero);
+        ssa::when(cap, (), || {
+            ssa::store_at(slot::PHASE, at, 3, 0, cr | (cg << 16));
+            ssa::store_at(slot::PHASE, at, 3, 4, cb | (flag << 16));
+        });
         // 3. The present: an absolute window's own set only where nothing stands in front of it (the glass and the bars are the room's).
-        let pr = Present { light: slot::PLIGHT, code: slot::PCODE, set: Words::Uniform(slot::SET), set_abs: Some(Words::Uniform(slot::SET_ABS)), blue: slot::BLUE, screen: slot::SCREEN };
-        let word = present(&pr, [cr, cg, cb], flag, p.2.as_mask() & pass, x, y);
-        ssa::store_at(slot::PHASE, at, 2, 0, word);
+        ssa::when(!cap, (), || {
+            let pr = Present { light: slot::PLIGHT, code: slot::PCODE, set: Words::Uniform(slot::SET), set_abs: Some(Words::Uniform(slot::SET_ABS)), blue: slot::BLUE, screen: slot::SCREEN };
+            let word = present(&pr, [cr, cg, cb], flag, p.2.as_mask() & pass, x, y);
+            ssa::store_at(slot::PHASE, at, 2, 0, word);
+        });
     });
     ssa::compile()
 }

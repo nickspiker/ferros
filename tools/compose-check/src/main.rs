@@ -619,7 +619,9 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
     const LIGHT: usize = 1 << 20;
     const CODE: usize = (1 << 20) + (256 << 10);
     const SETS: usize = (1 << 20) + (384 << 10);
-    let mut mem = Memory { base: VA, bytes: vec![0; SETS + (1 << 10)] };
+    // The frame alone's buffer (`slot::SCREEN` bit 4 of its second word, the capture's job): eight bytes a pixel past the sets.
+    const CAP: usize = SETS + (1 << 10);
+    let mut mem = Memory { base: VA, bytes: vec![0; CAP + 8 * W * H] };
     pres.put(&mut mem, LIGHT, CODE, SETS);
     let mut s = 0x9E37_79B9_7F4A_7C15u64;
     // The front: a quarter nothing in front, an eighth the mask whole (with and without its no-dither bit), the rest partly covering with what of the scene shows from 0 to 2^14.
@@ -677,20 +679,24 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
     }
     let (x0, y0, x1, y1) = (3usize, 1usize, 97usize, 38usize);
     let (mut wrong, mut far, mut outside, mut total) = (0usize, 0u32, 0usize, 0usize);
-    for (phase, cm) in [(1usize, 0b111u32), (2, 0b101)] {
+    // The frame alone, counted apart: the pixels that differ from the reference's before its present, and the words written outside the rect or into the phase.
+    let (mut cap_wrong, mut cap_outside, mut cap_total) = (0usize, 0usize, 0usize);
+    for (phase, cm, alone) in [(1usize, 0b111u32, false), (2, 0b101, false), (1, 0b111, true)] {
         let marker = 0xA5A5_A5A5u32;
+        const UNWRITTEN: u64 = 0x1234_5678_9ABC_DEF0;
         for i in 0..W * H {
             mem.bytes[PHASE + 4 * i..PHASE + 4 * i + 4].copy_from_slice(&marker.to_le_bytes());
+            mem.bytes[CAP + 8 * i..CAP + 8 * i + 8].copy_from_slice(&UNWRITTEN.to_le_bytes());
         }
         let blocks = ((x1 - x0) as u32).div_ceil(16);
         let mut u = [0u64; 64];
         let on = |b: u32| if cm >> b & 1 == 1 { 0xFFu64 } else { 0 };
-        u[slot::PHASE as usize] = VA + PHASE as u64;
+        u[slot::PHASE as usize] = VA + if alone { CAP } else { PHASE } as u64;
         u[slot::FRONT as usize] = VA + FRONT as u64;
         u[slot::BLUE as usize] = VA + BLUE as u64;
         u[slot::RECT as usize] = (x0 as u64 | (y0 as u64) << 16) | (x1 as u64 | (y1 as u64) << 16) << 32;
         u[slot::GRID as usize] = blocks as u64 | ((1. / blocks as f32).to_bits() as u64) << 32;
-        u[slot::SCREEN as usize] = W as u64 | (TURN[phase] as u64 | on(0) << 8 | on(1) << 16 | on(2) << 24) << 32;
+        u[slot::SCREEN as usize] = W as u64 | (TURN[phase] as u64 | (alone as u64) << 4 | on(0) << 8 | on(1) << 16 | on(2) << 24) << 32;
         for (i, w) in wins.iter().enumerate() {
             let b = slot::WIN as usize + 4 * i;
             u[b] = VA + (SURF + i * SURF_BYTES) as u64;
@@ -714,8 +720,16 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
             for x in 0..W {
                 let i = y * W + x;
                 let got = u32::from_le_bytes(mem.bytes[PHASE + 4 * i..PHASE + 4 * i + 4].try_into().unwrap());
+                let got_alone = u64::from_le_bytes(mem.bytes[CAP + 8 * i..CAP + 8 * i + 8].try_into().unwrap());
+                if alone {
+                    // The frame alone writes no word of the phase.
+                    cap_outside += (got != marker) as usize;
+                } else {
+                    outside += (got_alone != UNWRITTEN) as usize;
+                }
                 if !(x >= x0 && x < x1 && y >= y0 && y < y1) {
-                    outside += (got != marker) as usize;
+                    outside += (!alone && got != marker) as usize;
+                    cap_outside += (alone && got_alone != UNWRITTEN) as usize;
                     continue;
                 }
                 // The scene: each window's pixel read as main.rs `src_row` reads it and folded front to back in codes (main.rs `fold` in Normal), a transparency of one step taken as none (`PARTIAL`); the frontmost window covering the pixel says whether it is absolute.
@@ -754,6 +768,17 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
                 let t = f >> 49;
                 let pass = t == 0x7FFF;
                 let px = if pass { p } else { (0..3).fold(f & 1 << 48, |a, c| a | (((f >> (16 * c)) & 0xFFFF) + (((p >> (16 * c)) & 0xFFFF) * t >> 14)) << (16 * c)) };
+                if alone {
+                    // The pixel as it stands before the present: its codes and its no-dither bit.
+                    cap_total += 1;
+                    if got_alone != px {
+                        if cap_wrong < 4 {
+                            println!("the frame alone at {x},{y}: the kernel G#{got_alone:016X}, the reference G#{px:016X} (front G#{f:016X}, scene G#{p:016X})");
+                        }
+                        cap_wrong += 1;
+                    }
+                    continue;
+                }
                 let c = [px & 0xFFFF, px >> 16 & 0xFFFF, px >> 32 & 0xFFFF];
                 let want = pres.word(c, px >> 48 & 1, abs && pass, x, y, phase, cm);
                 total += 1;
@@ -769,10 +794,11 @@ fn check(pres: &Pres, nearest: bool, skip: usize) -> bool {
         }
     }
     println!("{wrong} of {total} words of the owed rects differ (the most by {far} 8-bit codes: f16's rounding order), {outside} written outside them");
+    println!("the frame alone: {cap_wrong} of {cap_total} pixels differ from the reference's before its present, {cap_outside} words written outside the rect or into the phase");
     let (_, lfar, lout) = layered(pres);
     // The circles' sampler linear with the first set, nearest with the second (the display's op 86 chooses).
     let (_, dfar, dout) = deck(pres, nearest);
-    outside + lout + dout != 0 || far > 1 || lfar > 1 || dfar > 1
+    outside + lout + dout + cap_wrong + cap_outside != 0 || far > 1 || lfar > 1 || dfar > 1
 }
 
 /// The layered kernel (gpu_layers.rs, step 4) in the emulator, a workgroup a half-row with its storage and barriers, against the same frame worked out on the CPU: the parallel noise by its scalar reference (compbench noise.rs `reference_row`), baked by compbench's scalar bake (tables.rs `bake_px`, the display's bake in the kernel's order), the pixel layers front to back in codes, the front layer and the present. → (words that differ, the most by in 8-bit codes, words written outside the owed rect).

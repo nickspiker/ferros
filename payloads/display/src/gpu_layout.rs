@@ -269,7 +269,7 @@ pub mod slot {
     pub const RECT: u8 = 3;
     /// [16-pixel blocks a row][1 / that, f32 bits]: the grid's shape (a warp a block, rows of blocks one after another).
     pub const GRID: u8 = 4;
-    /// [the screen's width][the phase's turn of the thresholds (neon.rs `TURN`) | the channels' masks << 8 (a byte each, R G B: G#FF on, 0 off)].
+    /// [the screen's width][the phase's turn of the thresholds (neon.rs `TURN`) | bit 4 the frame alone (the capture's job, gpu.rs `SCENE_ONLY`: each pixel as it stands before the present, its g2t codes and its no-dither bit, two words at `PHASE`, eight bytes a pixel, and no phase word) | the channels' masks << 8 (a byte each, R G B: G#FF on, 0 off)].
     pub const SCREEN: u8 = 5;
     /// Window w's four slots from `WIN + 4 w`: its pixel 0's address, [x0 | y0 << 16][x1 | y1 << 16] its rect, [x0 | x1 << 16][y0 | y1 << 16] its ring's rect, [the ring's origin][bit 0 opaque, bit 1 absolute (ferros_sys `window::ABSOLUTE`), bit 2 fluor's G2t16 (α and darkness) rather than g2t codes, bit 3 working values (ferros_sys `window::WORKING`), each channel read thru `WBAKE`'s table, bit 4 canvas pixels (draw.rs `Px`: codes premultiplied, α in the top 16 bits), the permission card's layer].
     pub const WIN: u8 = 6;

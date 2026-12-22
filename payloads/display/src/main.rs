@@ -3571,6 +3571,27 @@ fn scene_capture(back: &[Px], width: usize, height: usize, out: &mut [u64]) -> b
     true
 }
 
+/// An app's frame for a capture (op 30), composed by the GPU as it composes the glass's frames (gpu.rs `compose` with `SCENE_ONLY`: the windows folded front to back, the permission card among them, under the bars and the glass's edge), into `out`, a full screen of g2t codes as the cores' capture leaves them (`CAPTURE`). A band of rows a job, as many as the job's buffer holds. False, with `out` as far as it got, where the kernel does not take the frame.
+/// Owner, 2026-12-22, of reading a capture back from a shown phase instead: the phases hold the panel's own codes, the room's adaptation, the brightness and the roll-off in them, so the capture is taken before the present.
+fn frame_capture(width: usize, height: usize, out: &mut [u64]) -> bool {
+    let Some(buf) = gpu::scene_buf() else { return false };
+    // Rows a job: what the job's buffer holds at eight bytes a pixel (at least one for any glass under two million pixels wide).
+    let band = gpu::SCENE_ROOM / (width * 8);
+    let mut y0 = 0;
+    while y0 < height {
+        // WHY the min: the last band ends at the glass's last row, short of a whole band.
+        let y1 = (y0 + band).min(height);
+        let r = draw::Rect { x0: 0, y0: y0 as i32, x1: width as i32, y1: y1 as i32 };
+        if !gpu::compose(r, gpu::SCENE_ONLY, width, height, hit::Write::Nothing) {
+            return false;
+        }
+        // SAFETY: the job's buffer holds `SCENE_ROOM` bytes in the block, the band's rows are within it by `band`, and the job is done (`compose` waits for it).
+        out[y0 * width..y1 * width].copy_from_slice(unsafe { core::slice::from_raw_parts(buf as *const u64, (y1 - y0) * width) });
+        y0 = y1;
+    }
+    true
+}
+
 /// The plane image's buffer and the capture's (`PLANE`): a full screen of the display's own pixels.
 fn plane_image(width: usize, height: usize) -> &'static mut [u64] {
     unsafe { core::slice::from_raw_parts_mut(PLANE as *mut u64, width * height) }
@@ -12140,9 +12161,12 @@ fn server(grants: u64) -> ! {
                         }
                         true => {
                             let s = plane_image(width, height);
-                            unsafe { CAPTURE = s.as_mut_ptr() as usize };
-                            publish_app(draw::Rect::full(width, height), &tabs, 0, width, height, hit::Write::Nothing);
-                            unsafe { CAPTURE = 0 };
+                            // The frame as the GPU composes it for the glass, before its present (`frame_capture`): the windows, the card and the front, by the windows' own kernel. Where that kernel does not take the frame (a layered window, a blend mode, more windows than it folds, no GPU side) the rows are the cores', as that frame's are on the glass.
+                            if !frame_capture(width, height, s) {
+                                unsafe { CAPTURE = s.as_mut_ptr() as usize };
+                                publish_app(draw::Rect::full(width, height), &tabs, 0, width, height, hit::Write::Nothing);
+                                unsafe { CAPTURE = 0 };
+                            }
                             unbake(s);
                             alloc::format!("G#{:X}\n", s.as_ptr() as usize)
                         }

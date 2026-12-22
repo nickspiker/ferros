@@ -697,11 +697,13 @@ fn eligible(width: usize, height: usize) -> Result<([Wn; WINDOWS], usize), Why> 
 }
 
 /// Rect `r` (clipped to the screen) of the phases `mask` names composed on the GPU, one job a phase, waited for; the hit map's share of its rows with it on the CPU, as `hits` says (hit.rs `Write`). False when step 2 does not compose this frame (`eligible`, the switch, the view, a failed job): the caller publishes it on NEON as before.
+/// With `SCENE_ONLY` in `mask` (the capture's job, main.rs `frame_capture`): one job writes rect `r`'s frame as it stands before the present (the windows folded, the card among them, under the bars and the glass's edge; g2t codes and the no-dither bit, eight bytes a pixel) into the check's buffer, row `r.y0` at its start, and nothing else: no phase, no hit row, no count of a frame. False where the frame is not this kernel's (`eligible`, a layered window, the view), with nothing written.
 pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit::Write) -> bool {
+    let scene_only = mask & SCENE_ONLY != 0;
     // The hit map's development view (hit.rs): its phase is painted whole from the map as it comes round (`hit::on_layer`), never here; the phases written are the others, as NEON's publish leaves it out (main.rs `publish_app_rows`).
-    let mask = if hit::view() { mask & !(1 << hit::PHASE) } else { mask };
+    let mask = if hit::view() && !scene_only { mask & !(1 << hit::PHASE) } else { mask };
     // A publish into the view's phase alone: no job, the hit map's rows as any frame's.
-    if mask & 15 == 0 && ON.load(Ordering::Acquire) && STATE.load(Ordering::Acquire) == READY && unsafe { crate::CAPTURE } == 0 {
+    if !scene_only && mask & 15 == 0 && ON.load(Ordering::Acquire) && STATE.load(Ordering::Acquire) == READY && unsafe { crate::CAPTURE } == 0 {
         let r = r.clip(width, height);
         if hits != hit::Write::Nothing {
             for y in r.y0 as usize..r.y1 as usize {
@@ -711,7 +713,7 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
         return true;
     }
     if !ON.load(Ordering::Acquire) || STATE.load(Ordering::Acquire) != READY {
-        return cores(Why::Off);
+        return !scene_only && cores(Why::Off);
     }
     if unsafe { crate::CAPTURE } != 0 {
         return cores(Why::Capture);
@@ -719,6 +721,10 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     // A layered window (step 4): the layered kernel when it is the only window up, else NEON's.
     let (ord, nw) = front_order();
     if ord[..nw].iter().any(|&(_, w)| w.format == crate::layered::FORMAT) {
+        // The layered kernel has no frame alone: a capture of a layered window is the cores'.
+        if scene_only {
+            return false;
+        }
         if nw == 1 && compose_layered(ord[0].0, r, mask, width, height, hits) {
             return true;
         }
@@ -726,6 +732,8 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     }
     let (wins, n) = match eligible(width, height) {
         Ok(e) => e,
+        // A capture the kernel does not take is no frame left to the cores: nothing is counted or said for it.
+        Err(_) if scene_only => return false,
         Err(why) => return cores(why),
     };
     // Every window's surface named by the view under its generation; else asked for (with what is named and still live) and this frame on NEON.
@@ -739,6 +747,9 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
         if want != VIEW_WANT.load(Ordering::Acquire) {
             VIEW_WANT.store(want, Ordering::Release);
             ring();
+        }
+        if scene_only {
+            return false;
         }
         return cores(Why::View);
     }
@@ -774,12 +785,14 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     present_words(c, &mut u, slot::PLIGHT, slot::PCODE, Some(slot::SET), Some(slot::SET_ABS), None);
     let nu = slot::RESERVED as usize + kernel::CONSTS.len();
     u[slot::RESERVED as usize..nu].copy_from_slice(kernel::CONSTS);
+    // The frame alone is one job, into the check's buffer (`CHECK_AT`), row `r.y0` at its start: the kernel stores pixel (x, y) at eight bytes times y · width + x from `PHASE`, so `PHASE` is the buffer less the rows above the rect (the caller keeps the rect's rows inside `SCENE_ROOM`).
+    let mask = if scene_only { 1 } else { mask };
     for k in 0..crate::PHASES {
         if mask >> k & 1 == 0 {
             continue;
         }
-        u[slot::PHASE as usize] = ferros_sys::gpu::PHASES_VA + (k << 24) as u64;
-        u[slot::SCREEN as usize] = width as u64 | (crate::neon::TURN[k] as u64 | on(0) << 8 | on(1) << 16 | on(2) << 24) << 32;
+        u[slot::PHASE as usize] = if scene_only { (va + CHECK_AT as u64).wrapping_sub((r.y0 as usize * width * 8) as u64) } else { ferros_sys::gpu::PHASES_VA + (k << 24) as u64 };
+        u[slot::SCREEN as usize] = width as u64 | (crate::neon::TURN[k] as u64 | (scene_only as u64) << 4 | on(0) << 8 | on(1) << 16 | on(2) << 24) << 32;
         match c.q.submit(&Job { kernel: c.kernel, groups: (rows * blocks, 1), uniforms: &u[..nu] }) {
             Some(j) => {
                 jobs[nj] = j;
@@ -808,6 +821,10 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
         l.s(b"\n");
         l.flush();
         return cores(Why::Job);
+    }
+    // A capture's job changed nothing on the glass: no frame counted, no hit row, no card shown by it.
+    if scene_only {
+        return true;
     }
     JOBS.fetch_add(nj as u64, Ordering::Relaxed);
     cost_add(1, px, crate::us_since(t0));
@@ -848,7 +865,7 @@ pub fn block_early(grants: u64, width: usize, height: usize, extra: usize) -> Op
     Some((ferros_sys::dma(bcap) as usize, d))
 }
 
-/// In `deck`'s `mask`: the scene alone, for the capture (main.rs op 30; gpu_layout.rs `dslot::LAYERS` bit 4). One job writes rect `r`'s scene (every layer and circle the glass's frame is made of, front to back, with no bar or glass edge over it and no present) as canvas pixels into the check's buffer, row `r.y0` first; no phase is written.
+/// In `deck`'s `mask`, and in `compose`'s (the frame before its present): the scene alone, for the capture (main.rs op 30; gpu_layout.rs `dslot::LAYERS` bit 4). One job writes rect `r`'s scene (every layer and circle the glass's frame is made of, front to back, with no bar or glass edge over it and no present) as canvas pixels into the check's buffer, row `r.y0` first; no phase is written.
 pub const SCENE_ONLY: u32 = 1 << 31;
 /// The bytes the scene alone may fill a job: the check's buffer, up to the tables after it.
 pub const SCENE_ROOM: usize = LIGHT_AT - CHECK_AT;
