@@ -247,6 +247,13 @@ pub fn record(items: bool, fills: bool) -> Compiled {
         let cap: M = (layers & U::splat(16)).ne(zero);
         let p = ssa::when(t.ne(zero) | cap, empty, || {
             let acc = ssa::when(input_here, empty, || (ssa::load(slot::INPUT, at, 3, 0), ssa::load(slot::INPUT, at, 3, 4)));
+            // The lifted circle (`dslot::ONLY_D`'s second word: one more than its entry, 0 none), in front of the text layer, so the circle a finger carries passes over the map's drop targets (docs/PUCK-LAYERS.md "The lifted circle"; owner, 2026-12-23: "whatever is currently being moved on the top so that we can show it over the drop targets"). Its entry is in no tile's list (gpu_layout.rs `tile_lists`), so the walk below does not meet it again.
+            let acc = if !items {
+                acc
+            } else {
+                let lift = ssa::uniform(slot::ONLY_D, 1);
+                ssa::when(lift.ne(zero) & open(acc), acc, || item(acc, lift - U::splat(1), M::splat(true), x, y, ssa::uniform(slot::ITEMN, 1), fills))
+            };
             let acc = ssa::when(text_here & open(acc), acc, || under(acc, (ssa::load(slot::TEXT, at, 3, 0), ssa::load(slot::TEXT, at, 3, 4))));
             let acc = ssa::when(in_ring & open(acc), acc, || {
                 let r = y - ry0 + ro;

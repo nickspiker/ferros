@@ -674,7 +674,14 @@ fn left_out(j: usize) {
 }
 
 /// The arrow table for a deck job (gpu_layout.rs `ITEMS_AT`, docs/PUCK-LAYERS.md "The flip: the arrow"): each circle the GPU composes from its puck's newest square, smallest first, its entry's words (gpu_layout.rs `item`). How many. A circle whose square the GPU may not read now (its puck ended, shrank, or handed over a square in a slot not named) is left out and the deck drawn again, so the next scene draws it on the CPU.
-pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS as usize])], front: Option<[u32; crate::gpu_layout::ITEM_WORDS as usize]>, whole: u32, width: usize, height: usize) -> usize {
+/// `lift`: the scene circle composed in front of the text layer (main.rs `SCENE_LIFT`); the second number back is its entry in the table, None with no such circle or when the GPU composes none for it now.
+pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS as usize])], front: Option<[u32; crate::gpu_layout::ITEM_WORDS as usize]>, whole: u32, width: usize, height: usize, lift: Option<u8>) -> (usize, Option<u16>) {
+    // The lifted circle as this table names its circles: a puck's j, or `N` plus its place among the display's own.
+    let lift = lift.and_then(|i| match unsafe { BY_SCENE[i as usize] } {
+        0xFF => crate::sized::entry_of(i as usize).map(|o| N + o),
+        j => Some(j as usize),
+    });
+    let mut lifted = None;
     use crate::gpu_layout::{item as e, FILLS_WORD, FILL_WORDS, ITEMS_MAX, ITEM_WORDS};
     // Every circle the GPU composes, the pucks' (j under `N`) and the display's own (`own`, sized.rs: `N` + its place in the list), by its side.
     let mut order = [(0u32, 0usize); ITEMS_MAX as usize];
@@ -705,6 +712,9 @@ pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS a
             let w = &mut out[k * ITEM_WORDS as usize..(k + 1) * ITEM_WORDS as usize];
             w.copy_from_slice(&own[j - N].1);
             crate::gpu_layout::item_whole(w, whole);
+            if lift == Some(j) {
+                lifted = Some(k as u16);
+            }
             k += 1;
             continue;
         }
@@ -735,9 +745,12 @@ pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS a
             let at = (FILLS_WORD + k as u32 * FILL_WORDS) as usize;
             out[at..at + FILL_WORDS as usize].copy_from_slice(&crate::gpu_fill::words(&ferros_puck::fill::WeekSpiral::from_bytes(&f), sq.d as u32, a.at.2 as f32 / ((sq.d as i64) << 7) as f32));
         }
+        if lift == Some(j) {
+            lifted = Some(k as u16);
+        }
         k += 1;
     }
-    k
+    (k, lifted)
 }
 
 /// The person's base as the last scene saw it (ferros_sys `device_base`).

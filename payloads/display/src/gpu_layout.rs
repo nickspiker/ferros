@@ -135,7 +135,8 @@ pub const fn tiles(width: usize, height: usize, log2: u32) -> (usize, usize) {
 /// A circle is named in a tile its disc reaches; a glow in a tile its ring of light reaches (the tile's nearest point inside the reach, its farthest outside the circle): a tile wholly inside a circle holds none of that circle's glow. Lengths in half pixels, as the kernel's tests.
 /// Three passes over the entries, no scratch: the counts into the tiles' second words, the starts from their running sum, then the counts again as each entry is put at its tile's start plus what the tile holds so far.
 /// Returns how many entries the lists hold in all (a measure: over the rect's tiles, the mean list).
-pub fn tile_lists(width: usize, log2: u32, rect: (i32, i32, i32, i32), items: &[u32], glows: &[[u32; GLOW_WORDS as usize]], tiles: &mut [u32], lists: &mut [u16]) -> u32 {
+/// `lift`: the entry of the circle composed in front of the text layer (`dslot::ONLY_D`'s second word), named in no tile: the kernel puts it under the accumulator by itself, before the text, and a tile that named it would have it composed a second time behind.
+pub fn tile_lists(width: usize, log2: u32, rect: (i32, i32, i32, i32), items: &[u32], glows: &[[u32; GLOW_WORDS as usize]], lift: Option<u16>, tiles: &mut [u32], lists: &mut [u16]) -> u32 {
     let tw = (width + (1 << log2) - 1) >> log2;
     let (tx0, ty0, tx1, ty1) = (rect.0 >> log2, rect.1 >> log2, (rect.2 - 1) >> log2, (rect.3 - 1) >> log2);
     // The tiles of the rect a box (corner and side) reaches, each with how far its nearest and its farthest points lie from (cx, cy), squared, in half pixels: `f(tile, near, far)`.
@@ -157,7 +158,7 @@ pub fn tile_lists(width: usize, log2: u32, rect: (i32, i32, i32, i32), items: &[
     };
     // Each circle's tiles, then each glow's, in the tables' order: `f(tile, glow?, its place in its table)`.
     let each = |f: &mut dyn FnMut(usize, bool, u16)| {
-        for (n, e) in items.chunks_exact(ITEM_WORDS as usize).enumerate() {
+        for (n, e) in items.chunks_exact(ITEM_WORDS as usize).enumerate().filter(|(n, _)| lift != Some(*n as u16)) {
             let ((x0, y0), d) = (item_corner(e), item_side(e));
             // The circle in half pixels, as the tiles' reckoning is: its units are 2^-s of a pixel, s − 1 the entry's shift.
             let half = 1. / (1u32 << (e[item::RESAMPLE as usize] >> item::HALF_AT & item::HALF_MASK)) as f64;
@@ -343,6 +344,7 @@ pub mod dslot {
     pub const INPUTB: u8 = INPUT + 1;
     /// A puck's flip (docs/PUCK-LAYERS.md "A flip"; owner, 2026-12-11, of the fade view showing the square round a puck redrawn: "I thought we were doing a pick and sample straight thru the internal section only"): [the circle's square's corner x][y] (as the arrow table holds them) and [its side d][0]. With d not 0 the job writes only the pixels inside that circle (q4 < d², the interior and the ring), and nothing of the square's corners or the rect's margin; with d = 0 it writes its whole rect. Read by the kernels with the circles alone.
     pub const ONLY: u8 = INPUTB + 1;
+    /// `ONLY_D`'s second word, the lifted circle (docs/PUCK-LAYERS.md "The lifted circle"; owner, 2026-12-23): 0 none, else one more than its entry in the arrow table. That circle is composed in front of the text layer (on the deck the map's drop targets), every other behind it, and no tile's list names it (`tile_lists`).
     pub const ONLY_D: u8 = ONLY + 1;
     /// The tile lists (`TILE_LOG2`): the tiles' words' address, and the lists' (u16 entries).
     pub const TILES: u8 = ONLY_D + 1;

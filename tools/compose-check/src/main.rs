@@ -383,7 +383,7 @@ fn tile_lists() -> bool {
         };
         let mut tiles = vec![0xDEAD_BEEFu32; 2 * tw * th];
         let mut lists = vec![0xFFFFu16; tw * th * 2 * gpu_layout::ITEMS_MAX as usize];
-        gpu_layout::tile_lists(w, log2, rect, &items, &glows, &mut tiles, &mut lists);
+        gpu_layout::tile_lists(w, log2, rect, &items, &glows, None, &mut tiles, &mut lists);
         for y in rect.1..rect.3 {
             for x in rect.0..rect.2 {
                 let t = (y as usize >> log2) * tw + (x as usize >> log2);
@@ -1685,7 +1685,9 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
     let runs = [(0u64, 0usize, 0b111u32, 0usize, true, whole), (1, 1, 0b111, 0, true, whole), (2, 2, 0b110, 0, true, whole), (3, 3, 0b111, 0, true, whole), (4, 0, 0b111, 0, true, whole), (7, 1, 0b111, 0, true, whole), (0, 0, 0b111, plain, true, whole), (2, 1, 0b111, plain, false, whole), (7, 2, 0b111, plain, true, whole), (3, 3, 0b011, 3, false, whole), (1, 0, 0b111, 0, true, edges), (3, 1, 0b111, plain, true, edges), (11, 0, 0b111, 0, true, whole), (15, 1, 0b111, plain, true, whole), (9, 2, 0b111, 3, false, edges), (10, 3, 0b111, all, true, whole), (7, 3, 0b111, plain, false, [(0, 0), (11, 23)]), (1, 2, 0b111, plain, true, [(0, 0), (0, 0)]), (0, 0, 0b111, all, true, whole), (2, 1, 0b111, all, false, whole), (7, 2, 0b111, all, true, whole), (3, 3, 0b111, all, false, edges), (16 | 7, 0, 0b111, all, true, whole), (16 | 11, 1, 0b111, plain, false, edges), (16, 2, 0b111, 0, true, whole)];
     for (layers, phase, cm, nit, smooth, tb, k) in runs.iter().flat_map(|&(l, p, c, n, sm, tb)| kernels.iter().enumerate().filter(move |&(ki, _)| n == 0 || (ki >= 1 && n <= plain) || ki == 2).map(move |(_, k)| (l, p, c, n, sm, tb, k))) {
         // With circles, once whole and once as a flip of the largest in the table (`dslot::ONLY`): that circle alone written.
-        for only in if nit > 0 { vec![None, Some(nit - 1)] } else { vec![None] } {
+        // And each of those with no circle lifted and with one lifted (`dslot::ONLY_D`'s second word: composed in front of the text layer, in no tile's list): the second smallest of the table, or its one circle.
+        let lifted = (nit.max(1) - 1).min(1);
+        for (only, lift) in if nit > 0 { vec![(None, None), (Some(nit - 1), None), (None, Some(lifted)), (Some(nit - 1), Some(lifted))] } else { vec![(None, None)] } {
         let marker = 0x5A5A_5A5Au32;
         // The scene alone (`dslot::LAYERS` bit 4, the capture's job): a canvas pixel of eight bytes a pixel at `PHASE`, so twice the words are marked and read.
         let cap = layers & 16 != 0;
@@ -1726,7 +1728,7 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
             let words: Vec<u32> = (0..nit).flat_map(|n| items[n].words()).collect();
             let mut tiles = vec![0u32; 2 * tw * th];
             let mut lists = vec![0u16; tw * th * 2 * gpu_layout::ITEMS_MAX as usize];
-            gpu_layout::tile_lists(W, log2, (x0 as i32, y0 as i32, x1 as i32, y1 as i32), &words, &glows[..ng], &mut tiles, &mut lists);
+            gpu_layout::tile_lists(W, log2, (x0 as i32, y0 as i32, x1 as i32, y1 as i32), &words, &glows[..ng], lift.map(|l| l as u16), &mut tiles, &mut lists);
             for (i, w) in tiles.iter().enumerate() {
                 mem.bytes[tiles_at + 4 * i..tiles_at + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
             }
@@ -1745,6 +1747,9 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
             let (bx, by, bd) = it.boxed();
             u[ds::ONLY as usize] = (bx - 1) as u32 as u64 | ((by - 1) as u32 as u64) << 32;
             u[ds::ONLY_D as usize] = (bd + 2) as u64;
+        }
+        if let Some(l) = lift {
+            u[ds::ONLY_D as usize] |= (l as u64 + 1) << 32;
         }
         u[ds::PLIGHT as usize] = VA + plight_at as u64;
         u[ds::PCODE as usize] = VA + pcode_at as u64;
@@ -1790,6 +1795,22 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
                     if layers & 8 != 0 && y >= iy0 && y < iy1 {
                         p = input[i];
                     }
+                    // The circle of one item under the accumulator, as the kernel's `item`.
+                    let put = |p: u64, it: &Item| match it.coverage(x as i64, y as i64, smooth) {
+                        Some(c) => {
+                            let g = it.sample(&squares[it.square..], x as i64, y as i64, nearest);
+                            // The display's own buffer is the canvas's pixel already; a puck's square is darkness, turned to light.
+                            let lit = if it.own.is_some() { g } else { g2t_light(g) };
+                            under16(p, scale16(under16(lit, it.ground(x as i64, y as i64)), c))
+                        }
+                        None => p,
+                    };
+                    // The lifted circle, in front of the text.
+                    if let Some(l) = lift {
+                        if open(p) {
+                            p = put(p, &items[l]);
+                        }
+                    }
                     if layers & 1 != 0 && tb.iter().any(|&(a, b)| y >= a && y < b) && open(p) {
                         p = under16(p, text[i]);
                     }
@@ -1797,15 +1818,12 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
                         let row = ry0 + (y - ry0 + ro) % (ry1 - ry0);
                         p = under16(p, ring[row * W + x]);
                     }
-                    for it in &items[..nit] {
+                    for (n, it) in items[..nit].iter().enumerate() {
                         if !open(p) {
                             break;
                         }
-                        if let Some(c) = it.coverage(x as i64, y as i64, smooth) {
-                            let g = it.sample(&squares[it.square..], x as i64, y as i64, nearest);
-                            // The display's own buffer is the canvas's pixel already; a puck's square is darkness, turned to light.
-                            let lit = if it.own.is_some() { g } else { g2t_light(g) };
-                            p = under16(p, scale16(under16(lit, it.ground(x as i64, y as i64)), c));
+                        if lift != Some(n) {
+                            p = put(p, it);
                         }
                     }
                     for w in &glows[..ng] {

@@ -24,6 +24,7 @@
 //! - 15 `batch [len u16][op…]…`: several ops in one call, in order — a frame with an overlay is `begin`, its text and rects and discs, then `camera` with the keep flag, which draws the scene under them and presents. One call per frame rather than one per op: each call is a round trip through the scheduler. While the GPU composes the pucks' circles, a plain frame's page ops before its camera op are a layer of their own in front of those circles too (`over_frame`, docs/PUCK-LAYERS.md "The deck's overlay": the map's drop targets), no longer part of the canvas. The reply is the last op's, its status the first failure's.
 //! - 16 `disc [x i16][y i16][r u16][colour]`: a filled circle in panel pixels (the shell's shapes are circles; a ring is a smaller disc of the ground colour sent first, since what is sent first is on top).
 //! - 17 `scene move [index u8][x i32][y i32][r u16]` (optionally `[cos i16][sin i16]`, the circle's own turn in Q14, and after it `[fx u8][fy u8]`, the place's 256ths of a world unit, and `[fr u8]`, the radius's): one circle of the scene moved, resized and turned in place (the owner arranging by hand).
+//! - 105 `scene lift [index u8]` (alone: none): one circle of the scene composed in front of the deck's overlay, the circle a finger carries over the map's drop targets.
 //! - 57 `scene state [count u8][count x (index u8, glow u8, count u16)]`: circles' states as the colour of their glow (ferros_glow; owner, 2026-11-11: "black-none, running, 500nm, stopped, 600 and for you 400"): `glow` 0 none (the theme's glow by `ring`), 1 not running (no light: a ring of darkness, half of what is behind at the rim), 2 running, 3 stopped, 4 for you (`count` things waiting widen its reach), 5 system (the settings circle, 703 nm, VSF red; owner, 2026-11-11: "For the ferros settings specifically, I think 703nm"). The map sends its kist circles' states and the settings circle's on every scene and at every change of a kist's state. Cleared with the scene (op 12); kept by `scene move`.
 //! - 18 `region [cx i16][cy i16][r u16][ground]`: in place of `begin`, the open circle, landed, as an app's region (COMPOSITOR.md): the page's ops up to the camera op are its front layer, drawn only where they changed; the camera op makes the clean window (the ground, the scene under it) once and then draws no scene. A camera op with no region op before it ends the region.
 //! - 19 `text turned [cx i16][cy i16][px u16][colour][alpha u8][cos i16][sin i16][utf8…]`: text centred on (cx, cy), turned about it (Q14, positive sin clockwise), at opacity alpha (255 opaque): the settings' titles riding the circle.
@@ -1366,6 +1367,8 @@ static mut PHASE_US: [u64; 4] = [1; 4];
 static mut MOTION: (bool, u64, bool, [u64; 12]) = (false, 0, false, [0; 12]);
 /// The deck's last frame is being drawn again (the pass's replay): its camera op is not one of a motion's own.
 static mut REPLAYING: bool = false;
+/// The lifted circle (op 105): the scene circle the GPU composes in front of the deck's overlay, None for none. The render thread's alone.
+pub static mut SCENE_LIFT: Option<u8> = None;
 /// The deck's whole replays since the ten seconds' line, by the cause that asked (puck.rs `WHY`).
 static mut AGAIN_BY: [u32; 14] = [0; 14];
 /// Inside the scene: icons, discs, labels (µs, the last camera op).
@@ -10469,6 +10472,7 @@ fn server(grants: u64) -> ! {
                     // The scene changed: the last frame no longer matches it, so the clock is not redrawn from it until the client sends the frame that does (a pinch's renormalise rescaled the scene under the old camera, and the replay drew a clock and scenery at the wrong scale into the clock's square, 2026-10-24).
                     // The last deck frame goes too (2026-12-13, the owner: "Still blanks upon motion stop."): its camera is the old scene's. At a release the map rescales the world to zoom one and sends 12, 13, the turns, the glows, the pies and the pucks as calls of their own before the frame that matches (map `renormalise`, `send_scene`), and a pass of this loop between two of them with a puck's square due drew `LAST_DECK` again whole: no circle at all after 12, or the rescaled circles under the old zoom after 13, every puck told hidden or a wrong size and its circle dropped from the GPU's hands with no line (puck.rs `scene_end`). Measured on the Pro (target/farm/blank-stop/console.txt): "replays 2 whole" and "a square shrunk to A#296 and stretched to A#221 256ths" across two pinches, and both live pucks handed to the GPU again after each with no line for their leaving. Until the map's frame nothing is drawn again; a puck's square taken meanwhile shows in that frame.
                     unsafe { LAST_FRAME.1 = 0; LAST_DECK.1 = 0 };
+                    unsafe { SCENE_LIFT = None };
                     LAST_FRAME_CLEARED.store(12, Ordering::Relaxed);
                     client_owned = true;
                     unsafe { CLIENT_DREW = true };
@@ -12195,6 +12199,23 @@ fn server(grants: u64) -> ! {
                         }
                         if keys_follow(width, height) {
                             windows_changed(width, height);
+                        }
+                    }
+                }
+                // 105 `scene lift [index u8]`, or alone for none: the scene circle composed in front of the deck's overlay (the map's drop targets) while it stands, every other circle behind the overlay as before (docs/PUCK-LAYERS.md "The lifted circle"; owner, 2026-12-23: "whatever is currently being moved on the top so that we can show it over the drop targets"). Of the frames that follow; a new scene (op 12) ends it, its indices being the old scene's.
+                Some(105) => {
+                    unsafe {
+                        LAST_FRAME.1 = 0;
+                        LAST_FRAME_CLEARED.store(105, Ordering::Relaxed);
+                        SCENE_GEN = SCENE_GEN.wrapping_add(1);
+                        GEN_OP = 6;
+                        // The circle that changed hands shows other pixels where it meets the overlay with its entry as it was, so no stamp says it: the next scene owes every circle where it is (`DECK_SEEN_OK`), once.
+                        DECK_SEEN_OK = false;
+                        // WHY the test: an index past the scene's circles names none (the map's, from outside this process), and is refused, not kept.
+                        match m.get(1) {
+                            Some(&i) if (i as usize) < SCENE_N => SCENE_LIFT = Some(i),
+                            Some(_) => out[0] = 1,
+                            None => SCENE_LIFT = None,
                         }
                     }
                 }

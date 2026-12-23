@@ -420,6 +420,8 @@ pub fn settle() {
 /// The circles the last scene left to the GPU: each one's side and its entry of the arrow table (`entries`), and by circle its square on the glass (corner and side), None where the scene draws it into the canvas or it is not on the glass.
 static mut ENTRIES: [(u32, [u32; ITEM_WORDS as usize]); ITEMS_MAX as usize] = [(0, [0; ITEM_WORDS as usize]); ITEMS_MAX as usize];
 static mut ENTRIES_N: usize = 0;
+/// Each of those entries' scene circle, in the same order (`entry_of`).
+static mut ENTRY_SCENE: [u8; ITEMS_MAX as usize] = [0; ITEMS_MAX as usize];
 static mut SQUARE: [Option<(i64, i64, i64)>; CIRCLES] = [None; CIRCLES];
 /// By circle, the entry it last had and a count that goes up each time its entry changes or its buffer is drawn again (`serial`): while the count stands the circle's pixels on the glass are the same, and its box is not owed (main.rs, the scene's damage).
 static mut LAST_ENTRY: [[u32; ITEM_WORDS as usize]; CIRCLES] = [[0; ITEM_WORDS as usize]; CIRCLES];
@@ -676,6 +678,7 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
     unsafe {
         // A scene holds at most `CIRCLES` circles and each is placed once, so the list has room for every one (`ITEMS_MAX` is that count).
         ENTRIES[ENTRIES_N] = (d, w);
+        ENTRY_SCENE[ENTRIES_N] = i as u8;
         ENTRIES_N += 1;
         SQUARE[i] = Some((sx, sy, sr));
         if drawn || LAST_ENTRY[i] != w {
@@ -699,6 +702,11 @@ pub fn serial(i: usize) -> u64 {
 /// Where circle i lies when the GPU composes it: centre and radius, Q8 pixels (its square's, so its glow meets the ring the GPU makes, as puck.rs `arrow_circle`).
 pub fn circle(i: usize) -> Option<(i64, i64, i64)> {
     unsafe { SQUARE[i] }
+}
+
+/// Scene circle `i`'s place among the entries the last scene left to the GPU (`entries`), None when it left none for it (puck.rs `table`, the lifted circle).
+pub fn entry_of(i: usize) -> Option<usize> {
+    unsafe { (&(&*(&raw const ENTRY_SCENE))[..ENTRIES_N]).iter().position(|&s| s as usize == i) }
 }
 
 /// The circles the last scene left to the GPU, each its side and its entry, for the arrow table (puck.rs `table`).

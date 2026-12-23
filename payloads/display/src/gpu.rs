@@ -1241,7 +1241,8 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     let table = unsafe { core::slice::from_raw_parts_mut((c.block + ITEMS_AT) as *mut u32, (ITEMS_MAX * (ITEM_WORDS + FILL_WORDS)) as usize) };
     // In a flight to or from an open page (sized.rs `front`): the page's circle in front of every other, and every other circle and glow by what the flight's fade leaves of the deck.
     let (front, whole) = crate::sized::flight();
-    let ni = if c.dikernel.is_some() { crate::puck::table(table, crate::sized::entries(), front, whole, width, height) } else { 0 };
+    // The lifted circle (main.rs `SCENE_LIFT`): its entry, composed in front of the text layer and named in no tile.
+    let (ni, lift) = if c.dikernel.is_some() { crate::puck::table(table, crate::sized::entries(), front, whole, width, height, unsafe { crate::SCENE_LIFT }) } else { (0, None) };
     let reaches = |n: usize| {
         let e = &table[n * ITEM_WORDS as usize..];
         let ((x0, y0), d) = (crate::gpu_layout::item_corner(e), crate::gpu_layout::item_side(e));
@@ -1281,7 +1282,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     if reach {
         let (words, lists) = unsafe { (core::slice::from_raw_parts_mut(tiles_at as *mut u32, 2 * tw * th), core::slice::from_raw_parts_mut((tiles_at + 8 * tw * th) as *mut u16, tw * th * 2 * ITEMS_MAX as usize)) };
         let t_lists = ferros_sys::now();
-        let entries = tile_lists(width, tile_log2, (r.x0, r.y0, r.x1, r.y1), &table[..ni * ITEM_WORDS as usize], glows, words, lists);
+        let entries = tile_lists(width, tile_log2, (r.x0, r.y0, r.x1, r.y1), &table[..ni * ITEM_WORDS as usize], glows, lift, words, lists);
         // The tiles' words and the lists after them, one run of the block.
         ferros_sys::gpu::wrote(tiles_at as *const u8, 8 * tw * th + lists.len() * 2);
         if whole {
@@ -1394,6 +1395,10 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     if let Some((x, y, d)) = only {
         u[dslot::ONLY as usize] = x as u32 as u64 | (y as u32 as u64) << 32;
         u[dslot::ONLY_D as usize] = d as u64;
+    }
+    // The lifted circle, one more than its entry (`dslot::ONLY_D`'s second word).
+    if let Some(k) = lift {
+        u[dslot::ONLY_D as usize] |= (k as u64 + 1) << 32;
     }
     u[dslot::TILES as usize] = va + d.tiles as u64;
     u[dslot::TILE_LISTS as usize] = va + (d.tiles + 8 * tw * th) as u64;
