@@ -1435,7 +1435,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     marks[5] = ferros_sys::now();
     // The hit map's rows while the jobs run (the deck's NEON band, gone 2026-12-14, wrote them with its first phase); a capture changes nothing on the glass, so none for it.
     if !scene_only {
-        hit::refresh(width, height, r);
+        hit::deck_job(width, height, r);
     }
     let t_hits = ferros_sys::now();
     let mut ok = nj == (mask & 15).count_ones() as usize;

@@ -59,6 +59,17 @@ The global id is what the debug view colours, what the accessibility and test op
 - The owners stay written only when the layout changes; an app's ids are copied into the map's low half at each present of its window that says it wrote them (op 22's `IDS` bit, at rest only, below), over the rows that present composed, so a finger down, the debug phase and the list op each read the map alone.
 - The GPU compose writes no ids on the GPU (GPU-COMPOSE.md decision 10): its rows' ids are written on the CPU after the kernel, as the NEON compose writes them.
 
+### The deck's rows are owed while it moves (2026-12-23)
+
+The owner, of the deck in his own use: "still some stuttering here and there".
+That day's frames said why: a whole frame of the deck took the GPU about 6 ms, and the map's rows for it, written on the publish workers and waited for, took 1 to 2 ms when every worker ran and 6 to 28 ms when one did not.
+So a deck job of a moving frame (the camera op's flag) writes none of the deck's rows: they are owed (hit.rs `deck_job`).
+
+- While rows are owed, a lookup of a deck row (ops 27 and 41) is worked out from the scene for that one pixel (`deck_at`): the bars' id, behind the quick row, the open circle's page, the circles front first, the plane, by the same chords the map's rows are cut with. The list (op 89) builds its deck rows the same way.
+- The scene's circles are kept in two lists, one in front and one the next scene is written into, with a count of scenes: the lookups run on the receive thread and read a whole scene or read again.
+- The first deck job of a frame that is not moving writes every owed row with its own. A motion whose last frame is flagged moving leaves the rows owed, and the lookups stay right.
+- Written at once all the same: the docked keyboard's rows (the windows'), every row with an app in front, and every row while the development view shows the map.
+
 ### The plane is the map, written at rest (owner, 2026-11-28)
 
 The owner: "no memcopy. also, no hitmap needs drawn whilst a finger is down, AFAIK so that should save us some speed upon scrolling. Same with glide to stop, tap stops the glide so no need to update that part of the hitmap as they may tap on the helm or dash."

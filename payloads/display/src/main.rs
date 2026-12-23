@@ -11016,7 +11016,7 @@ fn server(grants: u64) -> ! {
                         puck::scene_end(pre != 2, moving);
                         // The open circle's ground in front of the deck's circles: the region's, or in a flight the page's circle where this frame shows it.
                         let disc = region.map(|q| { let (gx, gy, gr, _) = ground(&q); (gx, gy, gr) }).or(fly_disc);
-                        hit::scene(n, disc);
+                        hit::scene(n, disc, moving);
                     }
                     // Shifted (a pan from the last frame), once for each strip the shift uncovered, clipped to it; else once, whole.
                     for si in 0..nstrips {

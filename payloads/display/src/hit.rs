@@ -8,6 +8,7 @@
 //!   - with an app in front, its windows by the layer stack (`WINDOW` + surface): a window owns every pixel where it is not see-through, as fluor tags a widget by its shape, the low half from its plane at the same pixel (a widening copy a run); where no window is, nobody's. A window's own ids are written again at every present of it whose frame wrote them (op 22's mode bit `IDS`; the app writes ids at rest only, never while a finger is down or a glide runs, docs/HITMAP.md "The plane is the map, written at rest"), over the rows that present composed (`ids_row`, `Write::Ids`): its plane changed with its frame. The owners stay as the layout left them until it changes (`HITS_STALE`);
 //!   - on the deck: the open circle's page (`REGION`), the map's circles front first (`CIRCLE` + their index in the scene, the crowd's included), each its disc; the plane under them all (`PLANE`).
 //!   - the helm's wedges are the system's, frontmost everywhere, on the deck as over an app: the compose draws the bars in front of the scene (`bars_front`), so the map claims them first in the same walk, and a circle lying under deck or back is behind the button on the glass and to a touch alike (owner, 2026-11-17: "when a kist is under the back or home button the back or home button do not work when we're on deck"; then "as long as the topmost item gets drawn first and under is honored than any filled pixel will skip the hitmap completely"). From 2026-11-12 to 2026-11-17 the deck claimed the wedges behind the map's circles (owner, 2026-11-12, on the 8a: a tap on the settings circle in the bottom right was taken as deck's), a walk in another order than the pixels': the circle took a tap on a button drawn in front of it.
+//! - **The deck's rows are owed while it moves** (2026-12-23, docs/HITMAP.md): a moving frame's deck job writes none of them (`deck_job`), a lookup of an owed row is worked out from the scene for its one pixel (`deck_at`), and the first deck job at rest writes them all.
 //! - **Read by one lookup.** Op 27 ("is this point my window's") and op 41 ("what of the system's is here") read the pixel's owner half (`owner`); the geometry they kept of their own (the windows' rectangles and clear bits, the console's circles, the quick row's, the doorway, the helm's halves) went with them; it lives on only where it also draws.
 //! - **Seen on the Developer page** (owner: "a debug/devel checkbox for toggling on/off the hitmap on the fourth frame so we get three frames normal and fourth is always hitmap"; then on the Pro: "make sure that fourth frame gets updated completely so I can see the whole map proper with fresh colours per rotate"): the fourth temporal phase (`PHASE`) shows the map, a flat colour per word (each app's widgets a colour of their own beside the system's places), instead of the image, painted whole from the map each time it comes round to the layer, in a palette new to that showing (`on_layer`), so every owner is one flat colour across the glass and a change of ownership shows from one rotation to the next. The publishes never paint into it. Toggled by op 58, from the Developer page's switch alone since 2026-11-18 (owner: "screenshot is the two finger slide", the gesture that switched it until then; the page is in every development build and in a release build after the twelve taps).
 
@@ -39,10 +40,22 @@ const fn word(owner: u16) -> u32 {
 static mut BARS: usize = 1;
 static mut BARS_BACK: usize = 1;
 /// The map's circles on the glass this frame, front first: (index in the scene, x, y, r, Q8 pixels), as the camera op draws them (`scene`).
-static mut DISCS: [(u16, i64, i64, i64); 256] = [(0, 0, 0, 0); 256];
-static mut NDISCS: usize = 0;
-/// The open circle's ground (x, y, r, Q8 pixels) while a region is up.
-static mut REGION_DISC: Option<(i64, i64, i64)> = None;
+/// Two lists, one in front (`SCENE_SEQ`'s low bit) and one the next scene is written into: the lookups run on the receive thread while the map is owed (`STALE`), and read a whole scene or read again (`snap`).
+static mut DISCS: [[(u16, i64, i64, i64); 256]; 2] = [[(0, 0, 0, 0); 256]; 2];
+static mut NDISCS: [usize; 2] = [0; 2];
+/// The open circle's ground (x, y, r, Q8 pixels) while a region is up, one for each list.
+static mut REGION_DISC: [Option<(i64, i64, i64)>; 2] = [None; 2];
+/// The scenes counted: its low bit names the list in front.
+/// The other list is written only after this names the first, so a reader that finds the count unchanged after its read read a whole scene.
+static SCENE_SEQ: AtomicU32 = AtomicU32::new(0);
+/// Whether the last scene was a moving frame's (the camera op's flag): its deck jobs leave the map's rows owed (`deck_job`).
+static MOVING: AtomicBool = AtomicBool::new(false);
+/// Whether rows of the deck's map are owed (`OWED`): a lookup of a deck row is then worked out from the scene (`deck_at`), never read from the map.
+static STALE: AtomicBool = AtomicBool::new(false);
+/// The rows owed, the render thread's alone.
+static mut OWED: draw::Rect = draw::Rect::EMPTY;
+/// The receive thread's copy of the scene in front (`snap`).
+static mut SNAP: [(u16, i64, i64, i64); 256] = [(0, 0, 0, 0); 256];
 /// Whether any of the quick row shows on the glass (the bars on the screen hold some of it): everything inside the app's circle is behind it.
 static mut BEHIND: bool = false;
 
@@ -84,7 +97,64 @@ pub fn at(x: i64, y: i64) -> u32 {
     if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
         return 0;
     }
-    unsafe { *(MAP as *const u32).add(y as usize * w as usize + x as usize) }
+    let (xu, yu, wu, hu) = (x as usize, y as usize, w as usize, h as usize);
+    // The deck's rows owed (`deck_job`: a motion's frames write none of them): the answer from the scene itself, as `row` would write it.
+    // The rows of an app's windows and of the docked keyboard are never owed.
+    if STALE.load(Ordering::Acquire) && unsafe { (*(&raw const APP)).is_none() } && yu < dock(hu) {
+        let (region, discs) = snap();
+        return deck_at(xu, yu, wu, hu, region, discs);
+    }
+    unsafe { *(MAP as *const u32).add(yu * wu + xu) }
+}
+
+/// The scene in front, for the threads that write the map: the open circle's ground and the circles, front first.
+/// The render thread writes the other list meanwhile at most (it waits for every stripe of a write).
+fn front() -> (Option<(i64, i64, i64)>, &'static [(u16, i64, i64, i64)]) {
+    let f = (SCENE_SEQ.load(Ordering::Acquire) & 1) as usize;
+    unsafe { (REGION_DISC[f], &(&*(&raw const DISCS))[f][..NDISCS[f]]) }
+}
+
+/// The scene in front, copied for the receive thread (the lookups and the list): read again when a scene was counted meanwhile, so the copy is one whole scene.
+/// A second scene in one copy's time is a scene every few microseconds, so the loop ends.
+fn snap() -> (Option<(i64, i64, i64)>, &'static [(u16, i64, i64, i64)]) {
+    loop {
+        let s = SCENE_SEQ.load(Ordering::Acquire);
+        let f = (s & 1) as usize;
+        unsafe {
+            let n = NDISCS[f];
+            let region = REGION_DISC[f];
+            (&mut *(&raw mut SNAP))[..n].copy_from_slice(&(&*(&raw const DISCS))[f][..n]);
+            if SCENE_SEQ.load(Ordering::Acquire) == s {
+                return (region, &(&*(&raw const SNAP))[..n]);
+            }
+        }
+    }
+}
+
+/// The deck's word at one pixel, as `row` writes it with no app in front: the bars' id where one is, behind the quick row, the open circle's page, the circles front first, the plane.
+/// The same chords as the map's (`chord_q8`), so the two agree at every pixel.
+fn deck_at(x: usize, y: usize, width: usize, height: usize, region: Option<(i64, i64, i64)>, discs: &[(u16, i64, i64, i64)]) -> u32 {
+    let full = unsafe { FULL };
+    if let Some(b) = bar_row(y, height).filter(|&b| !full || b >= unsafe { BAR_TOP }) {
+        let id = unsafe { *(BARS as *const u16).add(b * width + x) };
+        if id != NOBODY {
+            return word(id);
+        }
+    }
+    if unsafe { BEHIND } && !full {
+        return word(SYS + 12);
+    }
+    // Whether the disc's chord on this row holds the column (geometry, not a bound).
+    let has = |(cx, cy, r): (i64, i64, i64)| chord_q8(cx, cy, r, y, width).is_some_and(|(a, z)| a <= x && x < z);
+    if region.is_some_and(has) {
+        return word(REGION);
+    }
+    for &(i, cx, cy, r) in discs {
+        if has((cx, cy, r)) {
+            return word(CIRCLE + i);
+        }
+    }
+    word(PLANE)
 }
 
 /// Who owns screen point (x, y): op 27's and op 41's one read, the word's high half.
@@ -239,26 +309,47 @@ pub fn bars_swap(width: usize, height: usize) {
 }
 
 /// The map's circles this frame (the camera op, before it draws them), each (index, x, y, r) in Q8 pixels, front first, written into the list in place (`discs`) and then counted (`scene`, with the open circle's ground while a region is up).
+/// The list written is the one behind; `scene` puts it in front, with whether the frame is a moving one.
 pub fn discs() -> &'static mut [(u16, i64, i64, i64); 256] {
-    unsafe { &mut *(&raw mut DISCS) }
+    let b = (SCENE_SEQ.load(Ordering::Acquire) as usize + 1) & 1;
+    unsafe { &mut (*(&raw mut DISCS))[b] }
 }
-pub fn scene(n: usize, region: Option<(i64, i64, i64)>) {
+pub fn scene(n: usize, region: Option<(i64, i64, i64)>, moving: bool) {
+    let b = (SCENE_SEQ.load(Ordering::Acquire) as usize + 1) & 1;
     unsafe {
-        NDISCS = n;
-        REGION_DISC = region;
+        NDISCS[b] = n;
+        REGION_DISC[b] = region;
     }
+    SCENE_SEQ.fetch_add(1, Ordering::AcqRel);
+    MOVING.store(moving, Ordering::Release);
 }
 
-/// The region ended (`region_off`): its page owns nothing now.
+/// The region ended (`region_off`): its page owns nothing now. The scene in front again in the other list, without the page.
 pub fn region_gone() {
-    unsafe { REGION_DISC = None };
+    let s = SCENE_SEQ.load(Ordering::Acquire) as usize;
+    let (f, b) = (s & 1, (s + 1) & 1);
+    unsafe {
+        let d = &mut *(&raw mut DISCS);
+        d[b] = d[f];
+        NDISCS[b] = NDISCS[f];
+        REGION_DISC[b] = None;
+    }
+    SCENE_SEQ.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Row `y`'s map over columns [xa, xb), front to back (the module's doc), from the layers as this publish composes them: `app` with an app in front (its windows), else the deck.
 pub fn row(y: usize, xa: usize, xb: usize, width: usize, height: usize, app: bool) {
     let t0 = now();
     let out = unsafe { core::slice::from_raw_parts_mut((MAP as *mut u32).add(y * width), width) };
-    let mut free = Free::new(slot_runs(), xa, xb);
+    let (region, discs) = front();
+    row_into(out, slot_runs(), y, xa, xb, width, height, app, region, discs);
+    TICKS.fetch_add(now() - t0, Ordering::Relaxed);
+    ROWS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `row` into any row of words (the map's, or the list's own while the map is owed), with the runs and the scene the caller holds.
+fn row_into(out: &mut [u32], runs: &mut [(u16, u16)], y: usize, xa: usize, xb: usize, width: usize, height: usize, app: bool, region: Option<(i64, i64, i64)>, discs: &[(u16, i64, i64, i64)]) {
+    let mut free = Free::new(runs, xa, xb);
     // Full screen (`FULL`; owner, 2026-11-11, on the Pro: "helm should be functional but not visible in full screen, whilist console should be gone gone"): the console's rows hold nothing of the system's, so the bars' ids are read on the helm's rows alone and the top falls to the windows, and nothing is behind the quick row, which does not show (`bar_line`). One test a row, never a pixel; every phase is published whole when `FULL` changes (op 43, `full_follow`), and with it every row of the map.
     let full = unsafe { FULL };
     let behind = unsafe { BEHIND } && !full;
@@ -272,10 +363,8 @@ pub fn row(y: usize, xa: usize, xb: usize, width: usize, height: usize, app: boo
     } else if app {
         windows(y, &mut free, out, width);
     } else {
-        deck(y, &mut free, out, width);
+        deck(y, &mut free, out, width, region, discs);
     }
-    TICKS.fetch_add(now() - t0, Ordering::Relaxed);
-    ROWS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The runs of `ids` over [xa, xb) whose ids pass `take`, claimed with those ids, each widened into the owner half (the system's own: the local half 0).
@@ -423,13 +512,12 @@ pub fn ids_row(k: usize, y: usize, xa: usize, xb: usize, width: usize) {
 }
 
 /// The deck's share of a row, what the bars in front of it left free (`row`): the open circle's page, then the map's circles front first, then the plane.
-fn deck(y: usize, free: &mut Free, out: &mut [u32], width: usize) {
-    if let Some((x, yc, r)) = unsafe { REGION_DISC } {
+fn deck(y: usize, free: &mut Free, out: &mut [u32], width: usize, region: Option<(i64, i64, i64)>, discs: &[(u16, i64, i64, i64)]) {
+    if let Some((x, yc, r)) = region {
         if let Some((a, z)) = chord_q8(x, yc, r, y, width) {
             free.claim(a, z, |a, z| out[a..z].fill(word(REGION)));
         }
     }
-    let discs = unsafe { &(&*(&raw const DISCS))[..NDISCS] };
     let py = ((y as i64) << 8) + 128;
     for &(i, x, yc, r) in discs {
         // Every column already claimed (the bars, the circles in front): nothing behind is looked at, the early out.
@@ -453,6 +541,26 @@ pub fn refresh(width: usize, height: usize, r: draw::Rect) {
         return;
     }
     stripes(2, 0, width, height, r);
+}
+
+/// A deck job's rows of the map (gpu.rs `deck`, while its jobs run).
+/// A moving frame's are owed, not written (owner, 2026-12-23, of the deck in his own use: "still some stuttering here and there"; that day's frames: the map's write, on the publish workers and waited for, took 6 to 28 ms of a frame where a worker was not running, against 1 to 2 ms otherwise and 6 ms for the GPU's part).
+/// While rows are owed a lookup of a deck row is answered from the scene (`at`, `deck_at`) and the list builds its rows the same way (`list`), so no touch reads an old row.
+/// The first deck job of a frame that is not moving writes every row owed with its own.
+/// Written at once all the same: the rows of the docked keyboard (the windows', which only the map's write knows), every row with an app in front, and every row while the development view shows the map.
+pub fn deck_job(width: usize, height: usize, r: draw::Rect) {
+    let r = r.clip(width, height);
+    let owed = unsafe { OWED };
+    if MOVING.load(Ordering::Acquire) && !view() && unsafe { (*(&raw const APP)).is_none() } {
+        unsafe { OWED = owed.union(r) };
+        STALE.store(true, Ordering::Release);
+        // The docked keyboard's rows of the rect (rect arithmetic, not a bound): written now.
+        refresh(width, height, r.intersect(draw::Rect { x0: 0, y0: dock(height) as i32, x1: width as i32, y1: height as i32 }));
+        return;
+    }
+    refresh(width, height, owed.union(r));
+    unsafe { OWED = draw::Rect::EMPTY };
+    STALE.store(false, Ordering::Release);
 }
 
 /// One stripe of a refresh (`pub_take`, kind 2).
@@ -769,6 +877,16 @@ impl Table {
     }
 }
 
+/// Row `y` for the list: the map's, or above `d` (the deck's rows while they are owed) built from the scene into `tmp`.
+fn list_row<'a>(y: usize, w: usize, h: usize, d: usize, map: &'a [u32], tmp: &'a mut [u32], runs: &mut [(u16, u16)], region: Option<(i64, i64, i64)>, discs: &[(u16, i64, i64, i64)]) -> &'a [u32] {
+    if y < d {
+        row_into(tmp, runs, y, 0, w, w, h, false, region, discs);
+        tmp
+    } else {
+        &map[y * w..(y + 1) * w]
+    }
+}
+
 /// Op 89 `hits` (docs/HITMAP.md "Accessibility and tests"): everything on the glass that a touch can land on, one entry each: [0][count u32] then per entry 18 bytes, all little-endian: its id (u16: the display's own, or an app's from the table), its surface (u8, G#FF for the display's own), a 0 byte, the app's own id (u16, 0 for the display's), its bounding box (x0, y0, x1, y1, each u16, x1 and y1 past the last pixel), and a pixel inside it (x, y, u16 each: the middle one of its pixels in row order, so a tap there lands on it whatever its shape).
 /// Two walks of the map's words: the first counts each word's pixels and box, the second finds each one's middle pixel. A word with a nonzero low half is an app's widget (only a window's claim writes one: its surface from the owner half, its own id the low half), named by its global id from the table; one with a zero low half is the display's own, named by the owner. The receive thread's, on demand: nothing runs while nobody asks.
 pub fn list() -> alloc::vec::Vec<u8> {
@@ -780,9 +898,15 @@ pub fn list() -> alloc::vec::Vec<u8> {
     let mut seen: alloc::vec::Vec<(u32, u32, u16, u16, u16, u16, u32, u32, u32)> = alloc::vec::Vec::new();
     let mut index: alloc::collections::BTreeMap<u32, usize> = alloc::collections::BTreeMap::new();
     let map = unsafe { core::slice::from_raw_parts(MAP as *const u32, w * h) };
+    // The deck's rows owed (`deck_job`): each built here from the scene as `row` would write it, into a row of the list's own; `d` is the first row read from the map (0 with nothing owed).
+    let stale = STALE.load(Ordering::Acquire) && unsafe { (*(&raw const APP)).is_none() };
+    let d = if stale { dock(h) } else { 0 };
+    let (region, discs) = if stale { snap() } else { (None, &[][..]) };
+    let (mut tmp, mut runs) = (alloc::vec![0u32; if stale { w } else { 0 }], alloc::vec![(0u16, 0u16); if stale { FREE_MAX } else { 0 }]);
     for y in 0..h {
+        let row = list_row(y, w, h, d, map, &mut tmp, &mut runs, region, discs);
         for x in 0..w {
-            let k = map[y * w + x];
+            let k = row[x];
             // Nobody's (`NOBODY` with no local id): nothing a touch can land on.
             if k == 0 {
                 continue;
@@ -803,9 +927,10 @@ pub fn list() -> alloc::vec::Vec<u8> {
         e.6 = e.1 / 2;
     }
     for y in 0..h {
+        let row = list_row(y, w, h, d, map, &mut tmp, &mut runs, region, discs);
         for x in 0..w {
             let i = y * w + x;
-            if let Some(&at) = index.get(&map[i]) {
+            if let Some(&at) = index.get(&row[x]) {
                 let e = &mut seen[at];
                 if e.7 == e.6 {
                     e.8 = i as u32;
