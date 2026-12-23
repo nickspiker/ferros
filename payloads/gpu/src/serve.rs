@@ -625,6 +625,8 @@ fn queue_done(sl: &Slot) -> u64 {
 }
 
 /// The proof this service owes a boot slot that is proving itself (kernel proving.rs, SYS_PROVED; docs/BOOT.md "The slot proves itself"): 0 not said yet, 1 a job ran to its end and the kernel was told, 2 a system client's job failed before any had run and the kernel was told.
+/// Each slot's calls measured (`reap`): how many, and the sums in microseconds of the doorbell to the GPU's start, the run, and its end to the landing. Under the lock.
+static mut CALL_PARTS: [[i64; 4]; SLOTS] = [[0; 4]; SLOTS];
 /// Said once a service, from `reap`, where a job's end is known: an event, never a wait.
 static PROOF: AtomicU64 = AtomicU64::new(0);
 
@@ -663,6 +665,20 @@ fn reap(st: &mut State, k: usize, now: u64, wake: &mut Option<usize>) -> bool {
             let gpu_us = if s.stamps && t0 != 0 && t1 >= t0 { ((t1 - t0) * 1_000_000 / s.g.f) as u32 } else { 0 };
             st.call = (0, ((now - f.submitted) * 1_000_000 / s.g.f) as u32, gpu_us, 0, 0);
             call = true;
+            // A measure (komodo, 2026-12-22: Mahere's calls read 2 to 5 ms from submit to landing past the GPU's own time, the display's queue 150 us): where a call's time outside its run goes, the doorbell to the GPU's start and the GPU's end to this landing, summed a slot and said at each power of two of its calls.
+            // WHY wrapping, read as signed: the stamps are the GPU's counter less its lead on the CPU's, measured once, so a part may read a little under zero, and it is said as it reads.
+            if gpu_us != 0 {
+                let (g0, g1) = (t0.wrapping_sub(s.stamp_offset), t1.wrapping_sub(s.stamp_offset));
+                let us = |t: u64| (t as i64) * 1_000_000 / s.g.f as i64;
+                let m = unsafe { &mut (*(&raw mut CALL_PARTS))[k] };
+                m[0] += 1;
+                m[1] += us(g0.wrapping_sub(f.submitted));
+                m[2] += gpu_us as i64;
+                m[3] += us(now.wrapping_sub(g1));
+                if (m[0] as u64).is_power_of_two() {
+                    say!(s.grants, "gpu: slot {k}'s calls, A#{} so far: the doorbell to the GPU's start {} us, the run {} us, its end to the landing {} us, each on average\n", m[0], m[1] / m[0], m[2] / m[0], m[3] / m[0]);
+                }
+            }
         } else if let Some(qu) = qu {
             qu.ring().end(f.job, if f.refused { q::S_REFUSED } else { q::S_DONE }, f.submitted, now, (0, 0), s.stamp_offset);
         }
