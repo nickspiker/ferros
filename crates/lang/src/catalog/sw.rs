@@ -423,7 +423,6 @@ pub fn text(m: Msg) -> &'static str {
         Msg::GoneMeansGone => "kisichobakizwa kinafutwa mara moja",
         Msg::ClearingWhatItKept => "inafuta ilichojiwekea",
         Msg::AnswersKept => "majibu yake yanahifadhiwa kwa utakapoihifadhi tena",
-        Msg::RemoveFromDeck => "ondoa kwenye sitaha",
         Msg::TapAgainRemove => "gusa tena: ondoa",
         Msg::Shows => "inaonyesha",
         Msg::TheTime => "saa",

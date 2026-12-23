@@ -739,8 +739,7 @@ messages! {
     GoneMeansGone,
     /// An unstow's stage while its own data is erased.
     ClearingWhatItKept,
-    /// A puck's card: off the deck (two taps; an unstow underneath).
-    RemoveFromDeck,
+    /// A puck's card: its unstow armed by the first tap, the second does it.
     TapAgainRemove,
     /// A puck's card: the fact naming what its circle shows.
     Shows,

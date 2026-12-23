@@ -423,7 +423,6 @@ pub fn text(m: Msg) -> &'static str {
         Msg::GoneMeansGone => "те, що не залишено, стирається одразу",
         Msg::ClearingWhatItKept => "стирає те, що він зберігав для себе",
         Msg::AnswersKept => "його відповіді збережуться, коли ти сховаєш його знову",
-        Msg::RemoveFromDeck => "прибрати з палуби",
         Msg::TapAgainRemove => "торкнись ще раз: прибрати",
         Msg::Shows => "показує",
         Msg::TheTime => "час",

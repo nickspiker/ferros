@@ -423,7 +423,6 @@ pub fn text(m: Msg) -> &'static str {
         Msg::GoneMeansGone => "ciò che non tieni viene cancellato subito",
         Msg::ClearingWhatItKept => "cancella ciò che ha tenuto per sé",
         Msg::AnswersKept => "le sue risposte restano per quando lo riporrai di nuovo",
-        Msg::RemoveFromDeck => "togli dal ponte",
         Msg::TapAgainRemove => "tocca di nuovo: togli",
         Msg::Shows => "mostra",
         Msg::TheTime => "l’ora",

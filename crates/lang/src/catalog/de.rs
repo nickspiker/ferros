@@ -423,7 +423,6 @@ pub fn text(m: Msg) -> &'static str {
         Msg::GoneMeansGone => "was nicht bleibt, wird sofort gelöscht",
         Msg::ClearingWhatItKept => "löscht, was es für sich behielt",
         Msg::AnswersKept => "seine Antworten bleiben, falls du es wieder verstaust",
-        Msg::RemoveFromDeck => "vom Deck entfernen",
         Msg::TapAgainRemove => "noch einmal tippen: entfernen",
         Msg::Shows => "zeigt",
         Msg::TheTime => "die Uhrzeit",

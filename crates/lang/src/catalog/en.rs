@@ -427,8 +427,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::GoneMeansGone => "what is not kept is erased at once",
         Msg::ClearingWhatItKept => "clearing what it kept for itself",
         Msg::AnswersKept => "its answers are kept for when you stow it again",
-        Msg::RemoveFromDeck => "remove from the deck",
-        Msg::TapAgainRemove => "tap again: remove",
+        Msg::TapAgainRemove => "tap again: unstow",
         Msg::Shows => "shows",
         Msg::TheTime => "the time",
         // ---- the Appearance page: the display's white ----

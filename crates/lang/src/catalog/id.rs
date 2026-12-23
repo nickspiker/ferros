@@ -423,7 +423,6 @@ pub fn text(m: Msg) -> &'static str {
         Msg::GoneMeansGone => "yang tidak dipertahankan langsung dihapus",
         Msg::ClearingWhatItKept => "menghapus yang ia simpan untuk dirinya",
         Msg::AnswersKept => "jawabannya disimpan untuk saat kamu menyimpannya lagi",
-        Msg::RemoveFromDeck => "hapus dari dek",
         Msg::TapAgainRemove => "ketuk lagi: hapus",
         Msg::Shows => "menampilkan",
         Msg::TheTime => "waktu",

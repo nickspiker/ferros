@@ -423,7 +423,6 @@ pub fn text(m: Msg) -> &'static str {
         Msg::GoneMeansGone => "tutulmayan hemen silinir",
         Msg::ClearingWhatItKept => "kendisi için tuttukları siliniyor",
         Msg::AnswersKept => "yanıtları, onu yeniden yerleştirdiğinde kullanılmak üzere saklanır",
-        Msg::RemoveFromDeck => "güverteden kaldır",
         Msg::TapAgainRemove => "tekrar dokun: kaldır",
         Msg::Shows => "gösterir",
         Msg::TheTime => "saat",

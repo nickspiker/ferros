@@ -1598,7 +1598,7 @@ enum Choice {
     Answer(u8, u8),
     /// A kist's or a puck's card: its "may ask me again" switch turned over (the kist by its place in the person's list; docs/KISTS.md "Asking again").
     AskAgain(u8),
-    /// The Deck page: a thing's unstow (its place in the person's list: a kist's opens its unstow sheet, a puck's "remove from the deck" is two taps), and the pandok's stow or update (its row in the directory).
+    /// The Deck page: a thing's unstow (its place in the person's list: a kist's opens its unstow sheet, a puck's unstow is two taps), and the pandok's stow or update (its row in the directory).
     Unstow(u8),
     /// A row's Unstow on the Deck page (the deck's Unstow target's path, never at once): its card with its unstow asked (targets.rs `unstow_ask`).
     UnstowAsk(u8),
@@ -7268,13 +7268,13 @@ impl Map {
                             button(self, b, &mut y, l.as_str(), false, Some(Choice::StowListed(di as u8)));
                         }
                     }
-                    // Unstow in two taps: a kist's opens its unstow sheet (what is kept, from where), whose Unstow is the second; a puck's says what a person sees, off the deck, armed by the first tap (it keeps nothing of its own).
+                    // Unstow in two taps: a kist's opens its unstow sheet (what is kept, from where), whose Unstow is the second; a puck's is armed by the first tap and done by the second (it keeps nothing of its own).
                     if inst.here && !busy {
                         let armed = puck.is_some() && self.unstow_armed == Some(ki as u8);
                         let words = match (puck.is_some(), armed) {
-                            (true, false) => Msg::RemoveFromDeck,
+                            // A puck's is "unstow" as a kist's is (owner, 2026-12-23: "it's not 'remove from the deck' it should be 'unstow'").
                             (true, true) => Msg::TapAgainRemove,
-                            (false, _) => Msg::Unstow,
+                            _ => Msg::Unstow,
                         };
                         button(self, b, &mut y, tr(words), armed, Some(Choice::Unstow(ki as u8)));
                         if armed {
@@ -7345,7 +7345,7 @@ impl Map {
                                     let _ = tatau::size_bits(&mut up, f, inst.dir[di].size << 3, 1);
                                     ps.push((up.as_str(), 0, Some(Choice::StowListed(di as u8))));
                                 }
-                                ps.push((tr(if puck { Msg::RemoveFromDeck } else { Msg::Unstow }), if inst.here { 1 } else { 2 }, Some(Choice::UnstowAsk(ki as u8))));
+                                ps.push((tr(Msg::Unstow), if inst.here { 1 } else { 2 }, Some(Choice::UnstowAsk(ki as u8))));
                                 pills(self, b, y0 + lift, &ps);
                             }
                         }
@@ -9131,7 +9131,7 @@ impl Map {
                             }
                         }
                     }
-                    // Unstow in two taps (as "remove this device"; a puck's "remove from the deck" the same): the first arms it, the second asks the stower (op 4), which takes it out of the person's list, keeps its answers and drops its capsule; its circle goes when the job is done, and the card with it.
+                    // Unstow in two taps (as "remove this device"; a puck's the same): the first arms it, the second asks the stower (op 4), which takes it out of the person's list, keeps its answers and drops its capsule; its circle goes when the job is done, and the card with it.
                     // A kist's Unstow: its sheet, in the card's place, at its top, at the design's defaults; what it kept for itself counted by the stower meanwhile (stower.rs `size_ask`, drawn when it comes).
                     Some(Choice::Unstow(k)) if self.kists.kists.get(k as usize).is_some_and(|kist| !kist.is_puck()) => self.unstow_sheet(k as usize),
                     Some(Choice::UnstowKeep(r)) => {

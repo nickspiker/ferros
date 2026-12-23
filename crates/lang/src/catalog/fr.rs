@@ -423,7 +423,6 @@ pub fn text(m: Msg) -> &'static str {
         Msg::GoneMeansGone => "ce qui n'est pas gardé est effacé aussitôt",
         Msg::ClearingWhatItKept => "efface ce qu'il a gardé pour lui",
         Msg::AnswersKept => "ses réponses sont gardées pour quand tu le rangeras à nouveau",
-        Msg::RemoveFromDeck => "retirer du pont",
         Msg::TapAgainRemove => "touche encore : retirer",
         Msg::Shows => "affiche",
         Msg::TheTime => "l’heure",

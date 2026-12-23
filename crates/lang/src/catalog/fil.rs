@@ -423,7 +423,6 @@ pub fn text(m: Msg) -> &'static str {
         Msg::GoneMeansGone => "ang hindi pinanatili ay buburahin agad",
         Msg::ClearingWhatItKept => "binubura ang itinabi nito para sa sarili",
         Msg::AnswersKept => "nananatili ang mga sagot nito para sa muling pagtabi",
-        Msg::RemoveFromDeck => "alisin sa kubyerta",
         Msg::TapAgainRemove => "pindutin ulit: alisin",
         Msg::Shows => "ipinapakita",
         Msg::TheTime => "ang oras",

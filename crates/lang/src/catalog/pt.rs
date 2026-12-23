@@ -423,7 +423,6 @@ pub fn text(m: Msg) -> &'static str {
         Msg::GoneMeansGone => "o que não se mantém é apagado na hora",
         Msg::ClearingWhatItKept => "apagando o que guardou para si",
         Msg::AnswersKept => "as respostas ficam guardadas para quando o guardar de novo",
-        Msg::RemoveFromDeck => "remover do convés",
         Msg::TapAgainRemove => "toque de novo: remover",
         Msg::Shows => "mostra",
         Msg::TheTime => "a hora",

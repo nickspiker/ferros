@@ -423,7 +423,6 @@ pub fn text(m: Msg) -> &'static str {
         Msg::GoneMeansGone => "những gì không giữ sẽ bị xóa ngay",
         Msg::ClearingWhatItKept => "đang xóa những gì nó giữ cho riêng nó",
         Msg::AnswersKept => "các câu trả lời được giữ cho lần bạn cất lại",
-        Msg::RemoveFromDeck => "gỡ khỏi boong",
         Msg::TapAgainRemove => "chạm lần nữa: gỡ",
         Msg::Shows => "hiển thị",
         Msg::TheTime => "giờ",

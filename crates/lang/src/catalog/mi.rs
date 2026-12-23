@@ -423,7 +423,6 @@ pub fn text(m: Msg) -> &'static str {
         Msg::GoneMeansGone => "ko ngā mea kāore i puritia ka murua tonutia",
         Msg::ClearingWhatItKept => "e muru ana i ngā mea i puritia e ia mōna anō",
         Msg::AnswersKept => "ka puritia ōna whakautu mō te wā ka penapena anō koe",
-        Msg::RemoveFromDeck => "tangohia i te papa",
         Msg::TapAgainRemove => "pāwhiri anō: tangohia",
         Msg::Shows => "ka whakaatu",
         Msg::TheTime => "te wā",

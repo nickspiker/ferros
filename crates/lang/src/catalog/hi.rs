@@ -423,7 +423,6 @@ pub fn text(m: Msg) -> &'static str {
         Msg::GoneMeansGone => "जो नहीं रखा, वह तुरंत मिट जाता है",
         Msg::ClearingWhatItKept => "जो इसने अपने लिए रखा, उसे मिटा रहा है",
         Msg::AnswersKept => "इसके जवाब रखे रहते हैं, जब तुम इसे फिर रखो",
-        Msg::RemoveFromDeck => "डेक से हटाओ",
         Msg::TapAgainRemove => "फिर टैप करो: हटाओ",
         Msg::Shows => "दिखाता है",
         Msg::TheTime => "समय",
