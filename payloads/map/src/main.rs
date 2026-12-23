@@ -415,6 +415,11 @@ const SPRING: f64 = core::f64::consts::LN_2;
 
 /// The tuned frame in panel frames, 60 over the panel's rate (f64 bits; `frame`): every motion's rate was tuned at 60 shows a second, so at 120 each panel frame is half a tuned frame and the same curve is sampled twice as often (owner, 2026-12-03: stepping the tuned physics every second panel frame drew every frame twice, "I go to settings and I get 60").
 static FRAME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x3FF0_0000_0000_0000);
+/// A panel frame in the timer's ticks, as bits: what a speed taken from the touch reports' times is turned into pixels a shown frame by (gesture.rs `Speed::get`). Set with `FRAME`, before any touch is read.
+static FRAME_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+fn frame_ticks() -> f64 {
+    f64::from_bits(FRAME_TICKS.load(core::sync::atomic::Ordering::Relaxed))
+}
 /// The tuned frame in panel frames (`FRAME`).
 fn frame() -> f64 {
     f64::from_bits(FRAME.load(core::sync::atomic::Ordering::Relaxed))
@@ -7814,13 +7819,13 @@ impl Map {
     /// One pass of the fingers on the open settings (docs/SHELL.md "Fingers and the content"; owner, 2026-12-12: "Should always track the release, not jump when you raise a finger."), every pass from the landing on: the fingers of `set` at `cur`, at `prev` the pass before, `moved` once one has gone past the slop, and `span` the shown frames since the pass before.
     /// The page follows the fingers from a reference taken again whenever one lands or lifts (gesture.rs `Hold::pass`, the page as `Content` below), so a finger landing or lifting moves nothing; the centroid's travel this pass is kept for the speed at the lift.
     /// Until 2026-12-12 the page was set from one finger's travel since that finger landed, with one finger down only: a second finger lifted left the page measured from where the other had landed, a step of all that finger had moved meanwhile.
-    fn page_fingers(&mut self, prev: &[gesture::Spot; gesture::SLOTS], cur: &[gesture::Spot; gesture::SLOTS], set: u16, moved: bool, span: u32) {
+    fn page_fingers(&mut self, prev: &[gesture::Spot; gesture::SLOTS], cur: &[gesture::Spot; gesture::SLOTS], set: u16, moved: bool, ticks: u64) {
         self.dragging = moved;
         let was = self.drift;
         let mut hold = self.hold;
         hold.pass(self, prev, cur, set);
         self.hold = hold;
-        self.speed.push(self.drift.0 - was.0, self.drift.1 - was.1, span);
+        self.speed.push(self.drift.0 - was.0, self.drift.1 - was.1, ticks);
     }
 
     /// One frame of the strip on its way to its page (`page_dx` to 0; `release_settings` picked the page). The page is a detent and the strip a mass on a critically damped spring to it (`spring`; owner, 2026-11-06: "it's clunky ... just needs some ease"), from the offset and the speed it started with, t in display frames. One curve for every case and smooth in every derivative: it leaves at the finger's speed (from rest, easing in), slides into the page with every derivative going to 0, and momentum heading away coasts out and comes back on the same curve; a flick that would pass the page swings past it once, a little, as a detent does. ω is the halving's rate, ln 2 a frame. Computed from the closed form at each frame count, so a missed frame skips a sample, never the motion. A strip left off its page with no spring (a title tapped, a snap caught and let go) starts one from rest.
@@ -7845,7 +7850,7 @@ impl Map {
     /// The last finger lifted from a drag on the settings. Up and down, the page goes on at the speed it had under the fingers (`speed`: their travel over the loop's last passes, a shown frame; until 2026-12-12 the largest of the last three passes' movements, owner, 2026-11-05, taken as a frame's whatever the pass took), losing a pixel a frame.
     /// Across, the same momentum decides the page (owner, 2026-11-06: a quick swipe from 0 to 49 % must roll on to the next page; "strict first principles physics"). Losing a pixel a frame, speed v goes v + (v − 1) + … + 1 = v(v + 1)/2 pixels before it rests, v in the frames the motions were tuned in (`frame`; until 2026-12-12 in panel frames, a quarter of the reach on a 120 Hz panel); the page is the one nearest that resting point. `page` moves there now and `page_dx` becomes the strip's offset from it; the spring (`step_strip`) takes it there, starting at the fingers' speed.
     fn release_settings(&mut self) {
-        let (vx, vy) = self.speed.get();
+        let (vx, vy) = self.speed.get(frame_ticks());
         if self.swipe == 1 {
             let m = vx.abs() / frame();
             let rest = self.page_dx as f64 + libm::copysign(m * (m + 1.) / 2., vx);
@@ -9199,6 +9204,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         if call(display, &[7], &mut h) >= 1 && h[0] >= 60 { h[0] as u32 } else { 60 }
     };
     FRAME.store((60. / hz as f64).to_bits(), core::sync::atomic::Ordering::Relaxed);
+    FRAME_TICKS.store((ferros_sys::freq() as f64 / hz as f64).to_bits(), core::sync::atomic::Ordering::Relaxed);
     if call(display, &[5], &mut r) < 4 {
         console(grants, b"map: no display server\n");
         ferros_sys::exit(1);
@@ -9579,10 +9585,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut puck_drag: Option<(usize, i64, i64)> = None;
     // Whether that drag began at the finger's landing, on a puck that hears presses (`PUCK_HEARS_PRESSES`): its lift is the puck's, no tap.
     let mut puck_press = false;
-    // The shown frames between the pass before's touch read and this pass's (the frame wait's count either side of that pass), and whether the pass before ended in a frame wait at all: what a pass's finger travel is divided by for the speed at a lift (gesture.rs `Speed`).
     // One when it is not known (the pass before rested or went another way round the loop).
-    let mut span = 1u32;
-    let mut counted = false;
+    // The touch driver's time of the newest report a pass has seen, and the time the last pass's places were taken (None with no finger down): see `ticks_now`.
+    let (mut report_was, mut stamp_was) = (0u64, None::<u64>);
     let mut last_app_check = 0u64;
     // The bells as the pages were last drawn with them (BELLS), the radios' switches (preference 15) likewise, and the second the clock or About last drew (`tick`).
     let mut bells_seen = [0u64; ferros_sys::BELL_FACTS as usize + 1];
@@ -9743,8 +9748,6 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     loop {
         // The process watchdog's pet, once a pass (ferros_sys::pet; measuring, `diag pets`).
         ferros_sys::pet();
-        let span_now = core::mem::replace(&mut span, 1);
-        let counted_now = core::mem::replace(&mut counted, false);
         // A preference changed (here or from the bridge): redraw in it.
         let b = ferros_sys::device_base();
         if b != base {
@@ -10261,6 +10264,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             call(touch, &[1], &mut r) as usize
         };
         let touch_us = ferros_sys::us_since(t_loop);
+        let read_at = ferros_sys::now();
         // The person came or went, or an approve's screen came over them or left (a lock, an unlock, an ask, its approve or its Back): the Deck button's note follows (notes.rs `notes_view`, nothing while nobody is present).
         if present != present_seen {
             present_seen = present;
@@ -10270,6 +10274,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         let mut ids = [0usize; 16];
         let mut held = 0usize;
         let mut ignored = 0u16;
+        let mut report_at = report_was;
         if n >= 1 && n != ferros_sys::ERR as usize {
             let count = (r[0] as usize).min(16);
             for k in 0..count {
@@ -10284,10 +10289,22 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     continue;
                 }
                 cur[id] = (true, u16::from_le_bytes([rec[4], rec[5]]) as i64, u16::from_le_bytes([rec[6], rec[7]]) as i64);
+                // The newest report among the fingers held.
+                let at = ferros_sys::touch::at(rec);
+                if at > report_at {
+                    report_at = at;
+                }
                 ids[held] = id;
                 held += 1;
             }
         }
+        // The time this pass's places were taken, and the time since the pass before's (`ticks_now`): what a pass's travel is divided by for the speed at a lift (gesture.rs `Speed`).
+        // A report newer than the last pass saw: its own time, the driver's. None (the fingers still, or a drag played from here, whose records carry no time): when this pass read them, so a finger that stopped is timed as stopped.
+        // The pass a touch begins in has no place before it: 0, which `Speed::push` keeps no sample of.
+        let stamp = if report_at > report_was { report_at } else { read_at };
+        let ticks_now = if held > 0 { stamp_was.map_or(0, |was| stamp.wrapping_sub(was)) } else { 0 };
+        stamp_was = (held > 0).then_some(stamp);
+        report_was = report_at;
 
         // The deck's undo takes its steps at the edges (undo.rs; owner, 2026-12-10: "Edges being any finger up or down or at the end of a motion"): a finger landed, or one of several lifted. The last finger's lift is taken below, once the lift has done what it does.
         let fingers = ids[..held].iter().fold(0u16, |m, &id| m | 1 << id);
@@ -10674,8 +10691,18 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             // The plane moved by the fingers and let go: it goes on the way it was going, at the speed it had under them over the loop's last passes, in pixels a shown frame (`speed`), as a page's scroll does (owner, 2026-11-06; 2026-12-12: "Should always track the release, not jump when you raise a finger."). Fingers that had stopped before lifting leave no fling.
             // Until 2026-12-12 the largest of one finger's last three passes' movements, taken as a frame's: a pass that took several frames flung the plane that many times faster than the finger had gone, and movements kept from before a second finger landed flung it after a pinch that had ended still.
             if map.view == View::Map && map.panned && map.target.is_none() {
-                let (vx, vy) = map.speed.get();
+                let (vx, vy) = map.speed.get(frame_ticks());
                 let m = libm::sqrt(vx * vx + vy * vy);
+                // The speed taken and what it was taken from, said at each lift of a moved plane (measuring; owner, 2026-12-22, on how a lift's speed is figured): each sample's travel in pixels and its time in microseconds.
+                {
+                    let mut l = Line::new();
+                    let _ = write!(l, "map: lift: {:.1} {:.1} px a frame from", vx, vy);
+                    for s in map.speed.samples() {
+                        let _ = write!(l, " ({:.0} {:.0} in {} us)", s.0, s.1, s.2 * 1_000_000 / ferros_sys::freq());
+                    }
+                    let _ = write!(l, "\n");
+                    console(grants, l.as_str().as_bytes());
+                }
                 if m != 0. {
                     map.pan = Some((vx / m, vy / m, m, 0., 0.));
                     map.settling = true;
@@ -10750,7 +10777,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         // Every pass from the landing, so the reference the page is measured from is taken again at each finger landed or lifted and the page never steps (owner, 2026-12-12: "Should always track the release, not jump when you raise a finger."); drawn once a finger has left the slop.
         // Until 2026-12-12 one finger scrolled, two set the scale, and three or more left the page for the plane.
         if held >= 1 && matches!(map.view, View::Open(_)) {
-            map.page_fingers(&prev, &cur, fingers, moved, span_now);
+            map.page_fingers(&prev, &cur, fingers, moved, ticks_now);
             if moved {
                 map.draw();
                 synth_draws += 1;
@@ -10912,8 +10939,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     map.puck_view = None;
                 }
             }
-            // The plane's travel this pass and the frames it took, for the speed it goes on at when the last finger lifts: nothing in a pass that moved a circle, so a plane left alone since has no speed.
-            map.speed.push(went.0 as f64, went.1 as f64, span_now);
+            // The plane's travel this pass and the time it took by the touch reports' own clock (`ticks_now`), for the speed it goes on at when the last finger lifts: nothing in a pass that moved a circle, so a plane left alone since has no speed.
+            map.speed.push(went.0 as f64, went.1 as f64, ticks_now);
             let t_draw = now();
             if map.cam != before || scene_moved {
                 map.draw();
@@ -10978,14 +11005,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             let rest = map.wifi.blink_at().map_or(rest, |d| rest.min(d));
             sleep_until(tick_at.map_or(rest, |at| rest.min(at)));
         } else {
-            let was = frame_count;
             let mut fr = [0u8; 4];
             call(display, &[24], &mut fr);
             frame_count = u32::from_le_bytes(fr);
-            // WHY the floor of 1: with no frame in flight the wait comes back after a frame's time with the count where it was (display op 24), and a pass's travel over 0 frames would be no speed at all, or a division by 0.
-            // PROOF: a finger moving again after a rest is read in such a pass; its travel took about the frame the wait took.
-            span = if counted_now { frame_count.wrapping_sub(was).max(1) } else { 1 };
-            counted = true;
         }
         // The drop targets growing or shrinking, a shown frame at a time, held or not; drawn when they moved.
         if map.drop_step(frame_count) {

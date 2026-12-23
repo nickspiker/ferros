@@ -128,40 +128,72 @@ pub fn scroll_for(row: f64, ratio: f64, top: f64, y: f64) -> f64 {
     top + row * ratio - y
 }
 
-/// The passes a speed is taken over.
-const PASSES: usize = 1 << 2;
+/// The samples a speed is taken over.
+const SAMPLES: usize = 1 << 2;
 
-/// How fast the content went under the fingers: its travel over the last passes of the loop and the shown frames each took, so the speed at a lift is in pixels a shown frame, the unit every motion after a lift is stepped in.
+/// How fast the content went under the fingers: its travel between the last touch reports the loop saw and the time between them by the touch driver's own clock (ferros_sys `touch::at`), so the speed at a lift is the fingers', whatever the passes took.
+/// Until 2026-12-22 a pass's travel over the shown frames it took: a place had no time of its own, the controller reports twice a frame (240 a second, measured on komodo), and a pass counted as one frame held between half a frame's travel and a frame and a half's.
+/// At the lift the fastest and the slowest sample are dropped and the rest averaged (owner, 2026-12-22: "sampling the last four frames at 120fps and dropping the fast and slowest, then averaging the middle"): the report as a finger peels off the glass, and one that came late, are the ones that go.
 #[derive(Clone, Copy)]
 pub struct Speed {
-    moves: [(f64, f64, u32); PASSES],
+    moves: [(f64, f64, u64); SAMPLES],
 }
 
 impl Speed {
     pub const fn new() -> Speed {
-        Speed { moves: [(0., 0., 0); PASSES] }
+        Speed { moves: [(0., 0., 0); SAMPLES] }
     }
 
-    /// A pass: the content went (`dx`, `dy`) pixels in `frames` shown frames.
-    pub fn push(&mut self, dx: f64, dy: f64, frames: u32) {
-        self.moves.rotate_left(1);
-        self.moves[PASSES - 1] = (dx, dy, frames);
-    }
-
-    /// Pixels a shown frame, across and down: the travel of the passes kept over the frames they took.
-    pub fn get(&self) -> (f64, f64) {
-        let (mut x, mut y, mut f) = (0., 0., 0u32);
-        for m in self.moves {
-            x += m.0;
-            y += m.1;
-            f += m.2;
+    /// A sample: the content went (`dx`, `dy`) pixels in `ticks` of the timer.
+    pub fn push(&mut self, dx: f64, dy: f64, ticks: u64) {
+        // WHY: a pass with no time behind it (the pass a touch begins in: no place before it) says nothing of a speed, and its travel over 0 would be a division by 0.
+        // PROOF: the deck's loop gives 0 for exactly that pass; kept, a flick of three passes would be read with a still sample in front of it.
+        if ticks == 0 {
+            return;
         }
-        // WHY: no pass has been kept since the touch began, and the division would be by 0.
+        self.moves.rotate_left(1);
+        self.moves[SAMPLES - 1] = (dx, dy, ticks);
+    }
+
+    /// The samples kept, oldest first (travel across and down in pixels, ticks; 0 ticks an empty slot): for the line the deck says at a lift.
+    pub fn samples(&self) -> [(f64, f64, u64); SAMPLES] {
+        self.moves
+    }
+
+    /// Pixels a shown frame, across and down, a frame being `frame` ticks: the samples kept, each its travel over its own time, without the fastest and the slowest when three or more are kept, averaged.
+    pub fn get(&self, frame: f64) -> (f64, f64) {
+        let (mut x, mut y, mut n) = (0., 0., 0u32);
+        // The fastest and the slowest so far: (speed squared, across, down).
+        let (mut fast, mut slow) = ((f64::NEG_INFINITY, 0., 0.), (f64::INFINITY, 0., 0.));
+        for m in self.moves {
+            // A slot nothing was pushed into (`push` keeps no sample of no time).
+            if m.2 == 0 {
+                continue;
+            }
+            let (vx, vy) = (m.0 / m.2 as f64, m.1 / m.2 as f64);
+            let v = vx * vx + vy * vy;
+            if v > fast.0 {
+                fast = (v, vx, vy);
+            }
+            if v < slow.0 {
+                slow = (v, vx, vy);
+            }
+            x += vx;
+            y += vy;
+            n += 1;
+        }
+        // Three or more: the two ends leave the sum (of equal samples, two of them).
+        if n >= 3 {
+            x -= fast.1 + slow.1;
+            y -= fast.2 + slow.2;
+            n -= 2;
+        }
+        // WHY: no sample has been kept since the touch began, and the division would be by 0.
         // PROOF: a tap lifts with nothing pushed; it has no speed.
-        if f == 0 {
+        if n == 0 {
             return (0., 0.);
         }
-        (x / f as f64, y / f as f64)
+        (x / n as f64 * frame, y / n as f64 * frame)
     }
 }
 
@@ -402,28 +434,42 @@ mod tests {
     }
 
     #[test]
-    fn the_speed_is_per_shown_frame() {
-        // The same finger speed, 12 pixels a frame, read by passes of one frame and by passes of three: the same speed at the lift.
+    fn the_speed_is_the_fingers_own() {
+        // A frame of 8 ticks. The same finger speed, 12 pixels a frame, read by samples a frame long and by samples three frames long: the same speed at the lift.
         let (mut a, mut b) = (Speed::new(), Speed::new());
-        for _ in 0..PASSES {
-            a.push(0., 12., 1);
-            b.push(0., 36., 3);
+        for _ in 0..SAMPLES {
+            a.push(0., 12., 8);
+            b.push(0., 36., 24);
         }
-        assert_eq!(a.get(), (0., 12.));
-        assert_eq!(b.get(), (0., 12.));
-        // A touch report every other pass (nothing, then two passes' travel): the same again.
+        assert_eq!(a.get(8.), (0., 12.));
+        assert_eq!(b.get(8.), (0., 12.));
+        // Reports half a frame and a frame and a half apart, each with its own travel: the same again, where a count of whole frames read 6 and 18.
         let mut c = Speed::new();
-        for k in 0..PASSES {
-            c.push(0., if k & 1 == 0 { 0. } else { 24. }, 1);
+        for k in 0..SAMPLES {
+            if k & 1 == 0 { c.push(0., 6., 4) } else { c.push(0., 18., 12) }
         }
-        assert_eq!(c.get(), (0., 12.));
-        // Nothing kept: no speed.
-        assert_eq!(Speed::new().get(), (0., 0.));
-        // A finger that stopped for the passes kept leaves none.
-        for _ in 0..PASSES {
-            a.push(0., 0., 1);
+        assert_eq!(c.get(8.), (0., 12.));
+        // One sample far too fast (a report that came late) and one too slow (the finger peeling off) among four: both dropped.
+        let mut d = Speed::new();
+        d.push(12., 0., 8);
+        d.push(40., 0., 8);
+        d.push(12., 0., 8);
+        d.push(1., 0., 8);
+        assert_eq!(d.get(8.), (12., 0.));
+        // Nothing kept, and the pass a touch begins in (no time): no speed.
+        assert_eq!(Speed::new().get(8.), (0., 0.));
+        let mut e = Speed::new();
+        e.push(5., 5., 0);
+        assert_eq!(e.get(8.), (0., 0.));
+        // Two samples: both count.
+        e.push(0., 8., 8);
+        e.push(0., 16., 8);
+        assert_eq!(e.get(8.), (0., 12.));
+        // A finger that stopped for the samples kept leaves none.
+        for _ in 0..SAMPLES {
+            a.push(0., 0., 8);
         }
-        assert_eq!(a.get(), (0., 0.));
+        assert_eq!(a.get(8.), (0., 0.));
     }
 
     #[test]
