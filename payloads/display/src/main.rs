@@ -1361,6 +1361,11 @@ static mut FIRST_SHOWS: [(u64, u8); 4] = [(0, 0); 4];
 static mut FIRST_SHOWS_N: usize = 0;
 /// The camera op's last phases, microseconds: the scene, the arena reset, the copy to the framebuffer, the present.
 static mut PHASE_US: [u64; 4] = [1; 4];
+/// A motion's account (measuring; owner, 2026-12-23: "The pack to fit almost always jitters"; komodo on bf83a846: a pack of 13 shown frames in 217 ms with no pass over 30 ms, so no line said where the time between its camera frames went): from the first camera frame flagged moving to the first that is not, what the render thread's time went to, said in one line at that frame.
+/// Whether one runs, its first frame's start, whether a frame that is not moving has ended it, and the sums: camera frames, their µs, their publishes' µs, the longest; whole replays, their µs; the pucks' boxes' µs; calls, their µs (the camera frames' among them); the flips' µs; the idle fills' µs; the passes' µs.
+static mut MOTION: (bool, u64, bool, [u64; 12]) = (false, 0, false, [0; 12]);
+/// The deck's last frame is being drawn again (the pass's replay): its camera op is not one of a motion's own.
+static mut REPLAYING: bool = false;
 /// The deck's whole replays since the ten seconds' line, by the cause that asked (puck.rs `WHY`).
 static mut AGAIN_BY: [u32; 14] = [0; 14];
 /// Inside the scene: icons, discs, labels (µs, the last camera op).
@@ -11329,6 +11334,26 @@ fn server(grants: u64) -> ! {
                             SEC_US[7] += CLEAR_US;
                         }
                         // Measuring frames drawn while something moves (the camera op's flag): every 64, the scene's draw (or the pan's shift and strips), the publish and the worst whole frame.
+                        // The motion's account (`MOTION`): this frame one of its own, or the one that ends it.
+                        if unsafe { !REPLAYING } {
+                            unsafe {
+                                if moving {
+                                    if !MOTION.0 {
+                                        MOTION = (true, t_pan, false, [0; 12]);
+                                    }
+                                    let whole = crate::us_since(t_pan);
+                                    MOTION.3[0] += 1;
+                                    MOTION.3[1] += whole;
+                                    MOTION.3[2] += PHASE_US[2];
+                                    // WHY the test: the longest of the motion's frames is a maximum by its meaning; nothing is held to a range.
+                                    if whole > MOTION.3[3] {
+                                        MOTION.3[3] = whole;
+                                    }
+                                } else if MOTION.0 {
+                                    MOTION.2 = true;
+                                }
+                            }
+                        }
                         if moving {
                             unsafe {
                                 let whole = crate::us_since(t_pan);
@@ -12590,6 +12615,7 @@ fn server(grants: u64) -> ! {
         // Who asked (puck.rs `WHY`), taken whether or not the frame is drawn again, so a cause is of the pass it was asked in; and the frame's own parts when it was (`PHASE_US`: the scene, the publish, the wait for the frame before).
         let again_why = puck::asked();
         let mut again_parts = [0u64; 3];
+        let mut again_ran = false;
         if puck_due && !screen_off && !app_up && !flying {
             if unsafe { LAST_FRAME.1 == 0 && LAST_DECK.1 > 0 } {
                 unsafe { keep_frame(&mut *(&raw mut LAST_FRAME), { LAST_DECK.0 }.get(LAST_DECK.1)) };
@@ -12600,7 +12626,10 @@ fn server(grants: u64) -> ! {
                     unsafe { AGAIN_BY[k] += (again_why >> k) & 1 };
                 }
                 unsafe { PHASE_US = [0; 4] };
+                unsafe { REPLAYING = true };
                 replay(&mut handle);
+                unsafe { REPLAYING = false };
+                again_ran = true;
                 again_parts = unsafe { [PHASE_US[0], PHASE_US[2], PHASE_US[3]] };
                 // A whole frame: every phase gets every puck's newest square as it is published.
                 puck::phase_drew(0, true);
@@ -13632,6 +13661,22 @@ fn server(grants: u64) -> ! {
         bars_step = None;
         let flip_us = crate::us_since(t_flip);
         let pass_us = crate::us_since(t_pass);
+        // The motion's account (`MOTION`): this pass's parts while one runs, and its line when a frame that is not moving ended it.
+        if unsafe { MOTION.0 } {
+            let m = unsafe { &mut (*(&raw mut MOTION)).3 };
+            for (k, v) in [again_ran as u64, again_us, boxes_us, ncalls as u64, calls_us, flip_us, idle_us, pass_us].into_iter().enumerate() {
+                m[4 + k] += v;
+            }
+            if unsafe { MOTION.2 } {
+                let all = crate::us_since(unsafe { MOTION.1 });
+                let m = *m;
+                unsafe { MOTION.0 = false };
+                // WHY the test: the first pass's start lies before the motion's first frame, so the passes' sum may pass the motion's length by that much, and a time asleep under zero has no meaning to say.
+                let asleep = if all > m[11] { all - m[11] } else { 0 };
+                // On the console, not the kept log: a line a motion is a line a fling.
+                ferros_sys::console(grants, alloc::format!("display: a motion, A#{} camera frames in A#{} us: the camera frames A#{} us (their publishes A#{} us, the longest frame A#{} us); the deck drawn again whole A#{} times in A#{} us; the pucks' boxes A#{} us; A#{} calls in A#{} us, the camera frames among them; flips A#{} us; idle fills A#{} us; the passes A#{} us, so asleep or between passes A#{asleep} us\n", m[0], all, m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]).as_bytes());
+            }
+        }
         if pass_us > 30_000 {
             tlog.s(b"display: long pass ");
             tlog.dec(pass_us / 1000);
