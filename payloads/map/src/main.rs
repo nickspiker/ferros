@@ -3911,34 +3911,6 @@ impl Map {
         true
     }
 
-    /// Whether, with circle `i` moved by (dx, dy), every circle still has a neighbour within one screen diagonal of it (edge to edge) at the zoom-out limit — distance, not a bounding box, so no orientation and no rectangles (owner, 2026-10-23: "so it never exceeds the screen diagonal; don't want weird rectangles floating around"). Zooming all the way out then always shows a connected set.
-    fn fits_when_out(&self, i: usize, dx: i64, dy: i64) -> bool {
-        // Alone, a circle is its own connected set: with no neighbour the nearest distance below stays i64::MAX and every move would be refused.
-        if self.deck.n() == 1 {
-            return true;
-        }
-        let (z_out, _) = self.zoom_limits();
-        // Positions ×256 and radii in world units: the gap in world units ×256, against the diagonal brought to world ×256 at the zoom-out limit.
-        let diag = isqrt(self.w * self.w + self.h * self.h);
-        let limit = ((diag << 16) / z_out.max(1)) << 8;
-        let pos = |j: usize| if j == i { (self.deck.circles[j].at.x + dx, self.deck.circles[j].at.y + dy) } else { (self.deck.circles[j].at.x, self.deck.circles[j].at.y) };
-        for a in 0..self.deck.n() {
-            let (ax, ay) = pos(a);
-            let mut nearest = i64::MAX;
-            for b in 0..self.deck.n() {
-                if b == a {
-                    continue;
-                }
-                let (bx, by) = pos(b);
-                let d = isqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by)) - ((self.deck.circles[a].r + self.deck.circles[b].r) << 8);
-                nearest = nearest.min(d);
-            }
-            if nearest > limit {
-                return false;
-            }
-        }
-        true
-    }
 
     /// Keep every circle moved since the last time in the vault.
     fn save_arranged(&mut self) {
@@ -8058,7 +8030,7 @@ impl Map {
             }
         }
         // Circles thrown: each loses the fling's friction, the same pixels a frame each frame on the glass whatever its size, and moves at what is left; then those that meet are set apart and trade momentum by their sizes (gesture.rs `knock`).
-        // A circle stops where the deck's edge refuses its next step (everything must still fit at the zoom-out limit, `fits_when_out`), as a drag stops there. A deck rebuilt meanwhile with another count of circles ends the throw.
+        // No edge stops one (owner, 2026-12-23, as a drag's): it goes as far as its speed takes it, and the pack brings the deck back into the screen. A deck rebuilt meanwhile with another count of circles ends the throw.
         if !self.thrown.is_empty() && !self.touching {
             let mut v = core::mem::take(&mut self.thrown);
             let n = self.deck.n();
@@ -8076,13 +8048,9 @@ impl Map {
                     if v[i] == (0., 0.) {
                         continue;
                     }
-                    if self.fits_when_out(i, dx, dy) {
-                        self.deck.circles[i].at.x += dx;
-                        self.deck.circles[i].at.y += dy;
-                        moved[i] = true;
-                    } else {
-                        v[i] = (0., 0.);
-                    }
+                    self.deck.circles[i].at.x += dx;
+                    self.deck.circles[i].at.y += dy;
+                    moved[i] = true;
                 }
                 let mut p: Vec<(f64, f64)> = self.deck.circles.iter().map(|c| (c.at.x as f64, c.at.y as f64)).collect();
                 let r: Vec<f64> = self.deck.circles.iter().map(|c| (c.r << 8) as f64).collect();
@@ -11113,9 +11081,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 let (dx, dy) = map.cam.delta(cur[id].1 - prev[id].1, cur[id].2 - prev[id].2);
                 // WHY the filter: the deck is rebuilt under a held finger when the person's list or arrangement is read again (a stow, the identity service's sync), and it may hold fewer circles than when the finger took one: the index the finger took is past them, and indexing it would panic.
                 if let Some(i) = grab.filter(|&i| i < map.deck.n()) {
-                    // One finger from a circle: the circle follows it, pushing the others aside — as far as everything still fits at the zoom-out limit.
+                    // One finger from a circle: the circle follows it, pushing the others aside, as far as the finger goes (owner, 2026-12-23: "What if we remove the limits and only keep the min/max size rule? The pack to fit always brings them back"; until then a move was refused once a circle would stand more than a screen diagonal from its nearest neighbour at the zoom-out limit, his rule of 2026-10-23).
                     let t_m = now();
-                    let (dx, dy) = if map.fits_when_out(i, dx, dy) { (dx, dy) } else { (0, 0) };
                     map.deck.circles[i].at.x += dx;
                     map.deck.circles[i].at.y += dy;
                     map.send_move(i);
@@ -11154,7 +11121,6 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 if let Some(i) = grab.filter(|&i| i < map.deck.n()) {
                     // Both fingers in one circle: it follows the point between them and grows or shrinks with their spread.
                     let (dx, dy) = map.cam.delta(m1x - m0x, m1y - m0y);
-                    let (dx, dy) = if map.fits_when_out(i, dx, dy) { (dx, dy) } else { (0, 0) };
                     map.deck.circles[i].at.x += dx;
                     map.deck.circles[i].at.y += dy;
                     if d0 > 8 * 16 && d1 > 8 * 16 {
