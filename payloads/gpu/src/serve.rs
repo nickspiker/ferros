@@ -627,6 +627,10 @@ fn queue_done(sl: &Slot) -> u64 {
 /// The proof this service owes a boot slot that is proving itself (kernel proving.rs, SYS_PROVED; docs/BOOT.md "The slot proves itself"): 0 not said yet, 1 a job ran to its end and the kernel was told, 2 a system client's job failed before any had run and the kernel was told.
 /// Each slot's calls measured (`reap`): how many, and the sums in microseconds of the doorbell to the GPU's start, the run, and its end to the landing. Under the lock.
 static mut CALL_PARTS: [[i64; 4]; SLOTS] = [[0; 4]; SLOTS];
+/// Each slot's queue's jobs measured the same way (`reap`), a window of 1024 jobs at a time: how many, the sums in microseconds of the service taking the job to the GPU's start, the run, and its end to the landing, the most of the first and of the last, and how many had another slot's job land between their taking and their landing. Under the lock.
+static mut QUEUE_PARTS: [[i64; 7]; SLOTS] = [[0; 7]; SLOTS];
+/// The slot whose job landed last and when (the CPU's counter), for the count above. Under the lock.
+static mut LAST_LANDED: (usize, u64) = (0, 0);
 /// Said once a service, from `reap`, where a job's end is known: an event, never a wait.
 static PROOF: AtomicU64 = AtomicU64::new(0);
 
@@ -681,10 +685,38 @@ fn reap(st: &mut State, k: usize, now: u64, wake: &mut Option<usize>) -> bool {
             }
         } else if let Some(qu) = qu {
             qu.ring().end(f.job, if f.refused { q::S_REFUSED } else { q::S_DONE }, f.submitted, now, (0, 0), s.stamp_offset);
+            // A measure (komodo, 2026-12-23: a display frame's whole time read 1.6 to 9 ms past the GPU's own run in a pack): where a queue's job's time outside its run goes, as the calls' line above says it for a call, and whether another client's job landed meanwhile. Said every 1024 of a slot's jobs, then counted again from nought.
+            // The time before the service took the job (the client's doorbell to this service's pass) is not in it: the service does not know when the client rang.
+            let (g0, g1) = qu.ring().stamps(f.job);
+            if !f.refused && g0 != 0 && g1 != 0 {
+                let us = |t: u64| (t as i64) * 1_000_000 / s.g.f as i64;
+                let m = unsafe { &mut (*(&raw mut QUEUE_PARTS))[k] };
+                let (wait, land) = (us(g0.wrapping_sub(f.submitted)), us(now.wrapping_sub(g1)));
+                m[0] += 1;
+                m[1] += wait;
+                m[2] += us(g1.wrapping_sub(g0));
+                m[3] += land;
+                if wait > m[4] {
+                    m[4] = wait;
+                }
+                if land > m[5] {
+                    m[5] = land;
+                }
+                let last = unsafe { *(&raw const LAST_LANDED) };
+                // The other slot's landing after this job was taken, read as signed since both are the same counter.
+                if last.0 != k && (last.1.wrapping_sub(f.submitted) as i64) > 0 {
+                    m[6] += 1;
+                }
+                if m[0] == 1 << 10 {
+                    say!(s.grants, "gpu: slot {k}'s queue, A#{} jobs: taken to the GPU's start {} us, the run {} us, its end to the landing {} us, each on average; the most {} us to the start and {} us to the landing; another slot's job landed meanwhile for A#{} of them\n", m[0], m[1] / m[0], m[2] / m[0], m[3] / m[0], m[4], m[5], m[6]);
+                    *m = [0; 7];
+                }
+            }
         }
         // A job the GPU ran to its end (its sequence set; a refused one never ran).
         if !f.refused {
             proof_ran();
+            unsafe { *(&raw mut LAST_LANDED) = (k, now) };
         }
     }
     if landed {

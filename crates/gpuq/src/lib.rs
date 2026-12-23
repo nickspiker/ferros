@@ -251,6 +251,11 @@ impl<'a> Ring<'a> {
         w(FAULT_STATUS, fault.1);
     }
 
+    /// Job `n`'s start and end as its record holds them, for the service's own measure after `end` wrote them (the CPU's counter; 0 where the GPU stamped nothing).
+    pub fn stamps(&self, n: u64) -> (u64, u64) {
+        (self.rec(n, STARTED).load(Ordering::Relaxed), self.rec(n, ENDED_AT).load(Ordering::Relaxed))
+    }
+
     /// `DONE` = `n` (every job before `n` ended, its result written: released after them), and `ENDED` = `why` when the queue ended.
     pub fn finish(&self, n: u64, why: u64) {
         if why != 0 {
