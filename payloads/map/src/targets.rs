@@ -8,6 +8,7 @@
 //!
 //! Dropped on a target, the item and everything it pushed go back exactly where they stood before the drag (owner: "previous deck arrangement should restore after the target is dropped"), then the target acts.
 //! The targets grow and shrink on shown frames (`spring`, C¹, no timer), drawn and hit by one rule: a disc about its corner (or the top's centre) of radius `level` × a quarter of the span, the one under the finger lit.
+//! Each target's word follows its disc's edge, a letter at a time on an arc a letter's height inside it (owner, 2026-12-23).
 //! Lit is a level of its own on the same spring (owner, 2026-12-23: "Would also be nice if it brightened and saturated and got a smidge bigger when you're over it"): as it rises the disc goes from the theme's plane to its lit colour, its edge and word with it, and swells by 2^-SWELL of its radius; the hit rule stays the disc unswollen.
 //! The helm's own marks fade as the targets grow (display op 54, corner 10), so nothing is drawn over them.
 
@@ -76,6 +77,20 @@ fn toward(a: u32, b: u32, t: f64) -> u32 {
     ch(16) | ch(8) | ch(0)
 }
 
+/// A target's word, by what it does.
+fn drop_word(what: u8) -> &'static str {
+    tr(match what {
+        ABOUT => Msg::PageAbout,
+        RESTART => Msg::Restart,
+        _ => Msg::Stop,
+    })
+}
+
+/// The words' size on a target grown whole (radius `rt`): an eighth of it.
+fn word_px(rt: f64) -> f64 {
+    libm::floor(rt * (1. / (1 << 3) as f64))
+}
+
 /// The deck as it stood when a drag began: the circle dragged, and every circle's place and whether it was arranged (the deck's circles in their order then). Until 2026-12-04 the pack's scatter too, which the deck's undo has replaced (undo.rs): the drop puts the deck back as it stood, so its rest is no step.
 pub struct Before {
     pub i: usize,
@@ -92,6 +107,8 @@ pub struct Drop {
     glow: [Ease; 3],
     /// The target under the finger, 0 none.
     lit: u8,
+    /// Each target's word set along its disc's edge, by its place in `drop_places`: each character's bytes in the word and the angle (radians) from the word's middle to the character's, measured once as the drag begins (`drop_begin`).
+    arc: [Vec<(usize, usize, f64)>; 3],
     /// Whether this drag's item runs: Stop and Restart show for it.
     runs: bool,
     /// The panel's frame count last stepped from.
@@ -132,6 +149,21 @@ impl Map {
         self.drop.held = Some(Before { i, places: self.deck.circles.iter().map(|c| (c.at, c.arranged)).collect() });
         self.drop.light(0);
         self.drop_goal(1.);
+        // Each word's characters placed along the arc their middles ride (`drop_draw`): the display's own advances at the word's size whole, so the kerning is its own.
+        // A character's middle is half way between the advance of the word up to it and the advance with it; the angle is that length over the arc's radius.
+        let (_, rt) = self.drop_places();
+        let px = word_px(rt);
+        let wide = |t: &str| if t.is_empty() { 0. } else { ferros_sys::window::width(self.display, px as u16, t.as_bytes()).expect("the display's text advance (op 28)") as f64 * (1. / (1 << 2) as f64) };
+        let mut arc: [Vec<(usize, usize, f64)>; 3] = Default::default();
+        for (k, a) in arc.iter_mut().enumerate() {
+            let word = drop_word(k as u8 + 1);
+            let all = wide(word);
+            for (i, c) in word.char_indices() {
+                let j = i + c.len_utf8();
+                a.push((i, j, ((wide(&word[..i]) + wide(&word[..j])) * 0.5 - all * 0.5) / (rt - px)));
+            }
+        }
+        self.drop.arc = arc;
     }
 
     /// The drag ended without a drop, or became something else (a second finger): the targets go, the deck as the drag left it.
@@ -353,19 +385,27 @@ impl Map {
             // How lit this one is, and the disc swollen by it.
             let lit = self.drop.glow[k].level;
             let r = rt * level * (1. + lit / (1 << SWELL) as f64);
-            // The word at the middle of what shows of the disc, on its corner's diagonal, sized by the disc.
-            let (wx, wy) = match what {
-                ABOUT => (cx + r * 0.42, cy + r * 0.42),
-                RESTART => (cx - r * 0.42, cy + r * 0.42),
-                _ => (cx + r * 0.42, cy - r * 0.42),
+            // The word along the disc's edge (owner, 2026-12-23: "move the words in more, make them follow the edge of the circle"), its middle on the corner's diagonal, its letters' middles a letter's height inside the edge: clear of the Helm's marks in the corner.
+            // Its size and its arc grow with the disc, so each letter keeps its angle (`drop_begin`) and the word its shape from nothing to whole.
+            // About and Restart hang under their corners, so their letters' tops point at the corner and the word runs against the angle; Stop stands over its corner, tops outward, and runs with it.
+            let grown = level * (1. + lit / (1 << SWELL) as f64);
+            let px = (word_px(rt) * grown) as u16;
+            let rho = (rt - word_px(rt)) * grown;
+            let (mid, run, lean) = match what {
+                ABOUT => (core::f64::consts::FRAC_PI_4, -1., -core::f64::consts::FRAC_PI_2),
+                RESTART => (3. * core::f64::consts::FRAC_PI_4, -1., -core::f64::consts::FRAC_PI_2),
+                _ => (-core::f64::consts::FRAC_PI_4, 1., core::f64::consts::FRAC_PI_2),
             };
-            let word = tr(match what {
-                ABOUT => Msg::PageAbout,
-                RESTART => Msg::Restart,
-                _ => Msg::Stop,
-            });
-            let px = (rt * (1. / (1 << 3) as f64)) as u16;
-            b.turned(wx as i64, wy as i64, px, toward(th.text, th.plane, lit), alpha, 1 << 14, 0, word);
+            let word = drop_word(what);
+            let ink = toward(th.text, th.plane, lit);
+            // WHY the size test: a word under a pixel high (the first frames of the growth) has nothing to draw, and the display is not asked for text of no size.
+            if px > 0 {
+                for &(i, j, a) in &self.drop.arc[k] {
+                    let at = mid + run * a;
+                    let turn = at + lean;
+                    b.turned((cx + rho * libm::cos(at)) as i64, (cy + rho * libm::sin(at)) as i64, px, ink, alpha, (libm::cos(turn) * (1 << 14) as f64) as i16, (libm::sin(turn) * (1 << 14) as f64) as i16, &word[i..j]);
+                }
+            }
             b.disc(cx as i64, cy as i64, r as i64, toward(th.plane, th.lit, lit));
             b.disc(cx as i64, cy as i64, r as i64 + 2, toward(th.ring, th.text, lit));
         }
