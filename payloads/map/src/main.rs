@@ -9190,7 +9190,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut t_start = [now(); 7];
     let display = cap(grants, S_DISPLAY);
     let touch = cap(grants, S_TOUCH);
-    let mut r = [0u8; 256];
+    let mut r = [0u8; ferros_sys::touch::REPLY];
 
     // The panel's size, from the display server.
     // The panel's rate (display op 7 alone): the tuned frame in its frames (`FRAME`), so every motion keeps the feel tuned at 60.
@@ -10248,11 +10248,11 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 // The picker's list: up and down, 8 pixels a pass, up from below the middle and back.
                 let (x, y) = if swipe { (synth_at.0 - off * 8 / 6, synth_at.1) } else if pick { (synth_at.0, synth_at.1 - off * 8 / 6) } else { (synth_at.0, synth_at.1 - off) };
                 r[0] = 1;
-                r[1..13].fill(0);
+                r[1..1 + ferros_sys::touch::REC].fill(0);
                 r[3] = 1;
                 r[5..7].copy_from_slice(&(x.clamp(0, w - 1) as u16).to_le_bytes());
                 r[7..9].copy_from_slice(&(y.clamp(0, h - 1) as u16).to_le_bytes());
-                13
+                1 + ferros_sys::touch::REC
             }
         } else if ferros_sys::pref(ferros_sys::PREF_SCREEN_OFF) == 1 || !present {
             // Nobody present, or an approve's screen over the person (the audit of 2026-11-24): the deck runs on under the attest screen, which reads the same glass; a touch there is the attest screen's alone, so the deck takes none (until then a tap on the attest screen also reached the deck, its settings and the quick row under it, and a radio circle tapped switched twice).
@@ -10273,10 +10273,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         if n >= 1 && n != ferros_sys::ERR as usize {
             let count = (r[0] as usize).min(16);
             for k in 0..count {
-                if 1 + (k + 1) * 12 > n {
+                if 1 + (k + 1) * ferros_sys::touch::REC > n {
                     break;
                 }
-                let rec = &r[1 + k * 12..1 + (k + 1) * 12];
+                let rec = &r[1 + k * ferros_sys::touch::REC..1 + (k + 1) * ferros_sys::touch::REC];
                 let id = (rec[0] as usize) & 15;
                 // Only fingers, gloves and styluses count (FTM5 touch types 1-3): a palm (4), a hover (0) or the grip of the hand holding the device at the edge (7) is not a finger — counted as one, it turned a one-finger drag into a two-finger twist around the palm (owner, 2026-10-23: "it's spinning around when I only have one finger down").
                 if !(1..=3).contains(&rec[2]) {

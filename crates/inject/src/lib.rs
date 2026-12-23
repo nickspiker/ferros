@@ -298,7 +298,7 @@ pub enum Part {
 
 /// The `touch` endpoint's injection ops (payloads/touch), development builds only.
 pub mod touch {
-    /// `[OP_INJECT][count u8][count records]`, a record as the endpoint serves one (12 bytes: id = the finger, phase 0 enter, 1 move, 2 leave, kind, pressure, x, y, major, minor; u16 little-endian) → `[status][injected mask u16 LE]`: the records go into the same table real contacts do, in order.
+    /// `[OP_INJECT][count u8][count records]`, a record as the endpoint serves one without its time, which the driver gives it as it lands (12 bytes: id = the finger, phase 0 enter, 1 move, 2 leave, kind, pressure, x, y, major, minor; u16 little-endian) → `[status][injected mask u16 LE]`: the records go into the same table real contacts do, in order.
     pub const OP_INJECT: u8 = 3;
     /// `[OP_INJECTED]` → `[injected mask u16 LE][injected records taken u32 LE]`: which contacts on the glass now are injected (by slot), for diagnostics; consumers never see the difference.
     pub const OP_INJECTED: u8 = 4;

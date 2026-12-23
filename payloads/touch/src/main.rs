@@ -5,8 +5,8 @@
 //! Spawn: ferros-bridge spawn touch.bin 00 --name touch --serve touch --hw usi2-spi --hw gpio-gpn0 --irq touch-int --power touch
 //! Grant slots, in that order: 0 console, 1 the `touch` endpoint (serve), 2 the SPI port, 3 the GPIO bank with the interrupt line, 4 the interrupt, 5 the `touch` power switch.
 //!
-//! The `touch` endpoint. One op per call, first byte the op, and a contact record is 12 bytes:
-//! `id u8`, `phase u8` (0 enter, 1 move, 2 leave), `kind u8` (the controller's touch type — finger, glove, stylus, palm), `pressure u8` (A#0-255, the controller's own scale, passed through unscaled), `x u16 LE`, `y u16 LE`, `major u16 LE`, `minor u16 LE`. Coordinates are panel pixels, the same space the `display` endpoint takes and fluor hit-tests in, so nothing converts anywhere.
+//! The `touch` endpoint. One op per call, first byte the op, and a contact record is 20 bytes (ferros_sys `touch::REC`; 12 until 2026-12-22, when the time came and every reader was rebuilt at once):
+//! `id u8`, `phase u8` (0 enter, 1 move, 2 leave), `kind u8` (the controller's touch type — finger, glove, stylus, palm), `pressure u8` (A#0-255, the controller's own scale, passed through unscaled), `x u16 LE`, `y u16 LE`, `major u16 LE`, `minor u16 LE`, `at u64 LE` (when the driver read the report it came in, the timer's count as `ferros_sys::now` gives it: komodo's controller reports 240 times a second while a finger moves and a reader that looks once a frame cannot tell how far apart two places were taken without it). Coordinates are panel pixels, the same space the `display` endpoint takes and fluor hit-tests in, so nothing converts anywhere.
 //!
 //! - `0` CHANGES: the contact events this reader has not seen yet: a count byte, then that many records (at most 16), oldest first. This is what an event loop wants.
 //!   Every reader has its own cursor over one ring of the latest 64 records (ring.rs; 2026-11-28, after the scribble pad's held call took every batch from Mahere's polls on the Pro): what one reader reads never leaves another's view. A reader is a process (the kernel's SYS_CALLER x2 = 1, `ferros_sys::caller_process`; on a kernel from before, the holds `caller` answers, which tell kists apart by their surfaces), first seen at the newest record, so it replays nothing from before its first call.
@@ -16,7 +16,7 @@
 //!   A call held by a process that ends is dropped by the kernel with it (its token leaves this process's cspace); the tables here keep no more than the readers alive (`Readers::hold`, `Readers::cursor`).
 //! - `1` HELD: the contacts on the glass *now* — a count byte, then that many records, phase always move. This is what "how hard is this control being pressed" wants, and it exists because the controller reports a contact entering, then only when something about it changes, then leaving: **a finger held perfectly still produces no events at all**. A delta-only endpoint would make every client rebuild this table, and get it wrong the same way the decay screen did before the owner caught it.
 //! - `2` INFO: `x_max u16 LE`, `y_max u16 LE`, `slots u8`, `features u8`: the panel's largest coordinates, how many contacts the table holds, and what this server does past the ops above: bit 0 (`INFO_WAITS`), op 0's `WAIT` is held. A server from before answers the first five bytes, and treats `[0, 1]` as `[0]`.
-//! - `3` INJECT, development builds only (docs/INPUT-INJECT.md, payloads/inject): `count u8`, then that many records as above with the id a finger number (below `ferros_inject::FINGERS`) → `status u8` (0 taken, 1 refused), `injected u16 LE`. The records go into the table in order exactly as the controller's events do, so CHANGES and HELD serve them to every consumer alike; finger f takes the slot 15 − f. A batch is taken whole or not at all: refused when a finger enters while its slot is held (by a real finger or itself) or moves or leaves while it is not an injected contact. A real contact landing on an injected slot takes it over, and the injector's next record for it is refused.
+//! - `3` INJECT, development builds only (docs/INPUT-INJECT.md, payloads/inject): `count u8`, then that many records as above without the time (12 bytes, ferros_inject `op::REC`; the driver gives each the time it lands) with the id a finger number (below `ferros_inject::FINGERS`) → `status u8` (0 taken, 1 refused), `injected u16 LE`. The records go into the table in order exactly as the controller's events do, so CHANGES and HELD serve them to every consumer alike; finger f takes the slot 15 − f. A batch is taken whole or not at all: refused when a finger enters while its slot is held (by a real finger or itself) or moves or leaves while it is not an injected contact. A real contact landing on an injected slot takes it over, and the injector's next record for it is refused.
 //! - `4` INJECTED, development builds only: `injected u16 LE` (bit s: the contact in slot s is injected), `taken u32 LE` (injected records taken since this process started): the one place an injected contact differs from a real one, for diagnostics.
 //! A production build (FERROS_PRODUCTION set at build time, as the kernel's and the display's) has neither op: they answer as unknown ops do.
 
@@ -29,7 +29,10 @@ mod ring;
 
 use alloc::vec::Vec;
 use ferros_sys::{cap, console, delay_us, freq, mmio_read, mmio_write, now, recv, reply, NOTHING};
-use ring::{Contact, Ring, REC, SLOTS};
+use ring::{Contact, Ring, REC, REC_IN, SLOTS};
+
+// The record this serves is the one every reader takes it for.
+const _: () = assert!(REC == ferros_sys::touch::REC && SLOTS == ferros_sys::touch::SLOTS);
 
 const S_CONSOLE: u64 = 0;
 const S_TOUCH: u64 = 1;
@@ -183,6 +186,7 @@ fn decode(e: &[u8; EVT_SIZE], phase: u8) -> Contact {
         y: ((e[4] as u16) << 4) | ((e[3] as u16) >> 4),
         major: ((((e[0] as u16 & 0x0C) << 2) | ((e[6] as u16 & 0xF0) >> 4)) * 16).min(4095),
         minor: ((((e[7] as u16 & 0xC0) >> 2) | (e[6] as u16 & 0x0F)) * 16).min(4095),
+        at: 0,
     }
 }
 
@@ -198,6 +202,8 @@ struct Table {
     injected: u16,
     /// Injected records taken since the process started.
     taken: u32,
+    /// When this pass began, in the timer's counts: the loop wakes on the controller's line (or a client's call), so it is when a report read this pass was raised, less the wake.
+    at: u64,
 }
 
 impl Table {
@@ -210,7 +216,7 @@ impl Table {
     fn inject(&mut self, recs: &[u8], count: usize) -> bool {
         // The order first, on copies: nothing is applied unless every record is in order.
         let (mut down, mut injected) = (self.down, self.injected);
-        for r in recs.chunks_exact(REC).take(count) {
+        for r in recs.chunks_exact(REC_IN).take(count) {
             // WHY: the finger number is the caller's; a finger past INJECT_FINGERS has no slot (15 − f would leave the table's top half, and underflow past 15).
             if r[0] as usize >= INJECT_FINGERS {
                 return false;
@@ -229,9 +235,9 @@ impl Table {
                 _ => return false,
             }
         }
-        for r in recs.chunks_exact(REC).take(count) {
+        for r in recs.chunks_exact(REC_IN).take(count) {
             let w = |at: usize| u16::from_le_bytes([r[at], r[at + 1]]);
-            let c = Contact { id: (SLOTS - 1 - r[0] as usize) as u8, phase: r[1], kind: r[2], pressure: r[3], x: w(4), y: w(6), major: w(8), minor: w(10) };
+            let c = Contact { id: (SLOTS - 1 - r[0] as usize) as u8, phase: r[1], kind: r[2], pressure: r[3], x: w(4), y: w(6), major: w(8), minor: w(10), at: 0 };
             self.record(c);
             self.taken = self.taken.wrapping_add(1);
         }
@@ -239,7 +245,9 @@ impl Table {
         true
     }
     /// One contact event, whoever made it: the held table updated, the event remembered in the ring (which makes room as ring.rs `push` says).
-    fn record(&mut self, c: Contact) {
+    /// Its time is this pass's (`at`): the controller's report read this pass, or an injector's batch taken in it.
+    fn record(&mut self, mut c: Contact) {
+        c.at = self.at;
         let id = c.id as usize;
         if c.phase == 2 {
             self.down &= !(1 << id);
@@ -446,9 +454,9 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         }
     }
     console(grants, b"touch: serving the touch endpoint\n");
-    let mut t = Table { held: [Contact::default(); SLOTS], down: 0, ring: Ring::new(), keep: 0, injected: 0, taken: 0 };
+    let mut t = Table { held: [Contact::default(); SLOTS], down: 0, ring: Ring::new(), keep: 0, injected: 0, taken: 0, at: 0 };
     // Room for an injection batch: the op, the count and a record per finger an injector may hold.
-    let mut msg = [0u8; 2 + REC * INJECT_FINGERS];
+    let mut msg = [0u8; 2 + REC_IN * INJECT_FINGERS];
     let mut out = [0u8; 1 + REC * SLOTS];
     let mut token = [0u8; 32];
     let mut readers = Readers { list: Vec::new(), held: Vec::new() };
@@ -465,6 +473,7 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     loop {
         // The process watchdog's pet, once a pass (ferros_sys::pet; measuring, `diag pets`).
         ferros_sys::pet();
+        t.at = now();
         // Screen off, sensing off (owner, 2026-10-25: lean power): the controller stops scanning while the screen is dark and starts again when it comes back, as the vendor driver's mode handler does on screen down/up — scan mode active with every sensing bit clear (`A0 00 00`) or set (`A0 00 FF`), each after the two-byte zero write to G#2000_0000 the controller needs before a mode change. The FTM5's commands only: akita's Goodix sleeps by a command through its command address (`brl_suspend`), and komodo's Synaptics by its own (`syna_tcm_sleep`, commands G#2C and G#2D); neither is written yet, and both keep scanning.
         let off = ferros_sys::pref(ferros_sys::PREF_SCREEN_OFF) == 1;
         if off != screen_off && !akita && !komodo {
@@ -583,7 +592,7 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                 3 if DEV => {
                     let count = msg[1] as usize;
                     // WHY: the count is the caller's; records it names past the bytes it sent were never sent (the kernel cuts a message to this buffer, so a count past INJECT_FINGERS lands here too).
-                    let taken = 2 + count * REC <= n as usize && t.inject(&msg[2..2 + count * REC], count);
+                    let taken = 2 + count * REC_IN <= n as usize && t.inject(&msg[2..2 + count * REC_IN], count);
                     out[0] = if taken { 0 } else { 1 };
                     out[1..3].copy_from_slice(&t.injected.to_le_bytes());
                     3

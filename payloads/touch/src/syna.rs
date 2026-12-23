@@ -624,6 +624,7 @@ impl Syna {
                     y: (o.y as u64 * PANEL_H / (self.max_y as u64 + 1)) as u16,
                     major: (wide as u64 * PIXELS_PER_MM) as u16,
                     minor: (narrow as u64 * PIXELS_PER_MM) as u16,
+                    at: 0,
                 });
                 now_down |= 1 << id;
             } else if was {

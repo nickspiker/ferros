@@ -244,6 +244,7 @@ impl Goodix {
                         y: le16(r, 4),
                         major: if wide { le16(r, 9) } else { le16(r, 6) },
                         minor: if wide { le16(r, 11) } else { le16(r, 6) },
+                        at: 0,
                     };
                     now |= 1 << id;
                 }

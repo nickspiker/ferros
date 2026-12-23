@@ -10,7 +10,7 @@
 use ferros_sys::{call, cap, console, freq, now, sleep_until};
 
 const S_TOUCH: u64 = 1;
-const REC: usize = 12;
+const REC: usize = ferros_sys::touch::REC;
 
 /// Append `v` as decimal. The project writes numbers as `A#` decimal or `G#` hex, never a bare numeral.
 fn num(buf: &mut [u8], at: &mut usize, v: u64) {
@@ -51,7 +51,7 @@ fn u16le(b: &[u8]) -> u16 {
 #[unsafe(no_mangle)]
 pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     let ep = cap(grants, S_TOUCH);
-    let mut r = [0u8; 256];
+    let mut r = [0u8; ferros_sys::touch::REPLY];
     let mut line = [0u8; 256];
 
     let n = call(ep, &[2], &mut r);

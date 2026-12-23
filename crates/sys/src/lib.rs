@@ -140,6 +140,23 @@ pub mod proving {
     }
 }
 
+/// The touch server's contact record, as its `touch` endpoint serves one (payloads/touch: ops 0 CHANGES and 1 HELD).
+/// Since 2026-12-22 a record carries the time its report was read (owner: "Widen for everyone"), so a reader can tell how far apart two places were taken; every reader was rebuilt at once, and no reader of the 12-byte record is kept.
+pub mod touch {
+    /// A record's bytes: `id u8`, `phase u8` (0 enter, 1 move, 2 leave), `kind u8`, `pressure u8`, `x u16`, `y u16`, `major u16`, `minor u16`, `at u64`, all little-endian.
+    pub const REC: usize = 20;
+    /// The most records one reply carries (the panel's contact slots).
+    pub const SLOTS: usize = 1 << 4;
+    /// A reply's most bytes: the count, then the records.
+    pub const REPLY: usize = 1 + REC * SLOTS;
+
+    /// When the driver read the report this record came in: the timer's count as `now` gives it, so `freq` counts a second and a reader may subtract it from its own `now`.
+    /// On op 1 (HELD) it is the time of the contact's latest report: a finger that has not moved since keeps its old time.
+    pub fn at(rec: &[u8]) -> u64 {
+        u64::from_le_bytes([rec[12], rec[13], rec[14], rec[15], rec[16], rec[17], rec[18], rec[19]])
+    }
+}
+
 /// Notes: what a kist has waiting on the person (kernel SYS_NOTIFY, docs/NOTIFY.md; owner, 2026-11-12: "I think we try it with the in view, it can notify me, out of view, silent"). A note is a VSF document (ferros_kist::note). A kist posts and withdraws its own, with no capability (the kernel knows it by its capsule); the deck (a Settings holder that is not a kist) lists them, rings on them and clears them as the person looks.
 pub mod notify {
     use super::{nr, off, svc, ERR, NOTHING};

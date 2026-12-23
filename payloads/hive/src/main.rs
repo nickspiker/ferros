@@ -278,7 +278,7 @@ impl Hive {
 extern "C" fn hive_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     unsafe { ferros_sys::relocate() };
     let (display, touch) = (cap(grants, S_DISPLAY), cap(grants, S_TOUCH));
-    let mut r = [0u8; 256];
+    let mut r = [0u8; ferros_sys::touch::REPLY];
     if call(display, &[5], &mut r) < 4 {
         console(grants, b"hive: no display server\n");
         exit(1);
@@ -318,8 +318,8 @@ extern "C" fn hive_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         let n = call(touch, &[1], &mut r) as usize;
         let count = if n >= 1 && n != ferros_sys::ERR as usize { (r[0] as usize).min(16) } else { 0 };
         let mut k = 0;
-        while k < count && 1 + (k + 1) * 12 <= n {
-            let rec = &r[1 + k * 12..1 + (k + 1) * 12];
+        while k < count && 1 + (k + 1) * ferros_sys::touch::REC <= n {
+            let rec = &r[1 + k * ferros_sys::touch::REC..1 + (k + 1) * ferros_sys::touch::REC];
             held[k] = (rec[0], u16::from_le_bytes([rec[4], rec[5]]) as i64, u16::from_le_bytes([rec[6], rec[7]]) as i64);
             k += 1;
         }

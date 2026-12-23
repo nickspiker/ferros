@@ -108,7 +108,7 @@ fn show(display: u64, w: usize, h: usize) -> bool {
 pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     unsafe { ferros_sys::relocate() };
     let (display, touch) = (cap(grants, S_DISPLAY), cap(grants, S_TOUCH));
-    let mut r = [0u8; 256];
+    let mut r = [0u8; ferros_sys::touch::REPLY];
     if call(display, &[5], &mut r) < 4 {
         console(grants, b"ramps: no display server\n");
         exit(1);
@@ -136,10 +136,10 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         let count = if n >= 1 && n != ferros_sys::ERR as usize { (r[0] as usize).min(16) } else { 0 };
         let mut held = 0;
         for k in 0..count {
-            if 1 + (k + 1) * 12 > n {
+            if 1 + (k + 1) * ferros_sys::touch::REC > n {
                 break;
             }
-            let rec = &r[1 + k * 12..1 + (k + 1) * 12];
+            let rec = &r[1 + k * ferros_sys::touch::REC..1 + (k + 1) * ferros_sys::touch::REC];
             let id = (rec[0] as usize) & 15;
             let (x, y) = (u16::from_le_bytes([rec[4], rec[5]]) as i64, u16::from_le_bytes([rec[6], rec[7]]) as i64);
             if !down {

@@ -26,8 +26,8 @@ const S_TOUCH: u64 = 2;
 const S_SURFACE: u64 = 3;
 type Surface = Handle<S_SURFACE>;
 
-/// The touch server's contact record (payloads/touch: id, phase, kind, pressure, x u16, y u16, major, minor), and its phases.
-const RECORD: usize = 12;
+/// The touch server's contact record (payloads/touch: id, phase, kind, pressure, x u16, y u16, major, minor, the time of its report), and its phases.
+const RECORD: usize = ferros_sys::touch::REC;
 const ENTER: u8 = 0;
 const MOVE: u8 = 1;
 const LEAVE: u8 = 2;
@@ -231,7 +231,7 @@ pub fn run(grants: u64, table: u64) -> ! {
 
     let display = cap(grants, S_DISPLAY);
     let touch = cap(grants, S_TOUCH);
-    let mut r = [0u8; 1 << 8];
+    let mut r = [0u8; ferros_sys::touch::REPLY];
     if call(display, &[5], &mut r) < 4 {
         console(grants, b"android: no display server behind the display grant\n");
         exit(1);

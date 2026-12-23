@@ -3239,7 +3239,7 @@ impl Ahau {
         self.button();
         self.show();
         let touch = cap(self.grants, S_TOUCH);
-        let mut r = [0u8; 256];
+        let mut r = [0u8; ferros_sys::touch::REPLY];
         // Whether the touch server holds a call until a contact comes (its op 2, bit 0): one from before 2026-11-28 answers at once, and is asked at the main loop's pace.
         let waits = call(touch, &[2], &mut r) as usize >= 6 && r[5] & 1 != 0;
         // What was touched while the write ran is not a press of the button: read and dropped.
@@ -3253,8 +3253,8 @@ impl Ahau {
             // WHY the bounds: the count and the length are the touch server's answer, another process's; the records read are those the reply holds.
             let count = if n >= 1 && n != ferros_sys::ERR as usize { (r[0] as usize).min(16) } else { 0 };
             let mut k = 0;
-            while k < count && 1 + (k + 1) * 12 <= n {
-                let rec = &r[1 + k * 12..1 + (k + 1) * 12];
+            while k < count && 1 + (k + 1) * ferros_sys::touch::REC <= n {
+                let rec = &r[1 + k * ferros_sys::touch::REC..1 + (k + 1) * ferros_sys::touch::REC];
                 let (id, phase, x, y) = (rec[0], rec[1], u16::from_le_bytes([rec[4], rec[5]]) as i64, u16::from_le_bytes([rec[6], rec[7]]) as i64);
                 k += 1;
                 let at = if inside(self.button_at(), x, y) { Some(0u8) } else if written && inside(self.later_at(), x, y) { Some(1) } else { None };
@@ -3347,7 +3347,7 @@ impl Ahau {
         let mut touches = Touches::new(self.w);
         touches.trace_words = false;
         let mut held = [(0u8, 0i64, 0i64); 16];
-        let mut r = [0u8; 256];
+        let mut r = [0u8; ferros_sys::touch::REPLY];
         let mut pressed: Option<Key> = None;
         loop {
             ferros_sys::pet();
@@ -3395,8 +3395,8 @@ impl Ahau {
                 let n = call(touch, &[1], &mut r) as usize;
                 let count = if n >= 1 && n != ferros_sys::ERR as usize { (r[0] as usize).min(16) } else { 0 };
                 let mut k = 0;
-                while k < count && 1 + (k + 1) * 12 <= n {
-                    let rec = &r[1 + k * 12..1 + (k + 1) * 12];
+                while k < count && 1 + (k + 1) * ferros_sys::touch::REC <= n {
+                    let rec = &r[1 + k * ferros_sys::touch::REC..1 + (k + 1) * ferros_sys::touch::REC];
                     held[k] = (rec[0], u16::from_le_bytes([rec[4], rec[5]]) as i64, u16::from_le_bytes([rec[6], rec[7]]) as i64);
                     k += 1;
                 }
@@ -4203,7 +4203,7 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     // The screen's own thread on the X3, beside the display server: the mark's passes hold all four workers (HELPERS) while a handle is typed, and a press or a lift drawn behind them waited for their slices. The mark's threads pin themselves to the workers.
     ferros_sys::pin(ferros_sys::CORES_BIG);
     let (display, touch) = (cap(grants, S_DISPLAY), cap(grants, S_TOUCH));
-    let mut r = [0u8; 256];
+    let mut r = [0u8; ferros_sys::touch::REPLY];
     if call(display, &[5], &mut r) < 4 {
         console(grants, b"ahau: no display server\n");
         exit(1);
@@ -4360,8 +4360,8 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         let n = call(touch, &[1], &mut r) as usize;
         let count = if n >= 1 && n != ferros_sys::ERR as usize { (r[0] as usize).min(16) } else { 0 };
         let mut k = 0;
-        while k < count && 1 + (k + 1) * 12 <= n {
-            let rec = &r[1 + k * 12..1 + (k + 1) * 12];
+        while k < count && 1 + (k + 1) * ferros_sys::touch::REC <= n {
+            let rec = &r[1 + k * ferros_sys::touch::REC..1 + (k + 1) * ferros_sys::touch::REC];
             held[k] = (rec[0], u16::from_le_bytes([rec[4], rec[5]]) as i64, u16::from_le_bytes([rec[6], rec[7]]) as i64);
             k += 1;
         }

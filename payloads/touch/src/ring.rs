@@ -6,8 +6,10 @@
 pub const KEPT: usize = 64;
 /// The most records one reply carries (the panel's 16 contact slots: one reply holds every contact's latest place).
 pub const SLOTS: usize = 16;
-/// A contact record's bytes on the endpoint.
-pub const REC: usize = 12;
+/// A contact record's bytes on the endpoint (ferros_sys `touch::REC`; this file names no kernel crate, so it is host-tested as it stands, and main.rs holds the two equal at build).
+pub const REC: usize = 20;
+/// An injector's record (op 3, ferros_inject `op::REC`): the same without the time, which the driver gives it as it lands.
+pub const REC_IN: usize = 12;
 /// The phases a record carries.
 pub const MOVE: u8 = 1;
 
@@ -22,6 +24,8 @@ pub struct Contact {
     pub y: u16,
     pub major: u16,
     pub minor: u16,
+    /// When the driver read the report this came in, in the timer's counts (ferros_sys `now`): main.rs `Table::record` sets it.
+    pub at: u64,
 }
 
 impl Contact {
@@ -34,6 +38,7 @@ impl Contact {
         out[6..8].copy_from_slice(&self.y.to_le_bytes());
         out[8..10].copy_from_slice(&self.major.to_le_bytes());
         out[10..12].copy_from_slice(&self.minor.to_le_bytes());
+        out[12..20].copy_from_slice(&self.at.to_le_bytes());
     }
 }
 
@@ -47,7 +52,7 @@ pub struct Ring {
 
 impl Ring {
     pub const fn new() -> Ring {
-        Ring { recs: [Contact { id: 0, phase: 0, kind: 0, pressure: 0, x: 0, y: 0, major: 0, minor: 0 }; KEPT], nums: [0; KEPT], count: 0, next: 0 }
+        Ring { recs: [Contact { id: 0, phase: 0, kind: 0, pressure: 0, x: 0, y: 0, major: 0, minor: 0, at: 0 }; KEPT], nums: [0; KEPT], count: 0, next: 0 }
     }
 
     /// The number the next record gets: a reader whose cursor is here has read everything, and a reader first seen starts here (it does not replay what came before it).
@@ -115,7 +120,7 @@ mod tests {
     use super::*;
 
     fn rec(id: u8, phase: u8, x: u16) -> Contact {
-        Contact { id, phase, kind: 1, pressure: 64, x, y: x, major: 0, minor: 0 }
+        Contact { id, phase, kind: 1, pressure: 64, x, y: x, major: 0, minor: 0, at: (x as u64) << 32 }
     }
 
     /// The records a reply carries, decoded back.
@@ -125,7 +130,7 @@ mod tests {
             .map(|j| {
                 let r = &out[1 + j * REC..1 + (j + 1) * REC];
                 let w = |at: usize| u16::from_le_bytes([r[at], r[at + 1]]);
-                Contact { id: r[0], phase: r[1], kind: r[2], pressure: r[3], x: w(4), y: w(6), major: w(8), minor: w(10) }
+                Contact { id: r[0], phase: r[1], kind: r[2], pressure: r[3], x: w(4), y: w(6), major: w(8), minor: w(10), at: u64::from_le_bytes(r[12..20].try_into().unwrap()) }
             })
             .collect()
     }
