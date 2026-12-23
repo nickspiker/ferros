@@ -2300,6 +2300,9 @@ struct Map {
     ghosts: [Option<gesture::Ghost>; gesture::SLOTS],
     /// Circles thrown (owner, 2026-12-22: "when you drag and release a deck item... should we do the same? then it becomes billards"; "Go with the throwing of deck items"; 2026-12-23: "we either make proper momentum transfer with sizes or we don't do it"): every circle's own speed, world units ×256 a shown frame, empty with none thrown. The circle one finger was dragging when it lifted starts at that finger's speed; each loses the fling's friction to rest, and two that meet trade momentum by their sizes (gesture.rs `knock`), until all are at rest (`step`).
     thrown: Vec<(f64, f64)>,
+    /// The circles whose places are owed to the display while the loop steps the frames a pass missed (`step` more than once, then one draw): each circle and its radius's 256ths, told once after the last step (`tell_owed`), none while `None`.
+    /// Measured on komodo, 2026-12-23, a pack of 19 circles: 13 steps told the display 280 places and the deck drew 6 frames, so more than half the calls were places nobody was shown, and 11 of them waited 87 ms behind the display's own frame.
+    owed: core::cell::RefCell<Option<Vec<(usize, u8)>>>,
     /// Where every circle stood on the glass at each frame drawn while fingers were down or the deck was moving after them, development builds only (owner, 2026-12-22: "there's jerks here and there so not sure if there's an easy way to log each deck item position for each frame"): each frame's time (`trail_at`, timer ticks) and each circle's centre in panel pixels (`trail_xy`, `trail_n` a frame), said whole on the console once the deck rests (`trail_say`) and never while it moves, so the saying is in no frame it measures.
     trail_at: alloc::vec::Vec<u64>,
     trail_xy: alloc::vec::Vec<(f32, f32)>,
@@ -4312,6 +4315,16 @@ impl Map {
     }
 
     /// One circle moved or resized in the display server's scene (op 17).
+    /// The places owed since the loop began stepping, each told to the display once as the circle stands now.
+    fn tell_owed(&self) {
+        let owed = self.owed.borrow_mut().take();
+        for (i, fr) in owed.into_iter().flatten() {
+            // WHY: a step may have rebuilt the deck with fewer circles since the place was owed.
+            if i < self.deck.n() {
+                self.send_move_fine(i, fr);
+            }
+        }
+    }
     fn send_move(&self, i: usize) {
         self.send_move_fine(i, 0)
     }
@@ -4320,6 +4333,14 @@ impl Map {
     fn send_move_fine(&self, i: usize, fr: u8) {
         // WHY: a circle past what the scene's byte names was never sent (`send_scene`); its byte would move another.
         if i >= SCENE_MOST {
+            return;
+        }
+        // While the loop steps, the place is owed, the newest for a circle taking the place of one owed before.
+        if let Some(owed) = self.owed.borrow_mut().as_mut() {
+            match owed.iter_mut().find(|o| o.0 == i) {
+                Some(o) => o.1 = fr,
+                None => owed.push((i, fr)),
+            }
             return;
         }
         // The place to a 256th of a world unit (owner, 2026-12-14, of a pack's circles: "it doesn't follow a smooth line in position"): until then the whole unit alone went, about a pixel at a pack's zoom, so a travelling circle sat on a grid a pixel wide that the camera's flight slid under it.
@@ -9411,6 +9432,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         speed: gesture::Speed::new(),
         ghosts: [None; gesture::SLOTS],
         thrown: Vec::new(),
+        owed: core::cell::RefCell::new(None),
         trail_at: alloc::vec::Vec::new(),
         trail_xy: alloc::vec::Vec::new(),
         trail_n: 0,
@@ -11247,12 +11269,14 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             };
             map.frame_seen = Some(frame_count);
             let mut moving = true;
+            *map.owed.borrow_mut() = Some(Vec::new());
             for _ in 0..steps {
                 moving = map.step();
                 if !moving {
                     break;
                 }
             }
+            map.tell_owed();
             if DEV && map.flight.is_some() {
                 map.flight_trace.push_str(" |");
             }
