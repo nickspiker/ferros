@@ -197,6 +197,32 @@ impl Speed {
     }
 }
 
+/// A finger that lifted from the plane, going on (owner, 2026-12-22: "the finger motion continues and subtracts one pixel per frame from the velocity (or adds, if it's negative)"; "if the first finger is moving at ten ... and the other is at fifteen, it goes 14,13,12,11,10,10,10,10 upon second finger up"): where it is on the glass and how fast it goes, in pixels and pixels a shown frame.
+/// The plane follows it with the fingers still down as if it were one of them, so the move, the zoom and the turn they were making together all carry on and die away together; with none down it is the fling.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Ghost {
+    pub x: f64,
+    pub y: f64,
+    pub vx: f64,
+    pub vy: f64,
+}
+
+impl Ghost {
+    /// `frames` shown frames on: its speed brought toward (`ax`, `ay`), the speed of the fingers still down (nought with none), by `friction` pixels a frame each frame, then moved at it. Whether it still goes its own way: false once it goes as they do, when it is one finger with them and no more use.
+    pub fn step(&mut self, ax: f64, ay: f64, frames: f64, friction: f64) -> bool {
+        let (dx, dy) = (self.vx - ax, self.vy - ay);
+        let m = libm::sqrt(dx * dx + dy * dy);
+        let cut = friction * frames;
+        // WHY: friction ends at the fingers' own speed; past it the ghost would be pushed the other way and never settle.
+        // PROOF: at 10.5 against 10 with a pixel a frame of friction, the step without this leaves it at 9.5, then 10.5 again, for good.
+        let own = m > cut;
+        (self.vx, self.vy) = if own { (ax + dx * (m - cut) / m, ay + dy * (m - cut) / m) } else { (ax, ay) };
+        self.x += self.vx * frames;
+        self.y += self.vy * frames;
+        own
+    }
+}
+
 /// The best-fit similarity between the same fingers at two times, in the integers the deck's camera is moved by: the centroid before and after (whole pixels, to the nearest), the spread before and after as the fingers' mean distance across their centroid in sixteenths of a pixel (two fingers: the distance between them), and the turn as the sums of the dot and the cross of each finger's offset from the centroid before and after, with their length.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Fit {
@@ -470,6 +496,36 @@ mod tests {
             a.push(0., 0., 8);
         }
         assert_eq!(a.get(8.), (0., 0.));
+    }
+
+    #[test]
+    fn a_lifted_finger_goes_on_and_comes_to_the_others_speed() {
+        // The owner's own case: the finger left at 10 a frame, the one that lifted at 15, a pixel a frame of friction: 14, 13, 12, 11, 10, and with them from there.
+        let mut g = Ghost { x: 0., y: 0., vx: 15., vy: 0. };
+        let mut went = Vec::new();
+        let mut own = true;
+        while own {
+            let was = g.x;
+            own = g.step(10., 0., 1., 1.);
+            went.push(g.x - was);
+        }
+        assert_eq!(went, vec![14., 13., 12., 11., 10.]);
+        assert_eq!((g.vx, g.vy), (10., 0.));
+        // Slower than the finger left: it gains, as far and no further.
+        let mut g = Ghost { x: 0., y: 0., vx: 0., vy: 7.5 };
+        assert!(g.step(0., 10., 1., 1.));
+        assert_eq!(g.vy, 8.5);
+        assert!(g.step(0., 10., 1., 1.));
+        assert!(!g.step(0., 10., 1., 1.));
+        assert_eq!(g.vy, 10.);
+        // No finger left: the fling, to rest. Half frames lose half as much each.
+        let mut g = Ghost { x: 0., y: 0., vx: -3., vy: 0. };
+        let mut n = 0;
+        while g.step(0., 0., 0.5, 1.) {
+            n += 1;
+        }
+        assert_eq!((n, g.vx), (5, 0.));
+        assert_eq!(g.x, -(2.5 + 2. + 1.5 + 1. + 0.5) * 0.5);
     }
 
     #[test]

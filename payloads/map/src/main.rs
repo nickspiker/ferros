@@ -2287,7 +2287,8 @@ struct Map {
     /// How fast the content went under the fingers over the loop's last passes, in pixels a shown frame (gesture.rs `Speed`): the plane's travel on the deck, the fingers' centroid's on the open settings.
     /// Until 2026-12-12 the largest of the last three passes' movements, taken as pixels a frame: a pass that took several frames to draw flung the content that many times faster than the finger had gone (owner: "Should always track the release, not jump when you raise a finger.").
     speed: gesture::Speed,
-    pan: Option<(f64, f64, f64, f64, f64)>,
+    /// The fingers that lifted from the plane and go on (gesture.rs `Ghost`), by the contact slot each held: the plane follows them with the fingers still down (the loop's plane branches), and alone once none is (`step`).
+    ghosts: [Option<gesture::Ghost>; gesture::SLOTS],
     /// Each page's content height as last laid out, for how far it scrolls.
     page_h: [i64; PAGES.len()],
     /// The console's text the Log page holds: the kernel's ring as it keeps it, read since `LOG_AT` (`log_take`).
@@ -7876,6 +7877,40 @@ impl Map {
         self.settling = self.page_dx != 0 || self.fling != 0. || self.spring.is_some() || self.knob.is_some();
     }
 
+    /// The plane moved as the points on it moved since the last pass (`ps` to `cs`, panel pixels, the same point at the same place in both; fingers down and fingers that lifted and go on, alike): one point, the plane follows it; two or more, their best-fit move, zoom and turn (gesture.rs `fit`) about their centroid, so what is under the fingers stays under them.
+    /// Whether the plane was moved: not while several points stand within eight pixels of each other, where their spread says nothing of a zoom or a turn.
+    fn plane_follow(&mut self, ps: &[(i64, i64)], cs: &[(i64, i64)]) -> bool {
+        let (w, h) = (self.w, self.h);
+        if ps.len() == 1 {
+            let (dx, dy) = self.cam.delta(cs[0].0 - ps[0].0, cs[0].1 - ps[0].1);
+            self.cam.x -= dx;
+            self.cam.y -= dy;
+            self.keep_on_screen();
+            return true;
+        }
+        let f = gesture::fit(ps, cs);
+        if f.d0 <= 8 * 16 || f.d1 <= 8 * 16 {
+            return false;
+        }
+        // WHY the floor of 1 under the turn's length: it divides, and offsets that cancel in the sums (three fingers turned against each other) leave it 0.
+        // PROOF: without it that pass divides by 0 and the map panics under the person's fingers.
+        let (dot, cross, ab) = (f.dot, f.cross, f.len.max(1));
+        let ((m0x, m0y), (m1x, m1y)) = (f.from, f.to);
+        let (wx, wy) = self.cam.world(w, h, m0x, m0y);
+        let (lo, hi) = self.zoom_limits();
+        self.cam.z = (self.cam.z * f.d1 / f.d0).clamp(lo, hi);
+        // The twist of the points about their centroid, as (cos, sin) = (dot, cross) / their length, composed onto the camera's own turn and brought back to unit length.
+        let (c, s) = ((self.cam.c * dot - self.cam.s * cross) / ab, (self.cam.s * dot + self.cam.c * cross) / ab);
+        let len = isqrt(c * c + s * s).max(1);
+        self.cam.c = c * ONE / len;
+        self.cam.s = s * ONE / len;
+        let (dx, dy) = self.cam.delta(m1x - w / 2, m1y - h / 2);
+        self.cam.x = wx - dx;
+        self.cam.y = wy - dy;
+        self.keep_on_screen();
+        true
+    }
+
     /// One display frame of the motion after a finger lifted or a tap (owner, 2026-11-05: frame-counted): the camera's flight (`step_cam`), the settings' strip on its spring (`step_strip`), and the flings — a page's scroll and the plane's pan — carried by their speed under `coast`'s friction, whole pixels moved and the fraction kept for the next frame. Returns whether anything is still moving.
     fn step(&mut self) -> bool {
         self.step_strip();
@@ -7899,23 +7934,26 @@ impl Map {
             }
             self.set_vscroll(s);
         }
-        if let Some((ux, uy, v, rx, ry)) = self.pan {
-            let (d, v) = coast(v);
-            let (rx, ry) = (rx + ux * d, ry + uy * d);
-            let (ix, iy) = (libm::trunc(rx), libm::trunc(ry));
-            if ix != 0. || iy != 0. {
-                let (wx, wy) = self.cam.delta(ix as i64, iy as i64);
-                self.cam.x -= wx;
-                self.cam.y -= wy;
-                self.keep_on_screen();
+        // The fingers that lifted, with none down: each loses the fling's friction to rest, and the plane follows them all as it followed the fingers; one that has stopped stays as the others' still point until the last has.
+        if !self.touching && self.ghosts.iter().any(Option::is_some) {
+            let (mut ps, mut cs) = ([(0i64, 0i64); gesture::SLOTS], [(0i64, 0i64); gesture::SLOTS]);
+            let (mut n, mut going) = (0usize, false);
+            for g in self.ghosts.iter_mut().flatten() {
+                ps[n] = (libm::floor(g.x) as i64, libm::floor(g.y) as i64);
+                going |= g.step(0., 0., 1., frame() * frame());
+                cs[n] = (libm::floor(g.x) as i64, libm::floor(g.y) as i64);
+                n += 1;
             }
-            self.pan = if v == 0. { None } else { Some((ux, uy, v, rx - ix, ry - iy)) };
+            self.plane_follow(&ps[..n], &cs[..n]);
+            if !going {
+                self.ghosts = [None; gesture::SLOTS];
+            }
         }
         let flying = self.step_cam();
         let travelling = self.step_travel();
         // The WiFi network's view on its way up above the keyboard, or back down (wifi.rs).
         let lifting = self.wifi.lift_step();
-        self.page_dx != 0 || self.fling != 0. || self.spring.is_some() || self.pan.is_some() || self.knob.is_some() || flying || travelling || lifting
+        self.page_dx != 0 || self.fling != 0. || self.spring.is_some() || self.ghosts.iter().any(Option::is_some) || self.knob.is_some() || flying || travelling || lifting
     }
 
     /// A screenshot (owner, 2026-11-18: "screenshot is the two finger slide"; WINDOWS.md "Screenshot"): the display takes the screen as it is and keeps it as the offer, the clipboard's one held item (display op 84, the system's alone). Acknowledged on the glass at once: both helm buttons lit full while the fingers stay, and faded by the display from the lift (`helm_draw` halves the light each pass), no timer. Said on the console.
@@ -9236,7 +9274,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         fling_res: 0.,
         panned: false,
         speed: gesture::Speed::new(),
-        pan: None,
+        ghosts: [None; gesture::SLOTS],
         page_h: [0; PAGES.len()],
         log: Vec::new(),
         log_follow: true,
@@ -9588,6 +9626,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     // One when it is not known (the pass before rested or went another way round the loop).
     // The touch driver's time of the newest report a pass has seen, and the time the last pass's places were taken (None with no finger down): see `ticks_now`.
     let (mut report_was, mut stamp_was) = (0u64, None::<u64>);
+    // Each finger's own speed on the glass, by its contact slot (gesture.rs `Speed`: its travel between touch reports over their own times): what it goes on at when it lifts from the plane (`Ghost`).
+    let mut fspeed = [gesture::Speed::new(); gesture::SLOTS];
     let mut last_app_check = 0u64;
     // The bells as the pages were last drawn with them (BELLS), the radios' switches (preference 15) likewise, and the second the clock or About last drew (`tick`).
     let mut bells_seen = [0u64; ferros_sys::BELL_FACTS as usize + 1];
@@ -10305,6 +10345,30 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         let ticks_now = if held > 0 { stamp_was.map_or(0, |was| stamp.wrapping_sub(was)) } else { 0 };
         stamp_was = (held > 0).then_some(stamp);
         report_was = report_at;
+        // Each finger's own travel this pass, for the speed it has when it lifts; one that has just landed starts from nothing.
+        // A finger that lifted from the plane goes on from where it was last seen at that speed (gesture.rs `Ghost`): while the plane was the fingers' (moved past the slop, no circle or puck in hand, no flight, no corner's gesture). A finger landing takes the plane back from any that go on, as a touch stops a fling.
+        for id in 0..gesture::SLOTS {
+            match (prev[id].0, cur[id].0) {
+                (true, true) => fspeed[id].push((cur[id].1 - prev[id].1) as f64, (cur[id].2 - prev[id].2) as f64, ticks_now),
+                (false, true) => {
+                    fspeed[id] = gesture::Speed::new();
+                    map.ghosts = [None; gesture::SLOTS];
+                }
+                (true, false) if down && moved && corner == 0 && grab.is_none() && puck_drag.is_none() && map.view == View::Map && map.panned && map.target.is_none() => {
+                    let (vx, vy) = fspeed[id].get(frame_ticks());
+                    map.ghosts[id] = Some(gesture::Ghost { x: prev[id].1 as f64, y: prev[id].2 as f64, vx, vy });
+                    // Said as it starts (measuring; owner, 2026-12-22, on how a lift's speed is figured): the speed taken and the samples it was taken from, each its travel in pixels and its time in microseconds.
+                    let mut l = Line::new();
+                    let _ = write!(l, "map: finger {} lifted at {} {}, goes on at {:.1} {:.1} px a frame from", id, prev[id].1, prev[id].2, vx, vy);
+                    for s in fspeed[id].samples() {
+                        let _ = write!(l, " ({:.0} {:.0} in {} us)", s.0, s.1, s.2 * 1_000_000 / ferros_sys::freq());
+                    }
+                    let _ = write!(l, "; {} still down\n", held);
+                    console(grants, l.as_str().as_bytes());
+                }
+                _ => {}
+            }
+        }
 
         // The deck's undo takes its steps at the edges (undo.rs; owner, 2026-12-10: "Edges being any finger up or down or at the end of a motion"): a finger landed, or one of several lifted. The last finger's lift is taken below, once the lift has done what it does.
         let fingers = ids[..held].iter().fold(0u16, |m, &id| m | 1 << id);
@@ -10335,7 +10399,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             map.spring = None;
             map.fling = 0.;
             map.panned = false;
-            map.pan = None;
+            map.ghosts = [None; gesture::SLOTS];
             // A travel with no flight (an undo of circles moved, the camera where it was) is paused the same way and goes on at the lift: until 2026-12-10 only a flight kept the settle, so a finger landing on such a travel, Back's own next tap among them, left the circles standing part of the way and the travel held until some other motion stepped it.
             map.settling = map.target.is_some() || map.travel.is_some();
             // A finger down during a flight between two scenes on the plane: the rest of it is drawn whole, so a pan or a circle moved under the finger shows as it happens (the display's images hold neither); its next whole frame ends the display's flight.
@@ -10691,20 +10755,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             // The plane moved by the fingers and let go: it goes on the way it was going, at the speed it had under them over the loop's last passes, in pixels a shown frame (`speed`), as a page's scroll does (owner, 2026-11-06; 2026-12-12: "Should always track the release, not jump when you raise a finger."). Fingers that had stopped before lifting leave no fling.
             // Until 2026-12-12 the largest of one finger's last three passes' movements, taken as a frame's: a pass that took several frames flung the plane that many times faster than the finger had gone, and movements kept from before a second finger landed flung it after a pinch that had ended still.
             if map.view == View::Map && map.panned && map.target.is_none() {
-                let (vx, vy) = map.speed.get(frame_ticks());
-                let m = libm::sqrt(vx * vx + vy * vy);
-                // The speed taken and what it was taken from, said at each lift of a moved plane (measuring; owner, 2026-12-22, on how a lift's speed is figured): each sample's travel in pixels and its time in microseconds.
-                {
-                    let mut l = Line::new();
-                    let _ = write!(l, "map: lift: {:.1} {:.1} px a frame from", vx, vy);
-                    for s in map.speed.samples() {
-                        let _ = write!(l, " ({:.0} {:.0} in {} us)", s.0, s.1, s.2 * 1_000_000 / ferros_sys::freq());
-                    }
-                    let _ = write!(l, "\n");
-                    console(grants, l.as_str().as_bytes());
-                }
-                if m != 0. {
-                    map.pan = Some((vx / m, vy / m, m, 0., 0.));
+                if map.ghosts.iter().any(Option::is_some) {
                     map.settling = true;
                     map.frame_seen = Some(frame_count);
                 }
@@ -10796,8 +10847,31 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             }
             let before = map.cam;
             let mut scene_moved = false;
-            // The plane's travel on the glass this pass, for its speed at the lift.
-            let mut went = (0i64, 0i64);
+            // The fingers that lifted and go on, a pass further: each toward the speed of the fingers still down (their mean, this pass's travel over its time in shown frames) by the fling's friction, and where it was and is, beside the fingers' own places, for the plane to follow (`plane_follow`). One that goes as they do is one finger with them: dropped, after this pass's move.
+            let (mut gp, mut gc) = ([(0i64, 0i64); gesture::SLOTS], [(0i64, 0i64); gesture::SLOTS]);
+            let mut ng = 0usize;
+            // WHY the tests on the count and the time: the mean divides by the fingers in both passes and their travel by this pass's time; with none, or in no time, there is no speed to go toward and nothing is stepped.
+            // PROOF: a pass whose only finger has just landed has none in both (and has dropped every ghost above); `ticks_now` is 0 only in the pass a touch begins in.
+            if nb > 0 && ticks_now != 0 {
+                let f = ticks_now as f64 / frame_ticks();
+                let (mut ax, mut ay) = (0., 0.);
+                for &id in both[..nb].iter() {
+                    ax += (cur[id].1 - prev[id].1) as f64;
+                    ay += (cur[id].2 - prev[id].2) as f64;
+                }
+                let (ax, ay) = (ax / (nb as f64 * f), ay / (nb as f64 * f));
+                for slot in map.ghosts.iter_mut() {
+                    if let Some(g) = slot {
+                        gp[ng] = (libm::floor(g.x) as i64, libm::floor(g.y) as i64);
+                        let own = g.step(ax, ay, f, frame() * frame());
+                        gc[ng] = (libm::floor(g.x) as i64, libm::floor(g.y) as i64);
+                        ng += 1;
+                        if !own {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
             let regrab = nb != grab_n && nb > 0;
             if regrab {
                 // More fingers than before: what they hold is decided again, one finger the circle it started on, several the circle all of them are inside.
@@ -10875,11 +10949,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     // The target under the finger lit, by the rule they are drawn with.
                     map.drop_over(cur[id].1, cur[id].2);
                 } else {
-                    // One finger from the air: the plane follows it, its travel kept for the fling.
-                    map.cam.x -= dx;
-                    map.cam.y -= dy;
-                    map.keep_on_screen();
-                    went = (cur[id].1 - prev[id].1, cur[id].2 - prev[id].2);
+                    // One finger from the air: the plane follows it, and with it any finger that lifted and goes on.
+                    gp[ng] = (prev[id].1, prev[id].2);
+                    gc[ng] = (cur[id].1, cur[id].2);
+                    map.plane_follow(&gp[..ng + 1], &gc[..ng + 1]);
                     map.panned = true;
                     // The camera taken elsewhere by hand: Deck no longer goes back to a view before a centred puck.
                     map.puck_view = None;
@@ -10919,28 +10992,18 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     map.travel = None;
                     map.push_apart(Some(i));
                     scene_moved = true;
-                } else if d0 > 8 * 16 && d1 > 8 * 16 {
-                    // Two fingers: zoom by how much they spread and turn by how much they twist, about the point between them, so what is under your fingers stays under your fingers.
-                    let (wx, wy) = map.cam.world(w, h, m0x, m0y);
-                    let (lo, hi) = map.zoom_limits();
-                    map.cam.z = (map.cam.z * d1 / d0).clamp(lo, hi);
-                    // The twist of the fingers about their centroid, as (cos, sin) = (dot, cross) / their length, composed onto the camera's own turn and brought back to unit length.
-                    let (c, s) = ((map.cam.c * dot - map.cam.s * cross) / ab, (map.cam.s * dot + map.cam.c * cross) / ab);
-                    let len = isqrt(c * c + s * s).max(1);
-                    map.cam.c = c * ONE / len;
-                    map.cam.s = s * ONE / len;
-                    let (dx, dy) = map.cam.delta(m1x - w / 2, m1y - h / 2);
-                    map.cam.x = wx - dx;
-                    map.cam.y = wy - dy;
-                    map.keep_on_screen();
-                    went = (m1x - m0x, m1y - m0y);
-                    map.panned = true;
-                    // The camera taken elsewhere by hand, as a pan takes it.
-                    map.puck_view = None;
+                } else {
+                    // Two fingers or more on the plane: zoom by how much they spread and turn by how much they twist, about the point between them, so what is under your fingers stays under your fingers; and with them any finger that lifted and goes on.
+                    gp[ng..ng + nb].copy_from_slice(&ps[..nb]);
+                    gc[ng..ng + nb].copy_from_slice(&cs[..nb]);
+                    // Too close together to say a zoom or a turn (`plane_follow`): nothing moved, and the plane is not yet the fingers'.
+                    if map.plane_follow(&gp[..ng + nb], &gc[..ng + nb]) {
+                        map.panned = true;
+                        // The camera taken elsewhere by hand, as a pan takes it.
+                        map.puck_view = None;
+                    }
                 }
             }
-            // The plane's travel this pass and the time it took by the touch reports' own clock (`ticks_now`), for the speed it goes on at when the last finger lifts: nothing in a pass that moved a circle, so a plane left alone since has no speed.
-            map.speed.push(went.0 as f64, went.1 as f64, ticks_now);
             let t_draw = now();
             if map.cam != before || scene_moved {
                 map.draw();

@@ -122,7 +122,7 @@ impl Map {
     fn go_to(&mut self, s: &Step, what: &'static str) {
         // The camera goes elsewhere: Deck no longer goes back to a view before a centred puck, and a fling stops where it is.
         self.puck_view = None;
-        self.pan = None;
+        self.ghosts = [None; gesture::SLOTS];
         let n = self.deck.n();
         let mut land = Vec::with_capacity(n);
         let mut size = Vec::with_capacity(n);
