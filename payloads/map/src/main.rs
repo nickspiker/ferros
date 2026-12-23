@@ -415,6 +415,11 @@ const SPRING: f64 = core::f64::consts::LN_2;
 
 /// The tuned frame in panel frames, 60 over the panel's rate (f64 bits; `frame`): every motion's rate was tuned at 60 shows a second, so at 120 each panel frame is half a tuned frame and the same curve is sampled twice as often (owner, 2026-12-03: stepping the tuned physics every second panel frame drew every frame twice, "I go to settings and I get 60").
 static FRAME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x3FF0_0000_0000_0000);
+/// Since the trail was last said (`Map::trail_say`): the calls telling the display a circle moved (op 17, `send_move_fine`) and the timer ticks they took, the ticks inside `push_apart` (those calls among them), and the ticks inside `draw`.
+static MOVE_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static MOVE_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PUSH_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static DRAW_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// A panel frame in the timer's ticks, as bits: what a speed taken from the touch reports' times is turned into pixels a shown frame by (gesture.rs `Speed::get`). Set with `FRAME`, before any touch is read.
 static FRAME_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 fn frame_ticks() -> f64 {
@@ -3690,6 +3695,9 @@ impl Map {
     /// No two circles overlap: after circle `held` moved or grew (None: none held), every overlapping pair is pushed apart along the line between their centres until they touch (with a hair of air), the held one never moving — so a push carries on through the neighbours (owner, 2026-10-22). A few rounds settle it; every circle that moved is redrawn and kept when the fingers lift.
     fn push_apart(&mut self, held: Option<usize>) {
         const AIR: i64 = 4;
+        // Which circles a round moved: the display is told each one's place once, after the rounds, never inside them.
+        // Measured on komodo, 2026-12-23, a circle thrown thru nineteen: 9028 calls in 18 frames, 521 ms of the 557, the arithmetic here the rest.
+        let mut moved = alloc::vec![false; self.deck.n()];
         for _ in 0..8 {
             let mut any = false;
             for a in 0..self.deck.n() {
@@ -3713,13 +3721,18 @@ impl Map {
                     for i in [a, b] {
                         if Some(i) != held {
                             self.deck.circles[i].arranged = true;
-                            self.send_move(i);
+                            moved[i] = true;
                         }
                     }
                 }
             }
             if !any {
                 break;
+            }
+        }
+        for i in 0..moved.len() {
+            if moved[i] {
+                self.send_move(i);
             }
         }
     }
@@ -4318,7 +4331,11 @@ impl Map {
         m[12..14].copy_from_slice(&(self.deck.circles[i].turn.c as i16).to_le_bytes());
         m[14..16].copy_from_slice(&(self.deck.circles[i].turn.s as i16).to_le_bytes());
         let mut r = [0u8; 4];
+        let t = ferros_sys::now();
         call(self.display, &m, &mut r);
+        // The trail's count of these calls and their time (measuring where a frame's time goes while circles push each other; `trail_say`).
+        MOVE_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        MOVE_TICKS.fetch_add(ferros_sys::now().wrapping_sub(t), core::sync::atomic::Ordering::Relaxed);
     }
 
     /// The camera that shows every circle with air around them, never closer than one world unit to a pixel: every circle inside the screen's width and the big circle (`active_circle`) together, so none lands past an edge or under the console in a top corner (owner, 2026-11-08: "the fit doesn't fit to screen extents anded with the big circle"). The turn is kept; the zoom is the largest at which every circle passes both tests, with no margin, about the best centre for them (`camera::fit_at`), put on the big circle's centre.
@@ -7915,6 +7932,11 @@ impl Map {
             let mut l = alloc::string::String::new();
             let _ = write!(l, "map: trail: {} frames of {} circles in {} us, the gaps between them {} us shortest and {} longest\n", self.trail_at.len(), n, us(first, last), short, long);
             console(self.grants, l.as_bytes());
+            l.clear();
+            let take = |a: &core::sync::atomic::AtomicU64| a.swap(0, core::sync::atomic::Ordering::Relaxed);
+            let (calls, moves, push, draws) = (take(&MOVE_CALLS), take(&MOVE_TICKS), take(&PUSH_TICKS), take(&DRAW_TICKS));
+            let _ = write!(l, "map: trail: of that, {} us in {} calls telling the display a circle moved, {} us inside a thrown circle's pushes (their calls among them), {} us in the deck's draws after the lift\n", us(0, moves), calls, us(0, push), us(0, draws));
+            console(self.grants, l.as_bytes());
             for (k, row) in self.trail_xy.chunks_exact(n).enumerate() {
                 l.clear();
                 let _ = write!(l, "map: trail {} +{}:", k, if k == 0 { 0 } else { us(self.trail_at[k - 1], self.trail_at[k]) });
@@ -8013,7 +8035,9 @@ impl Map {
                 self.deck.circles[i].at.y += dy;
                 self.send_move(i);
                 self.deck.circles[i].arranged = true;
+                let t = ferros_sys::now();
                 self.push_apart(Some(i));
+                PUSH_TICKS.fetch_add(ferros_sys::now().wrapping_sub(t), core::sync::atomic::Ordering::Relaxed);
                 self.thrown = Some((i, g));
             }
         }
@@ -11191,7 +11215,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 map.settling = false;
             }
             if steps > 0 {
+                let t = now();
                 map.draw();
+                DRAW_TICKS.fetch_add(now().wrapping_sub(t), core::sync::atomic::Ordering::Relaxed);
             }
             // Come to rest after the lift (a fling, a flight): the view into the vault if it moved, as the lift does for what the fingers left, and the circles a travel landed (a pack, an undo); then the deck's undo takes the motion's end as an edge (undo.rs).
             if !moving {
