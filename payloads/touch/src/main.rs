@@ -459,6 +459,7 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         p.irq_off();
     }
     let mut screen_off = false;
+    let mut rate = Rate { first: 0, last: 0, reports: 0, events: 0, short: u64::MAX, long: 0 };
     // akita: the line fired since the last pass (an edge, gone by the time the pin could be read).
     let mut fired = false;
     loop {
@@ -474,6 +475,7 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         // The oldest record any reader still needs, for this pass's events.
         t.keep = readers.keep(t.ring.newest());
         // The controller first, so a client's call is answered from a table that is already current.
+        let (before, was_down) = (t.ring.newest(), t.down);
         if let Some(g) = gdx.as_mut() {
             if fired || p.irq() {
                 g.frame(&p, &mut t);
@@ -494,6 +496,32 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                     _ => continue,
                 };
                 t.push(decode(e, phase));
+            }
+        }
+        // The controller's report rate, measured (owner, 2026-12-22: "I do need to know what max freq is"): a pass whose read put records in the ring is one report, its time the read's end.
+        // Said at the lift of the last finger: the reports and events of the touch, its length, and the shortest, mean and longest gap between reports.
+        let events = t.ring.newest() - before;
+        if events != 0 {
+            let at = now();
+            if was_down == 0 {
+                rate = Rate { first: at, last: at, reports: 0, events: 0, short: u64::MAX, long: 0 };
+            } else {
+                let gap = at - rate.last;
+                if gap < rate.short {
+                    rate.short = gap;
+                }
+                if gap > rate.long {
+                    rate.long = gap;
+                }
+                rate.last = at;
+            }
+            rate.reports += 1;
+            rate.events += events;
+            // A touch of one report has no gap to say.
+            if t.down == 0 && rate.reports > 1 {
+                let us = |ticks: u64| ticks * 1_000_000 / freq();
+                let whole = us(rate.last - rate.first);
+                say!(grants, "touch: A#{} reports (A#{} events) in A#{} us: gaps A#{} shortest, A#{} mean, A#{} longest, us\n", rate.reports, rate.events, whole, us(rate.short), whole / (rate.reports - 1), us(rate.long));
             }
         }
         // The events that landed, to the calls held for them.
@@ -579,6 +607,16 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         fired = ferros_sys::irq_wait_world(cap(grants, S_IRQ), now() + tick) == 0;
         p.irq_done();
     }
+}
+
+/// One touch's reports, first finger down to last finger up: the first's and the last's time in timer ticks, how many reports and events, and the shortest and longest gap between two reports in ticks.
+struct Rate {
+    first: u64,
+    last: u64,
+    reports: u64,
+    events: u64,
+    short: u64,
+    long: u64,
 }
 
 #[panic_handler]
