@@ -107,6 +107,8 @@ pub struct Drop {
     glow: [Ease; 3],
     /// The target under the finger, 0 none.
     lit: u8,
+    /// The circle the display composes in front of the targets (its op 105), by the scene's byte: the one dragged, from the drag's start until the targets have shrunk to nothing.
+    pub lifted: Option<u8>,
     /// Each target's word set along its disc's edge, by its place in `drop_places`: each character's bytes in the word and the angle (radians) from the word's middle to the character's, measured once as the drag begins (`drop_begin`).
     arc: [Vec<(usize, usize, f64)>; 3],
     /// Whether this drag's item runs: Stop and Restart show for it.
@@ -148,6 +150,10 @@ impl Map {
         self.drop.runs = item.is_some_and(|(c, puck)| if puck { self.pucks_up.contains(&c) && self.live.as_ref().is_none_or(|l| l.contains(&c)) } else { self.kist_state(&c).is_some_and(|s| s.0 == Msg::Running) });
         self.drop.held = Some(Before { i, places: self.deck.circles.iter().map(|c| (c.at, c.arranged)).collect() });
         self.drop.light(0);
+        // The dragged circle in front of the targets (owner, 2026-12-23: "whatever is currently being moved on the top so that we can show it over the drop targets").
+        // WHY the test: a circle past what the scene's byte names was never sent to the display (`send_scene`), so it has no byte to lift.
+        self.drop.lifted = (i < SCENE_MOST).then_some(i as u8);
+        self.lift_tell();
         self.drop_goal(1.);
         // Each word's characters placed along the arc their middles ride (`drop_draw`): the display's own advances at the word's size whole, so the kerning is its own.
         // A character's middle is half way between the advance of the word up to it and the advance with it; the angle is that length over the arc's radius.
@@ -174,12 +180,30 @@ impl Map {
         }
     }
 
+    /// The lifted circle told to the display (op 105): its byte, or none. It takes hold with the next frame drawn.
+    pub fn lift_tell(&self) {
+        let mut r = [0u8; 1];
+        match self.drop.lifted {
+            Some(i) => call(self.display, &[105, i], &mut r),
+            None => call(self.display, &[105], &mut r),
+        };
+    }
+
+    /// No drag and the targets shrunk to nothing: the lifted circle goes back among the others. Not before, or it would drop behind a target still on the glass.
+    fn lift_end(&mut self) {
+        if self.drop.lifted.is_some() && self.drop.held.is_none() && !self.drop.grow.moving() && self.drop.grow.level <= 0. {
+            self.drop.lifted = None;
+            self.lift_tell();
+        }
+    }
+
     /// The spring toward `goal` from where the targets are now, at their speed now.
     fn drop_goal(&mut self, goal: f64) {
         if !self.drop.moving() {
             self.drop.frame_seen = None;
         }
         self.drop.grow.to(goal);
+        self.lift_end();
     }
 
     /// One shown frame of the targets' spring. True while they still move.
@@ -199,6 +223,7 @@ impl Map {
         for g in &mut self.drop.glow {
             g.step(steps);
         }
+        self.lift_end();
         // The helm's marks fade as the targets grow (display op 54, corner 10). WHY the bounds: the spring may overshoot a little past 0 or 1; the level sent is the field's range.
         let hide = (self.drop.grow.level.clamp(0., 1.) * 65535.) as u16;
         if hide != self.drop.hide_sent {
@@ -368,7 +393,7 @@ impl Map {
     }
 
     /// The targets into the deck's frame, front to back: each one's word, then its disc, then its edge; nothing at rest.
-    /// First in the frame, so in front of every circle, the dragged one included: the display keeps these ops in a layer in front of the pucks' circles the GPU composes (display main.rs `over_frame`, docs/PUCK-LAYERS.md "The deck's overlay").
+    /// First in the frame, so in front of every circle but the dragged one, which the display lifts over them (`lift_tell`): the display keeps these ops in a layer in front of the pucks' circles the GPU composes (display main.rs `over_frame`, docs/PUCK-LAYERS.md "The deck's overlay" and "The lifted circle").
     pub fn drop_draw(&self, b: &mut Batch) {
         if self.drop.grow.level <= 0. {
             return;
@@ -385,16 +410,17 @@ impl Map {
             // How lit this one is, and the disc swollen by it.
             let lit = self.drop.glow[k].level;
             let r = rt * level * (1. + lit / (1 << SWELL) as f64);
-            // The word along the disc's edge (owner, 2026-12-23: "move the words in more, make them follow the edge of the circle"), its middle on the corner's diagonal, its letters' middles a letter's height inside the edge: clear of the Helm's marks in the corner.
+            // The word along the disc's edge (owner, 2026-12-23: "move the words in more, make them follow the edge of the circle"), its letters' middles a letter's height inside the edge: clear of the Helm's marks in the corner.
             // Its size and its arc grow with the disc, so each letter keeps its angle (`drop_begin`) and the word its shape from nothing to whole.
             // About and Restart hang under their corners, so their letters' tops point at the corner and the word runs against the angle; Stop stands over its corner, tops outward, and runs with it.
             let grown = level * (1. + lit / (1 << SWELL) as f64);
             let px = (word_px(rt) * grown) as u16;
             let rho = (rt - word_px(rt)) * grown;
-            let (mid, run, lean) = match what {
-                ABOUT => (core::f64::consts::FRAC_PI_4, -1., -core::f64::consts::FRAC_PI_2),
-                RESTART => (3. * core::f64::consts::FRAC_PI_4, -1., -core::f64::consts::FRAC_PI_2),
-                _ => (-core::f64::consts::FRAC_PI_4, 1., core::f64::consts::FRAC_PI_2),
+            // The word's middle on the line from the corner to the screen's centre (owner, 2026-12-23: "Can we preference the words so the center aligns with center screen, rather than 45 degrees? Should put it closer to horizontal"): on a tall glass that is nearer the disc's foot than the diagonal is, so the word lies flatter.
+            let mid = libm::atan2(self.h as f64 * 0.5 - cy, self.w as f64 * 0.5 - cx);
+            let (run, lean) = match what {
+                STOP => (1., core::f64::consts::FRAC_PI_2),
+                _ => (-1., -core::f64::consts::FRAC_PI_2),
             };
             let word = drop_word(what);
             let ink = toward(th.text, th.plane, lit);

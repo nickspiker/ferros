@@ -4027,6 +4027,10 @@ impl Map {
                 self.send_move(i);
             }
         }
+        // A new scene ends the display's lifted circle: told again while a drag's goes on.
+        if self.drop.lifted.is_some() {
+            self.lift_tell();
+        }
         let _ = self.send_states(true);
         let _ = self.send_pies(true);
         self.send_pucks();
