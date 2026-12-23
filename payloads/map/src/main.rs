@@ -4654,6 +4654,14 @@ impl Map {
                 let (gx, gy) = self.cam.glass(self.deck.circles[i].at.x as f64, self.deck.circles[i].at.y as f64);
                 self.trail_xy.push(((self.w / 2) as f32 + gx as f32, (self.h / 2) as f32 + gy as f32));
             }
+            // A run of frames where nothing moved is kept as its first and its last: three alike in a row, and the middle one goes.
+            // Measured 2026-12-23: a finger held still on a circle for 25 s left 3000 rows alike, and saying them took the whole kept console.
+            let (n, k) = (self.trail_n, self.trail_at.len());
+            if n > 0 && k >= 3 && self.trail_xy[(k - 3) * n..(k - 2) * n] == self.trail_xy[(k - 2) * n..(k - 1) * n] && self.trail_xy[(k - 2) * n..(k - 1) * n] == self.trail_xy[(k - 1) * n..] {
+                self.trail_at[k - 2] = self.trail_at[k - 1];
+                self.trail_at.pop();
+                self.trail_xy.truncate((k - 1) * n);
+            }
         }
         let mut b = Batch::new();
         // Off the permissions page, its "since you last looked" is let go: the next visit looks again.
@@ -7923,7 +7931,11 @@ impl Map {
         if self.trail_at.len() >= 2 && n > 0 {
             let (first, last) = (self.trail_at[0], self.trail_at[self.trail_at.len() - 1]);
             let (mut short, mut long) = (u64::MAX, 0u64);
-            for w in self.trail_at.windows(2) {
+            for (k, w) in self.trail_at.windows(2).enumerate() {
+                // A frame alike to the one before it ends a still run, however long: its gap is no frame's.
+                if self.trail_xy[k * n..(k + 1) * n] == self.trail_xy[(k + 1) * n..(k + 2) * n] {
+                    continue;
+                }
                 let g = us(w[0], w[1]);
                 if g < short {
                     short = g;
@@ -7933,7 +7945,7 @@ impl Map {
                 }
             }
             let mut l = alloc::string::String::new();
-            let _ = write!(l, "map: trail: {} frames of {} circles in {} us, the gaps between them {} us shortest and {} longest\n", self.trail_at.len(), n, us(first, last), short, long);
+            let _ = write!(l, "map: trail: {} frames of {} circles in {} us, the gaps between them {} us shortest and {} longest (a still run kept as its two ends, its gap left out)\n", self.trail_at.len(), n, us(first, last), if short == u64::MAX { 0 } else { short }, long);
             console(self.grants, l.as_bytes());
             l.clear();
             let take = |a: &core::sync::atomic::AtomicU64| a.swap(0, core::sync::atomic::Ordering::Relaxed);
