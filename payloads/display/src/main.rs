@@ -11342,6 +11342,7 @@ fn server(grants: u64) -> ! {
                                         MOTION = (true, t_pan, false, [0; 12]);
                                         // The deck's frames' parts from here (gpu.rs `frame_parts`): what stood before, this frame's own among it, is of no motion.
                                         let _ = gpu::frame_parts();
+                                        let _ = gpu::trail();
                                     }
                                     let whole = crate::us_since(t_pan);
                                     MOTION.3[0] += 1;
@@ -13681,6 +13682,21 @@ fn server(grants: u64) -> ! {
                 let (fp, gpu_us) = gpu::frame_parts();
                 let us = |k: usize| fp[k] * 1_000_000 / freq();
                 ferros_sys::console(grants, alloc::format!("display: that motion's deck frames on the GPU after its first: A#{} frames, A#{} jobs, A#{} kpx, A#{} us in all: front A#{}, tables A#{}, lists A#{}, textures A#{}, submit A#{}, hit map A#{}, wait for the jobs A#{} us, of which the GPU ran A#{gpu_us} us\n", fp[7], fp[8], fp[9] / 1000, us(10), us(0), us(1), us(2), us(3), us(4), us(5), us(6)).as_bytes());
+                // Each of those frames by itself and the flips between them, in order (gpu.rs `trail`): the µs since the frame before ended, its whole µs, its pixels, the GPU's own µs, the hit map's, its kernel (0 plain, 1 circles, 2 fills) and the phases it wrote; a console line holds 256 bytes, so in pieces cut between frames.
+                let (trail, all_frames) = gpu::trail();
+                // WHY the test: the trail keeps the first 64 of a motion's frames and counts them all (gpu.rs `TRAIL`), so the frames to say are the fewer of the two.
+                let kept = if all_frames < trail.len() { all_frames } else { trail.len() };
+                let mut piece = alloc::string::String::from("display: that motion's deck frames, each: ");
+                for e in &trail[..kept] {
+                    if piece.len() > 200 {
+                        piece.push('\n');
+                        ferros_sys::console(grants, piece.as_bytes());
+                        piece = alloc::string::String::from("display: (more) ");
+                    }
+                    let _ = core::fmt::Write::write_fmt(&mut piece, format_args!("+{} {}us {}kpx gpu{} hit{} k{}{} p{:X} | ", e[5], e[3], e[1], e[2], e[4], (e[0] >> 1) & 3, if e[0] & 1 != 0 { " flip" } else { "" }, e[0] >> 4));
+                }
+                let _ = core::fmt::Write::write_fmt(&mut piece, format_args!("A#{all_frames} frames in all\n"));
+                ferros_sys::console(grants, piece.as_bytes());
             }
         }
         if pass_us > 30_000 {

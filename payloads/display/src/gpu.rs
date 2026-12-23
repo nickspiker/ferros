@@ -1436,6 +1436,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     let flip = FLIP.load(Ordering::Relaxed);
     // The first job's status that was not done, for the kept line below.
     let mut status = None;
+    let mut frame_gpu_us = 0;
     for &j in &jobs[..nj] {
         let e = c.q.wait(j);
         ok &= e.status == S_DONE;
@@ -1443,6 +1444,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
             status = Some(e.status);
         }
         let us = e.gpu_ticks().unwrap_or(0) * 1_000_000 / ferros_sys::freq();
+        frame_gpu_us += us;
         DECK_GPU_US.fetch_add(us, Ordering::Relaxed);
         if whole {
             WHOLE_JOBS.fetch_add(1, Ordering::Relaxed);
@@ -1503,6 +1505,19 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     }
     DECK_WALL_US.fetch_add(crate::us_since(t0), Ordering::Relaxed);
     DECK_FRAMES.fetch_add(1, Ordering::Relaxed);
+    // The motion's trail (`TRAIL`): this frame's own numbers, a circle's flip or not.
+    {
+        let end = ferros_sys::now();
+        let us = |t: u64| (t * 1_000_000 / ferros_sys::freq()) as u32;
+        // SAFETY: the render thread's alone (this function and `trail` run on it).
+        let t = unsafe { &mut *(&raw mut TRAIL) };
+        // WHY the test: the trail keeps a motion's first frames in the room it has and counts the rest (`t.1` goes on), a measure's record and no part of what is drawn; without it the write would run past the array.
+        if t.1 < t.0.len() {
+            t.0[t.1] = [flip as u32 | (kind as u32) << 1 | (mask & 15) << 4, ((r.x1 - r.x0) * (r.y1 - r.y0)) as u32 / 1000, frame_gpu_us as u32, us(end - t0), us(t_hits - marks[5]), us(t0.wrapping_sub(t.2))];
+        }
+        t.1 += 1;
+        t.2 = end;
+    }
     // Every frame that is not a circle's flip, by its parts (`frame_parts`; measuring a pack, 2026-12-23, whose frames cover two thirds of the glass and so were in none of the whole glass's sums below).
     if !flip {
         let end = ferros_sys::now();
@@ -1535,6 +1550,19 @@ static FRAME_PARTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 /// The GPU's own time in those frames' jobs, µs (the service's count of each job's run): what is left of the wait is the job not yet started or its landing.
 static FRAME_GPU_US: AtomicU64 = AtomicU64::new(0);
+
+/// A motion's trail (measuring; owner, 2026-12-23: "The pack to fit almost always jitters"; komodo on d20c91ce: a pack's 15 deck frames took 30 jobs and its sums mixed camera frames, whole redraws and owed phases, so no one frame's cost could be read from them): each deck frame's own numbers in the order they ran, the first 64 of a motion, the count of all of them, and the last one's end in ticks.
+/// A frame: bit 0 a circle's flip, bits 1 and 2 its kernel (0 plain, 1 circles, 2 fills), bits 4 to 7 the phases it wrote; its thousands of pixels; the GPU's own µs; its whole µs from the call; the hit map's µs; the µs from the frame before's end to its call.
+static mut TRAIL: ([[u32; 6]; 64], usize, u64) = ([[0; 6]; 64], 0, 0);
+
+/// The trail since the last read: the frames kept and the count of all of them, and the trail emptied (main.rs, a motion's lines).
+pub fn trail() -> ([[u32; 6]; 64], usize) {
+    // SAFETY: the render thread's alone.
+    let t = unsafe { &mut *(&raw mut TRAIL) };
+    let out = (t.0, t.1);
+    t.1 = 0;
+    out
+}
 
 /// Those sums, taken and reset (main.rs, a motion's line), and the GPU's own µs.
 pub fn frame_parts() -> ([u64; 11], u64) {
