@@ -1361,6 +1361,8 @@ static mut FIRST_SHOWS: [(u64, u8); 4] = [(0, 0); 4];
 static mut FIRST_SHOWS_N: usize = 0;
 /// The camera op's last phases, microseconds: the scene, the arena reset, the copy to the framebuffer, the present.
 static mut PHASE_US: [u64; 4] = [1; 4];
+/// The deck's whole replays since the ten seconds' line, by the cause that asked (puck.rs `WHY`).
+static mut AGAIN_BY: [u32; 14] = [0; 14];
 /// Inside the scene: icons, discs, labels (µs, the last camera op).
 static mut SCENE_US: [u64; 3] = [1; 3];
 /// Measuring the pucks' redraws between frames (a clipped replay, `CLIP_PHASE`): the last one's scene (the circles reaching the clip and the list drawn), the list's part across the cores, the publish, the clear and the clip's pixels, in µs; summed by the pass that runs them and told every 64 (2026-11-20, the Pro: passes of 31 to 38 ms with no calls, several puck boxes at about 7 ms each).
@@ -12585,13 +12587,21 @@ fn server(grants: u64) -> ! {
         // The last frame, or when the glows or the scene have come since and emptied it, the last plain deck frame (`LAST_DECK`), drawn with the scene and glows as they are now.
         // Measuring (2026-12-14, a pack's two passes of 32 ms with 14 ms of them here): the deck's last frame drawn again, and the pucks' boxes, each by itself in the long pass's line.
         let t_again = now();
+        // Who asked (puck.rs `WHY`), taken whether or not the frame is drawn again, so a cause is of the pass it was asked in; and the frame's own parts when it was (`PHASE_US`: the scene, the publish, the wait for the frame before).
+        let again_why = puck::asked();
+        let mut again_parts = [0u64; 3];
         if puck_due && !screen_off && !app_up && !flying {
             if unsafe { LAST_FRAME.1 == 0 && LAST_DECK.1 > 0 } {
                 unsafe { keep_frame(&mut *(&raw mut LAST_FRAME), { LAST_DECK.0 }.get(LAST_DECK.1)) };
             }
             if unsafe { LAST_FRAME.1 > 0 } {
                 puck::count(3);
+                for k in 0..puck::WHY.len() {
+                    unsafe { AGAIN_BY[k] += (again_why >> k) & 1 };
+                }
+                unsafe { PHASE_US = [0; 4] };
                 replay(&mut handle);
+                again_parts = unsafe { [PHASE_US[0], PHASE_US[2], PHASE_US[3]] };
                 // A whole frame: every phase gets every puck's newest square as it is published.
                 puck::phase_drew(0, true);
             }
@@ -12965,6 +12975,16 @@ fn server(grants: u64) -> ! {
                         tlog.s(b" ms");
                     }
                 }
+                // A camera frame's own parts (`PHASE_US`, the last one this call drew), measuring (2026-12-23, komodo: a pack's camera ops of 12 to 28 ms whose line named no part of them): the scene, the publish (the GPU's job, waited for) and the wait for the frame before to have started.
+                if op_us[14] >= 1000 {
+                    tlog.s(b"; the last camera frame: scene ");
+                    tlog.dec(unsafe { PHASE_US[0] });
+                    tlog.s(b" us, publish ");
+                    tlog.dec(unsafe { PHASE_US[2] });
+                    tlog.s(b" us, wait for the frame before ");
+                    tlog.dec(unsafe { PHASE_US[3] });
+                    tlog.s(b" us");
+                }
                 // Only when a settle has timed out (until 2026-11-05 the record started at ones and was printed every time, so every slow call read "settle timeout TRIG G#1 SHD G#1 FC G#1 was G#1" when none had).
                 if unsafe { SETTLE_TIMEOUT[3] } != 0 {
                     tlog.s(b"; settle timeout TRIG ");
@@ -13058,6 +13078,20 @@ fn server(grants: u64) -> ! {
                 tlog.s(b" of a box (");
                 tlog.dec(if pc[4] > 0 { pc[5] / pc[4] } else { 0 });
                 tlog.s(b" us each)");
+                // The whole replays by who asked (puck.rs `WHY`'s numbers; one replay may have several).
+                if pc[3] > 0 {
+                    tlog.s(b"; whole replays by cause");
+                    for k in 0..puck::WHY.len() {
+                        let c = unsafe { AGAIN_BY[k] };
+                        if c > 0 {
+                            tlog.s(b" ");
+                            tlog.dec(k as u64);
+                            tlog.s(b" x");
+                            tlog.dec(c as u64);
+                        }
+                    }
+                }
+                unsafe { AGAIN_BY = [0; 14] };
                 tlog.s(b"; last frame held ");
                 tlog.dec(unsafe { LAST_FRAME.1 } as u64);
                 tlog.s(b" bytes, last emptied by op ");
@@ -13616,6 +13650,20 @@ fn server(grants: u64) -> ! {
             tlog.s(b" ms, the pucks' boxes ");
             tlog.dec(boxes_us / 1000);
             tlog.s(b" ms)");
+            if again_why != 0 {
+                tlog.s(b"; the deck asked again by:");
+                for (k, w) in puck::WHY.iter().enumerate().filter(|(k, _)| (again_why >> k) & 1 != 0) {
+                    tlog.s(if k == again_why.trailing_zeros() as usize { b" " } else { b", " });
+                    tlog.s(w.as_bytes());
+                }
+                tlog.s(b" (that frame's scene ");
+                tlog.dec(again_parts[0]);
+                tlog.s(b" us, publish ");
+                tlog.dec(again_parts[1]);
+                tlog.s(b" us, wait for the frame before ");
+                tlog.dec(again_parts[2]);
+                tlog.s(b" us)");
+            }
             tlog.s(b", wallpaper ");
             tlog.dec(stage_us[1] / 1000);
             tlog.s(b" ms, bars ");

@@ -377,7 +377,7 @@ extern "C" fn worker(_: u64) -> ! {
             let ticks = ferros_sys::now() - t0;
             unsafe { WORKED = (WORKED.0 + 1, WORKED.1 + ticks, if ticks > WORKED.2 { ticks } else { WORKED.2 }) };
             STATE[i].store(if crate::bake::generation() == bake { DRAWN_NOW } else { IDLE }, Ordering::SeqCst);
-            crate::puck::redraw();
+            crate::puck::redraw(6);
         }
         TAKEN.store(t + 1, Ordering::SeqCst);
         ferros_sys::wake(&TAKEN, 1);
@@ -711,7 +711,7 @@ pub fn entries() -> &'static [(u32, [u32; ITEM_WORDS as usize])] {
 pub fn scene_end(moving: bool) {
     let (n, us, refused, asked) = unsafe { DRAWN };
     if unsafe { PACK } && refused != 0 {
-        crate::puck::redraw();
+        crate::puck::redraw(7);
     }
     unsafe { TURNED = false };
     if n != 0 || refused != 0 || asked != 0 {
@@ -728,6 +728,6 @@ pub fn check(on: bool) {
             GLOWS_N = 0;
             GLOWS_ON = false;
         }
-        crate::puck::redraw();
+        crate::puck::redraw(8);
     }
 }

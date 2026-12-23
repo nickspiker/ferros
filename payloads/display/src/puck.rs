@@ -99,6 +99,31 @@ static mut BY_SCENE: [u8; 256] = [0xFF; 256];
 static LOCK: AtomicBool = AtomicBool::new(false);
 /// A new square or binding since the render thread last looked: the frame is drawn again.
 static DIRTY: AtomicBool = AtomicBool::new(false);
+/// Measuring (owner, 2026-12-23: "The pack to fit almost always jitters"; komodo the same day: a pack's passes of 33 and 48 ms with 14 and 46 ms of them the deck's last frame drawn again, and no line for who asked): who asked for the deck to be drawn again whole since the render thread last looked, bit k cause k of `WHY`.
+static ASKED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The causes of a whole redraw of the deck (`redraw`, `due`), by number; main.rs says them in a long pass's line and counts them in the ten seconds' line.
+pub const WHY: [&str; 14] = [
+    "the GPU came ready",
+    "a square newly named in the GPU's view",
+    "a stamp carried a slot's frames",
+    "a circle changed hands in a shifted frame",
+    "the pucks' circles fell to their icons",
+    "a circle left out of a deck job",
+    "a circle's buffer drawn at its size",
+    "the circles' arena full at rest",
+    "the sized circles fell to the canvas",
+    "a binding",
+    "a first or moved square of a circle on its icon",
+    "a square's puck ended",
+    "a readable square for a circle on its icon",
+    "a new square with no flips",
+];
+
+/// The causes asked since the last read (`ASKED`), taken.
+pub fn asked() -> u32 {
+    ASKED.swap(0, Ordering::AcqRel)
+}
 /// The squares' owners, from the kernel (SYS_BELL `BELL_PUCKS`): bits 4j to 4j + 3 slot j's generation while its puck lives.
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static LIVE_BELL: AtomicBool = AtomicBool::new(false);
@@ -192,6 +217,7 @@ pub fn bind(m: &[u8]) -> u8 {
     }
     let _ = es;
     unlock();
+    ASKED.fetch_or(1 << 9, Ordering::AcqRel);
     DIRTY.store(true, Ordering::Release);
     ring_bell();
     0
@@ -454,8 +480,9 @@ pub fn bell() -> bool {
     LIVE_BELL.load(Ordering::Acquire)
 }
 
-/// The deck drawn again whole at the next pass (`due`): a square newly named in the GPU's view, or a circle that could not be composed.
-pub fn redraw() {
+/// The deck drawn again whole at the next pass (`due`): a square newly named in the GPU's view, or a circle that could not be composed; `why` its cause's number (`WHY`).
+pub fn redraw(why: u32) {
+    ASKED.fetch_or(1 << why, Ordering::AcqRel);
     DIRTY.store(true, Ordering::Release);
     ring_bell();
 }
@@ -564,7 +591,7 @@ pub fn arrow(j: usize, gpu_on: bool, loading: bool, width: usize, height: usize,
         ferros_sys::console_flash(unsafe { super::PANIC_GRANTS }, line.as_bytes());
     }
     if partial && was.is_some() != a.is_some() {
-        redraw();
+        redraw(3);
     }
 }
 
@@ -583,7 +610,7 @@ pub fn arrow_circle(j: usize) -> Option<(i64, i64, i64)> {
 pub fn check(on: bool, why: &str) {
     if !on && unsafe { (*(&raw const ARROWS)).iter().any(|a| a.is_some()) } {
         unsafe { ARROWS = [None; N] };
-        redraw();
+        redraw(4);
         // Kept in the flash log, once a fall: a production device keeps no console, and without it slow frames would have no cause to read.
         ferros_sys::console_flash(unsafe { super::PANIC_GRANTS }, alloc::format!("display: the pucks' circles fall to their icons: {why}\n").as_bytes());
     }
@@ -673,7 +700,7 @@ pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS a
         let a = unsafe { ARROWS[j] }.unwrap();
         let Some(sq) = readable(j, true) else {
             left_out(j);
-            redraw();
+            redraw(5);
             continue;
         };
         let w = &mut out[k * ITEM_WORDS as usize..(k + 1) * ITEM_WORDS as usize];
@@ -853,7 +880,10 @@ pub fn due(whole: bool) -> bool {
             // A circle the GPU does not compose shows its icon, and only a whole scene hands it over (`arrow`: asked for, named, stamped). So a square that is its puck's first, or lies in another slot, generation or count of frames than the last, has the deck drawn again; one more of the same kind does not, so a circle the GPU cannot take (a fill with no kernel for it, the GPU's circles off) costs no redraw a square.
             let fresh = e.cur.is_none_or(|c| (c.slot, c.generation, c.resizes) != (sq.slot, sq.generation, sq.resizes));
             let composed = bound.iter().position(|b| *b == e.id && e.id != [0; 64]).is_some_and(is_arrow);
-            any |= fresh && !composed;
+            if fresh && !composed {
+                any = true;
+                ASKED.fetch_or(1 << 10, Ordering::AcqRel);
+            }
             // The puck's answer to a size its circle was shown at: from the scene that first stretched its square to this one taken (a hold for its stamp included, above).
             if e.stretched_at != 0 {
                 let us = crate::us_since(e.stretched_at);
@@ -867,12 +897,16 @@ pub fn due(whole: bool) -> bool {
             e.seq = e.seq.wrapping_add(1);
             ferros_sys::reply(&tok, &[call::OK]);
             count(0);
-            any |= whole;
+            if whole {
+                any = true;
+                ASKED.fetch_or(1 << 13, Ordering::AcqRel);
+            }
         }
         if e.cur.is_some_and(|sq| !live(&sq)) {
             e.cur = None;
             e.seq = e.seq.wrapping_add(1);
             any = true;
+            ASKED.fetch_or(1 << 11, Ordering::AcqRel);
         }
     }
     unlock();
@@ -883,6 +917,7 @@ pub fn due(whole: bool) -> bool {
         for j in 0..N {
             if unsafe { WHY_SAID[j] } == 4 && seen[j].shown && readable(j, false).is_some() {
                 any = true;
+                ASKED.fetch_or(1 << 12, Ordering::AcqRel);
             }
         }
     }

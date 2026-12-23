@@ -293,7 +293,7 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
             STATE.store(if ok { READY } else { FAILED }, Ordering::Release);
             // Ready: the deck drawn again, so the frames held until now go out (main.rs `publish10x4`: none is composed before this) and its pucks' circles go to the GPU (puck.rs `arrow`). Failed: `setup` kept its line, and no deck frame is ever composed.
             if ok {
-                crate::puck::redraw();
+                crate::puck::redraw(0);
             }
         }
         if STATE.load(Ordering::Acquire) == READY {
@@ -354,11 +354,11 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
                     crate::ring_bell();
                     // A puck's square newly named: the deck drawn again, so its circle goes to the GPU (puck.rs `arrow`).
                     if PUCK_NAMED.swap(pwant, Ordering::AcqRel) != pwant {
-                        crate::puck::redraw();
+                        crate::puck::redraw(1);
                     }
                     // A square held for its stamp (puck.rs `due`) is taken at the next pass, and a circle left on its icon for want of one (`arrow`) goes to the GPU at the next scene.
                     if short {
-                        crate::puck::redraw();
+                        crate::puck::redraw(2);
                     }
                 } else {
                     let mut l = crate::Log { grants, buf: [0; 256], n: 0 };
