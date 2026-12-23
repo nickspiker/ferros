@@ -2298,8 +2298,8 @@ struct Map {
     speed: gesture::Speed,
     /// The fingers that lifted from the plane and go on (gesture.rs `Ghost`), by the contact slot each held: the plane follows them with the fingers still down (the loop's plane branches), and alone once none is (`step`).
     ghosts: [Option<gesture::Ghost>; gesture::SLOTS],
-    /// A circle thrown (owner, 2026-12-22: "when you drag and release a deck item... should we do the same? then it becomes billards"; "Go with the throwing of deck items"): the circle one finger was dragging when it lifted, and that finger going on (gesture.rs `Ghost`). The circle follows it as it followed the finger, pushing the others aside, until the fling's friction brings it to rest or the deck's edge refuses it (`step`).
-    thrown: Option<(usize, gesture::Ghost)>,
+    /// Circles thrown (owner, 2026-12-22: "when you drag and release a deck item... should we do the same? then it becomes billards"; "Go with the throwing of deck items"; 2026-12-23: "we either make proper momentum transfer with sizes or we don't do it"): every circle's own speed, world units ×256 a shown frame, empty with none thrown. The circle one finger was dragging when it lifted starts at that finger's speed; each loses the fling's friction to rest, and two that meet trade momentum by their sizes (gesture.rs `knock`), until all are at rest (`step`).
+    thrown: Vec<(f64, f64)>,
     /// Where every circle stood on the glass at each frame drawn while fingers were down or the deck was moving after them, development builds only (owner, 2026-12-22: "there's jerks here and there so not sure if there's an easy way to log each deck item position for each frame"): each frame's time (`trail_at`, timer ticks) and each circle's centre in panel pixels (`trail_xy`, `trail_n` a frame), said whole on the console once the deck rests (`trail_say`) and never while it moves, so the saying is in no frame it measures.
     trail_at: alloc::vec::Vec<u64>,
     trail_xy: alloc::vec::Vec<(f32, f32)>,
@@ -7945,7 +7945,7 @@ impl Map {
             l.clear();
             let take = |a: &core::sync::atomic::AtomicU64| a.swap(0, core::sync::atomic::Ordering::Relaxed);
             let (calls, moves, push, draws) = (take(&MOVE_CALLS), take(&MOVE_TICKS), take(&PUSH_TICKS), take(&DRAW_TICKS));
-            let _ = write!(l, "map: trail: of that, {} us in {} calls telling the display a circle moved, {} us inside a thrown circle's pushes (their calls among them), {} us in the deck's draws after the lift\n", us(0, moves), calls, us(0, push), us(0, draws));
+            let _ = write!(l, "map: trail: of that, {} us in {} calls telling the display a circle moved, {} us in thrown circles' steps (their calls among them), {} us in the deck's draws after the lift\n", us(0, moves), calls, us(0, push), us(0, draws));
             console(self.grants, l.as_bytes());
             l.clear();
             let _ = write!(l, "map: trail: {} of those calls waited a 1024th of a second or more, {} us together, the longest {} us\n", take(&SLOW_CALLS), us(0, take(&SLOW_TICKS)), us(0, take(&SLOW_MOST)));
@@ -8036,29 +8036,59 @@ impl Map {
                 self.ghosts = [None; gesture::SLOTS];
             }
         }
-        // A circle thrown: its finger goes on to rest, and the circle with it as under the finger (the loop's one-finger move of a circle), pushing the others aside.
-        // It ends where the deck's edge refuses the next step (everything must still fit at the zoom-out limit, `fits_when_out`), as a drag stops there, and if the deck was rebuilt meanwhile with fewer circles than its index.
-        if let Some((i, mut g)) = self.thrown.filter(|_| !self.touching) {
-            let was = (libm::floor(g.x) as i64, libm::floor(g.y) as i64);
-            let going = g.step(0., 0., 1., frame() * frame());
-            let (dx, dy) = self.cam.delta(libm::floor(g.x) as i64 - was.0, libm::floor(g.y) as i64 - was.1);
-            self.thrown = None;
-            if going && i < self.deck.n() && self.fits_when_out(i, dx, dy) {
-                self.deck.circles[i].at.x += dx;
-                self.deck.circles[i].at.y += dy;
-                self.send_move(i);
-                self.deck.circles[i].arranged = true;
+        // Circles thrown: each loses the fling's friction, the same pixels a frame each frame on the glass whatever its size, and moves at what is left; then those that meet are set apart and trade momentum by their sizes (gesture.rs `knock`).
+        // A circle stops where the deck's edge refuses its next step (everything must still fit at the zoom-out limit, `fits_when_out`), as a drag stops there. A deck rebuilt meanwhile with another count of circles ends the throw.
+        if !self.thrown.is_empty() && !self.touching {
+            let mut v = core::mem::take(&mut self.thrown);
+            let n = self.deck.n();
+            if v.len() == n {
                 let t = ferros_sys::now();
-                self.push_apart(Some(i));
+                // World units ×256 to a pixel under this camera (`Cam::delta`).
+                let k = libm::sqrt((self.cam.c * self.cam.c + self.cam.s * self.cam.s) as f64) * 1024. / self.cam.z as f64;
+                let cut = frame() * frame() * k;
+                let mut moved = alloc::vec![false; n];
+                for i in 0..n {
+                    let m = libm::sqrt(v[i].0 * v[i].0 + v[i].1 * v[i].1);
+                    // WHY: friction ends at rest; past it the circle would be pushed backward and never settle (as `Ghost::step`).
+                    v[i] = if m > cut { (v[i].0 * (m - cut) / m, v[i].1 * (m - cut) / m) } else { (0., 0.) };
+                    let (dx, dy) = (floor_i64(v[i].0), floor_i64(v[i].1));
+                    if v[i] == (0., 0.) {
+                        continue;
+                    }
+                    if self.fits_when_out(i, dx, dy) {
+                        self.deck.circles[i].at.x += dx;
+                        self.deck.circles[i].at.y += dy;
+                        moved[i] = true;
+                    } else {
+                        v[i] = (0., 0.);
+                    }
+                }
+                let mut p: Vec<(f64, f64)> = self.deck.circles.iter().map(|c| (c.at.x as f64, c.at.y as f64)).collect();
+                let r: Vec<f64> = self.deck.circles.iter().map(|c| (c.r << 8) as f64).collect();
+                let mut hit = alloc::vec![false; n];
+                // The air between two rims is the push's own, four world units.
+                gesture::knock(&mut p, &mut v, &r, (4 << 8) as f64, &mut hit);
+                for i in 0..n {
+                    if hit[i] {
+                        self.deck.circles[i].at.x = floor_i64(p[i].0);
+                        self.deck.circles[i].at.y = floor_i64(p[i].1);
+                    }
+                    if hit[i] || moved[i] {
+                        self.deck.circles[i].arranged = true;
+                        self.send_move(i);
+                    }
+                }
                 PUSH_TICKS.fetch_add(ferros_sys::now().wrapping_sub(t), core::sync::atomic::Ordering::Relaxed);
-                self.thrown = Some((i, g));
+                if v.iter().any(|w| *w != (0., 0.)) {
+                    self.thrown = v;
+                }
             }
         }
         let flying = self.step_cam();
         let travelling = self.step_travel();
         // The WiFi network's view on its way up above the keyboard, or back down (wifi.rs).
         let lifting = self.wifi.lift_step();
-        self.page_dx != 0 || self.fling != 0. || self.spring.is_some() || self.ghosts.iter().any(Option::is_some) || self.thrown.is_some() || self.knob.is_some() || flying || travelling || lifting
+        self.page_dx != 0 || self.fling != 0. || self.spring.is_some() || self.ghosts.iter().any(Option::is_some) || !self.thrown.is_empty() || self.knob.is_some() || flying || travelling || lifting
     }
 
     /// A screenshot (owner, 2026-11-18: "screenshot is the two finger slide"; WINDOWS.md "Screenshot"): the display takes the screen as it is and keeps it as the offer, the clipboard's one held item (display op 84, the system's alone). Acknowledged on the glass at once: both helm buttons lit full while the fingers stay, and faded by the display from the lift (`helm_draw` halves the light each pass), no timer. Said on the console.
@@ -9380,7 +9410,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         panned: false,
         speed: gesture::Speed::new(),
         ghosts: [None; gesture::SLOTS],
-        thrown: None,
+        thrown: Vec::new(),
         trail_at: alloc::vec::Vec::new(),
         trail_xy: alloc::vec::Vec::new(),
         trail_n: 0,
@@ -10518,7 +10548,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             map.fling = 0.;
             map.panned = false;
             map.ghosts = [None; gesture::SLOTS];
-            map.thrown = None;
+            map.thrown.clear();
             // A travel with no flight (an undo of circles moved, the camera where it was) is paused the same way and goes on at the lift: until 2026-12-10 only a flight kept the settle, so a finger landing on such a travel, Back's own next tap among them, left the circles standing part of the way and the travel held until some other motion stepped it.
             map.settling = map.target.is_some() || map.travel.is_some();
             // A finger down during a flight between two scenes on the plane: the rest of it is drawn whole, so a pan or a circle moved under the finger shows as it happens (the display's images hold neither); its next whole frame ends the display's flight.
@@ -10901,8 +10931,11 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 // The target acted and the deck is back as it stood: nothing is thrown.
                 throw = None;
             }
-            if throw.is_some() {
-                map.thrown = throw;
+            if let Some((i, g)) = throw {
+                // The finger's speed on the glass as the circle's in the world (`Cam::delta`, on the speed's fractions too).
+                let k = 1024. / map.cam.z as f64;
+                map.thrown = alloc::vec![(0., 0.); map.deck.n()];
+                map.thrown[i] = ((map.cam.c as f64 * g.vx + map.cam.s as f64 * g.vy) * k, (map.cam.c as f64 * g.vy - map.cam.s as f64 * g.vx) * k);
                 map.settling = true;
                 map.frame_seen = Some(frame_count);
             }

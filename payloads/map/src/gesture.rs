@@ -197,6 +197,48 @@ impl Speed {
     }
 }
 
+/// Hard round things knocking each other (owner, 2026-12-23: "we either make proper momentum transfer with sizes or we don't do it. a tiny pck thrown thru a big stack knocks everything out of the way"; "a teency puck can destroy a big ass kist").
+/// `p` the centres, `v` each one's speed a frame, `r` the radii, all in one unit; `air` the gap kept between two rims.
+/// A thing's mass is its area, the radius squared. Two that overlap are set apart along the line between their centres, each by the other's share of the two masses, so the heavy one gives way least; and if they were closing, they trade momentum along that line as two hard balls do, none of it lost: the sum of mass times speed is the same after as before, and so is the sum of mass times speed squared.
+/// `moved` is set for each one touched. Eight rounds at most, as the deck's push has, for a chain of touching things.
+pub fn knock(p: &mut [(f64, f64)], v: &mut [(f64, f64)], r: &[f64], air: f64, moved: &mut [bool]) {
+    for _ in 0..8 {
+        let mut any = false;
+        for a in 0..p.len() {
+            for b in a + 1..p.len() {
+                let (dx, dy) = (p[b].0 - p[a].0, p[b].1 - p[a].1);
+                let want = r[a] + r[b] + air;
+                let d2 = dx * dx + dy * dy;
+                if d2 >= want * want {
+                    continue;
+                }
+                any = true;
+                let d = libm::sqrt(d2);
+                // WHY: two centres on one point have no line between them, and the division would make every place of both not a number; they part along x, as the deck's push parts them.
+                let (ux, uy) = if d > 0. { (dx / d, dy / d) } else { (1., 0.) };
+                let (ma, mb) = (r[a] * r[a], r[b] * r[b]);
+                // Each one's share is the other's mass over both: the light one moves most.
+                let (sa, sb) = (mb / (ma + mb), ma / (ma + mb));
+                let gap = want - d;
+                p[a] = (p[a].0 - ux * gap * sa, p[a].1 - uy * gap * sa);
+                p[b] = (p[b].0 + ux * gap * sb, p[b].1 + uy * gap * sb);
+                // How fast they close along the line; parting already, they keep their speeds.
+                let vn = (v[b].0 - v[a].0) * ux + (v[b].1 - v[a].1) * uy;
+                if vn < 0. {
+                    let j = -2. * vn;
+                    v[a] = (v[a].0 - ux * j * sa, v[a].1 - uy * j * sa);
+                    v[b] = (v[b].0 + ux * j * sb, v[b].1 + uy * j * sb);
+                }
+                moved[a] = true;
+                moved[b] = true;
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+}
+
 /// A finger that lifted from the plane, going on (owner, 2026-12-22: "the finger motion continues and subtracts one pixel per frame from the velocity (or adds, if it's negative)"; "if the first finger is moving at ten ... and the other is at fifteen, it goes 14,13,12,11,10,10,10,10 upon second finger up"): where it is on the glass and how fast it goes, in pixels and pixels a shown frame.
 /// The plane follows it with the fingers still down as if it were one of them, so the move, the zoom and the turn they were making together all carry on and die away together; with none down it is the fling.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -496,6 +538,44 @@ mod tests {
             a.push(0., 0., 8);
         }
         assert_eq!(a.get(8.), (0., 0.));
+    }
+
+    #[test]
+    fn a_small_thing_bounces_off_a_big_one() {
+        // Radius 1 at 101 a frame into radius 10 at rest, head on: masses 1 and 100, so the big one leaves at 2 and the small one comes back at 99.
+        let mut p = [(0., 0.), (10., 0.)];
+        let mut v = [(101., 0.), (0., 0.)];
+        let r = [1., 10.];
+        let mut moved = [false; 2];
+        knock(&mut p, &mut v, &r, 0., &mut moved);
+        assert!((v[0].0 + 99.).abs() < 1e-9 && (v[1].0 - 2.).abs() < 1e-9, "{v:?}");
+        assert_eq!(moved, [true, true]);
+        // Set apart to touching, the small one giving 100 parts of 101 of the overlap.
+        assert!((p[1].0 - p[0].0 - 11.).abs() < 1e-9, "{p:?}");
+        assert!((p[1].0 - 10. - 1. / 101.).abs() < 1e-9, "{p:?}");
+        // Momentum and energy as before: 101 and 101 squared.
+        let (m, e) = (v[0].0 + 100. * v[1].0, v[0].0 * v[0].0 + 100. * v[1].0 * v[1].0);
+        assert!((m - 101.).abs() < 1e-9 && (e - 101. * 101.).abs() < 1e-6, "{m} {e}");
+    }
+
+    #[test]
+    fn two_alike_trade_speeds_and_the_parting_keep_theirs() {
+        let mut p = [(0., 0.), (1.5, 0.)];
+        let mut v = [(4., 0.), (0., 0.)];
+        let mut moved = [false; 2];
+        knock(&mut p, &mut v, &[1., 1.], 0., &mut moved);
+        assert_eq!(v, [(0., 0.), (4., 0.)]);
+        // Overlapping but parting: set apart, the speeds untouched.
+        let mut p = [(0., 0.), (1.5, 0.)];
+        let mut v = [(-1., 0.), (2., 0.)];
+        knock(&mut p, &mut v, &[1., 1.], 0., &mut moved);
+        assert_eq!(v, [(-1., 0.), (2., 0.)]);
+        assert_eq!(p, [(-0.25, 0.), (1.75, 0.)]);
+        // Apart: nothing touched.
+        let mut moved = [false; 2];
+        let mut p = [(0., 0.), (3., 0.)];
+        knock(&mut p, &mut v, &[1., 1.], 0.5, &mut moved);
+        assert_eq!((p, moved), ([(0., 0.), (3., 0.)], [false, false]));
     }
 
     #[test]
