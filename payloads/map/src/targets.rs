@@ -8,6 +8,7 @@
 //!
 //! Dropped on a target, the item and everything it pushed go back exactly where they stood before the drag (owner: "previous deck arrangement should restore after the target is dropped"), then the target acts.
 //! The targets grow and shrink on shown frames (`spring`, C¹, no timer), drawn and hit by one rule: a disc about its corner (or the top's centre) of radius `level` × a quarter of the span, the one under the finger lit.
+//! Lit is a level of its own on the same spring (owner, 2026-12-23: "Would also be nice if it brightened and saturated and got a smidge bigger when you're over it"): as it rises the disc goes from the theme's plane to its lit colour, its edge and word with it, and swells by 2^-SWELL of its radius; the hit rule stays the disc unswollen.
 //! The helm's own marks fade as the targets grow (display op 54, corner 10), so nothing is drawn over them.
 
 use super::*;
@@ -20,6 +21,61 @@ pub const STOP: u8 = 3;
 /// A target's radius whole: the span over 2^SHARE (a quarter).
 const SHARE: u32 = 2;
 
+/// How much a lit target swells: its radius over 2^SWELL (a sixteenth).
+const SWELL: u32 = 4;
+
+/// A level on the deck's spring: where it is, where it goes, and the spring's start (the offset from the goal and the speed when the goal last changed, and the frames since).
+#[derive(Default, Clone, Copy)]
+struct Ease {
+    level: f64,
+    goal: f64,
+    seg: (f64, f64, i32),
+}
+
+impl Ease {
+    /// The spring toward `goal` from where the level is now, at its speed now.
+    fn to(&mut self, goal: f64) {
+        let (x, v) = spring(self.seg.0, self.seg.1, self.seg.2);
+        let level = self.goal + x;
+        self.goal = goal;
+        self.seg = (level - goal, v, 0);
+        self.level = level;
+    }
+
+    fn moving(&self) -> bool {
+        self.level != self.goal || self.seg.1 != 0.
+    }
+
+    /// `steps` shown frames on.
+    fn step(&mut self, steps: i32) {
+        if !self.moving() {
+            return;
+        }
+        let t = self.seg.2 + steps;
+        let (x, v) = spring(self.seg.0, self.seg.1, t);
+        // At rest once under a 256th of the way and of a 256th a frame: nothing more would show.
+        if x.abs() < 1. / (1 << 8) as f64 && v.abs() < 1. / (1 << 8) as f64 {
+            self.level = self.goal;
+            self.seg = (0., 0., 0);
+        } else {
+            self.level = self.goal + x;
+            self.seg.2 = t;
+        }
+    }
+}
+
+/// The colour `t` of the way from `a` to `b` (G#RRGGBB codes at gamma 2), mixed as light: each channel's code squared, mixed, and its root taken.
+/// A `t` a little outside 0 to 1 (the spring's overshoot) gives a channel a little outside its range, which the cast to a byte ends at the range's end.
+fn toward(a: u32, b: u32, t: f64) -> u32 {
+    let ch = |sh: u32| {
+        let (x, y) = ((a >> sh & 255) as f64, (b >> sh & 255) as f64);
+        let l = x * x + (y * y - x * x) * t;
+        // WHY the floor at nought: an overshoot under 0 from a dark channel would hand the root a negative.
+        (libm::sqrt(l.max(0.)) as u8 as u32) << sh
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
 /// The deck as it stood when a drag began: the circle dragged, and every circle's place and whether it was arranged (the deck's circles in their order then). Until 2026-12-04 the pack's scatter too, which the deck's undo has replaced (undo.rs): the drop puts the deck back as it stood, so its rest is no step.
 pub struct Before {
     pub i: usize,
@@ -30,10 +86,10 @@ pub struct Before {
 pub struct Drop {
     /// The drag going on, and the deck before it.
     pub held: Option<Before>,
-    /// How far the targets have grown (0 to 1) and their speed a frame; where they go (1 while a drag goes on); the spring's start: the offset from the goal and the speed when the goal last changed, and the frames since.
-    level: f64,
-    goal: f64,
-    seg: (f64, f64, i32),
+    /// How far the targets have grown (0 to 1; 1 while a drag goes on).
+    grow: Ease,
+    /// How lit each target is (0 to 1), by its place in `drop_places`: 1 for the one under the finger.
+    glow: [Ease; 3],
     /// The target under the finger, 0 none.
     lit: u8,
     /// Whether this drag's item runs: Stop and Restart show for it.
@@ -47,7 +103,21 @@ pub struct Drop {
 impl Drop {
     /// Whether the targets are still growing or shrinking: the loop steps them a shown frame at a time until they rest.
     pub fn moving(&self) -> bool {
-        self.level != self.goal || self.seg.1 != 0.
+        self.grow.moving() || self.glow.iter().any(|g| g.moving())
+    }
+
+    /// The target under the finger is `lit` (0 none): each target's glow on its way there.
+    fn light(&mut self, lit: u8) {
+        if !self.moving() {
+            self.frame_seen = None;
+        }
+        self.lit = lit;
+        for (k, g) in self.glow.iter_mut().enumerate() {
+            let goal = if lit == k as u8 + 1 { 1. } else { 0. };
+            if g.goal != goal {
+                g.to(goal);
+            }
+        }
     }
 }
 
@@ -60,26 +130,24 @@ impl Map {
         let item = self.kist(i).map(|k| (k.capsule, k.is_puck()));
         self.drop.runs = item.is_some_and(|(c, puck)| if puck { self.pucks_up.contains(&c) && self.live.as_ref().is_none_or(|l| l.contains(&c)) } else { self.kist_state(&c).is_some_and(|s| s.0 == Msg::Running) });
         self.drop.held = Some(Before { i, places: self.deck.circles.iter().map(|c| (c.at, c.arranged)).collect() });
-        self.drop.lit = 0;
+        self.drop.light(0);
         self.drop_goal(1.);
     }
 
     /// The drag ended without a drop, or became something else (a second finger): the targets go, the deck as the drag left it.
     pub fn drop_cancel(&mut self) {
         if self.drop.held.take().is_some() {
-            self.drop.lit = 0;
+            self.drop.light(0);
             self.drop_goal(0.);
         }
     }
 
     /// The spring toward `goal` from where the targets are now, at their speed now.
     fn drop_goal(&mut self, goal: f64) {
-        let (x, v) = spring(self.drop.seg.0, self.drop.seg.1, self.drop.seg.2);
-        let level = self.drop.goal + x;
-        self.drop.goal = goal;
-        self.drop.seg = (level - goal, v, 0);
-        self.drop.level = level;
-        self.drop.frame_seen = None;
+        if !self.drop.moving() {
+            self.drop.frame_seen = None;
+        }
+        self.drop.grow.to(goal);
     }
 
     /// One shown frame of the targets' spring. True while they still move.
@@ -95,18 +163,12 @@ impl Map {
         if steps <= 0 {
             return true;
         }
-        let t = self.drop.seg.2 + steps;
-        let (x, v) = spring(self.drop.seg.0, self.drop.seg.1, t);
-        // At rest once under a 256th of the way and of a 256th a frame: nothing more would show.
-        if x.abs() < 1. / (1 << 8) as f64 && v.abs() < 1. / (1 << 8) as f64 {
-            self.drop.level = self.drop.goal;
-            self.drop.seg = (0., 0., 0);
-        } else {
-            self.drop.level = self.drop.goal + x;
-            self.drop.seg.2 = t;
+        self.drop.grow.step(steps);
+        for g in &mut self.drop.glow {
+            g.step(steps);
         }
         // The helm's marks fade as the targets grow (display op 54, corner 10). WHY the bounds: the spring may overshoot a little past 0 or 1; the level sent is the field's range.
-        let hide = (self.drop.level.clamp(0., 1.) * 65535.) as u16;
+        let hide = (self.drop.grow.level.clamp(0., 1.) * 65535.) as u16;
         if hide != self.drop.hide_sent {
             self.drop.hide_sent = hide;
             let l = hide.to_le_bytes();
@@ -138,10 +200,12 @@ impl Map {
         }
         let (places, rt) = self.drop_places();
         // WHY the floor: a drag that begins while the targets are still shrinking from the last starts from the spring's small overshoot below 0, and a negative radius squared would light a target the glass does not show.
-        let r = rt * self.drop.level.max(0.);
+        let r = rt * self.drop.grow.level.max(0.);
         let lit = places.iter().find(|&&(what, cx, cy)| self.drop_shows(what) && (x as f64 - cx) * (x as f64 - cx) + (y as f64 - cy) * (y as f64 - cy) < r * r).map_or(0, |p| p.0);
         let changed = lit != self.drop.lit;
-        self.drop.lit = lit;
+        if changed {
+            self.drop.light(lit);
+        }
         changed
     }
 
@@ -149,7 +213,7 @@ impl Map {
     pub fn drop_lift(&mut self) -> Option<&'static str> {
         let lit = self.drop.lit;
         let before = self.drop.held.take()?;
-        self.drop.lit = 0;
+        self.drop.light(0);
         self.drop_goal(0.);
         if lit == 0 {
             return None;
@@ -268,26 +332,27 @@ impl Map {
 
     /// Whether any target shows (grown past nothing, held or on its way out): a frame then draws them over the deck.
     pub fn drop_up(&self) -> bool {
-        self.drop.level > 0.
+        self.drop.grow.level > 0.
     }
 
     /// The targets into the deck's frame, front to back: each one's word, then its disc, then its edge; nothing at rest.
     /// First in the frame, so in front of every circle, the dragged one included: the display keeps these ops in a layer in front of the pucks' circles the GPU composes (display main.rs `over_frame`, docs/PUCK-LAYERS.md "The deck's overlay").
     pub fn drop_draw(&self, b: &mut Batch) {
-        if self.drop.level <= 0. {
+        if self.drop.grow.level <= 0. {
             return;
         }
         let (places, rt) = self.drop_places();
-        let level = self.drop.level;
+        let level = self.drop.grow.level;
         let th = ferros_sys::theme::current();
         // WHY the bounds: the spring overshoots a little past 1; the opacity is the field's range.
         let alpha = (level.clamp(0., 1.) * 255.) as u8;
-        for &(what, cx, cy) in &places {
+        for (k, &(what, cx, cy)) in places.iter().enumerate() {
             if !self.drop_shows(what) {
                 continue;
             }
-            let r = rt * level;
-            let lit = self.drop.lit == what;
+            // How lit this one is, and the disc swollen by it.
+            let lit = self.drop.glow[k].level;
+            let r = rt * level * (1. + lit / (1 << SWELL) as f64);
             // The word at the middle of what shows of the disc, on its corner's diagonal, sized by the disc.
             let (wx, wy) = match what {
                 ABOUT => (cx + r * 0.42, cy + r * 0.42),
@@ -300,9 +365,9 @@ impl Map {
                 _ => Msg::Stop,
             });
             let px = (rt * (1. / (1 << 3) as f64)) as u16;
-            b.turned(wx as i64, wy as i64, px, if lit { th.plane } else { th.text }, alpha, 1 << 14, 0, word);
-            b.disc(cx as i64, cy as i64, r as i64, if lit { th.lit } else { th.plane });
-            b.disc(cx as i64, cy as i64, r as i64 + 2, if lit { th.text } else { th.ring });
+            b.turned(wx as i64, wy as i64, px, toward(th.text, th.plane, lit), alpha, 1 << 14, 0, word);
+            b.disc(cx as i64, cy as i64, r as i64, toward(th.plane, th.lit, lit));
+            b.disc(cx as i64, cy as i64, r as i64 + 2, toward(th.ring, th.text, lit));
         }
     }
 }
