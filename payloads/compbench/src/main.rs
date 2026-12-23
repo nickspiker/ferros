@@ -7,6 +7,7 @@
 //! Grant slots: 0 console, 1 gpu (use), 2 its GPU block (grown to 2^28 bytes).
 //! Since 2026-11-21 also the noise in its parallel form (noise.rs, kernel.rs `record_par`: a workgroup a half-row, its scan in shared storage), measured and checked on the device in mode 0 beside the serial kernels, and the memory floor (a pane copied).
 //! Mode 25 (2026-12-09, docs/PUCK-LAYERS.md): one puck's circle composed into a phase by five kernels (circle.rs), each checked against the first and timed over 2^10 jobs; its own kernels loaded in place of the rest.
+//! Mode 26 (2026-12-23): the display's op 86 sent with the second byte and its answer said, for the development measures that op holds (64 plus a mask: what a deck job leaves out, gpu.rs `op`); spawn with `--use display` alone, `ferros-bridge spawn compbench.bin 26 <value> --name compbench --use display`.
 //! Modes: none or 0 every measure (the console has the lines); 1 the frame as fast as it goes up to 120 a second on NEON for the seconds given (default 2^4); 2 the same with the GPU making the baked frame and NEON presenting it; 3 the GPU making the phases' words itself; 4 nothing at all for the seconds (the power's floor); 5 and 6 to 9 the clip kernel checked on the device; 10 the queue's uniforms against calls over 2^10 jobs, 11 a NEON patch ending mid-line then a GPU job writing the rest of its lines, 2^6 times each way, 12 where any byte changed under such a patch would come from, 13 data the CPU writes between jobs (a pane, the same uniforms every job) over 2^10 jobs each way (GPU-KISTS.md section 3, "The queue's uniforms read stale"); 14 as 2 and 15 as 3 with the parallel kernels; 16 the whole frame into one phase a job (the phases in turn) at up to 120 a second, one job at a time, 17 the same with two in flight, 18 a hostile client beside them (whole-frame jobs back to back, two in flight; GPU-COMPOSE.md step 0); for 16 to 18 a third byte of 1 runs it as a kist (the service's op 7); 19 to 21 probe the display's GPU view (step 1, `view_test`); 23 a full-screen BAKED window scrolled on its ring (step 2's bench client, `window`); 24 the same window in the layered form, a chrome, the content and the noise (step 4's, `layered`). The rects and patches of mode 0 run thru calls, chosen while the queue read stale uniforms (fixed 2026-11-21 by `ferros_gpuq::END_FLUSH`).
 #![no_std]
 #![no_main]
@@ -21,6 +22,8 @@ mod tables;
 mod noise;
 #[allow(dead_code)]
 mod circle;
+// The display names its vector intrinsics `crate::simd` since ce28afcc (the device's own or ferros_neon's on a page); here it is the device's, as in the GPU driver.
+use core::arch::aarch64 as simd;
 #[path = "../../display/src/neon.rs"]
 #[allow(dead_code)]
 mod neon;
@@ -517,6 +520,14 @@ extern "C" fn compbench_main(grants: u64, input: u64, input_len: u64) -> ! {
     // A kist is started by a tap, with no input: it runs the circle benchmark (mode 25) once and ends.
     let mode = byte(input, input_len, 0).unwrap_or(if cfg!(feature = "kist") { 25 } else { 0 });
     let seconds = byte(input, input_len, 1).map_or(1 << 4, |s| s as u64);
+    // Mode 26: the display's op 86 with the second byte, its answer said, and nothing else: no GPU, no block (the display in grant slot 1, `--use display` alone).
+    if mode == 26 {
+        let what = byte(input, input_len, 1).unwrap_or(3);
+        let mut r = [1u8; 3];
+        let got = ferros_sys::call(cap(grants, 1), &[86, what], &mut r);
+        say!("compbench: the display's op 86 with A#{what} answered A#{got} bytes: status A#{}, on A#{}, state A#{}\n", r[0], r[1], r[2]);
+        exit(0);
+    }
     unsafe { GRANTS_GPU = cap(grants, S_GPU) };
     if ferros_sys::gpu_block_ask(cap(grants, S_BLOCK), BLOCK_LOG2).is_none() {
         say!("compbench: the GPU block did not grow to A#{} MiB\n", 1u64 << (BLOCK_LOG2 - 20));
