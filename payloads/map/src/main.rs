@@ -2289,6 +2289,12 @@ struct Map {
     speed: gesture::Speed,
     /// The fingers that lifted from the plane and go on (gesture.rs `Ghost`), by the contact slot each held: the plane follows them with the fingers still down (the loop's plane branches), and alone once none is (`step`).
     ghosts: [Option<gesture::Ghost>; gesture::SLOTS],
+    /// A circle thrown (owner, 2026-12-22: "when you drag and release a deck item... should we do the same? then it becomes billards"; "Go with the throwing of deck items"): the circle one finger was dragging when it lifted, and that finger going on (gesture.rs `Ghost`). The circle follows it as it followed the finger, pushing the others aside, until the fling's friction brings it to rest or the deck's edge refuses it (`step`).
+    thrown: Option<(usize, gesture::Ghost)>,
+    /// Where every circle stood on the glass at each frame drawn while fingers were down or the deck was moving after them, development builds only (owner, 2026-12-22: "there's jerks here and there so not sure if there's an easy way to log each deck item position for each frame"): each frame's time (`trail_at`, timer ticks) and each circle's centre in panel pixels (`trail_xy`, `trail_n` a frame), said whole on the console once the deck rests (`trail_say`) and never while it moves, so the saying is in no frame it measures.
+    trail_at: alloc::vec::Vec<u64>,
+    trail_xy: alloc::vec::Vec<(f32, f32)>,
+    trail_n: usize,
     /// Each page's content height as last laid out, for how far it scrolls.
     page_h: [i64; PAGES.len()],
     /// The console's text the Log page holds: the kernel's ring as it keeps it, read since `LOG_AT` (`log_take`).
@@ -4616,6 +4622,19 @@ impl Map {
     /// Landed on an open circle, the frame is its region (COMPOSITOR.md "The open circle is an app's region"): the ground and the scene made once by the display, the page in front of them, only what changed drawn and published. Flying, or on the plane, every frame is drawn whole.
     fn draw(&mut self) {
         let t_draw0 = ferros_sys::now();
+        // The trail (`trail_at`): this frame's place for every circle. A deck whose circles changed in number starts it again, so every frame kept has the same circles.
+        if DEV && self.view == View::Map && (self.touching || self.settling) {
+            if self.trail_n != self.deck.n() {
+                self.trail_at.clear();
+                self.trail_xy.clear();
+                self.trail_n = self.deck.n();
+            }
+            self.trail_at.push(t_draw0);
+            for i in 0..self.deck.n() {
+                let (gx, gy) = self.cam.glass(self.deck.circles[i].at.x as f64, self.deck.circles[i].at.y as f64);
+                self.trail_xy.push(((self.w / 2) as f32 + gx as f32, (self.h / 2) as f32 + gy as f32));
+            }
+        }
         let mut b = Batch::new();
         // Off the permissions page, its "since you last looked" is let go: the next visit looks again.
         if !(matches!(self.view, View::Open(0)) && PAGES[self.page] == "permissions") {
@@ -7877,6 +7896,39 @@ impl Map {
         self.settling = self.page_dx != 0 || self.fling != 0. || self.spring.is_some() || self.knob.is_some();
     }
 
+    /// The trail said and emptied (`trail_at`): a line of how many frames and the gaps between them, then a line a frame, its microseconds since the frame before and every circle's centre in panel pixels, in the deck's order.
+    fn trail_say(&mut self) {
+        let n = self.trail_n;
+        let us = |a: u64, b: u64| b.wrapping_sub(a) * 1_000_000 / ferros_sys::freq();
+        if self.trail_at.len() >= 2 && n > 0 {
+            let (first, last) = (self.trail_at[0], self.trail_at[self.trail_at.len() - 1]);
+            let (mut short, mut long) = (u64::MAX, 0u64);
+            for w in self.trail_at.windows(2) {
+                let g = us(w[0], w[1]);
+                if g < short {
+                    short = g;
+                }
+                if g > long {
+                    long = g;
+                }
+            }
+            let mut l = alloc::string::String::new();
+            let _ = write!(l, "map: trail: {} frames of {} circles in {} us, the gaps between them {} us shortest and {} longest\n", self.trail_at.len(), n, us(first, last), short, long);
+            console(self.grants, l.as_bytes());
+            for (k, row) in self.trail_xy.chunks_exact(n).enumerate() {
+                l.clear();
+                let _ = write!(l, "map: trail {} +{}:", k, if k == 0 { 0 } else { us(self.trail_at[k - 1], self.trail_at[k]) });
+                for &(x, y) in row {
+                    let _ = write!(l, " {:.1},{:.1}", x, y);
+                }
+                l.push('\n');
+                console(self.grants, l.as_bytes());
+            }
+        }
+        self.trail_at.clear();
+        self.trail_xy.clear();
+    }
+
     /// The plane moved as the points on it moved since the last pass (`ps` to `cs`, panel pixels, the same point at the same place in both; fingers down and fingers that lifted and go on, alike): one point, the plane follows it; two or more, their best-fit move, zoom and turn (gesture.rs `fit`) about their centroid, so what is under the fingers stays under them.
     /// Whether the plane was moved: not while several points stand within eight pixels of each other, where their spread says nothing of a zoom or a turn.
     fn plane_follow(&mut self, ps: &[(i64, i64)], cs: &[(i64, i64)]) -> bool {
@@ -7949,11 +8001,27 @@ impl Map {
                 self.ghosts = [None; gesture::SLOTS];
             }
         }
+        // A circle thrown: its finger goes on to rest, and the circle with it as under the finger (the loop's one-finger move of a circle), pushing the others aside.
+        // It ends where the deck's edge refuses the next step (everything must still fit at the zoom-out limit, `fits_when_out`), as a drag stops there, and if the deck was rebuilt meanwhile with fewer circles than its index.
+        if let Some((i, mut g)) = self.thrown.filter(|_| !self.touching) {
+            let was = (libm::floor(g.x) as i64, libm::floor(g.y) as i64);
+            let going = g.step(0., 0., 1., frame() * frame());
+            let (dx, dy) = self.cam.delta(libm::floor(g.x) as i64 - was.0, libm::floor(g.y) as i64 - was.1);
+            self.thrown = None;
+            if going && i < self.deck.n() && self.fits_when_out(i, dx, dy) {
+                self.deck.circles[i].at.x += dx;
+                self.deck.circles[i].at.y += dy;
+                self.send_move(i);
+                self.deck.circles[i].arranged = true;
+                self.push_apart(Some(i));
+                self.thrown = Some((i, g));
+            }
+        }
         let flying = self.step_cam();
         let travelling = self.step_travel();
         // The WiFi network's view on its way up above the keyboard, or back down (wifi.rs).
         let lifting = self.wifi.lift_step();
-        self.page_dx != 0 || self.fling != 0. || self.spring.is_some() || self.ghosts.iter().any(Option::is_some) || self.knob.is_some() || flying || travelling || lifting
+        self.page_dx != 0 || self.fling != 0. || self.spring.is_some() || self.ghosts.iter().any(Option::is_some) || self.thrown.is_some() || self.knob.is_some() || flying || travelling || lifting
     }
 
     /// A screenshot (owner, 2026-11-18: "screenshot is the two finger slide"; WINDOWS.md "Screenshot"): the display takes the screen as it is and keeps it as the offer, the clipboard's one held item (display op 84, the system's alone). Acknowledged on the glass at once: both helm buttons lit full while the fingers stay, and faded by the display from the lift (`helm_draw` halves the light each pass), no timer. Said on the console.
@@ -9275,6 +9343,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         panned: false,
         speed: gesture::Speed::new(),
         ghosts: [None; gesture::SLOTS],
+        thrown: None,
+        trail_at: alloc::vec::Vec::new(),
+        trail_xy: alloc::vec::Vec::new(),
+        trail_n: 0,
         page_h: [0; PAGES.len()],
         log: Vec::new(),
         log_follow: true,
@@ -10347,8 +10419,17 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         report_was = report_at;
         // Each finger's own travel this pass, for the speed it has when it lifts; one that has just landed starts from nothing.
         // A finger that lifted from the plane goes on from where it was last seen at that speed (gesture.rs `Ghost`): while the plane was the fingers' (moved past the slop, no circle or puck in hand, no flight, no corner's gesture). A finger landing takes the plane back from any that go on, as a touch stops a fling.
+        // A circle's one finger lifting: the throw it may start, taken up at the lift below unless the circle was dropped on a target.
+        let mut throw = None;
         for id in 0..gesture::SLOTS {
             match (prev[id].0, cur[id].0) {
+                (true, false) if down && moved && corner == 0 && held == 0 && grab_n == 1 && puck_drag.is_none() && map.view == View::Map && map.target.is_none() && grab.is_some_and(|i| i < map.deck.n()) => {
+                    let (vx, vy) = fspeed[id].get(frame_ticks());
+                    throw = grab.map(|i| (i, gesture::Ghost { x: prev[id].1 as f64, y: prev[id].2 as f64, vx, vy }));
+                    let mut l = Line::new();
+                    let _ = write!(l, "map: finger {} lifted from a circle at {} {}, the circle thrown at {:.1} {:.1} px a frame\n", id, prev[id].1, prev[id].2, vx, vy);
+                    console(grants, l.as_str().as_bytes());
+                }
                 (true, true) => fspeed[id].push((cur[id].1 - prev[id].1) as f64, (cur[id].2 - prev[id].2) as f64, ticks_now),
                 (false, true) => {
                     fspeed[id] = gesture::Speed::new();
@@ -10400,6 +10481,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             map.fling = 0.;
             map.panned = false;
             map.ghosts = [None; gesture::SLOTS];
+            map.thrown = None;
             // A travel with no flight (an undo of circles moved, the camera where it was) is paused the same way and goes on at the lift: until 2026-12-10 only a flight kept the settle, so a finger landing on such a travel, Back's own next tap among them, left the circles standing part of the way and the travel held until some other motion stepped it.
             map.settling = map.target.is_some() || map.travel.is_some();
             // A finger down during a flight between two scenes on the plane: the rest of it is drawn whole, so a pan or a circle moved under the finger shows as it happens (the display's images hold neither); its next whole frame ends the display's flight.
@@ -10779,6 +10861,13 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             if let Some(said) = map.drop_lift() {
                 console(grants, said.as_bytes());
                 console(grants, b"\n");
+                // The target acted and the deck is back as it stood: nothing is thrown.
+                throw = None;
+            }
+            if throw.is_some() {
+                map.thrown = throw;
+                map.settling = true;
+                map.frame_seen = Some(frame_count);
             }
             // Fingers up: the world back to zoom one, then whatever moved (or everything, after a rescale) into the vault, and the view if it changed. The same picture is drawn once more in the rescaled world, so the display holds a frame that matches its scene (its clock redraws replay it).
             // Not while a circle is open or the camera flies: the rescale would move the world under the page and the flight's target.
@@ -11075,6 +11164,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         // The drop targets growing or shrinking, a shown frame at a time, held or not; drawn when they moved.
         if map.drop_step(frame_count) {
             map.draw();
+        }
+        // The trail of a motion that has ended (development builds; `Map::trail_say`): no finger down and nothing moving.
+        if held == 0 && !map.settling && !map.trail_at.is_empty() {
+            map.trail_say();
         }
         // The settings moving after the lift, stepped once per frame the panel started since the last step (owner, 2026-11-05: "count frames and not rendered frames so the animation stays smooth if we miss a frame"): a pass that missed frames steps them all, then draws once. Each draw arms the next frame, so the count moves while anything does. Settled, the loop goes back to resting.
         if held == 0 && map.settling {
