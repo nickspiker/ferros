@@ -7,6 +7,8 @@
 #![no_main]
 
 // The display's present stage itself (its NEON path and its tables), compiled here so the GPU's version is checked against the code the device runs.
+// The display names its vector intrinsics `crate::simd` since ce28afcc (the device's own or ferros_neon's on a page); here it is the device's.
+use core::arch::aarch64 as simd;
 #[path = "../../display/src/neon.rs"]
 #[allow(dead_code)]
 mod neon;

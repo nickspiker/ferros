@@ -340,14 +340,15 @@ pub fn cam_view_map(va: usize, pa: usize, cached: bool) {
     *e = if cached { pool(vhe(), pa, BLOCK) | UXN | AP_RO } else { dma_pool(vhe(), pa, BLOCK) | AP_RO };
 }
 
-/// The most GPU memory one client may hold (2026-11-13, the coordinator's call, the owner may resize it: a power of two of at least a frame): its block, frames of the pool on demand (process.rs `block_grow`). Mahere at the 8a's 1080 x 2400 names up to 376 cells of a MiB at full detail, which 384 MiB would not quite hold beside its frame regions; 512 MiB does.
-pub const GPU_BLOCK_MOST: usize = 512 << 20;
+/// The most GPU memory one client may hold (2026-11-13, the coordinator's call, the owner may resize it: a power of two of at least a frame): its block, frames of the pool on demand (process.rs `block_grow`). Mahere at the 8a's 1080 x 2400 names up to 376 cells of a MiB at full detail, which 384 MiB would not quite hold beside its frame regions; 512 MiB did.
+/// A GiB since 2026-12-23 (owner, to Mahere's session: "I'd go for more memory. the fps is quite slow when it's high rez"): on komodo's 1344 x 2992 Mahere filled all 445 cell slots of 512 MiB, forgot 67 cells with their slots and read them again from the vault.
+pub const GPU_BLOCK_MOST: usize = 1 << 30;
 /// How many GPU blocks may be held at once: slots of the blocks' window, each `GPU_BLOCK_MOST` of addresses and as many frames as its holder asked for, so the limit costs addresses, not memory.
 pub const GPU_BLOCK_SLOTS: usize = 16;
 /// The GPU blocks' window (2026-11-13, replacing the fixed 128 MiB layer arena at G#9800_0000, which joined the frame pool): `GPU_BLOCK_SLOTS` slots of `GPU_BLOCK_MOST` addresses, slot k at `GPUB_VA.0 + k * GPU_BLOCK_MOST`, each mapping the frames of the block given out on it from its start (process.rs `block_grow`), wherever in the pool they lie, Normal write-back, EL0 read/write, never executable, as the arena was mapped.
 /// A block grows in place (its slot's addresses are reserved whole), so a client's pointers and the offsets it names to its kernels from `ferros_sys::gpu::ARENA_VA` never change; each slot is aligned to `GPU_BLOCK_MOST`, so a block of any power of two at its start is aligned to its size, as a handle's base must be.
 /// A slot never given out is unmapped; a block given back maps the blank frame (process.rs `blank_frame`) in every entry it had, so a thread of its owner still running elsewhere as it ends writes nothing anyone owns.
-/// Eight GiBs from G#58_0000_0000: above the surfaces' window, inside the 39-bit space TTBR0 walks.
+/// Sixteen GiBs from G#58_0000_0000 to G#5C_0000_0000: above the surfaces' window, below the shares' at G#60_0000_0000, inside the 39-bit space TTBR0 walks.
 pub const GPUB_VA: (usize, usize) = (0x58_0000_0000, 0x58_0000_0000 + GPU_BLOCK_SLOTS * GPU_BLOCK_MOST);
 /// The blocks' window's GiBs, each its level-2 table: one 2 MiB block entry per frame of a block, invalid until a block is given out there.
 const GPUB_GIBS: usize = (GPU_BLOCK_SLOTS * GPU_BLOCK_MOST).div_ceil(GIB);

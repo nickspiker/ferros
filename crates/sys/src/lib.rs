@@ -893,7 +893,7 @@ pub mod gpu {
     pub const PHASES_MOST: u64 = 64 << 20;
 
     /// Op 8 on `gpu` (docs/GPU.md "GPU-cached buffers (2026-12-03)"): which of the caller's own memory its GPU space maps cached on the GPU (MEMATTR index 0: write-back in the GPU's L2, snooping nothing) instead of coherent (index 6, the default: every miss snoops the CPU's caches).
-    /// `[8][flags u8: bit 0 the display's phases][surfaces u32: bit k surface slot k][n u8][n × (first frame u32, frames u32)]`, the frames 2 MiB each from the start of the caller's GPU block; the reply `[0]`, or `[1]` (malformed, or no slot).
+    /// `[8][flags u8: bit 0 the display's phases][surfaces u32: bit k surface slot k][n u16][n × (first frame u32, frames u32)]`, the frames 2 MiB each from the start of the caller's GPU block; the reply `[0]`, or `[1]` (malformed, or no slot).
     /// Each request states the whole: what it leaves out is coherent, and a client that never sends one has everything coherent, as before.
     /// The client owns the rule for what it names (GPU.md has it): no CPU cache holds a dirty line of it while a GPU job may hold it, and nothing reads it thru the CPU's caches or a snooping mapping after a GPU write without invalidating first.
     /// The attribute reaches only the caller's own memory, so a client that breaks the rule reads its own stale bytes and shows its own stale pixels, nobody else's.
@@ -903,9 +903,10 @@ pub mod gpu {
     /// The most frames a GPU block holds (`super::GPU_BLOCK_MOST`), and the words of `Cached::frames`, a bit a frame.
     pub const BLOCK_FRAMES: usize = super::GPU_BLOCK_MOST / FRAME as usize;
     pub const BLOCK_FRAME_WORDS: usize = BLOCK_FRAMES.div_ceil(64);
-    /// The longest op 8 request: its fixed 7 bytes and a range for every other frame, the most ranges a block's frames split into.
-    pub const CACHED_REQUEST_MOST: usize = 7 + 8 * BLOCK_FRAMES.div_ceil(2);
-    const _: () = assert!(BLOCK_FRAMES.div_ceil(2) <= u8::MAX as usize && super::SURFACE_SLOTS <= 32, "op 8: its range count fits its byte, its surfaces their word");
+    /// The longest op 8 request: its fixed 8 bytes and a range for every other frame, the most ranges a block's frames split into.
+    /// The count is two bytes since 2026-12-23: one byte held a block to 510 frames, 1020 MiB, and refused a GiB at build.
+    pub const CACHED_REQUEST_MOST: usize = 8 + 8 * BLOCK_FRAMES.div_ceil(2);
+    const _: () = assert!(BLOCK_FRAMES.div_ceil(2) <= u16::MAX as usize && super::SURFACE_SLOTS <= 32, "op 8: its range count fits its two bytes, its surfaces their word");
 
     /// What a client's GPU space maps cached (op 8): the display's phases, its surfaces by slot, its block's frames by their place from the block's start.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -958,28 +959,28 @@ pub mod gpu {
                     j += 1;
                 }
                 // Runs are separated by a frame not cached, so there are at most half the frames of them (rounded up): `out` holds them all.
-                let at = 7 + 8 * n;
+                let at = 8 + 8 * n;
                 out[at..at + 4].copy_from_slice(&(first as u32).to_le_bytes());
                 out[at + 4..at + 8].copy_from_slice(&((j - first) as u32).to_le_bytes());
                 n += 1;
             }
-            out[6] = n as u8;
-            7 + 8 * n
+            out[6..8].copy_from_slice(&(n as u16).to_le_bytes());
+            8 + 8 * n
         }
 
         /// An op 8 request read, the op byte first.
         /// None when it is malformed: shorter than its count says, or a range past a block's frames.
         pub fn read(m: &[u8]) -> Option<Cached> {
             // WHY each check: the bytes are another process's; a request cut short or naming past a block is refused whole, never applied in part.
-            if m.len() < 7 || m[0] != OP_CACHED {
+            if m.len() < 8 || m[0] != OP_CACHED {
                 return None;
             }
-            let n = m[6] as usize;
-            if m.len() < 7 + 8 * n {
+            let n = u16::from_le_bytes([m[6], m[7]]) as usize;
+            if m.len() < 8 + 8 * n {
                 return None;
             }
             let mut c = Cached { phases: m[1] & CACHED_PHASES != 0, surfaces: u32::from_le_bytes(m[2..6].try_into().unwrap()), ..Cached::COHERENT };
-            for r in m[7..7 + 8 * n].chunks_exact(8) {
+            for r in m[8..8 + 8 * n].chunks_exact(8) {
                 let first = u32::from_le_bytes(r[0..4].try_into().unwrap()) as usize;
                 let count = u32::from_le_bytes(r[4..8].try_into().unwrap()) as usize;
                 if !c.set_frames(first, count) {
@@ -2298,7 +2299,7 @@ pub const PUCK_BYTES: usize = 32 << 20;
 pub const PUCKS_WINDOW: u64 = 0x50_4000_0000;
 
 /// The most GPU memory one client may hold (the kernel's cachemap GPU_BLOCK_MOST, 2026-11-13): its GPU block, frames of the pool on demand, asked for by `gpu_block_ask`.
-pub const GPU_BLOCK_MOST: usize = 512 << 20;
+pub const GPU_BLOCK_MOST: usize = 1 << 30;
 /// How many GPU blocks the kernel can give out at once: slots of the blocks' window, slot k at `GPU_BLOCKS_WINDOW + k * GPU_BLOCK_MOST`.
 pub const GPU_BLOCK_SLOTS: usize = 16;
 /// The GPU blocks' window, the kernel's cachemap GPUB_VA: what `dma` answers for the whole `arena` region (the GPU service's), a block at the start of its slot.

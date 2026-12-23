@@ -208,7 +208,7 @@ const DMA: u64 = 7;
 /// The client's GPU block in the GPU's own view (ferros_sys `gpu::ARENA_VA`).
 const ARENA_VA: u64 = 0x8000_0000;
 /// The most a GPU block may be (ferros_sys `GPU_BLOCK_MOST`).
-const GPU_BLOCK_MOST: u64 = 512 << 20;
+const GPU_BLOCK_MOST: u64 = 1 << 30;
 
 /// The GPU's grants, (the service, the block), when the process holds them: the first grant that is a GPU block (the kernel answers an ask for one frame, 2^21 bytes, with the block's size, growing an empty one to that frame, and ERR for any other grant), the GPU service the grant before it, as both a kist's (ferros_sys `gpu::kist_slots`: the service at wants + 1, its block at wants + 2) and a spawn's `--use gpu --dma layers` lay them out.
 pub fn gpu_grants() -> Option<(u64, u64)> {
