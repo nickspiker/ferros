@@ -743,8 +743,9 @@ pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS a
 /// The person's base as the last scene saw it (ferros_sys `device_base`).
 static BASE_SEEN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// The scene is drawn (`deck`: the deck's own canvas, not a flight's image): each bound puck's view compared with what it heard last, and told on a change: shown or hidden, large or not, a pixel of diameter, or a turn of half a pixel at its rim.
-pub fn scene_end(deck: bool) {
+/// The scene is drawn (`deck`: the deck's own canvas, not a flight's image): each bound puck's view compared with what it heard last, and told on a change: shown or hidden, large or not, a turn of half a pixel at its rim, or, in a scene at rest, a pixel of diameter.
+/// `moving`: the camera op said more frames follow. A size alone is not told then (owner, 2026-12-23: "there should be zero resizing and always sampling 100% of the time, even when not moving and then once it settles OR we have headroom (later) we resize so the sampler ideally lands 1:1"): the circle is its last square thru the sampler until the scene that rests, which tells the size once. Until that day a puck heard every pixel of diameter as it passed; measured on komodo (display 2c22fc12 and before), a pack's travel of about 200 ms had 37 to 46 new squares answered inside it, each taken and written between the camera's frames, 12 ms of one pass. A view told while moving for another cause carries the size as it is then.
+pub fn scene_end(deck: bool, moving: bool) {
     let seen = unsafe { SEEN };
     // A circle not on the glass this scene is composed by nobody; the squares this scene gives the GPU are what its view should name. Not for a flight's image (`deck` false), which the CPU draws whole into a surface of its own.
     if deck {
@@ -780,7 +781,7 @@ pub fn scene_end(deck: bool) {
         // sin of the angle between the two turns, Q28, times the radius in pixels: past half a pixel at the rim (2^27 · d, in the same units) the face would draw differently.
         let sin = (a.c as i64 * n.s as i64 - a.s as i64 * n.c as i64).abs();
         let turned = sin * n.d as i64 >= 1 << 28;
-        if a.shown != n.shown || a.large != n.large || a.d != n.d || turned || (rebased && n.shown) {
+        if a.shown != n.shown || a.large != n.large || (a.d != n.d && !moving) || turned || (rebased && n.shown) {
             e.view = n;
             tell(e);
             count(2);

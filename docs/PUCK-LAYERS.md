@@ -58,10 +58,10 @@ Under a square's pixel the kernel puts the plane's colour (`PLANE_LO`, `PLANE_HI
 
 ### While a circle is resized, turned or in flight
 
-- **The puck redraws at the new size.** The display tells a puck its view whenever the size moves by a pixel or the turn by half a pixel at the rim (puck.rs, "The view"). The puck's next square is drawn at the new size and turn, and from then on the map is one to one again.
+- **The puck redraws at the new size once the scene rests.** While the camera moves a puck is not told a new size: its circle is its last square thru the sampler, every frame (owner, 2026-12-23: "there should be zero resizing and always sampling 100% of the time, even when not moving and then once it settles OR we have headroom (later) we resize so the sampler ideally lands 1:1"). The frame that rests tells each puck its size once (puck.rs `scene_end`), its next square is drawn at it, and from then on the map is one to one again. Until 2026-12-23 a puck was told whenever the size moved by a pixel, and a pack's travel of 200 ms on komodo had 37 to 46 new squares answered inside it. A turn of half a pixel at the rim is still told as it passes. Resizing during a motion when there is headroom is not built.
 - **Between the change and that square, and only then, the display resamples** the last square: bilinear, scaled, the turn undone, as `draw_into` does now, in Q16 fixed point (floors). One flag per item in the arrow table says which, set when the circle's geometry no longer matches its square and cleared when a square at the geometry lands. It is uniform across a warp, so a warp never runs both.
 - **Which motions need it**: a pinch on a circle, a zoom or turn of the deck (every circle on the glass, until each puck redraws), and a circle in flight between whole pixels (a travel, a settle, a pan by a fraction). A pan by whole pixels moves only the arrow's x0, y0: still one to one.
-- **During a zoom at 120**, the pucks are resampled for as many frames as each takes to redraw, as every frame of a zoom is today.
+- **During a zoom at 120**, the pucks are resampled for every frame of it, and for as many frames after it rests as each takes to redraw.
 
 ### The per-pixel test: integers, no rounding
 

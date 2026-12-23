@@ -11009,7 +11009,7 @@ fn server(grants: u64) -> ! {
                         if pre != 2 {
                             sized::scene_end(moving);
                         }
-                        puck::scene_end(pre != 2);
+                        puck::scene_end(pre != 2, moving);
                         // The open circle's ground in front of the deck's circles: the region's, or in a flight the page's circle where this frame shows it.
                         let disc = region.map(|q| { let (gx, gy, gr, _) = ground(&q); (gx, gy, gr) }).or(fly_disc);
                         hit::scene(n, disc);
