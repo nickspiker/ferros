@@ -357,8 +357,9 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
                         crate::puck::redraw(1);
                     }
                     // A square held for its stamp (puck.rs `due`) is taken at the next pass, and a circle left on its icon for want of one (`arrow`) goes to the GPU at the next scene.
+                    // The pass that follows takes the held square, and the deck is drawn again only when a circle stands on its icon for want of this stamp (`puck::stamped`).
                     if short {
-                        crate::puck::redraw(2);
+                        crate::puck::stamped();
                     }
                 } else {
                     let mut l = crate::Log { grants, buf: [0; 256], n: 0 };

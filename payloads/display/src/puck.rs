@@ -487,6 +487,17 @@ pub fn redraw(why: u32) {
     ring_bell();
 }
 
+/// A stamp carried a slot's frames since the render thread last looked (`stamped`, `due`).
+static STAMPED: AtomicBool = AtomicBool::new(false);
+
+/// The GPU's tables were made again from a stamp a held square waited for (gpu.rs, its thread): the render thread is rung, and its pass takes the square (`due`), which its circle's own flip then shows.
+/// The deck is drawn again whole only when a circle stands on its icon for want of the stamp (`arrow`'s causes 6 and 7), decided by `due` on the render thread, which alone reads what `arrow` said.
+/// Until 2026-12-23 every such stamp drew the deck again whole. Measured on komodo that day (display 89b59073, a pack to fit): eleven whole redraws in ten seconds asked by a stamp, three of them inside one pack's travel taking 50 ms of its 279, and not one circle on its icon for want of a stamp in the whole console; a held square's circle keeps its last square on the glass meanwhile, so the redraw showed nothing its flip would not.
+pub fn stamped() {
+    STAMPED.store(true, Ordering::Release);
+    ring_bell();
+}
+
 /// Puck j's newest square when the GPU may read it: it lives, it lies inside what its slot holds now, and (`named`) the GPU's view names its slot under its generation.
 fn readable(j: usize, named: bool) -> Option<Square> {
     let id = unsafe { &*(&raw const BOUND) }[j];
@@ -911,6 +922,14 @@ pub fn due(whole: bool) -> bool {
     }
     unlock();
     // A circle the last scene left on its icon for want of a readable square (`arrow`'s cause 4), whose puck has one now: the deck drawn again, so that scene asks the GPU for it. Measured on the Pro (2026-12-13, target/farm/kept-pucks-2.txt, the display at af491db9): after a display restart basecalc's circle said "its puck has no readable square" in the first whole frame and nothing more for thirty seconds while its square lay ready, until a move drew a scene; the Clock's went over 120 ms later, a square of its own coming each second. A square can become readable with no square taken after it (taken before the first frame, or said live by the kernel after it), and until 2026-12-13 the CPU's box at each flip showed it meanwhile.
+    // A stamp came (`stamped`): a circle on its icon for want of it is the scene's to hand over, so the deck is drawn again; with none, the squares taken above are their circles' flips'.
+    if STAMPED.swap(false, Ordering::AcqRel) {
+        let seen = unsafe { SEEN };
+        if (0..N).any(|j| seen[j].shown && matches!(unsafe { WHY_SAID[j] }, 6 | 7)) {
+            any = true;
+            ASKED.fetch_or(1 << 2, Ordering::AcqRel);
+        }
+    }
     // Asked each pass while it holds, not once: a pass with no frame to draw again (none sent yet, an app in front) loses the ask, and the scene that follows moves the cause on, which ends it.
     if bell() {
         let seen = unsafe { SEEN };
