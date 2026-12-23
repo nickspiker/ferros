@@ -419,6 +419,10 @@ static FRAME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new
 static MOVE_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static MOVE_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static PUSH_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Of those calls, the ones that waited a millisecond or more: how many, their time together, and the longest.
+static SLOW_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SLOW_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SLOW_MOST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static DRAW_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// A panel frame in the timer's ticks, as bits: what a speed taken from the touch reports' times is turned into pixels a shown frame by (gesture.rs `Speed::get`). Set with `FRAME`, before any touch is read.
 static FRAME_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -4335,7 +4339,13 @@ impl Map {
         call(self.display, &m, &mut r);
         // The trail's count of these calls and their time (measuring where a frame's time goes while circles push each other; `trail_say`).
         MOVE_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        MOVE_TICKS.fetch_add(ferros_sys::now().wrapping_sub(t), core::sync::atomic::Ordering::Relaxed);
+        let d = ferros_sys::now().wrapping_sub(t);
+        MOVE_TICKS.fetch_add(d, core::sync::atomic::Ordering::Relaxed);
+        if d >= ferros_sys::freq() >> 10 {
+            SLOW_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            SLOW_TICKS.fetch_add(d, core::sync::atomic::Ordering::Relaxed);
+            SLOW_MOST.fetch_max(d, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// The camera that shows every circle with air around them, never closer than one world unit to a pixel: every circle inside the screen's width and the big circle (`active_circle`) together, so none lands past an edge or under the console in a top corner (owner, 2026-11-08: "the fit doesn't fit to screen extents anded with the big circle"). The turn is kept; the zoom is the largest at which every circle passes both tests, with no margin, about the best centre for them (`camera::fit_at`), put on the big circle's centre.
@@ -7936,6 +7946,9 @@ impl Map {
             let take = |a: &core::sync::atomic::AtomicU64| a.swap(0, core::sync::atomic::Ordering::Relaxed);
             let (calls, moves, push, draws) = (take(&MOVE_CALLS), take(&MOVE_TICKS), take(&PUSH_TICKS), take(&DRAW_TICKS));
             let _ = write!(l, "map: trail: of that, {} us in {} calls telling the display a circle moved, {} us inside a thrown circle's pushes (their calls among them), {} us in the deck's draws after the lift\n", us(0, moves), calls, us(0, push), us(0, draws));
+            console(self.grants, l.as_bytes());
+            l.clear();
+            let _ = write!(l, "map: trail: {} of those calls waited a 1024th of a second or more, {} us together, the longest {} us\n", take(&SLOW_CALLS), us(0, take(&SLOW_TICKS)), us(0, take(&SLOW_MOST)));
             console(self.grants, l.as_bytes());
             for (k, row) in self.trail_xy.chunks_exact(n).enumerate() {
                 l.clear();
