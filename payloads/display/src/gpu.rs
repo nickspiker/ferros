@@ -1454,6 +1454,8 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         BY_KERNEL[kind][2].fetch_add(us, Ordering::Relaxed);
         if flip {
             FLIP_GPU_US.fetch_add(us, Ordering::Relaxed);
+        } else {
+            FRAME_GPU_US.fetch_add(us, Ordering::Relaxed);
         }
     }
     if !ok {
@@ -1501,6 +1503,19 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     }
     DECK_WALL_US.fetch_add(crate::us_since(t0), Ordering::Relaxed);
     DECK_FRAMES.fetch_add(1, Ordering::Relaxed);
+    // Every frame that is not a circle's flip, by its parts (`frame_parts`; measuring a pack, 2026-12-23, whose frames cover two thirds of the glass and so were in none of the whole glass's sums below).
+    if !flip {
+        let end = ferros_sys::now();
+        let ends = [marks[0], marks[1], marks[2], marks[4], marks[5], t_hits, end];
+        let starts = [t0, marks[0], marks[1], marks[3], marks[4], marks[5], t_hits];
+        for k in 0..7 {
+            FRAME_PARTS[k].fetch_add(ends[k] - starts[k], Ordering::Relaxed);
+        }
+        FRAME_PARTS[7].fetch_add(1, Ordering::Relaxed);
+        FRAME_PARTS[8].fetch_add(nj as u64, Ordering::Relaxed);
+        FRAME_PARTS[9].fetch_add(((r.x1 - r.x0) * (r.y1 - r.y0)) as u64, Ordering::Relaxed);
+        FRAME_PARTS[10].fetch_add(end - t0, Ordering::Relaxed);
+    }
     if whole {
         WHOLE_FRAMES.fetch_add(1, Ordering::Relaxed);
         WHOLE_WALL_US.fetch_add(crate::us_since(t0), Ordering::Relaxed);
@@ -1513,6 +1528,17 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         }
     }
     true
+}
+
+/// The deck's frames that are not a circle's flip, summed since the last read (`frame_parts`): seven parts in ticks (the front and the present's sets, the tables, the tile lists, the textures, the uniforms and the submits, the hit map, the wait for the jobs), then the frames, their jobs, their pixels and their whole time in ticks.
+static FRAME_PARTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// The GPU's own time in those frames' jobs, µs (the service's count of each job's run): what is left of the wait is the job not yet started or its landing.
+static FRAME_GPU_US: AtomicU64 = AtomicU64::new(0);
+
+/// Those sums, taken and reset (main.rs, a motion's line), and the GPU's own µs.
+pub fn frame_parts() -> ([u64; 11], u64) {
+    (core::array::from_fn(|k| FRAME_PARTS[k].swap(0, Ordering::Relaxed)), FRAME_GPU_US.swap(0, Ordering::Relaxed))
 }
 
 /// The deck's frames in a row the GPU did not take (`deck_held`), and when the first of them was (counter ticks). The render thread's alone.

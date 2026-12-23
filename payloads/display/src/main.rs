@@ -11340,6 +11340,8 @@ fn server(grants: u64) -> ! {
                                 if moving {
                                     if !MOTION.0 {
                                         MOTION = (true, t_pan, false, [0; 12]);
+                                        // The deck's frames' parts from here (gpu.rs `frame_parts`): what stood before, this frame's own among it, is of no motion.
+                                        let _ = gpu::frame_parts();
                                     }
                                     let whole = crate::us_since(t_pan);
                                     MOTION.3[0] += 1;
@@ -13675,6 +13677,10 @@ fn server(grants: u64) -> ! {
                 let asleep = if all > m[11] { all - m[11] } else { 0 };
                 // On the console, not the kept log: a line a motion is a line a fling.
                 ferros_sys::console(grants, alloc::format!("display: a motion, A#{} camera frames in A#{} us: the camera frames A#{} us (their publishes A#{} us, the longest frame A#{} us); the deck drawn again whole A#{} times in A#{} us; the pucks' boxes A#{} us; A#{} calls in A#{} us, the camera frames among them; flips A#{} us; idle fills A#{} us; the passes A#{} us, so asleep or between passes A#{asleep} us\n", m[0], all, m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]).as_bytes());
+                // The deck's GPU frames of the motion by their parts (gpu.rs `frame_parts`): the whole replays' among them, the motion's first frame not (its sums start after it).
+                let (fp, gpu_us) = gpu::frame_parts();
+                let us = |k: usize| fp[k] * 1_000_000 / freq();
+                ferros_sys::console(grants, alloc::format!("display: that motion's deck frames on the GPU after its first: A#{} frames, A#{} jobs, A#{} kpx, A#{} us in all: front A#{}, tables A#{}, lists A#{}, textures A#{}, submit A#{}, hit map A#{}, wait for the jobs A#{} us, of which the GPU ran A#{gpu_us} us\n", fp[7], fp[8], fp[9] / 1000, us(10), us(0), us(1), us(2), us(3), us(4), us(5), us(6)).as_bytes());
             }
         }
         if pass_us > 30_000 {
