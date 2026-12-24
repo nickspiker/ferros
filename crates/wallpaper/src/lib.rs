@@ -81,13 +81,11 @@ const SHADE_K: f32 = 3.;
 const RAYS_A: f32 = 1.;
 const RAYS_K: f32 = 8.;
 const RAYS_MID: f32 = 3. / 8.;
-/// How far apart red and blue cut the stripe average from green's cut, either side (`colour`, the wisps).
-const RAYS_SPLIT: f32 = 1. / ((1u32 << 2) as f32);
-/// How far apart along the gradient map red and blue read a wisp's colour from green's place, either side: the map's neighbouring stops are other hues.
-const RAYS_HUE: f32 = 3. / 16.;
-/// The spectrum across a wisp: its turns over the stripe average, and how much of a channel it holds back at most.
+/// The wisps' walk along the gradient map: its turns over the stripe average, and how far along the map it reaches either side (`colour`, the wisps).
 const RAYS_BANDS: f32 = (1u32 << 2) as f32;
-const RAYS_CHROMA: f32 = 1.;
+const RAYS_REACH: f32 = 5. / 16.;
+/// How much of a strand's light the wisps' darkening wave holds back at most.
+const RAYS_L: f32 = 1. / 2.;
 const GLOW_INV: f32 = (1u32 << 4) as f32;
 const HALO_A: f32 = 5. / 8.;
 const HALO_INV: f32 = (1u32 << 7) as f32;
@@ -134,7 +132,7 @@ const HALO_T: [f32; 2] = [5. / 8., 7. / 8.];
 
 /// Which picture a seed draws: counted up at every change to how a seed is drawn, so a device that keeps a wallpaper made by an earlier count draws it again (payloads/wallgen's made key).
 /// 0 was every picture before 2026-12-24; 1 is the chromatic flame.
-pub const PICTURE: u32 = 2;
+pub const PICTURE: u32 = 3;
 
 /// The soft flame (tapuwae's, owner 2026-11-07: "more flames"): waves along the flame's contours at FLAME_F times its own scale, fading in away from the set as (d²/(d² + FLAME_FADE²)) in pixels, so they read in the open field and never crowd near the set: a hue wave from its real part, moving where the field reads the map by FLAME_T either way (the map's neighbouring stops are other hues), and a lightness wave from its imaginary part that only darkens, by FLAME_L at most (owner: "pretty dark").
 /// Chromatic since 2026-12-24 (owner: "Can we get more flames? like chromatic ones?", and of the four drawn for him, "I like the peacock looking one"): twice the waves and a wider reach along the map (FLAME_F from 4, FLAME_T from 3/16), each of red, green and blue reading the hue wave FLAME_SPLIT of a turn apart, so a flame's edge is fringed in colour, and a second wave a quarter as fine (FLAME_WIDE_F of FLAME_F, along both parts' sum) carrying the whole field FLAME_WIDE_T along the map.
@@ -641,7 +639,7 @@ impl<'a> Frame<'a> {
         let sheen = s4 * s4 * s2 * s2 * s4;
         let lit = |c: [L; 3], k: L| [c[0] * k, c[1] * k, c[2] * k];
         let mut acc = [L::splat(0.); 3];
-        // The light still uncovered, a channel: one value for every layer but the wisps, whose weight differs by channel.
+        // The light still uncovered, a channel; every layer today passes one weight three times, and a layer may weigh its channels apart.
         let mut t = [one; 3];
         let mut put = |c: [L; 3], a: [L; 3]| {
             for k in 0..3 {
@@ -662,15 +660,13 @@ impl<'a> Frame<'a> {
         put(konst(p.hot), [sheen * SHEEN_A * near_halo; 3]);
         put(lit(map(slow * (HALO_T[1] - HALO_T[0]) + HALO_T[0]), lam * (1. - AMBIENT) + AMBIENT), [near_halo * HALO_A; 3]);
         let tg = ds * GLOW_INV;
-        // The wisps that leave the set, chromatic (owner, 2026-12-24: "The actual escape whisps that come out, that's the chromatic part I was talking about"): red, green and blue each cut the stripe average RAYS_SPLIT apart, so each wisp is a little wider in one channel than the next and its edges are fringed in colour, the three agreeing along its middle.
-        // The flame's glow is not lit: far from the set the potential's gradient spins round its critical points, and lit it drew small dark stars in the open field.
-        let ray = |split: f32| sig((o.s - (RAYS_MID + split)) * RAYS_K);
-        let (rr, rg, rb) = (ray(-RAYS_SPLIT), ray(0.), ray(RAYS_SPLIT));
-        let at = |r: L, hue: f32| map(r * (RAYS_T[1] - RAYS_T[0]) + (RAYS_T[0] + hue));
-        let glow = one * RAYS_A / (tg * tg + 1.);
-        // Across a wisp each channel is also held back in turn, a third of a turn apart, RAYS_BANDS turns over the stripe average: a spectrum from one edge of the wisp to the other. It only darkens a channel (by RAYS_CHROMA at most), so the colour stays within the palette's codes.
-        let band = |third: f32| one - ((o.s * RAYS_BANDS + third).sin_turns() * 0.5 + 0.5) * RAYS_CHROMA;
-        put([at(rr, -RAYS_HUE)[0] * band(0.), at(rg, 0.)[1] * band(1. / 3.), at(rb, RAYS_HUE)[2] * band(2. / 3.)], [rr * glow, rg * glow, rb * glow]);
+        // The wisps that leave the set, chromatic in the field's own theme (owner, 2026-12-24: "The actual escape whisps that come out, that's the chromatic part I was talking about", then of a spectrum of their own "right now it clashes"): a wisp walks the same gradient map the field's flame walks, by a wave over the stripe average, and red, green and blue read that wave FLAME_SPLIT of a turn apart exactly as the field's do.
+        // So a wisp's colours are the palette's neighbours of the field around it, fringed the same way, and no hue enters that the field cannot show.
+        let rays = sig((o.s - RAYS_MID) * RAYS_K);
+        let at = |split: f32| map(rays * (RAYS_T[1] - RAYS_T[0]) + RAYS_T[0] + (o.s * RAYS_BANDS + split).sin_turns() * RAYS_REACH);
+        // A wisp's strands are told apart by light as the field's flames are (FLAME_L): a wave a quarter turn off the colour's, darkening only.
+        let strand = one - ((o.s * RAYS_BANDS + 0.25).sin_turns() * 0.5 + 0.5) * RAYS_L;
+        put([at(-FLAME_SPLIT)[0] * strand, at(0.)[1] * strand, at(FLAME_SPLIT)[2] * strand], [rays * RAYS_A / (tg * tg + 1.); 3]);
         put(map(far * (FAR_T[1] - FAR_T[0]) + FAR_T[0]), [far * FAR_A; 3]);
         // The field, opaque, last: the map's dark end, by the background's seeded gradient and where escape is slow.
         // The soft flame on the field: its hue waves move where each channel reads the map, its lightness wave darkens it, all fading in away from the set.
@@ -1015,7 +1011,7 @@ mod tests {
 
     /// `knobs_default_is_today`'s expected values, computed from the code as it stood before the knobs (0a1304b), in release and debug alike.
     /// The pixels were taken again on 2026-12-24 with the chromatic flame (the owner's change to the picture, `FLAME_SPLIT`); the choices (`TODAY_FULL`) are as they were, since the flame colours the field and chooses nothing.
-    const TODAY_PIXELS: &[(u32, u64)] = &[(9, 0xC7DC_CFBD_A36E_2676), (9, 0x0975_0493_3DBB_7D4A), (1, 0xC7DE_4F25_1219_D87D), (1, 0x5F9E_EC33_081D_3F62), (3, 0x1FD2_F9B1_C3DC_34B6), (3, 0x3114_8CC8_AB4D_007C), (0, 0xF101_8707_9E74_89F3), (0, 0xF937_BA72_2C6D_C8AF), (0, 0x606D_3515_2A1D_553D), (0, 0x02AD_993D_C4CB_61C7), (1, 0x3DA4_022F_6FC9_71AA), (1, 0x27D6_C74B_6744_2CB9)];
+    const TODAY_PIXELS: &[(u32, u64)] = &[(9, 0xE7FE_B68A_E0BD_CC72), (9, 0xBD37_59F3_6590_8FDE), (1, 0xFF7F_E2DA_FFCE_8A2B), (1, 0x2651_4BE2_BCA5_463C), (3, 0x7BE2_E89A_E652_689D), (3, 0x7164_3D40_B767_2CD9), (0, 0x4A02_0405_24BF_7D43), (0, 0x4936_1BC7_FDE4_7BD0), (0, 0xF33F_CF7B_FF7E_3810), (0, 0x0F11_285F_2814_91F2), (1, 0x8897_91E5_1313_71FB), (1, 0xCB63_AF42_416E_F179)];
     const TODAY_FULL: &[u64] = &[0x5648_F637_BCCA_ABA1, 0x4C49_405C_7FF2_70D0, 0x8E6E_3810_54A7_52BE, 0xC799_382D_F3AC_159A, 0x8B04_B6E0_B832_FF4F, 0x56B4_8C6E_562E_848D, 0xB11B_A6C5_A78E_8284, 0x7A30_F7E4_C3A1_A4AD];
 
     fn hash(px: &[u64]) -> u64 {
