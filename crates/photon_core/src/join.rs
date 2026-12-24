@@ -76,8 +76,9 @@ impl DeviceKeys {
     }
 
     /// `declares` with the switch said outright (as fgtw's `epoch_bundle_on`): what the tests hold both sides of the move with.
+    /// With it off the bundle is the Falcon one unless the chain already knows the device by its Spirix key, which is never declared back.
     pub fn declares_on(&self, moved: bool) -> Declares<'_> {
-        Declares { keys: self, moved }
+        Declares { keys: self, moved: moved || self.lattice.load(Ordering::Acquire) == scheme::FN_DSA_512_SPIRIX }
     }
 
     pub fn device_pubkey(&self) -> [u8; 32] {
@@ -119,7 +120,7 @@ impl FleetSigner for DeviceKeys {
     }
 }
 
-/// A device's keys as its Declare is signed (`DeviceKeys::declares`): the Spirix bundle alone once the move's switch is thrown, else the keys as they are.
+/// A device's keys as its Declare is signed (`DeviceKeys::declares`): the Spirix bundle alone once the move's switch is thrown or the chain knows the device by it, else the Falcon bundle alone.
 pub struct Declares<'a> {
     keys: &'a DeviceKeys,
     moved: bool,
@@ -131,11 +132,11 @@ impl FleetSigner for Declares<'_> {
     }
 
     fn eggs(&self, msg: &[u8], schemes: scheme::Mask) -> Vec<Egg> {
-        if self.moved { self.keys.spirix.eggs(msg, schemes) } else { self.keys.eggs(msg, schemes) }
+        if self.moved { self.keys.spirix.eggs(msg, schemes) } else { self.keys.falcon.eggs(msg, schemes) }
     }
 
     fn bundle(&self) -> Option<KeyBundle> {
-        if self.moved { self.keys.spirix.bundle() } else { self.keys.bundle() }
+        if self.moved { self.keys.spirix.bundle() } else { self.keys.falcon.bundle() }
     }
 
     fn hardware(&self) -> (Option<[u8; 32]>, u8) {
