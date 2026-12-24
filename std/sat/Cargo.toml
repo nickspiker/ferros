@@ -1,0 +1,23 @@
+[package]
+name = "ferros-sat"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "The satellite puck's own code (owner, 2026-12-19 and 2026-12-20): which bird and which face a place is under, a face's list of cell hashes read, the cells a view needs fetched by hash and checked, and the view from straight above painted from them. The host's tools/sat-bake runs this same code against a folder; the puck runs it on the device."
+
+# Its own workspace, as the other std crates have.
+[workspace]
+
+[lib]
+name = "ferros_sat"
+path = "src/lib.rs"
+
+[dependencies]
+# The grid, the cells and their decoder are Mahere's.
+mahere-tiles = { path = "../../../mahere/crates/mahere-tiles" }
+mahere-coord = { path = "../../../mahere/crates/mahere-coord" }
+# The lists are VSF documents; the version Mahere takes.
+vsf = { version = "0.11", features = ["text"] }
+# A fetched cell is checked against the hash its list names.
+blake3 = "1"

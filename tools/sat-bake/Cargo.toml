@@ -13,6 +13,8 @@ description = "The satellite puck's daylight layer baked on the host (owner, 202
 # The grid, the cells, the imagery tone and the pyramid are Mahere's (owner, 2026-12-20: "the standard fix is for you to read Mahere").
 mahere-tiles = { path = "../../../mahere/crates/mahere-tiles" }
 mahere-coord = { path = "../../../mahere/crates/mahere-coord" }
+# The puck's own view and fetch (std/sat): the host draws with the device's code.
+ferros-sat = { path = "../../std/sat" }
 # NOAA's files are NetCDF-4 (HDF5), read over HTTP range requests.
 hdf5-reader = "0.9"
 ureq = "3"

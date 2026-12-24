@@ -9,10 +9,10 @@
 
 mod goes;
 
-use mahere_coord::{Coord, uv_to_lat_lon};
-use mahere_tiles::{Cell, CellKey, ImgCell, Loss, TEX, TEX_BITS, cells_covering, decode_cell, img_pyramid, tone, tri_at, tri_children, tri_idx, tri_off, write_cell};
+use mahere_coord::uv_to_lat_lon;
+use mahere_tiles::{Cell, CellKey, ImgCell, Loss, TEX, cells_covering, decode_cell, img_pyramid, tone, tri_children, tri_idx, tri_off, write_cell};
 use rayon::prelude::*;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use vsf::VsfType;
 use vsf::vsf_builder::VsfBuilder;
 
@@ -36,7 +36,7 @@ fn main() {
         Some("bake") => bake(&args[1..]),
         Some("view") => view(&args[1..]),
         Some("list") => list(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view --cells DIR --lat LAT --lon LON --km SPAN --px N --depth D --out FILE.vsf"),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf"),
     }
 }
 
@@ -185,58 +185,48 @@ fn bake_cell(key: CellKey, bands: &[goes::Band], white: f32) -> ImgCell {
     cell
 }
 
-/// The texel of `c` in its cell at `depth`: the cell and the texel's memory index.
-fn texel(c: Coord, depth: u8) -> (CellKey, usize) {
-    let (iu, iv) = c.uv();
-    let scale = 1. / (1u64 << (30 - depth as u32 - TEX_BITS as u32)) as f64;
-    let (tx, ty, half) = tri_at(iu as f64 * scale, iv as f64 * scale);
-    (CellKey::containing(c, depth), tri_idx(tx & (TEX - 1), ty & (TEX - 1), half))
-}
-
-/// A cell of the directory, read once: None where the bake wrote none.
-fn cell_of<'a>(dir: &Path, held: &'a mut Vec<(CellKey, Option<ImgCell>)>, key: CellKey) -> Option<&'a ImgCell> {
-    let at = held.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
-        let img = std::fs::read(dir.join(key.path())).ok().and_then(|b| decode_cell(&b).ok()).and_then(|p| p.img);
-        held.push((key, img));
-        held.len() - 1
-    });
-    held[at].1.as_ref()
-}
-
-/// Baked cells seen from straight above a point: a square `km` across, north up, each pixel the texel under its centre, unrolled to light and written as one Display plane, VSF RGB, gamma2tanh at 16 bits (tools/screencap's form).
+/// Baked cells seen from straight above a point, drawn by the puck's own code (std/sat): a square `km` across, north up, written as one Display plane, VSF RGB, gamma2tanh at 16 bits (tools/screencap's form).
+/// With `--cells` the cells are a bake's folder read at `--depth`; with `--served` they are a `list` folder and everything goes the device's way: the bird and the face from the place, the list, the cells by hash, each checked.
 fn view(args: &[String]) {
     let need = |n: &str| num(args, n).unwrap_or_else(|| die(format!("{n} is needed")));
-    let dir = PathBuf::from(arg(args, "--cells").unwrap_or_else(|| die("--cells DIR")));
     let out = arg(args, "--out").unwrap_or_else(|| die("--out FILE.vsf"));
-    let (lat0, lon0, km, px, depth) = (need("--lat").to_radians(), need("--lon").to_radians(), need("--km"), need("--px") as usize, need("--depth") as u8);
-    // The sphere the grid is laid on (Mahere's datum rule: geodetic angles taken as a sphere's); its radius only sets the view's scale.
-    const EARTH_KM: f64 = 6371.;
-    let mut held: Vec<(CellKey, Option<ImgCell>)> = Vec::new();
+    let (km, px) = (need("--km"), need("--px") as usize);
+    let v = ferros_sat::View { lat: need("--lat"), lon: need("--lon"), km };
+    let (depth, cells) = if let Some(root) = arg(args, "--served") {
+        let root = PathBuf::from(root);
+        let (mut asked, mut bytes) = (0usize, 0usize);
+        let g = ferros_sat::gather(&v, px, |path| {
+            let b = std::fs::read(root.join(path)).ok();
+            asked += 1;
+            bytes += b.as_ref().map_or(0, Vec::len);
+            b
+        })
+        .unwrap_or_else(|e| die(format!("nothing to show: {e:?}")));
+        println!("  GOES-{}, depth {}: {} cells wanted, {} failed; {asked} fetches, {bytes} bytes", g.bird.number, g.depth, g.wanted, g.failed);
+        (g.depth, g.cells)
+    } else {
+        let dir = PathBuf::from(arg(args, "--cells").unwrap_or_else(|| die("--cells DIR or --served DIR")));
+        let depth = need("--depth") as u8;
+        let cells = v.cells(px, depth).into_iter().filter_map(|key| Some((key, std::fs::read(dir.join(key.path())).ok().and_then(|b| decode_cell(&b).ok()).and_then(|p| p.img)?))).collect();
+        (depth, cells)
+    };
+    let lights = v.paint(px, depth, &cells);
     let mut samples = vec![0u16; 3 * px * px];
     let mut lit = 0usize;
     // Each channel's light inside the square's inscribed circle, to set beside the trial tool's numbers for the same disc.
     let mut seen: [Vec<f32>; 3] = Default::default();
-    for y in 0..px {
-        for x in 0..px {
-            // The pixel's centre east and north of the middle, as an arc from it: the point that far along that bearing.
-            let (e, n) = ((x as f64 + 0.5 - px as f64 * 0.5) * km / px as f64, (px as f64 * 0.5 - y as f64 - 0.5) * km / px as f64);
-            let (arc, bearing) = ((e * e + n * n).sqrt() / EARTH_KM, e.atan2(n));
-            let lat = (lat0.sin() * arc.cos() + lat0.cos() * arc.sin() * bearing.cos()).asin();
-            let lon = lon0 + (bearing.sin() * arc.sin() * lat0.cos()).atan2(arc.cos() - lat0.sin() * lat.sin());
-            let (key, i) = texel(Coord::from_lat_lon(lat.to_degrees(), lon.to_degrees()), depth);
-            let Some(cell) = cell_of(&dir, &mut held, key) else { continue };
-            let table = tone::table(cell.tone);
-            for (c, plane) in [&cell.red, &cell.green, &cell.blue].into_iter().enumerate() {
-                if plane[i] != 0 {
-                    samples[c * px * px + y * px + x] = vsf::colour::convert::delinearize_gamma2tanh_u16_f32(table[plane[i] as usize]);
-                    lit += 1;
-                    if e * e + n * n <= km * km * 0.25 {
-                        seen[c].push(table[plane[i] as usize]);
-                    }
-                }
+    for (i, light) in lights.iter().enumerate() {
+        let Some(light) = light else { continue };
+        lit += 1;
+        let (dx, dy) = ((i % px) as f64 + 0.5 - px as f64 * 0.5, (i / px) as f64 + 0.5 - px as f64 * 0.5);
+        for c in 0..3 {
+            samples[c * px * px + i] = vsf::colour::convert::delinearize_gamma2tanh_u16_f32(light[c]);
+            if dx * dx + dy * dy <= (px * px) as f64 * 0.25 {
+                seen[c].push(light[c]);
             }
         }
     }
+    let held = cells.len();
     use vsf::types::BitPackedTensor;
     use vsf::visual::{Encoding, Plane, Primaries, Visual};
     let plane = Plane::encoded("display", "view", px, px, Primaries::Vsf, Encoding::Gamma2Tanh, BitPackedTensor::pack(16, vec![3, px, px], &samples));
@@ -249,5 +239,5 @@ fn view(args: &[String]) {
             println!("  {name}: light {lo:.4} to {hi:.4} in the circle, middle {:.4} (paper white 1)", v[v.len() / 2]);
         }
     }
-    println!("{out}: {px} px a side, {} cells read, {lit} of {} samples lit", held.iter().filter(|(_, c)| c.is_some()).count(), 3 * px * px);
+    println!("{out}: {px} px a side at depth {depth}, {held} cells, {lit} of {} pixels lit", px * px);
 }
