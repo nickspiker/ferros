@@ -1,0 +1,202 @@
+//! One GOES ABI full-disk scan from NOAA's public bucket: the listing, the bands' files read lazily over HTTP range requests, and the fixed grid (GOES-R Product User Guide, 4.2.8).
+//! The reader's shape is the trial tool's (c6-amoled tools/goes `abi.rs`), which chose the daylight view.
+
+use hdf5_reader::storage::{BlockCacheStorage, RangeRequestStorage};
+use hdf5_reader::{Dataset, Hdf5File, SliceInfo, SliceInfoElem};
+use mahere_tiles::CellKey;
+use std::sync::Arc;
+
+/// The dual-stack endpoint of the bird's bucket.
+fn bucket(bird: &str) -> String {
+    format!("https://noaa-goes{bird}.s3.dualstack.us-east-1.amazonaws.com")
+}
+
+/// One HTTP agent for every request, with a limit on each: a connection that goes quiet would otherwise block for good.
+fn agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(120))).build().into())
+}
+
+/// The object keys under a prefix (an hour's folder is well under the listing's page of 1000).
+fn list(bird: &str, prefix: &str) -> Result<Vec<String>, String> {
+    let xml = agent().get(&format!("{}/?list-type=2&prefix={prefix}", bucket(bird))).call().map_err(|e| e.to_string())?.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    Ok(xml.split("<Key>").skip(1).filter_map(|s| s.split("</Key>").next()).map(str::to_string).collect())
+}
+
+/// A scan: NOAA's own name for its start (the year, the day of the year, the time and tenths, as its keys spell it) and the keys of the bands asked, in the order asked.
+pub struct Scan {
+    pub start: String,
+    pub keys: Vec<String>,
+}
+
+/// A radiance key's band and its scan start as the key spells it: `...M6C05_G18_s20263571200212_e...`.
+fn parse<'a>(bird: &str, key: &'a str) -> Option<(u8, &'a str)> {
+    let m = format!("_G{bird}_s");
+    let c = key.find(&m)?;
+    Some((key.get(c - 2..c)?.parse().ok()?, key.get(c + m.len()..c + m.len() + 14)?))
+}
+
+/// The scan that starts at `start`, or the latest that holds every band of `bands`: the bucket's hour folders from this hour back three.
+/// The clock is read only to name NOAA's folders, which are spelled in UTC.
+pub fn find_scan(bird: &str, start: Option<&str>, bands: &[u8]) -> Result<Scan, String> {
+    let now = chrono::Utc::now();
+    let mut keys: Vec<String> = Vec::new();
+    match start {
+        Some(s) => {
+            let (year, day, hour) = (s.get(0..4).ok_or("--scan: too short")?, s.get(4..7).ok_or("--scan: too short")?, s.get(7..9).ok_or("--scan: too short")?);
+            keys.extend(list(bird, &format!("ABI-L1b-RadF/{year}/{day}/{hour}/"))?);
+        }
+        None => {
+            for back in 0..4 {
+                keys.extend(list(bird, &format!("ABI-L1b-RadF/{}/", (now - chrono::Duration::hours(back)).format("%Y/%j/%H")))?);
+            }
+        }
+    }
+    let mut starts: Vec<&str> = keys.iter().filter_map(|k| parse(bird, k)).map(|(_, s)| s).filter(|s| start.is_none_or(|w| s.starts_with(w))).collect();
+    starts.sort();
+    starts.dedup();
+    for s in starts.into_iter().rev() {
+        let of: Vec<Option<&String>> = bands.iter().map(|&b| keys.iter().find(|k| parse(bird, k) == Some((b, s)))).collect();
+        if of.iter().all(Option::is_some) {
+            return Ok(Scan { start: s.to_string(), keys: of.into_iter().flatten().cloned().collect() });
+        }
+    }
+    Err("no scan with every band in the folders looked at".into())
+}
+
+/// An HDF5 file read lazily over HTTP: 1 MiB blocks, fetched as asked for and kept.
+fn open(bird: &str, key: &str) -> Result<Hdf5File, String> {
+    let url = format!("{}/{key}", bucket(bird));
+    let len: u64 = agent().head(&url).call().map_err(|e| e.to_string())?.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok()).ok_or("no length")?;
+    let remote = RangeRequestStorage::new(len, move |off, n| {
+        let mut r = agent().get(&url).header("Range", format!("bytes={}-{}", off, off + n as u64 - 1)).call().map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(r.body_mut().with_config().limit(u64::MAX).read_to_vec().map_err(|e| std::io::Error::other(e.to_string()))?)
+    });
+    Hdf5File::from_storage(Arc::new(BlockCacheStorage::new(Arc::new(remote), 1 << 20, 1 << 10))).map_err(|e| e.to_string())
+}
+
+fn attr(d: &Dataset, name: &str) -> Option<f64> {
+    d.attribute(name).ok()?.read_as_f64().ok()
+}
+
+/// A one-value dataset (32-bit floats, a few 64-bit).
+fn scalar(f: &Hdf5File, name: &str) -> Option<f64> {
+    let d = f.dataset(name).ok()?;
+    match d.read_array::<f32>() {
+        Ok(a) => a.iter().next().map(|&v| v as f64),
+        Err(_) => d.read_array::<f64>().ok()?.iter().next().copied(),
+    }
+}
+
+fn e(s: &'static str) -> impl Fn(hdf5_reader::error::Error) -> String {
+    move |err| format!("{s}: {err}")
+}
+
+/// One band of a scan over the rows and columns the asked cells reach: reflectance factor a sample, NaN where the file holds none.
+pub struct Band {
+    /// The ellipsoid's axes (m), the bird's distance from the Earth's centre (m), the longitude below it (radians).
+    a: f64,
+    b: f64,
+    h: f64,
+    lon0: f64,
+    /// Scan angle of index i is offset + i times step, for the columns (x) and the rows (y).
+    x: (f64, f64),
+    y: (f64, f64),
+    /// The window read: its first row and column, its rows and columns.
+    r0: i64,
+    c0: i64,
+    rows: i64,
+    cols: i64,
+    refl: Vec<f32>,
+}
+
+impl Band {
+    /// The fractional row and column of a place, geodetic degrees (PUG 4.2.8.2): None where the bird does not see it.
+    fn index(&self, lat: f64, lon: f64) -> Option<(f64, f64)> {
+        let (la, lo) = (lat.to_radians(), lon.to_radians() - self.lon0);
+        let ratio = (self.b * self.b) / (self.a * self.a);
+        let lc = (ratio * la.tan()).atan();
+        let rc = self.b / (1. - (1. - ratio) * lc.cos() * lc.cos()).sqrt();
+        let (sx, sy, sz) = (self.h - rc * lc.cos() * lo.cos(), -rc * lc.cos() * lo.sin(), rc * lc.sin());
+        // Behind the limb: the PUG's own test.
+        if self.h * (self.h - sx) < sy * sy + sz * sz / ratio {
+            return None;
+        }
+        let (ax, ay) = ((-sy / (sx * sx + sy * sy + sz * sz).sqrt()).asin(), (sz / sx).atan());
+        Some(((ay - self.y.0) / self.y.1, (ax - self.x.0) / self.x.1))
+    }
+
+    /// The reflectance factor of the sample nearest a place: None off the disc, outside the window, or where the file holds no value.
+    pub fn at(&self, lat: f64, lon: f64) -> Option<f32> {
+        let (r, c) = self.index(lat, lon)?;
+        // The nearest sample's index: the floor of the place plus a half.
+        let (r, c) = ((r + 0.5).floor() as i64 - self.r0, (c + 0.5).floor() as i64 - self.c0);
+        // WHY the bounds: a place the bird sees can lie outside the window read (the window is the asked cells' reach, cut to the file's shape), and the index comes from geometry, not from a loop over the window.
+        if r < 0 || c < 0 || r >= self.rows || c >= self.cols {
+            return None;
+        }
+        let v = self.refl[(r * self.cols + c) as usize];
+        v.is_finite().then_some(v)
+    }
+
+    /// The band's file opened and the window under `keys` read.
+    pub fn read(bird: &str, key: &str, keys: &[CellKey]) -> Result<Band, String> {
+        let f = open(bird, key)?;
+        let rad = f.dataset("Rad").map_err(e("Rad"))?;
+        let proj = f.dataset("goes_imager_projection").map_err(e("projection"))?;
+        let (x, y) = (f.dataset("x").map_err(e("x"))?, f.dataset("y").map_err(e("y"))?);
+        let a = attr(&proj, "semi_major_axis").ok_or("no semi_major_axis")?;
+        let shape = rad.shape().to_vec();
+        let mut band = Band {
+            a,
+            b: attr(&proj, "semi_minor_axis").ok_or("no semi_minor_axis")?,
+            h: attr(&proj, "perspective_point_height").ok_or("no perspective_point_height")? + a,
+            lon0: attr(&proj, "longitude_of_projection_origin").ok_or("no longitude_of_projection_origin")?.to_radians(),
+            x: (attr(&x, "add_offset").unwrap_or(0.), attr(&x, "scale_factor").ok_or("no x scale")?),
+            y: (attr(&y, "add_offset").unwrap_or(0.), attr(&y, "scale_factor").ok_or("no y scale")?),
+            r0: 0,
+            c0: 0,
+            rows: 0,
+            cols: 0,
+            refl: Vec::new(),
+        };
+        // The window: the rows and columns the cells' edges and insides reach, on a lattice of sixteen steps a side, and a margin; cut to the file's shape.
+        let (mut r0, mut r1, mut c0, mut c1) = (i64::MAX, i64::MIN, i64::MAX, i64::MIN);
+        const STEPS: usize = 1 << 4;
+        for k in keys {
+            let (u0, v0, size) = k.uv_rect();
+            for j in 0..=STEPS {
+                for i in 0..=STEPS {
+                    let (lat, lon) = mahere_coord::uv_to_lat_lon(k.diamond(), u0 + size * i as f64 / STEPS as f64, v0 + size * j as f64 / STEPS as f64);
+                    if let Some((r, c)) = band.index(lat, lon) {
+                        (r0, r1, c0, c1) = (r0.min(r as i64), r1.max(r as i64), c0.min(c as i64), c1.max(c as i64));
+                    }
+                }
+            }
+        }
+        if r0 > r1 {
+            return Err("none of the cells asked is on the bird's disc".into());
+        }
+        const MARGIN: i64 = 1 << 5;
+        let (r0, r1, c0, c1) = ((r0 - MARGIN).max(0), (r1 + MARGIN).min(shape[0] as i64), (c0 - MARGIN).max(0), (c1 + MARGIN).min(shape[1] as i64));
+        let sel = SliceInfo { selections: vec![SliceInfoElem::Slice { start: r0 as u64, end: r1 as u64, step: 1 }, SliceInfoElem::Slice { start: c0 as u64, end: c1 as u64, step: 1 }] };
+        let raw = rad.read_slice::<i16>(&sel).map_err(e("Rad slice"))?;
+        let dqf = f.dataset("DQF").map_err(e("DQF"))?.read_slice::<i8>(&sel).map_err(e("DQF slice"))?;
+        let unsigned = rad.attribute("_Unsigned").ok().and_then(|a| a.read_string().ok()).is_some_and(|s| s == "true");
+        let (scale, offset, fill) = (attr(&rad, "scale_factor").unwrap_or(1.), attr(&rad, "add_offset").unwrap_or(0.), attr(&rad, "_FillValue"));
+        // Radiance to reflectance factor: the file's own kappa0 (bands 1 to 6).
+        let kappa = scalar(&f, "kappa0").ok_or("no kappa0: not a reflective band")?;
+        band.refl = raw
+            .iter()
+            .zip(dqf.iter())
+            .map(|(&q, &dq)| {
+                let v = if unsigned { q as u16 as f64 } else { q as f64 };
+                // DQF 0 good, 1 conditionally usable, 2 out of range: a saturated sample still holds the count the detector stopped at, a floor on the truth and better than a hole.
+                // 3 is no value and 4 the focal plane too warm to trust.
+                if Some(v) == fill || dq as u8 > 2 { f32::NAN } else { ((v * scale + offset) * kappa) as f32 }
+            })
+            .collect();
+        (band.r0, band.c0, band.rows, band.cols) = (r0, c0, r1 - r0, c1 - c0);
+        Ok(band)
+    }
+}

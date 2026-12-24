@@ -1,0 +1,22 @@
+[package]
+name = "sat-bake"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "The satellite puck's daylight layer baked on the host (owner, 2026-12-20): one GOES full-disk scan's three bands (1.6, 0.86 and 0.47 um as red, green and blue reflectance) reprojected into Mahere imagery cells with their pyramid, and a top-down view of baked cells as a VSF visual to check the bands and the sampling before anything is served."
+
+# Its own workspace, as the other host tools under tools/ have.
+[workspace]
+
+[dependencies]
+# The grid, the cells, the imagery tone and the pyramid are Mahere's (owner, 2026-12-20: "the standard fix is for you to read Mahere").
+mahere-tiles = { path = "../../../mahere/crates/mahere-tiles" }
+mahere-coord = { path = "../../../mahere/crates/mahere-coord" }
+# NOAA's files are NetCDF-4 (HDF5), read over HTTP range requests.
+hdf5-reader = "0.9"
+ureq = "3"
+chrono = "0.4"
+rayon = "1"
+# The view it writes, as tools/screencap writes the screen; the version Mahere takes.
+vsf = { version = "0.11", features = ["text"] }
