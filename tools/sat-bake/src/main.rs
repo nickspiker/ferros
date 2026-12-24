@@ -4,7 +4,8 @@
 //! The same day: "the standard fix is for you to read Mahere." So the layer is Mahere imagery cells (mahere-tiles `ImgCell`, its tone and its pyramid), one set a bird a scan, and never a grid or a tile of this tool's own.
 //!
 //! `sat-bake bake` reads one full-disk scan from NOAA's public bucket and writes cells; `sat-bake view` draws baked cells top down around a point as a VSF visual, the puck's view, to look at before anything is served or signed.
-//! Nothing here signs, lists or uploads: those come after the bands and the sampling are right.
+//! `sat-bake list` turns a bake into what a device fetches (owner, 2026-12-20: the device asks for a bird and one of the icosahedron's twenty faces, gets that face's list of cell hashes for the current scan, every depth in one list, then fetches cells by hash): each cell's published imagery layer under its BLAKE3, and a list a face.
+//! Nothing here signs or uploads: the lists are unsigned until the weather key exists, and they are read from a folder or a server on this machine.
 
 mod goes;
 
@@ -12,6 +13,8 @@ use mahere_coord::{Coord, uv_to_lat_lon};
 use mahere_tiles::{Cell, CellKey, ImgCell, Loss, TEX, TEX_BITS, cells_covering, decode_cell, img_pyramid, tone, tri_at, tri_children, tri_idx, tri_off, write_cell};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
+use vsf::VsfType;
+use vsf::vsf_builder::VsfBuilder;
 
 fn die(s: impl AsRef<str>) -> ! {
     eprintln!("sat-bake: {}", s.as_ref());
@@ -32,7 +35,8 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("bake") => bake(&args[1..]),
         Some("view") => view(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake view --cells DIR --lat LAT --lon LON --km SPAN --px N --depth D --out FILE.vsf"),
+        Some("list") => list(&args[1..]),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view --cells DIR --lat LAT --lon LON --km SPAN --px N --depth D --out FILE.vsf"),
     }
 }
 
@@ -67,7 +71,81 @@ fn bake(args: &[String]) {
     for (key, img) in base.iter().chain(above.iter()) {
         write_cell(&out, *key, &Cell { img: Some(img.clone()), ..Default::default() }, &Loss::LOSSLESS).unwrap_or_else(|e| die(e));
     }
+    // What was baked, beside the cells: the bird and the scan's start, for the lists.
+    let mut s = vsf::VsfSection::new("sat_scan");
+    s.add_field("bird", VsfType::u(bird.parse().unwrap_or_else(|_| die("--bird: a number")), false));
+    s.add_field("start", VsfType::e(scan_time(&scan.start).unwrap_or_else(|| die("the scan's start is not a time")).et_type().clone()));
+    let doc = VsfBuilder::new().add_section_direct(s).build().unwrap_or_else(|e| die(format!("scan: {e:?}")));
+    std::fs::write(out.join(SCAN_FILE), doc).unwrap_or_else(|e| die(format!("{SCAN_FILE}: {e}")));
     println!("{} cells written under {} ({} above the base depth)", base.len() + above.len(), out.display(), above.len());
+}
+
+/// The bake's own record in its folder.
+const SCAN_FILE: &str = "scan.vsf";
+
+/// A scan's start as NOAA's keys spell it (the year, the day of the year, the hour, minute and second, and tenths; UTC) as Eagle time.
+fn scan_time(start: &str) -> Option<vsf::EagleTime> {
+    let n = |a: usize, b: usize| start.get(a..b)?.parse::<u32>().ok();
+    let at = chrono::NaiveDate::from_yo_opt(n(0, 4)? as i32, n(4, 7)?)?.and_hms_milli_opt(n(7, 9)?, n(9, 11)?, n(11, 13)?, n(13, 14)? * 100)?;
+    Some(vsf::datetime_to_eagle_time(at.and_utc()))
+}
+
+/// A bake's folder as what a device fetches: under `out`, `cells/` holds each cell's published imagery layer (mahere-tiles `publish::split`: green and blue coded against red) named by the BLAKE3 of its bytes, and `lists/` one document a face.
+/// A face's list names every cell of the scan that touches the face, every depth, each as its depth, its world cell and its hash; a cell the diamond's diagonal crosses is on both of its faces' lists.
+/// A list's file name is its bird and face as VSF values spelled base64url, as Mahere names a cell.
+fn list(args: &[String]) {
+    let dir = PathBuf::from(arg(args, "--cells").unwrap_or_else(|| die("--cells DIR")));
+    let out = PathBuf::from(arg(args, "--out").unwrap_or_else(|| die("--out DIR")));
+    let scan = std::fs::read(dir.join(SCAN_FILE)).unwrap_or_else(|e| die(format!("{SCAN_FILE}: {e}")));
+    let fields = mahere_tiles::section_fields(&scan, "sat_scan").unwrap_or_else(|| die("scan.vsf holds no sat_scan"));
+    let one = |n: &str| fields.get(n).and_then(|v| v.first()).cloned().unwrap_or_else(|| die(format!("scan.vsf: no {n}")));
+    let (bird, start) = (one("bird"), one("start"));
+    for d in ["cells", "lists"] {
+        std::fs::create_dir_all(out.join(d)).unwrap_or_else(|e| die(format!("{d}: {e}")));
+    }
+    let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap_or_else(|e| die(format!("{}: {e}", dir.display()))).filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
+    names.sort();
+    let mut faces: Vec<Vec<VsfType>> = vec![Vec::new(); mahere_coord::FACE_COUNT];
+    let (mut cells, mut bytes) = (0usize, 0usize);
+    for name in names {
+        let Some(key) = CellKey::from_name(&name) else { continue };
+        let doc = std::fs::read(dir.join(&name)).unwrap_or_else(|e| die(format!("{name}: {e}")));
+        let layers = mahere_tiles::publish::split(&doc).unwrap_or_else(|e| die(format!("{name}: {e}")));
+        let Some(img) = layers.get(&mahere_tiles::publish::Layer::Img) else { continue };
+        let hash = blake3::hash(img);
+        let hex: String = hash.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::write(out.join("cells").join(format!("{hex}.vsf")), img).unwrap_or_else(|e| die(format!("{hex}: {e}")));
+        cells += 1;
+        bytes += img.len();
+        // The faces the cell touches: its square's least corner under the diagonal u + v = 1 is the lower face, its greatest corner over it the upper.
+        let (n, (cu, cv)) = (1u64 << key.depth, key.grid());
+        let (lower, upper) = (cu + cv < n, cu + cv + 2 > n);
+        for (f, entries) in faces.iter_mut().enumerate() {
+            let m = mahere_coord::face_map(f);
+            if m.diamond == key.diamond() && if m.upper { upper } else { lower } {
+                entries.extend([VsfType::u(key.depth as usize, false), VsfType::wm(vsf::types::WorldCell::from_raw(key.raw())), VsfType::hb(hash.as_bytes().to_vec())]);
+            }
+        }
+    }
+    let (mut lists, mut most) = (0usize, 0usize);
+    for (f, entries) in faces.into_iter().enumerate() {
+        if entries.is_empty() {
+            continue;
+        }
+        let face = VsfType::u(f, false);
+        let mut s = vsf::VsfSection::new("sat_list");
+        s.add_field("bird", bird.clone());
+        s.add_field("face", face.clone());
+        s.add_field("start", start.clone());
+        s.add_field_multi("cells", entries);
+        let doc = VsfBuilder::new().add_section_direct(s).build().unwrap_or_else(|e| die(format!("list: {e:?}")));
+        let mut address = bird.flatten();
+        address.extend(face.flatten());
+        std::fs::write(out.join("lists").join(format!("{}.vsf", mahere_tiles::base64url(&address))), &doc).unwrap_or_else(|e| die(format!("list: {e}")));
+        lists += 1;
+        most = most.max(doc.len());
+    }
+    println!("{cells} cells, {bytes} bytes in all; {lists} faces' lists, the longest {most} bytes; under {}", out.display());
 }
 
 /// One cell: every texel the mean of sixteen samples of each band's reflectance at the centroids of its grandchild triangles, as Mahere's own imagery bake (`bake_img_filtered`), each sample the scan's nearest; a band with no sample there stays no data (0).
