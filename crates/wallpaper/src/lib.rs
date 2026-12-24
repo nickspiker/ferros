@@ -95,6 +95,8 @@ const RAYS_L: f32 = 5. / 8.;
 /// The inverse of the span fraction a wisp's weight falls over (the halo and filament have their own), and how far apart red and blue read a strand's wave from green, either side: wider than the field's FLAME_SPLIT, since a wisp is a far smaller thing on the glass than the field (owner, 2026-12-24, of the wisps on the device: "The whisps and chromaticity on the komodo still seem faint").
 const RAYS_INV: f32 = (1u32 << 3) as f32;
 const RAYS_SPLIT: f32 = 1. / ((1u32 << 2) as f32);
+/// How far round the hue circle, in turns, a wisp's strands turn the palette either way by the sign of their wave.
+const RAYS_TURN: f32 = 1. / ((1u32 << 2) as f32);
 const HALO_A: f32 = 5. / 8.;
 const HALO_INV: f32 = (1u32 << 7) as f32;
 const FIL_A: f32 = 3. / 4.;
@@ -140,7 +142,7 @@ const HALO_T: [f32; 2] = [5. / 8., 7. / 8.];
 
 /// Which picture a seed draws: counted up at every change to how a seed is drawn, so a device that keeps a wallpaper made by an earlier count draws it again (payloads/wallgen's made key).
 /// 0 was every picture before 2026-12-24; 1 is the chromatic flame.
-pub const PICTURE: u32 = 6;
+pub const PICTURE: u32 = 7;
 
 /// The soft flame (tapuwae's, owner 2026-11-07: "more flames"): waves along the flame's contours at FLAME_F times its own scale, fading in away from the set as (d²/(d² + FLAME_FADE²)) in pixels, so they read in the open field and never crowd near the set: a hue wave from its real part, moving where the field reads the map by FLAME_T either way (the map's neighbouring stops are other hues), and a lightness wave from its imaginary part that only darkens, by FLAME_L at most (owner: "pretty dark").
 /// Chromatic since 2026-12-24 (owner: "Can we get more flames? like chromatic ones?", and of the four drawn for him, "I like the peacock looking one"): twice the waves and a wider reach along the map (FLAME_F from 4, FLAME_T from 3/16), each of red, green and blue reading the hue wave FLAME_SPLIT of a turn apart, so a flame's edge is fringed in colour, and a second wave a quarter as fine (FLAME_WIDE_F of FLAME_F, along both parts' sum) carrying the whole field FLAME_WIDE_T along the map.
@@ -255,6 +257,8 @@ pub struct Params {
     pub grad: [f32; 2],
     /// The density gradient map's colours as working codes (√light), dark to light, each its own hue (`STOPS`); and the white-hot core's and the warm sparks'.
     pub stops: [[f32; 3]; STOPS],
+    /// The same map with every stop's hue turned RAYS_TURN back (0) and on (1) round the circle: the two palettes a wisp's strands swing between (`colour`, the wisps).
+    pub turned: [[[f32; 3]; STOPS]; 2],
     pub hot: [f32; 3],
     pub warm: [f32; 3],
     /// The far layer's view: the plane at the frame's centre and its step per pixel along x.
@@ -678,7 +682,15 @@ impl<'a> Frame<'a> {
         let tn = ds * RAYS_NEAR_INV * reach;
         let near = one / (tn * tn + 1.);
         let ph = o.s * RAYS_BANDS + (o.f[0] * RAYS_ORG_F).sin_turns() * RAYS_WARP;
-        let at = |split: f32| map(near * (RAYS_T[1] - RAYS_T[0]) + RAYS_T[0] + (ph + split).sin_turns() * RAYS_REACH);
+        // The sign of a wisp's strand wave turns the hue (owner, 2026-12-24: "the sign of the whisp/flames should rotate the hue of the field chromatics"): where the wave is positive the strand reads the palette turned RAYS_TURN on round the hue circle, where negative the same turned back, and between them the sine carries it smoothly from one to the other.
+        // Both palettes are the seed's own stops turned as the seed's hue turns them (`turn`, in gamut all round the circle); the strand goes from one to the other thru the palette as it stands, by the three quadratic Bernstein weights of the sine (each within 0 to 1, summing to 1), so it is a convex sum of the three and passes thru the field's own hue between them, not thru the grey a straight line between two far hues would cross.
+        let swing = ph.sin_turns() * 0.5 + 0.5;
+        let (w_back, w_mid, w_on) = ((one - swing) * (one - swing), swing * (one - swing) * 2., swing * swing);
+        let at = |split: f32| {
+            let t = near * (RAYS_T[1] - RAYS_T[0]) + RAYS_T[0] + (ph + split).sin_turns() * RAYS_REACH;
+            let (back, mid, on) = (gmap(&p.turned[0], t), map(t), gmap(&p.turned[1], t));
+            [back[0] * w_back + mid[0] * w_mid + on[0] * w_on, back[1] * w_back + mid[1] * w_mid + on[1] * w_on, back[2] * w_back + mid[2] * w_mid + on[2] * w_on]
+        };
         // A wisp's strands are told apart by light as the field's flames are (FLAME_L): a wave a quarter turn off the colour's, darkening only.
         let strand = one - ((ph + 0.25).sin_turns() * 0.5 + 0.5) * RAYS_L;
         let tg = ds * RAYS_INV * reach;
@@ -879,9 +891,12 @@ pub fn candidate_with(seed: &[u8; 32], attempt: u32, width: usize, height: usize
     let sat = hr.range(k.sat);
     // The map's hues: a walk round the circle from the seed's hue, a seeded step either way at each stop.
     let mut stops = [[0f32; 3]; STOPS];
+    let mut turned_stops = [[[0f32; 3]; STOPS]; 2];
     let mut h = hue;
     for j in 0..STOPS {
         stops[j] = codes(turn(STOP_CODES[j], h, sat));
+        turned_stops[0][j] = codes(turn(STOP_CODES[j], h - RAYS_TURN * TAU, sat));
+        turned_stops[1][j] = codes(turn(STOP_CODES[j], h + RAYS_TURN * TAU, sat));
         let s = hr.range(k.hue_step);
         h += if hr.next() & 1 == 0 { s } else { -s };
     }
@@ -894,6 +909,7 @@ pub fn candidate_with(seed: &[u8; 32], attempt: u32, width: usize, height: usize
         step,
         grad: [g * libm::cosf(grad_turn), g * libm::sinf(grad_turn)],
         stops,
+        turned: turned_stops,
         hot: codes(turn(HOT, far_hue, sat)),
         warm: codes(turn(WARM, warm_hue, sat)),
         far_centre: [centre[0] + shift * libm::cosf(shift_turn), centre[1] + shift * libm::sinf(shift_turn)],
@@ -1027,7 +1043,7 @@ mod tests {
 
     /// `knobs_default_is_today`'s expected values, computed from the code as it stood before the knobs (0a1304b), in release and debug alike.
     /// The pixels were taken again on 2026-12-24 with the chromatic flame (the owner's change to the picture, `FLAME_SPLIT`); the choices (`TODAY_FULL`) are as they were, since the flame colours the field and chooses nothing.
-    const TODAY_PIXELS: &[(u32, u64)] = &[(9, 0x57CF_3D07_A42D_6750), (9, 0xB4D6_6749_2B37_6497), (1, 0xEEA0_5FD8_7893_6F58), (1, 0xFB78_E55A_C75E_7C29), (3, 0xFB90_41CE_B32A_8A57), (3, 0x7F58_1B15_014B_F5B5), (0, 0x60AD_E841_620A_5084), (0, 0xACDF_0982_4274_C542), (0, 0x0B30_A785_3D70_B7A0), (0, 0x1E79_2046_3B2C_637E), (1, 0xD8BE_815A_7DFF_AAEA), (1, 0x3ACA_BB49_504A_1A6D)];
+    const TODAY_PIXELS: &[(u32, u64)] = &[(9, 0xFDCA_300B_B0CD_7683), (9, 0x8039_93A3_C7EF_1895), (1, 0xD918_C198_B155_746B), (1, 0xC7BD_93A6_D4E8_B801), (3, 0xE7EC_97D3_514F_BCD2), (3, 0xB52D_80A1_322B_106B), (0, 0x6B5E_F17F_86E9_48EE), (0, 0xDC32_A749_D4F4_9E92), (0, 0x2383_4137_9BE3_EA40), (0, 0x2598_EBFE_9F25_D4F7), (1, 0x3F01_52D5_0808_434A), (1, 0x5D74_05E1_F200_F0F7)];
     const TODAY_FULL: &[u64] = &[0x5648_F637_BCCA_ABA1, 0x4C49_405C_7FF2_70D0, 0x8E6E_3810_54A7_52BE, 0xC799_382D_F3AC_159A, 0x8B04_B6E0_B832_FF4F, 0x56B4_8C6E_562E_848D, 0xB11B_A6C5_A78E_8284, 0x7A30_F7E4_C3A1_A4AD];
 
     fn hash(px: &[u64]) -> u64 {
