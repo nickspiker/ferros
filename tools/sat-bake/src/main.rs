@@ -99,6 +99,11 @@ fn disc(args: &[String]) {
     let scan = goes::find_scan(&bird, arg(args, "--scan").as_deref(), &BANDS).unwrap_or_else(|e| die(e));
     println!("scan {} of GOES-{bird}", scan.start);
     let bands: Vec<goes::Band> = scan.keys.par_iter().map(|k| goes::Band::read(&bird, k, None).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect();
+    for (b, band) in BANDS.iter().zip(&bands) {
+        let (_, _, polar, equator) = band.disc();
+        let (up, down, left, right) = band.reach();
+        println!("  band {b}: values reach {up} up, {down} down, {left} left, {right} right of the point under the bird; the ellipsoid's limb is {polar:.1} toward a pole and {equator:.1} along the equator (samples)");
+    }
     // Each band's light, `px` rows of `px`: its own grid's rectangle under each pixel (the three have one grid here, and need not).
     let lights: Vec<Vec<f32>> = bands
         .par_iter()

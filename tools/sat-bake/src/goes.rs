@@ -165,6 +165,19 @@ impl Band {
         (self.rows, self.cols)
     }
 
+    /// How far the samples that hold a value reach from the point under the bird, in samples: up and down its column, left and right along its row.
+    /// Beside `disc`'s radii it says how near the limb the scan's values go.
+    pub fn reach(&self) -> (i64, i64, i64, i64) {
+        let (r, c, _, _) = self.disc();
+        let (r, c) = (r as i64, c as i64);
+        let held = |r: i64, c: i64| self.refl[(r * self.cols + c) as usize].is_finite();
+        let up = (0..=r).rev().take_while(|&k| held(k, c)).count() as i64;
+        let down = (r..self.rows).take_while(|&k| held(k, c)).count() as i64;
+        let left = (0..=c).rev().take_while(|&k| held(r, k)).count() as i64;
+        let right = (c..self.cols).take_while(|&k| held(r, k)).count() as i64;
+        (up, down, left, right)
+    }
+
     /// The scan angle between two rows and between two columns, radians.
     pub fn steps(&self) -> (f64, f64) {
         (self.y.1, self.x.1)
