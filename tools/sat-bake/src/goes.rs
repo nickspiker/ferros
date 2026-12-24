@@ -144,8 +144,26 @@ impl Band {
         v.is_finite().then_some(v)
     }
 
-    /// The band's file opened and the window under `keys` read.
-    pub fn read(bird: &str, key: &str, keys: &[CellKey]) -> Result<Band, String> {
+    /// The mean reflectance factor of block (i, j) of the window cut into `n` by `n` blocks (i across, j down): the samples of the block that hold a value, None when none does.
+    /// The window read whole is the Earth as the bird sees it, so the blocks are that picture `n` pixels a side.
+    pub fn block(&self, n: usize, i: usize, j: usize) -> Option<f32> {
+        let (n, i, j) = (n as i64, i as i64, j as i64);
+        let (mut sum, mut hits) = (0f64, 0u32);
+        // In the window by the blocks' own edges: block n - 1 ends at the last row and column.
+        for r in j * self.rows / n..(j + 1) * self.rows / n {
+            for c in i * self.cols / n..(i + 1) * self.cols / n {
+                let v = self.refl[(r * self.cols + c) as usize];
+                if v.is_finite() {
+                    sum += v as f64;
+                    hits += 1;
+                }
+            }
+        }
+        (hits > 0).then(|| (sum / hits as f64) as f32)
+    }
+
+    /// The band's file opened and the window under `keys` read; with no keys, the whole of it.
+    pub fn read(bird: &str, key: &str, keys: Option<&[CellKey]>) -> Result<Band, String> {
         let f = open(bird, key)?;
         let rad = f.dataset("Rad").map_err(e("Rad"))?;
         let proj = f.dataset("goes_imager_projection").map_err(e("projection"))?;
@@ -168,7 +186,7 @@ impl Band {
         // The window: the rows and columns the cells' edges and insides reach, on a lattice of sixteen steps a side, and a margin; cut to the file's shape.
         let (mut r0, mut r1, mut c0, mut c1) = (i64::MAX, i64::MIN, i64::MAX, i64::MIN);
         const STEPS: usize = 1 << 4;
-        for k in keys {
+        for k in keys.unwrap_or(&[]) {
             let (u0, v0, size) = k.uv_rect();
             for j in 0..=STEPS {
                 for i in 0..=STEPS {
@@ -179,11 +197,14 @@ impl Band {
                 }
             }
         }
-        if r0 > r1 {
+        if keys.is_some() && r0 > r1 {
             return Err("none of the cells asked is on the bird's disc".into());
         }
         const MARGIN: i64 = 1 << 5;
-        let (r0, r1, c0, c1) = ((r0 - MARGIN).max(0), (r1 + MARGIN).min(shape[0] as i64), (c0 - MARGIN).max(0), (c1 + MARGIN).min(shape[1] as i64));
+        let (r0, r1, c0, c1) = match keys {
+            Some(_) => ((r0 - MARGIN).max(0), (r1 + MARGIN).min(shape[0] as i64), (c0 - MARGIN).max(0), (c1 + MARGIN).min(shape[1] as i64)),
+            None => (0, shape[0] as i64, 0, shape[1] as i64),
+        };
         let sel = SliceInfo { selections: vec![SliceInfoElem::Slice { start: r0 as u64, end: r1 as u64, step: 1 }, SliceInfoElem::Slice { start: c0 as u64, end: c1 as u64, step: 1 }] };
         let raw = rad.read_slice::<i16>(&sel).map_err(e("Rad slice"))?;
         let dqf = f.dataset("DQF").map_err(e("DQF"))?.read_slice::<i8>(&sel).map_err(e("DQF slice"))?;

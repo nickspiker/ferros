@@ -36,7 +36,8 @@ fn main() {
         Some("bake") => bake(&args[1..]),
         Some("view") => view(&args[1..]),
         Some("list") => list(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf"),
+        Some("disc") => disc(&args[1..]),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19 --px N --out FILE.vsf [--white R] [--scan START]"),
     }
 }
 
@@ -62,7 +63,7 @@ fn bake(args: &[String]) {
     let scan = goes::find_scan(&bird, arg(args, "--scan").as_deref(), &BANDS).unwrap_or_else(|e| die(e));
     println!("scan {} of GOES-{bird}, {} cells asked at depth {depth}", scan.start, keys.len());
     let t0 = std::time::Instant::now();
-    let bands: Vec<goes::Band> = scan.keys.iter().map(|k| goes::Band::read(&bird, k, &keys).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect();
+    let bands: Vec<goes::Band> = scan.keys.iter().map(|k| goes::Band::read(&bird, k, Some(&keys)).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect();
     println!("three bands read in {} s", t0.elapsed().as_secs());
     if !bands.iter().all(|b| b.same_view(&bands[0])) {
         die("the scan's bands are not of one view: their files disagree on the ellipsoid, the height or the longitude");
@@ -84,6 +85,34 @@ fn bake(args: &[String]) {
     let doc = VsfBuilder::new().add_section_direct(s).build().unwrap_or_else(|e| die(format!("scan: {e:?}")));
     std::fs::write(out.join(SCAN_FILE), doc).unwrap_or_else(|e| die(format!("{SCAN_FILE}: {e}")));
     println!("{} cells written under {} ({} above the base depth)", base.len() + above.len(), out.display(), above.len());
+}
+
+/// The Earth as a bird sees it, one scan, in the daylight view's light: the three bands read whole and each pixel the mean of its block of samples, written as `view` writes (one Display plane, VSF RGB, gamma2tanh at 16 bits). Space and the night side are no light.
+/// For a look at a whole scan and for the puck's icon; nothing a device fetches.
+fn disc(args: &[String]) {
+    let bird = arg(args, "--bird").unwrap_or_else(|| die("--bird 18 or 19"));
+    let out = arg(args, "--out").unwrap_or_else(|| die("--out FILE.vsf"));
+    let px = num(args, "--px").unwrap_or_else(|| die("--px N")) as usize;
+    let white = num(args, "--white").unwrap_or(1.) as f32;
+    let scan = goes::find_scan(&bird, arg(args, "--scan").as_deref(), &BANDS).unwrap_or_else(|e| die(e));
+    println!("scan {} of GOES-{bird}", scan.start);
+    let bands: Vec<goes::Band> = scan.keys.par_iter().map(|k| goes::Band::read(&bird, k, None).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect();
+    let mut samples = vec![0u16; 3 * px * px];
+    for (c, band) in bands.iter().enumerate() {
+        samples[c * px * px..(c + 1) * px * px].par_chunks_mut(px).enumerate().for_each(|(j, row)| {
+            for (i, s) in row.iter_mut().enumerate() {
+                if let Some(r) = band.block(px, i, j) {
+                    *s = vsf::colour::convert::delinearize_gamma2tanh_u16_f32(r / white);
+                }
+            }
+        });
+    }
+    use vsf::types::BitPackedTensor;
+    use vsf::visual::{Encoding, Plane, Primaries, Visual};
+    let plane = Plane::encoded("display", "disc", px, px, Primaries::Vsf, Encoding::Gamma2Tanh, BitPackedTensor::pack(16, vec![3, px, px], &samples));
+    let v = Visual { title: format!("GOES-{bird} daylight, scan {}", scan.start), text: "The Earth as the bird sees it: bands 5, 3 and 1 as red, green and blue.".into(), planes: vec![plane], ..Default::default() };
+    std::fs::write(&out, v.write().unwrap_or_else(|e| die(format!("visual: {e:?}")))).unwrap_or_else(|e| die(format!("{out}: {e}")));
+    println!("{out}: {px} px a side");
 }
 
 /// The bake's own record in its folder.
