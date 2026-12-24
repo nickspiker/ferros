@@ -18,6 +18,8 @@ pub struct DeviceKeys {
     falcon_vk: Vec<u8>,
     sphincs_sk: [u8; fips205::slh_dsa_sha2_128s::SK_LEN],
     sphincs_pk: [u8; fips205::slh_dsa_sha2_128s::PK_LEN],
+    /// The device's anchor, where it has one: the public half of the key its kernel derives from the die's own secret (`stated_on`), stated beside its signature on the chain ops that record the hardware.
+    anchor: Option<[u8; 32]>,
 }
 
 impl DeviceKeys {
@@ -35,7 +37,13 @@ impl DeviceKeys {
         let mut rng = ChaCha12Rng::from_seed(seed_for("PHOTON_DEVICE_SPHINCS_PLUS_v1"));
         // Keygen from a seeded CSPRNG is deterministic; the only failure is an internal invariant, which is a bug, not a condition.
         let (pk, sk) = slh_dsa_sha2_128s::try_keygen_with_rng(&mut rng).expect("slh-dsa keygen from a seeded rng");
-        DeviceKeys { ed, falcon_sk, falcon_vk, sphincs_sk: sk.into_bytes(), sphincs_pk: pk.into_bytes() }
+        DeviceKeys { ed, falcon_sk, falcon_vk, sphincs_sk: sk.into_bytes(), sphincs_pk: pk.into_bytes(), anchor: None }
+    }
+
+    /// These keys as a ferros device's own, on the hardware whose anchor is `anchor` (none from a kernel with no anchor, which then states nothing).
+    pub fn stated_on(mut self, anchor: Option<[u8; 32]>) -> Self {
+        self.anchor = anchor;
+        self
     }
 
     pub fn device_pubkey(&self) -> [u8; 32] {
@@ -88,6 +96,14 @@ impl FleetSigner for DeviceKeys {
 
     fn bundle(&self) -> Option<KeyBundle> {
         Some(self.public())
+    }
+
+    /// The anchor and the ferros kind, as a remove, a lock, an unlock and a checkpoint record them beside this device's signature (fgtw's chain op of 2026-12-23: the plate at every modify); nothing where the keys were given no anchor (an epoch's signer, a test's).
+    fn hardware(&self) -> (Option<[u8; 32]>, u8) {
+        match self.anchor {
+            Some(a) => (Some(a), fgtw::fleet::plate::FERROS),
+            None => (None, fgtw::fleet::plate::UNSTATED),
+        }
     }
 }
 

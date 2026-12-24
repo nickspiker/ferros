@@ -3426,7 +3426,8 @@ extern "C" fn work(_: u64) -> ! {
     ferros_sys::pin(ferros_sys::CORES_BIG);
     ferros_sys::sleep_until(now() + ferros_sys::freq() / 1000);
     let t0 = now();
-    let keys = DeviceKeys::derive(&fingerprint);
+    // Its anchor with it, the kernel's key for this die: what its chain ops state of the hardware they were signed on.
+    let keys = DeviceKeys::derive(&fingerprint).stated_on(ferros_sys::anchor(cap(grants, S_UNLOCK)));
     ferros_sys::pin(0);
     log.put(b"fgtw: device keys derived in ");
     log.dec(ferros_sys::us_since(t0) / 1000);
