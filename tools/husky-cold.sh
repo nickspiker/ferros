@@ -13,7 +13,7 @@
 # Signing (BOOT.md "Signed and unlocked"): `ferros-mkimg avb-footer` makes the gate a whole boot partition with its own vbmeta, signed with the owner's key, which the device's top-level vbmeta already chains `boot` to.
 # The template is a boot partition signed earlier (target/avb/boot.img, else the newest image kept below): it gives the partition size, Google's boot properties and the rollback index; its own contents do not matter.
 # The key goes in by path only and is never printed.
-# Every image flashed is kept with its blake3 in keys/husky/images/ (`<name>.img` + `<name>.img.b3`), so any of them can go back on with `tools/husky-cold.sh <kept image>`. A seed's gate is kept as `seed_*`; the gates kept before the seed (`boot_*`) carry their own kernel and go back on without the vault being asked.
+# Every image flashed is kept with its blake3 in /mnt/Harbor/Android/husky/images/ (`<name>.img` + `<name>.img.b3`), so any of them can go back on with `tools/husky-cold.sh <kept image>`. A seed's gate is kept as `seed_*`; the gates kept before the seed (`boot_*`) carry their own kernel and go back on without the vault being asked.
 #
 # No buttons needed: from Android it goes `adb reboot bootloader`; from ferros `bridge reboot fastboot` (EL3 reboot-mode stamp + watchdog reset).
 #
@@ -47,7 +47,7 @@ REPO=/mnt/Harbor/Code/ferros
 BRIDGE=$REPO/target/debug/ferros-bridge
 MKIMG=$REPO/target/debug/ferros-mkimg
 AVB_KEY=${AVB_KEY:-/mnt/Harbor/Code/keys/avb.vsf}
-KEEP=/mnt/Harbor/Code/keys/husky/images
+KEEP=/mnt/Harbor/Android/husky/images
 AVB_TEMPLATE=${AVB_TEMPLATE:-$REPO/target/avb/boot.img}
 # Other devices may share this host's adb (2026-10-23: a Pixel 3a); every adb call here means the husky. Its serial is read live, never written down.
 husky() {

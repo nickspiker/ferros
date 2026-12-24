@@ -234,7 +234,7 @@ If experiment 1 gives one cycle, the follow-up for ferros is to send the whole H
 
 The door was there: the display server's op 9 (a raw DCS write) and op 10 (a read, bracketed by U and L) thru capture.bin, with `B0` offsets sent as their own op 9 packets; no kernel change and no reload.
 The instrument: the `tmd3719-sweep` feature, widened for this run to the whole frame (0.1 ms window, 128 steps of 65 µs from the VSYNC edge, 0 to 8268 µs) with its gain code picked from the brightness preference (7 at the peak, one more per halving of the native white).
-The sweeps, the reads and a summary line each are in keys/husky/cal-2026-12-05/duty-sweeps/ (steps 00 to 19, in the order run).
+The sweeps, the reads and a summary line each are in /mnt/Harbor/Android/husky/cal-2026-12-05/duty-sweeps/ (steps 00 to 19, in the order run).
 "Duty" below is the sensor's view: the area of the dips against the plateau, a frame; it reads lower than the BPW34's 96 % (the window's own 0.1 ms and the band of rows the sensor sees), so compare the states with each other, not with the photodiode.
 
 **The reads (experiment 0).**
@@ -338,7 +338,7 @@ Run on the Pro as before: reads first, the display's own ops (op 8 10, op 7 60, 
 The sweep (the sensors source as committed, its feature build) widened to 256 steps, 0 to 16578 µs after the rise, so a 60 Hz TE2 period fits; the reference is the sweep's own reading at 2000 µs (the lit window's place), 73 to 76 counts in every state.
 Only the first TE2 period is one frame's: past it (beyond 8333 µs when TE2 runs at 120 Hz) the chip's window lands after the next edge, so those rows are not read here.
 Start and end below are the delays whose 0.1 ms window reads under 15 % of the 2 ms reading (the window then lies wholly in the dark), and the depth that slot's lowest reading (the room under the glass is about 3).
-The files are steps 30 to 35 in keys/husky/cal-2026-12-05/duty-sweeps/.
+The files are steps 30 to 35 in /mnt/Harbor/Android/husky/cal-2026-12-05/duty-sweeps/.
 
 | State | TE2 | TE2 edges a second | Dark slot (window starts) | Depth | Other slot in the period |
 |---|---|---|---|---|---|

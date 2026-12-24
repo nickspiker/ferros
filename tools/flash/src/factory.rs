@@ -697,7 +697,7 @@ mod tests {
         }
     }
 
-    /// The device's calibration out of a persist backup (FERROS_FLASH_TEST_PERSIST=<persist.img>, the bench's in keys/akita/): the five files BOARDS.md names.
+    /// The device's calibration out of a persist backup (FERROS_FLASH_TEST_PERSIST=<persist.img>, the bench's in /mnt/Harbor/Android/akita/): the five files BOARDS.md names.
     #[test]
     fn akita_persist_calibration() {
         let Some(p) = std::env::var_os("FERROS_FLASH_TEST_PERSIST") else { return };

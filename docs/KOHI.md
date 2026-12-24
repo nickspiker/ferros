@@ -261,7 +261,7 @@ The first thing to build is a development-only capture on the 8a that reads ever
 **How it is built, smallest first.**
 0. The kernel's own (jitter both ways, the TRNG, the gauge, the TMU): a `diag kohi` beside `diag thermal` in `service.rs`, development builds only, the kernel taking kohi as a path dependency for `estimate::Estimator` alone. It prints a line a source: readings, readings a second, the windows' least, median and greatest `measured_q16`, stuck or not. This alone says whether the boot's rule can be met and in how long.
 1. The sensors process, behind a build feature as `tmd3719-probe` was (`FERROS_PAYLOAD_FEATURES`): an estimator a stream at the decode, the same line a stream on its console.
-2. The raw readings kept, so the host can judge them again with another estimator (and with kohi's, as it changes): a VSF capture in the vault as Cal keeps its captures (`payloads/cal` `keep.rs`), pulled to `keys/akita/` and never into the repo.
+2. The raw readings kept, so the host can judge them again with another estimator (and with kohi's, as it changes): a VSF capture in the vault as Cal keeps its captures (`payloads/cal` `keep.rs`), pulled to `/mnt/Harbor/Android/akita/` and never into the repo.
 3. Touch, WiFi and the modem the same way, once 0 to 2 have shown the shape.
 
 **One thing to look at in the captures** **(inferred from kohi's `estimate.rs`, arithmetic only, not tested).**

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The 8a's camera captures (docs/CAMERA.md "akita: the capture session"): Android on the 8a (akita) runs each camera in each of its modes under an oracle hv on Android's slot, the hv logs the registers it touches into the console ring, a deliberate crash keeps the ring, and the next boot's pstore is pulled into keys/akita/.
-# Since 2026-11-18 Android lives on slot a (Android 17, CP3A.261005.005, kernel 6.1.162, Magisk on init_boot_a) and slot b holds ferros's gate, so SLOT defaults to a: the capture images go to boot_a, around slot a's own kernel (unpacked from the stock boot_a saved in keys/akita/images), and ferros's boot_b is never written.
+# The 8a's camera captures (docs/CAMERA.md "akita: the capture session"): Android on the 8a (akita) runs each camera in each of its modes under an oracle hv on Android's slot, the hv logs the registers it touches into the console ring, a deliberate crash keeps the ring, and the next boot's pstore is pulled into /mnt/Harbor/Android/akita/.
+# Since 2026-11-18 Android lives on slot a (Android 17, CP3A.261005.005, kernel 6.1.162, Magisk on init_boot_a) and slot b holds ferros's gate, so SLOT defaults to a: the capture images go to boot_a, around slot a's own kernel (unpacked from the stock boot_a saved in /mnt/Harbor/Android/akita/images), and ferros's boot_b is never written.
 # Lumis on Android first wherever it opens the mode (the owner, 2026-11-18); the Pixel Camera app for what Lumis cannot open (the video modes).
 # What Lumis 0.2.8 lists on the 8a (2026-11-18): the ultrawide (4208 x 3120, to 16 s), "multiple Back" = the main at 80 degrees (4624 x 3472, to 16 s) and the main's in-sensor 2x crop at 46 degrees (4624 x 3472 of 0.8 um pixels, to 16 s), the front (4208 x 3072, to 1 s); Camera2 has no maximum-resolution mode on any 8a camera (dumpsys: 4624 x 3472 is the main's whole array).
 # AUTO=1 drives Android by adb taps (positions measured at 1080 x 2400, Lumis 0.2.8, Pixel Camera 10.4): no hands, when the 8a has no lock screen (`locksettings get-disabled` true). Without AUTO the owner acts at each step, as before; his wife's Android is unlocked by him alone (no PIN, password or handle is ever asked for, typed or kept by this script).
@@ -26,10 +26,10 @@ REPO=$PWD
 for v in $(env | grep -o '^FERROS_HV_[A-Z0-9_]*' || true); do unset "$v"; done
 SLOT=${SLOT:-a}
 W=${W:-$REPO/target/akita-camcap}
-C=${C:-/mnt/Harbor/Code/keys/akita/captures-$(date +%F)}
+C=${C:-/mnt/Harbor/Android/akita/captures-$(date +%F)}
 B=${B:-$REPO/target/debug/ferros-bridge}
 # Android's own boot image on that slot, as Google shipped it (dumped twice from ferros, 2026-11-18): its kernel goes into every capture image, its AVB footer is the template.
-STOCK=${STOCK:-/mnt/Harbor/Code/keys/akita/images/slot-a-CP3A.261005.005/boot_$SLOT.img}
+STOCK=${STOCK:-/mnt/Harbor/Android/akita/images/slot-a-CP3A.261005.005/boot_$SLOT.img}
 LINUX=${LINUX:-$W/Image}
 AVB_KEY=${AVB_KEY:-/mnt/Harbor/Code/keys/avb.vsf}
 AVB_TEMPLATE=${AVB_TEMPLATE:-$STOCK}
@@ -60,7 +60,7 @@ image_knobs() {
     i2c-uw) ctrl=108A;;
     isp) echo "FERROS_HV_ORACLE_PAGES=$ISP_PAGES FERROS_HV_ORACLE_LATE=1 FERROS_HV_PDMA_DUMP=1"; return;;
     isp-uw) echo "FERROS_HV_ORACLE_PAGES=$ISP_SPAN FERROS_HV_ORACLE_LATE=1 FERROS_HV_PDMA_DUMP=1"; return;;
-    # The live registers sixteen frames into a stream (FERROS_HV_SNAPSHOT, docs/oracle/CAMERA.md): only the PDMA's page trapped, for the index write that triggers it; SNAP_LIST the addresses (keys/akita/captures-2026-11-19/snap-front.list: the front end, the links, the PHY's lanes, the clocks), 2026-11-19, the 8a's D-PHY cameras whose links see no line.
+    # The live registers sixteen frames into a stream (FERROS_HV_SNAPSHOT, docs/oracle/CAMERA.md): only the PDMA's page trapped, for the index write that triggers it; SNAP_LIST the addresses (/mnt/Harbor/Android/akita/captures-2026-11-19/snap-front.list: the front end, the links, the PHY's lanes, the clocks), 2026-11-19, the 8a's D-PHY cameras whose links see no line.
     snap) echo "FERROS_HV_ORACLE_PAGES=G#1C39_0000 FERROS_HV_ORACLE_LATE=1 FERROS_HV_SNAPSHOT=1 FERROS_HV_SNAP_LIST=${SNAP_LIST:?a register list}"; return;;
     # The GNSS (Samsung KEPLER) on spi_21: its controller page (PIO only, every payload byte a TX_DATA write or an RX_DATA read) and the PERIC0 GPIO page that holds the AP-to-GNSS handshake gpp4-3, GNSS_QUIET quiet. gnss-boot logs from the hv's start (the firmware load), gnss from ARM_MS (a session to a fix).
     gnss) echo "FERROS_HV_ORACLE_PAGES=G#111E_0000,G#1084_0000 FERROS_HV_ORACLE_QUIET=$GNSS_QUIET"; return;;

@@ -12,7 +12,7 @@ set -u
 cd "$(dirname "$0")/.."
 . tools/lib/devices.sh
 W=$PWD/target/komodo-camcap
-GOOGLE=/mnt/Harbor/Code/keys/komodo/images/factory-cp1a.260505.005/boot.img
+GOOGLE=/mnt/Harbor/Android/komodo/images/factory-cp1a.260505.005/boot.img
 B=target/debug/ferros-bridge
 ORACLE=$W/oracle-i2c/release/oracle-i2c
 wait_s() { read -t "$1" -r _ < /dev/zero || true; }

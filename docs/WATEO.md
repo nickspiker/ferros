@@ -224,7 +224,7 @@ These are what today's code must not break, so real service slots in:
 
 ## Step 1, measured (2026-12-02): how the modem carries an APDU to the eUICC
 
-Captured on the Pro under Android (tools/esim-capture.sh: kprobes on cpif `txq_write` and `pass_skb_to_demux`, the radio log beside them) while Android's LPA downloaded Hologram's first profile, enabled it, and switched it off and on. The captures carry the EID and the ICCID and stay under keys/husky/esim-capture-2026-12-02*/; nothing of them is here but the shapes.
+Captured on the Pro under Android (tools/esim-capture.sh: kprobes on cpif `txq_write` and `pass_skb_to_demux`, the radio log beside them) while Android's LPA downloaded Hologram's first profile, enabled it, and switched it off and on. The captures carry the EID and the ICCID and stay under /mnt/Harbor/Android/husky/esim-capture-2026-12-02*/; nothing of them is here but the shapes.
 
 The eUICC is reached thru the same SIT messages ferros's modem driver already speaks (payloads/modem/src/modem.rs `sit_request`, the FMT channel), three of them new to ferros. Every multi-byte number below is little-endian, as the rest of SIT's.
 

@@ -721,7 +721,7 @@ Capsules to store together: pcie1, ip, fgtw, ahau, map, init (a restart of each,
 - the keyboard asked from the page for a network not remembered (ahau's line, the status naming it), then cancelled;
 - with a second network whose passphrase the tester types (a hotspot): handed in while joined, joined, then JOIN KEPT back home, then forgotten;
 - a reboot joining the one joined last.
-Forgetting the home network, or a wrong passphrase for it, would change or strain the 8a's own network: only with its `wifi.net` value kept first (`bridge store get` into keys/akita/) to put back.
+Forgetting the home network, or a wrong passphrase for it, would change or strain the 8a's own network: only with its `wifi.net` value kept first (`bridge store get` into /mnt/Harbor/Android/akita/) to put back.
 
 ### Run on the 8a (2026-11-18, b249 to b251)
 

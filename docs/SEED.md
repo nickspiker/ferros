@@ -668,7 +668,7 @@ Half 0's blocks lie in the old ferros_vault file's place and nowhere else. **Hal
 
 ### The order to prove it on the Pro
 
-A development device, unlocked, with the hv gate kept in keys/husky/images to go back to. Steps 0 to 6 were written for a boot image of the seed alone; since 2026-12-11 the image is the hv's gate with the seed packed ("Packed in the hv's gate"), first started from RAM (`tools/husky-cold.sh --boot`, nothing written), and only then written by tools/husky-cold.sh, the booting slot first and the other once ferros has come up from it: a seed that dies on the booting slot leaves the other slot's build for ABL to fall back to, where the stage word is read.
+A development device, unlocked, with the hv gate kept in /mnt/Harbor/Android/husky/images to go back to. Steps 0 to 6 were written for a boot image of the seed alone; since 2026-12-11 the image is the hv's gate with the seed packed ("Packed in the hv's gate"), first started from RAM (`tools/husky-cold.sh --boot`, nothing written), and only then written by tools/husky-cold.sh, the booting slot first and the other once ferros has come up from it: a seed that dies on the booting slot leaves the other slot's build for ABL to fall back to, where the stage word is read.
 
 0. **The image is entered.** Expect G#5EED_00F3 and the line "no root entry on either half" (the partition holds no such vault yet). Nothing at all, with the stage word unchanged: ABL did not enter the image; pad it. G#5EED_00E0 and no further: the copy or the link address. G#5EED_DEAD: a fault; the two words name it.
 1. **The self-check**, with a seed signed by a development key. G#5EED_00F1 means the signed range and the copied range disagree.

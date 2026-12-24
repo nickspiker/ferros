@@ -175,7 +175,7 @@ The owner, 2026-11-24, on a day in Android under the hv: "the battery life today
 **The fix (2026-11-24):**
 - `hvcore::idle`: between interrupts the hv core powers down as Linux's idle cores do: the CPU_INFORM hint (PMU G#1546_0860 + 4 x core = 1, by PRIV_REG), PSCI CPU_SUSPEND with zuma's c2 (G#1_0000) and `_hvcore` as the entry, the hint cleared again on the way back. An interrupt for it (a key, the stop line) is a wake request: EL3 warm-boots it at `_hvcore`, and `hv_core_main` sets its CPU interface up again (marked by FROM_C2, so the distributor's words are not rewritten) and reads the interrupt that woke it. Refused by EL3 once, it falls back to `wfi` for good and says so in pstore.
 - `hvcore::off_now` clears the stop line's pending bit (GICD_ICPENDR) before it switches the core off.
-- Flashed to the 8a's boot_a only (keys/akita/images/boot_hvc2_79fe1d65_vaultcarried.img, the hv alone swapped, the same Image and ferros; rollback in keys/akita/images/before-hvc2-2026-11-24/), Android up under it. The same window measured again: below when done.
+- Flashed to the 8a's boot_a only (/mnt/Harbor/Android/akita/images/boot_hvc2_79fe1d65_vaultcarried.img, the hv alone swapped, the same Image and ferros; rollback in /mnt/Harbor/Android/akita/images/before-hvc2-2026-11-24/), Android up under it. The same window measured again: below when done.
 
 ## The jump to ferros (built 2026-11-01, slot b)
 

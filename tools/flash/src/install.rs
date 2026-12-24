@@ -1603,7 +1603,7 @@ mod tests {
         assert_eq!(resume(&st(false, true, true)), Resume::Installed);
     }
 
-    /// The carve planned on the 8a's own table as the bench captured it (FERROS_FLASH_TEST_GPT=<dir with sda-gpt-primary.img and sda-gpt-backup.img>, keys/akita/partitions-2026-11-18/): carved already, so refused; with the bench's ferros entry taken out and userdata run back to the end (the table as Google shipped it), planned again to the same ferros start.
+    /// The carve planned on the 8a's own table as the bench captured it (FERROS_FLASH_TEST_GPT=<dir with sda-gpt-primary.img and sda-gpt-backup.img>, /mnt/Harbor/Android/akita/partitions-2026-11-18/): carved already, so refused; with the bench's ferros entry taken out and userdata run back to the end (the table as Google shipped it), planned again to the same ferros start.
     #[test]
     fn akita_captured_gpt() {
         let Some(dir) = std::env::var_os("FERROS_FLASH_TEST_GPT") else { return };

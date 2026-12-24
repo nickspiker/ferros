@@ -280,7 +280,7 @@ Three tiers; each later tier needs more from the owner.
    The oracle builds stopped booting Android on 2026-10-29 for a reason never found (`android_boot_experiments_rescue_party.md`), so this waits until that is fixed.
 
 Recommendation: tier 0 first, tier 1 if the owner allows root on the Pro's slot a, tier 2 only if a question remains about Android's exact writes.
-Captures go to `/mnt/Harbor/Code/keys/husky/charging-<date>/` (local, never committed: they carry the device's serials).
+Captures go to `/mnt/Harbor/Android/husky/charging-<date>/` (local, never committed: they carry the device's serials).
 
 ### Conditions
 

@@ -73,5 +73,5 @@ if [ $FLASH != 1 ]; then
   esac
   exit 0
 fi
-# One flash path for husky: tools/husky-cold.sh signs the gate, keeps it in keys/husky/images, and flashes the booting slot, then the other once ferros has booted from it (no slot switch: BOOT.md, 2026-10-23).
+# One flash path for husky: tools/husky-cold.sh signs the gate, keeps it in /mnt/Harbor/Android/husky/images, and flashes the booting slot, then the other once ferros has booted from it (no slot switch: BOOT.md, 2026-10-23).
 exec tools/husky-cold.sh "$PWD/$W/boot_a_hv.img"

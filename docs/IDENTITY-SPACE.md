@@ -170,7 +170,7 @@ Kept in the vault after the first read, since partfs reads one 4 KiB block per U
 ### Run on the Pro, 2026-11-18
 
 A wipe the owner chose instead of converting the vault to VSF (owner: "You can nuke both.").
-- The device-only values were exported first (keys/husky/vault-export-2026-11-18/: GPS replays, WiFi and GPU firmware, AoC registry scripts, camera inputs); the identity's values were not exported (they are the space's to bring back).
+- The device-only values were exported first (/mnt/Harbor/Android/husky/vault-export-2026-11-18/: GPS replays, WiFi and GPU firmware, AoC registry scripts, camera inputs); the identity's values were not exported (they are the space's to bring back).
 - `diag "vault fresh yes"` zeroed the kernel vault's two copies, the vault process's region start and the ledger's two copies; the next boot (b939) opened a blank kernel vault (0 live entries, 0 live blocks, genesis written) and a blank vault-process region; capsules stored fresh, the device values restored.
 - b940: ferros's own boot to the attest screen 983 ms (from its entry; ABL and the gate 24.6 s before it). A wrong handle typed on purpose: fgtw.org "not_found", refused, nothing minted.
 - The owner's handle: the handle proof 3.9 s on the X3 (memory-hard, by design); fgtw.org's chain (29 ops, this device at op 28) in 0.70 s; the fleet key from the fan-out; member of the fleet 5.6 s after the submit; the first pull (fgtw.org's copy, 48 facts) in 0.57 s; 32 writes to the deck (places, the view, kist answers, the list) and the person key opened, 6.2 s after the submit, 2.27 s after the proof.

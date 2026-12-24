@@ -4,7 +4,7 @@
 #
 # Steps, each its own command, each after the coordinator's go:
 #   [KIND=isp|pdma] tools/husky-hv-longexp.sh build   the oracle hv (KIND below) in front of Android's kernel, no ferros, footered and signed with the owner's AVB key: target/hv/boot_a_longexp.img
-#   tools/husky-hv-longexp.sh flash <restore>    the good gate (<restore>, signed: /mnt/Harbor/Code/keys/husky/images/boot_forge_aa6d8ec3.img) to boot_b first, so a capture boot that fails falls back to a good slot; then the capture image to boot_a, and Android boots under it
+#   tools/husky-hv-longexp.sh flash <restore>    the good gate (<restore>, signed: /mnt/Harbor/Android/husky/images/boot_forge_aa6d8ec3.img) to boot_b first, so a capture boot that fails falls back to a good slot; then the capture image to boot_a, and Android boots under it
 #   tools/husky-hv-longexp.sh start              waits for Android past the arming time, quiets the kernel console (pstore integrity), marks the start; then the owner, by hand: open Lumis, the main camera, shutter to 16 s, one shot, wait for it to land
 #   tools/husky-hv-longexp.sh end <out.log>      marks the end, flushes the console ring with a panic (a crash reset keeps it), waits for Android again, pulls the hv's lines, decodes them (tools/oracle-i2c): <out.log>, <out>.holds, <out>.xfers
 #   tools/husky-hv-longexp.sh restore <restore>  the good gate back to boot_a; the Pro boots ferros and the owner attests

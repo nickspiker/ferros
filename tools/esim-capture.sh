@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# The eSIM capture under Android on the Pro (WATEO.md step 1, owner 2026-12-01: "Provision under Android and monitor?"): the LPA's ES10 traffic to the eUICC two ways at once, Android's own radio log (the LPA logs every APDU it sends the chip) and a kprobe trace of every AP to CP frame (tools/esim-trace.sh), with a mark between the steps the person does on the screen. Everything lands in /mnt/Harbor/Code/keys/husky/esim-capture-<date>/: the captures carry the EID and the ICCID and never enter the repo.
+# The eSIM capture under Android on the Pro (WATEO.md step 1, owner 2026-12-01: "Provision under Android and monitor?"): the LPA's ES10 traffic to the eUICC two ways at once, Android's own radio log (the LPA logs every APDU it sends the chip) and a kprobe trace of every AP to CP frame (tools/esim-trace.sh), with a mark between the steps the person does on the screen. Everything lands in /mnt/Harbor/Android/husky/esim-capture-<date>/: the captures carry the EID and the ICCID and never enter the repo.
 # Usage: tools/esim-capture.sh [--switch-only], from anywhere   (the Pro in Android, rooted, on the cable; then follow the prompts). --switch-only skips the download: the EID read and the disable and enable of a profile already on the chip, which costs no activation code and gives the framing the first run lost (2026-12-02).
 set -uo pipefail
 SWITCH_ONLY=0; [ "${1:-}" = "--switch-only" ] && SWITCH_ONLY=1
 ADB=${ADB:-$HOME/android-sdk/platform-tools/adb}
 # The trace script beside this one, wherever this one is run from.
 HERE=$(cd "$(dirname "$0")" && pwd)
-OUT=/mnt/Harbor/Code/keys/husky/esim-capture-$(date +%Y%m%d-%H%M%S)
+OUT=/mnt/Harbor/Android/husky/esim-capture-$(date +%Y%m%d-%H%M%S)
 mkdir -p "$OUT"
 say() { echo "== $*"; }
 die() { echo "STOP: $*" >&2; exit 1; }

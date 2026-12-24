@@ -3,7 +3,7 @@
 # Usage: tools/camera-pd-pair.sh <out prefix> "<camtest's PAIR line>"
 #   the line as the console has it: `camtest: PAIR A#k image G#.. pd G#.. count A#.. exposure_ns A#.. gain A#.. focus A#.. eagle_ns A#.. status A#..`
 # Output: <prefix>.image.raw10 and <prefix>.pd.raw10 (as the front end wrote them), <prefix>.vsf (tools/camera-pd-pair: the sensor plane and a `phase` plane), and their blake3.
-# The pairs are local only (the scene and the sensor's own settings): keep them in /mnt/Harbor/Code/keys/husky/captures, never in the repository.
+# The pairs are local only (the scene and the sensor's own settings): keep them in /mnt/Harbor/Android/husky/captures, never in the repository.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=$1; LINE=$2

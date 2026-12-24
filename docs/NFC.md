@@ -132,7 +132,7 @@ Measured on the Pro:
 
 Still open (b919, the fixed driver after a RAM reload): every reset pulse gives the chip's boot notification (reason 1) and two ST notifications (`6F 02 14 31 20 00 07 07 00 23 F7 …`, `6F 02 16 31 20 00 82 06 01 …`), then CORE_RESET goes unanswered for the whole 2 s, so on a reload the chip is never up and no tag is read. Not the reference clock's pad: CLKOUT1 (G#1546_3E84) reads G#0001_0000 after the reload, and bit 0 is a disable (Linux's cal-if `ra_enable_clkout` clears it to enable, sets it to disable), so that is the output on, TCXO selected, gated by the chip's clock request; a poke of bit 0 on 2026-11-17 was undone 32 s later, with no retry in between. Next: the same reading and the two ST notifications on a cold boot, where the chip answers CORE_RESET in about 10 ms.
 
-**Cold boot against reload, the notifications (2026-11-18, from console captures of 2026-11-17, their NFC and modem lines kept in keys/husky/captures/nfc-cold-vs-reload-2026-11-17.txt; no device run):**
+**Cold boot against reload, the notifications (2026-11-18, from console captures of 2026-11-17, their NFC and modem lines kept in /mnt/Harbor/Android/husky/captures/nfc-cold-vs-reload-2026-11-17.txt; no device run):**
 
 | | cold boot (2026-11-17 evening, t25 s) | reload (b930, t2303 s, three pulses) |
 |---|---|---|

@@ -170,7 +170,7 @@ The host pulls them with `ferros-bridge items pull "light sensor calibration" <d
 
 ## On the Pro (2026-11-20)
 
-Branch `hold` ddfd6437 (raw-video-rec b3c55355 merged), RAM-reloaded, then flashed to both slots and cold-booted (keys/husky/images/boot_hold_ddfd6437_vaultcarried.img, read back equal; the slots before in keys/husky/images/before-hold-2026-11-20/):
+Branch `hold` ddfd6437 (raw-video-rec b3c55355 merged), RAM-reloaded, then flashed to both slots and cold-booted (/mnt/Harbor/Android/husky/images/boot_hold_ddfd6437_vaultcarried.img, read back equal; the slots before in /mnt/Harbor/Android/husky/images/before-hold-2026-11-20/):
 - **The bench**: a 15.7 MB still put in 2.3 s, found, pulled whole (14.5 MB/s) and by a range, its BLAKE3 the file's, removed, its handle refused after. A 363 MB RAW clip put with `--clip` in 15.9 s (through the vault, the bench having no capability), its extent in `store extent-list` under the items domain's owner, pulled at 21.4 MB/s with the file's BLAKE3, removed, its extent gone.
 - **A kist's calls** (payloads/holdtest, a development spawn with `--items`): a 3 MiB still kept in 324 ms, found, read back equal in 78 ms, a range across a MiB equal, `usage` answered, removed.
 - **A clip killed mid-recording**: holdtest copied the bench's clip into its own clip straight to the flash (the extent's capability), its card found at 0 bytes while it recorded and its removal refused, then `diag "kill holdtest"` at about 140 MiB; the vault's recoverer closed it at its 26th whole frame (147,543,310 bytes, 52,652 blocks given back) and the next call on the hold corrected its card; the pulled clip equals the source to its frames' end and decodes 26 frames (clip-check).

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The ferros hv on akita (Pixel 8a), as on husky (tools/husky-hv.sh, HV.md): the hv, akita's own Android kernel and ferros packed into one boot image, the same image for either slot (BOARDS.md "akita's slots"). The hv goes on into Android only on ferros's word (ANDROID_ONCE, owner 2026-11-21: Android starts only when the attested identity chose it); every other boot is ferros. On development builds it shows the gate first: power (or 1 s untouched) = ferros, volume down = Android by way of ferros. Under Android it keeps the chords (power + volume up = ferros, both volumes = off) with FERROS_HV_CORE=1, the default here.
 # Built for akita's memory (FERROS_HV_BOARD=akita: the hv's 64 MiB at G#9_0000_0000, the middle of its high bank (the top of DRAM is out of reach at the handoff on the August boot chain)) and its key rows.
-# The Linux Image is slot a's Android (Android 17, CP3A.261005.005, since 2026-11-18), unpacked from Google's boot_a kept in keys/akita/images (read twice from ferros, B3SUMS), which is also the footer's template. Back to stock: `fastboot flash boot_a <that boot_a.img>`.
+# The Linux Image is slot a's Android (Android 17, CP3A.261005.005, since 2026-11-18), unpacked from Google's boot_a kept in /mnt/Harbor/Android/akita/images (read twice from ferros, B3SUMS), which is also the footer's template. Back to stock: `fastboot flash boot_a <that boot_a.img>`.
 # Slot a's boot must carry ferros as well (`SLOT=a`): with the hv alone there (`--no-ferros`, as until 2026-11-21), every reboot of Android lands in Android again, which the owner's 2026-11-21 decision closes. A hv with no ferros packed now goes to fastboot without the word; only a capture build (FERROS_HV_ORACLE) still runs Android without it.
 # pKVM must be off (the hv takes EL2): `fastboot oem pkvm disable`, which a `fastboot -w` turns back on; checked and done here before flashing.
 # Usage: SLOT=a|b tools/akita-hv.sh [--no-ferros] [--flash]   (SLOT defaults to b; --flash writes boot_$SLOT whole and never switches slots: slot b was made active by hand before 2026-11-18, slot a is Android's)   (FERROS_HV_UFS=1 adds the UFS firewall; off until Android has booted under the hv)
@@ -10,7 +10,7 @@ set -eu
 SLOT=${SLOT:-b}
 case $SLOT in a|b) ;; *) echo "SLOT must be a or b"; exit 2;; esac
 cd "$(dirname "$0")/.."
-GOOGLE=/mnt/Harbor/Code/keys/akita/images/slot-a-CP3A.261005.005/boot_a.img
+GOOGLE=/mnt/Harbor/Android/akita/images/slot-a-CP3A.261005.005/boot_a.img
 W=target/hv-akita; mkdir -p $W
 FLASH=0; FERROS=1
 for a in "$@"; do case $a in --flash) FLASH=1;; --no-ferros) FERROS=0;; *) echo "unknown arg $a"; exit 2;; esac; done

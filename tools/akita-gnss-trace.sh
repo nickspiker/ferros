@@ -13,7 +13,7 @@ if [ -n "${AKITA_SERIAL:-}" ]; then device_pin() { device_pinned akita "$AKITA_S
 cd "$(dirname "$0")/.."
 REPO=$PWD
 W=${W:-$REPO/target/akita-gnss-trace}
-C=${C:-/mnt/Harbor/Code/keys/akita/captures-$(date +%F)}
+C=${C:-/mnt/Harbor/Android/akita/captures-$(date +%F)}
 SECS=${SECS:-180}
 RESET=${RESET:-1}
 GT=$W/gtrace/aarch64-unknown-linux-gnu/release/gtrace

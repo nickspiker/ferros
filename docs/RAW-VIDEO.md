@@ -244,13 +244,13 @@ Each run started at 45 to 50 C, the charger cut for the measure (`diag power`). 
 
 ### A clip from the Pro to the host
 
-The flashed build (raw-video-rec 63916ff9, both slots, 2026-11-19; keys/husky/images/boot_raw-video-rec_63916ff9_vaultcarried.img) carries the commands; until raw-video-rec is merged use its bridge and checker:
+The flashed build (raw-video-rec 63916ff9, both slots, 2026-11-19; /mnt/Harbor/Android/husky/images/boot_raw-video-rec_63916ff9_vaultcarried.img) carries the commands; until raw-video-rec is merged use its bridge and checker:
 
 ```
 B=/mnt/Harbor/Code/ferros/target/agent-rawrec/bridge/debug/ferros-bridge
 export FERROS_PORT=1-2.2
-$B store extent-info <clip name> --kist /mnt/Harbor/Code/keys/husky/images/lumis-0.2.15.capsule.vsf
-$B store extent <clip name> all <clip>.vsf --kist /mnt/Harbor/Code/keys/husky/images/lumis-0.2.15.capsule.vsf
+$B store extent-info <clip name> --kist /mnt/Harbor/Android/husky/images/lumis-0.2.15.capsule.vsf
+$B store extent <clip name> all <clip>.vsf --kist /mnt/Harbor/Android/husky/images/lumis-0.2.15.capsule.vsf
 /mnt/Harbor/Code/ferros/target/agent-rawrec/host/release/clip-check <clip>.vsf
 $B store extent-list x --kist <capsule or lumis.bin>
 $B store extent-drop <first block> x --kist <capsule or lumis.bin>

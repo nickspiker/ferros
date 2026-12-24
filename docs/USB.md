@@ -178,7 +178,7 @@ At the second drop in a row the process says "usb: high speed dropped twice by t
 At full speed the bulk endpoints take 64-byte packets (DEPCFG and a full-speed configuration descriptor, `CONFIG_DESC_FS`); bMaxPacketSize0 stays 64, the BOS (msos) is answered as before, and PT's 512-byte packets go as eight full-speed packets each, so nothing else changes.
 A hub's port, where high speed works, never drops the device and stays at high speed.
 Measured on the motherboard port (dev gate image, `fastboot boot`): full speed 0.37 s after the process started, 1209:4665 at 12 Mbit/s, `diag` in 39 ms, a 512 KiB read in 0.59 s, a 4 MiB `store put` on the wire in 4.8 s (about 0.9 MB/s each way, against about 29 MB/s at high speed).
-The production image built from 10ecf136 (keys/husky/images/production-10ecf136/boot.img, blake3 1fdab853...), `fastboot boot` on the same port: 1209:4665 at 12 Mbit/s with no "Cannot enable" at all, `diag` answering, `door state` "open (open: no ferros partition)", a 4 MiB put on the wire in 4.9 s.
+The production image built from 10ecf136 (/mnt/Harbor/Android/husky/images/production-10ecf136/boot.img, blake3 1fdab853...), `fastboot boot` on the same port: 1209:4665 at 12 Mbit/s with no "Cannot enable" at all, `diag` answering, `door state` "open (open: no ferros partition)", a 4 MiB put on the wire in 4.9 s.
 
 **(B), the follow-up project: SuperSpeed**, as Android and the bootloader use on these ports: the USB3/DP combo PHY brought up (it stays down under ferros), the DWC3 at SuperSpeed, and SuperSpeed descriptors.
 
