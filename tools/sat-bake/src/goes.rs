@@ -144,22 +144,38 @@ impl Band {
         v.is_finite().then_some(v)
     }
 
-    /// The mean reflectance factor of block (i, j) of the window cut into `n` by `n` blocks (i across, j down): the samples of the block that hold a value, None when none does.
-    /// The window read whole is the Earth as the bird sees it, so the blocks are that picture `n` pixels a side.
-    pub fn block(&self, n: usize, i: usize, j: usize) -> Option<f32> {
-        let (n, i, j) = (n as i64, i as i64, j as i64);
-        let (mut sum, mut hits) = (0f64, 0u32);
-        // In the window by the blocks' own edges: block n - 1 ends at the last row and column.
-        for r in j * self.rows / n..(j + 1) * self.rows / n {
-            for c in i * self.cols / n..(i + 1) * self.cols / n {
+    /// The mean reflectance factor over rows [r0, r1) and columns [c0, c1) of the window, a sample with no value counted as no light.
+    /// Space past the limb holds no value, so a block the limb crosses comes out as the share of it the Earth covers: the limb is smooth at any size, where a mean of only the samples that hold a value drew it as a stair of whole blocks (owner, 2026-12-24: "the edge looks like someone hacked it off with a chisel").
+    /// WHY the range test: a caller's rectangle comes from the picture's geometry and may reach past the window; what lies outside is no light, as space is.
+    pub fn mean(&self, r0: i64, r1: i64, c0: i64, c1: i64) -> f32 {
+        let mut sum = 0f64;
+        for r in r0.max(0)..r1.min(self.rows) {
+            for c in c0.max(0)..c1.min(self.cols) {
                 let v = self.refl[(r * self.cols + c) as usize];
                 if v.is_finite() {
                     sum += v as f64;
-                    hits += 1;
                 }
             }
         }
-        (hits > 0).then(|| (sum / hits as f64) as f32)
+        (sum / ((r1 - r0) * (c1 - c0)) as f64) as f32
+    }
+
+    /// The window's rows and columns.
+    pub fn shape(&self) -> (i64, i64) {
+        (self.rows, self.cols)
+    }
+
+    /// The scan angle between two rows and between two columns, radians.
+    pub fn steps(&self) -> (f64, f64) {
+        (self.y.1, self.x.1)
+    }
+
+    /// The Earth's disc in the window's samples: the row and column of the point under the bird, and the disc's radius toward the pole (rows) and along the equator (columns).
+    /// The limb is where the line of sight touches the ellipsoid: sin x = a / h in the equator's plane, tan y = b / sqrt(h^2 - a^2) in the plane thru the poles.
+    pub fn disc(&self) -> (f64, f64, f64, f64) {
+        let polar = (self.b / (self.h * self.h - self.a * self.a).sqrt()).atan();
+        let equator = (self.a / self.h).asin();
+        (-self.y.0 / self.y.1 - self.r0 as f64, -self.x.0 / self.x.1 - self.c0 as f64, (polar / self.y.1).abs(), (equator / self.x.1).abs())
     }
 
     /// The band's file opened and the window under `keys` read; with no keys, the whole of it.

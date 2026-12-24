@@ -37,7 +37,7 @@ fn main() {
         Some("view") => view(&args[1..]),
         Some("list") => list(&args[1..]),
         Some("disc") => disc(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19 --px N --out FILE.vsf [--white R] [--scan START]"),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19 (--px N | --icon) --out FILE.vsf [--white R] [--scan START]"),
     }
 }
 
@@ -87,25 +87,63 @@ fn bake(args: &[String]) {
     println!("{} cells written under {} ({} above the base depth)", base.len() + above.len(), out.display(), above.len());
 }
 
-/// The Earth as a bird sees it, one scan, in the daylight view's light: the three bands read whole and each pixel the mean of its block of samples, written as `view` writes (one Display plane, VSF RGB, gamma2tanh at 16 bits). Space and the night side are no light.
-/// For a look at a whole scan and for the puck's icon; nothing a device fetches.
+/// The Earth as a bird sees it, one scan, in the daylight view's light: the three bands read whole and each pixel the mean of its block of samples, a sample with no value no light, so space and the night side are dark and the limb is smooth.
+/// Without `--icon`: the whole window, `--px` a side, written as `view` writes (one Display plane, VSF RGB, gamma2tanh at 16 bits), for a look at a scan.
+/// With `--icon`: the source of the puck's icon for tools/app-icons, 256 a side as 8-bit codes (section `image`, a tensor [256, 256, 3]: what that tool takes in place of Photon's resize, its codes read as gamma2tanh by its default). The icon is cut to its circle, so the Earth is drawn a little larger than that circle (`ICON_OVER`) and the circle's own edge is the planet's: no limb of ours inside it, no sliver of space.
 fn disc(args: &[String]) {
     let bird = arg(args, "--bird").unwrap_or_else(|| die("--bird 18 or 19"));
     let out = arg(args, "--out").unwrap_or_else(|| die("--out FILE.vsf"));
-    let px = num(args, "--px").unwrap_or_else(|| die("--px N")) as usize;
+    let icon = args.iter().any(|a| a == "--icon");
+    let px = if icon { ICON } else { num(args, "--px").unwrap_or_else(|| die("--px N, or --icon")) as usize };
     let white = num(args, "--white").unwrap_or(1.) as f32;
     let scan = goes::find_scan(&bird, arg(args, "--scan").as_deref(), &BANDS).unwrap_or_else(|e| die(e));
     println!("scan {} of GOES-{bird}", scan.start);
     let bands: Vec<goes::Band> = scan.keys.par_iter().map(|k| goes::Band::read(&bird, k, None).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect();
-    let mut samples = vec![0u16; 3 * px * px];
-    for (c, band) in bands.iter().enumerate() {
-        samples[c * px * px..(c + 1) * px * px].par_chunks_mut(px).enumerate().for_each(|(j, row)| {
-            for (i, s) in row.iter_mut().enumerate() {
-                if let Some(r) = band.block(px, i, j) {
-                    *s = vsf::colour::convert::delinearize_gamma2tanh_u16_f32(r / white);
+    // Each band's light, `px` rows of `px`: its own grid's rectangle under each pixel (the three have one grid here, and need not).
+    let lights: Vec<Vec<f32>> = bands
+        .par_iter()
+        .map(|band| {
+            let (rows, cols) = band.shape();
+            // The square of the window the picture shows, in samples: all of it, or for the icon the square about the point under the bird whose half side is the disc's lesser radius less the overfill.
+            let (r_mid, c_mid, r_half, c_half) = if icon {
+                let (r, c, polar, equator) = band.disc();
+                // The pole's radius is the lesser (the Earth is flattened), so it sets the square; the columns' half side is the same angle in the columns' own step.
+                let _ = equator;
+                let half = polar / (1. + ICON_OVER);
+                let (y_step, x_step) = band.steps();
+                (r, c, half, half * (y_step / x_step).abs())
+            } else {
+                (rows as f64 * 0.5, cols as f64 * 0.5, rows as f64 * 0.5, cols as f64 * 0.5)
+            };
+            let edge = |mid: f64, half: f64, k: usize| (mid - half + 2. * half * k as f64 / px as f64).floor() as i64;
+            let mut light = vec![0f32; px * px];
+            for j in 0..px {
+                for i in 0..px {
+                    light[j * px + i] = band.mean(edge(r_mid, r_half, j), edge(r_mid, r_half, j + 1), edge(c_mid, c_half, i), edge(c_mid, c_half, i + 1)) / white;
                 }
             }
-        });
+            light
+        })
+        .collect();
+    if icon {
+        let mut codes = vec![0u8; px * px * 3];
+        for (c, light) in lights.iter().enumerate() {
+            for (i, &l) in light.iter().enumerate() {
+                codes[i * 3 + c] = vsf::colour::convert::delinearize_gamma2tanh_u8_f32(l);
+            }
+        }
+        let mut s = vsf::VsfSection::new("image");
+        s.add_field("pixels", VsfType::t_u3(vsf::Tensor { shape: vec![px, px, 3], data: codes }));
+        let doc = VsfBuilder::new().add_section_direct(s).build().unwrap_or_else(|e| die(format!("icon source: {e:?}")));
+        std::fs::write(&out, doc).unwrap_or_else(|e| die(format!("{out}: {e}")));
+        println!("{out}: the icon's source, {px} a side");
+        return;
+    }
+    let mut samples = vec![0u16; 3 * px * px];
+    for (c, light) in lights.iter().enumerate() {
+        for (i, &l) in light.iter().enumerate() {
+            samples[c * px * px + i] = vsf::colour::convert::delinearize_gamma2tanh_u16_f32(l);
+        }
     }
     use vsf::types::BitPackedTensor;
     use vsf::visual::{Encoding, Plane, Primaries, Visual};
@@ -114,6 +152,11 @@ fn disc(args: &[String]) {
     std::fs::write(&out, v.write().unwrap_or_else(|e| die(format!("visual: {e:?}")))).unwrap_or_else(|e| die(format!("{out}: {e}")));
     println!("{out}: {px} px a side");
 }
+
+/// An icon's side (the one icon format: 256).
+const ICON: usize = 1 << 8;
+/// How much larger than the icon's circle the Earth's lesser radius is drawn: a 64th, two pixels of the circle's 128, past the display's own soft edge.
+const ICON_OVER: f64 = 1. / (1 << 6) as f64;
 
 /// The bake's own record in its folder.
 const SCAN_FILE: &str = "scan.vsf";
