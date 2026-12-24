@@ -676,6 +676,8 @@ struct Client {
     chain_seen: usize,
     pt: Pt,
     sponsors: Vec<Sponsor>,
+    /// What this round's pings asked with, and the round's before: a pong counts only when it echoes one of them.
+    asked: [[u8; 32]; 2],
     /// This device's current binding request and its stamp (re-minted every 210 s while unbound, as the app re-posts).
     request_t: i64,
     request_frame: Vec<u8>,
@@ -2269,9 +2271,9 @@ impl Client {
     fn on_frame(&mut self, from: Addr, bytes: &[u8], via_transfer: bool) {
         let t = now_us();
         match wire::parse(bytes) {
-            Some(Frame::Ping { key, hp, .. }) => {
-                // Answer every ping with a tail-less pong: a device that knows us takes it as presence, one that does not drops it.
-                let pong = wire::pong(&self.keys_ed(), eagle(), hp, None);
+            Some(Frame::Ping { key, ask, .. }) => {
+                // Answer every ping with a tail-less pong echoing what it asked with: a device that knows us takes it as presence, one that does not drops it.
+                let pong = wire::pong(self.keys.keypair(), eagle(), &ask, None);
                 self.udp.send(&from, join::PORT, &pong);
                 if let Some(s) = self.sponsors.iter_mut().find(|s| s.key == key) {
                     s.addr = from;
@@ -2281,7 +2283,11 @@ impl Client {
                 }
                 return;
             }
-            Some(Frame::Pong { key, .. }) => {
+            Some(Frame::Pong { key, ask, .. }) => {
+                // A pong answers a ping of ours only by echoing what that ping asked with (this round's or the one before): a member's older pong said again is no presence.
+                if !self.asked.contains(&ask) {
+                    return;
+                }
                 if let Some(i) = self.sponsors.iter().position(|s| s.key == key) {
                     let s = &mut self.sponsors[i];
                     s.heard_us = t;
@@ -2304,7 +2310,7 @@ impl Client {
                 self.on_beacon(from, bytes);
                 return;
             }
-            Some(Frame::Photon { .. }) | Some(Frame::Ack { .. }) => {
+            Some(Frame::Other(ref name)) if name == "msg" || name == "ack" => {
                 self.log.put(b"fgtw: a photon arrived - not read here (messages are the Photon app's)");
                 self.log.line();
                 return;
@@ -2510,7 +2516,10 @@ impl Client {
 
     fn pings(&mut self) {
         let t = now_us();
-        let ping = wire::ping(&self.keys_ed(), eagle());
+        let stamp = eagle();
+        let ask = wire::ping_ask(&self.me, stamp);
+        self.asked = [ask, self.asked[0]];
+        let ping = wire::ping(self.keys.keypair(), stamp, &ask);
         let targets: Vec<Addr> = self.sponsors.iter().filter(|s| t.saturating_sub(s.heard_us) < 120_000_000).map(|s| s.addr).collect();
         for a in targets {
             self.udp.send(&a, join::PORT, &ping);
@@ -3428,7 +3437,7 @@ extern "C" fn work(_: u64) -> ! {
     // What peers' transfers may hold here (photon_core `bound_inbound`): a SPEC asks up to 4 MiB and its buffer is made whole at once, a sender has 26 letters, and this heap is 8 MiB. The largest frame this service takes is a fleet chain (A#225840 bytes at 30 ops on the Pro, 2026-11-22, about 7.5 KB an op), so 2 MiB for one leaves room for about 270 ops, and half the heap for all in flight together.
     pt.bound_inbound(IN_MOST, IN_BUDGET);
     let given = unsafe { GIVEN };
-    let mut c = Client { log, udp, keys, me, identity_seed: None, hp: None, bound: false, fleet_key: None, fleet_rev: 0, unhandled_said: Vec::new(), lock_epoch: 0, members: Vec::new(), chain_seen: 0, pt, sponsors: Vec::new(), request_t: 0, request_frame: Vec::new(), join_confirmed: false, owner_asked: false, owner_due_us: 0, holder: 0, holder_asked: false, request: None, request_posted: 0, registry_asked: false, registry_due_us: 0, radios_on: false, radios_last: None, radios_missed: false, radios_at: 0, dep: depart::Departing::new(), removing: None, sec: None, sec_check: false, net_up: false, offline_looks: 0, last_beacon_us: 0, last_ping_us: 0, last_words_us: 0, persist: false, chain_held: Vec::new(), verdict: V_NONE, last_lookup_us: 0, seed_heard_us: 0, join_checked_us: 0, seed_ip: None, given, given_asked_t: 0, held: core::cell::RefCell::new(fgtw::held::HeldChains::new()), held_fan: core::cell::RefCell::new(fgtw::held::HeldFanouts::new()), add: add::Sponsoring::new(), listening: (false, false), depart_shown: false, listen_pass: 0, listen_said: (255, 255), offered: Vec::new(), select_waiting: None, selected_by: None, entry: 0, space: space::SpaceSync::new(), watchers: Vec::new(), watch_gen: 0, watch_seen: Vec::new(), fgtw_asked_us: 0, facets: facets::Facets::new(), capsules: capsule::Capsules::default(), sessions: session::Sessions::new(me), announce: announce::Announce::new() };
+    let mut c = Client { log, udp, keys, me, asked: [[0; 32]; 2], identity_seed: None, hp: None, bound: false, fleet_key: None, fleet_rev: 0, unhandled_said: Vec::new(), lock_epoch: 0, members: Vec::new(), chain_seen: 0, pt, sponsors: Vec::new(), request_t: 0, request_frame: Vec::new(), join_confirmed: false, owner_asked: false, owner_due_us: 0, holder: 0, holder_asked: false, request: None, request_posted: 0, registry_asked: false, registry_due_us: 0, radios_on: false, radios_last: None, radios_missed: false, radios_at: 0, dep: depart::Departing::new(), removing: None, sec: None, sec_check: false, net_up: false, offline_looks: 0, last_beacon_us: 0, last_ping_us: 0, last_words_us: 0, persist: false, chain_held: Vec::new(), verdict: V_NONE, last_lookup_us: 0, seed_heard_us: 0, join_checked_us: 0, seed_ip: None, given, given_asked_t: 0, held: core::cell::RefCell::new(fgtw::held::HeldChains::new()), held_fan: core::cell::RefCell::new(fgtw::held::HeldFanouts::new()), add: add::Sponsoring::new(), listening: (false, false), depart_shown: false, listen_pass: 0, listen_said: (255, 255), offered: Vec::new(), select_waiting: None, selected_by: None, entry: 0, space: space::SpaceSync::new(), watchers: Vec::new(), watch_gen: 0, watch_seen: Vec::new(), fgtw_asked_us: 0, facets: facets::Facets::new(), capsules: capsule::Capsules::default(), sessions: session::Sessions::new(me), announce: announce::Announce::new() };
     c.run()
 }
 

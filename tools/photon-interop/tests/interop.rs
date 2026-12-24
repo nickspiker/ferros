@@ -23,63 +23,42 @@ fn pk(k: &SigningKey) -> DevicePubkey {
 
 #[test]
 fn ping_matches() {
-    let k = key();
-    let hp = wire::ping_provenance(&k.verifying_key().to_bytes(), T);
-    let theirs = FgtwMessage::StatusPing { timestamp: T, sender_pubkey: pk(&k), provenance_hash: hp, signature: k.sign(&hp).to_bytes() }.to_vsf_bytes();
-    let ours = wire::ping(&k, T);
+    let kp = fgtw::keys::Keypair::from_seed(&[7u8; 32]);
+    let me = DevicePubkey::from_bytes(kp.public.to_bytes());
+    let ask = wire::ping_ask(&kp.public.to_bytes(), T);
+    let theirs = FgtwMessage::StatusPing { timestamp: T, sender_pubkey: me.clone(), provenance_hash: ask }.signed_bytes(&kp);
+    let ours = wire::ping(&kp, T, &ask);
     assert_eq!(ours, theirs, "ping bytes");
     match FgtwMessage::from_vsf_bytes(&ours).expect("Photon parses our ping") {
-        FgtwMessage::StatusPing { timestamp, provenance_hash, .. } => assert_eq!((timestamp, provenance_hash), (T, hp)),
+        FgtwMessage::StatusPing { timestamp, provenance_hash, sender_pubkey } => assert_eq!((timestamp, provenance_hash, sender_pubkey), (T, ask, me)),
         m => panic!("Photon read our ping as {m:?}"),
+    }
+    match wire::parse(&theirs).expect("we parse Photon's ping") {
+        wire::Frame::Ping { time, key, ask: a } => assert_eq!((time, key, a), (T, kp.public.to_bytes(), ask)),
+        f => panic!("we read Photon's ping as {f:?}"),
     }
 }
 
 #[test]
 fn pong_matches() {
-    let k = key();
-    let hp = wire::ping_provenance(&[9u8; 32], T - 5);
+    let kp = fgtw::keys::Keypair::from_seed(&[7u8; 32]);
+    let me = DevicePubkey::from_bytes(kp.public.to_bytes());
+    let ask = wire::ping_ask(&[9u8; 32], T - 5);
     let addr: SocketAddr = "192.168.1.50:4383".parse().unwrap();
     let obs = [192, 168, 1, 50, 0x11, 0x1F];
-    let theirs = FgtwMessage::StatusPong { timestamp: T, responder_pubkey: pk(&k), provenance_hash: hp, signature: k.sign(&hp).to_bytes(), sync_records: vec![], observed_addr: Some(addr), display_name: None, avatar_pin: None, sealed: None }.to_vsf_bytes();
-    let ours = wire::pong(&k, T, hp, Some(&obs));
+    let theirs = FgtwMessage::StatusPong { timestamp: T, responder_pubkey: me.clone(), provenance_hash: ask, observed_addr: Some(addr), sealed: None }.signed_bytes(&kp);
+    let ours = wire::pong(&kp, T, &ask, Some(&obs));
     assert_eq!(ours, theirs, "pong bytes");
     match FgtwMessage::from_vsf_bytes(&ours).expect("Photon parses our pong") {
-        FgtwMessage::StatusPong { observed_addr, provenance_hash, .. } => assert_eq!((observed_addr, provenance_hash), (Some(addr), hp)),
+        FgtwMessage::StatusPong { observed_addr, provenance_hash, responder_pubkey, .. } => assert_eq!((observed_addr, provenance_hash, responder_pubkey), (Some(addr), ask, me)),
         m => panic!("Photon read our pong as {m:?}"),
     }
-}
-
-#[test]
-fn photon_frame_matches() {
-    let k = key();
-    let (tok, prev, lane) = ([0x11u8; 32], [0x22u8; 32], [0x33u8; 32]);
-    let data = b"ciphertext bytes of some length".to_vec();
-    for era in [None, Some(300u32), Some(70_000)] {
-        let hp = wire::photon_provenance(&tok, &prev);
-        let theirs = FgtwMessage::ChatMessage { timestamp: T, conversation_token: tok, lane, prev_msg_hp: prev, ciphertext: data.clone(), sender_pubkey: pk(&k), signature: k.sign(&hp).to_bytes(), era }.to_vsf_bytes();
-        let ours = wire::photon(&k, T, &tok, &lane, &prev, era.map(u64::from), &data);
-        assert_eq!(ours, theirs, "photon frame bytes, era {era:?}");
-        match FgtwMessage::from_vsf_bytes(&ours).expect("Photon parses our photon") {
-            FgtwMessage::ChatMessage { era: e, lane: l, ciphertext, .. } => assert_eq!((e, l, ciphertext), (era, lane, data.clone())),
-            m => panic!("Photon read our photon as {m:?}"),
-        }
-        // And ours parses theirs.
-        match wire::parse(&theirs).expect("we parse Photon's photon") {
-            f @ wire::Frame::Photon { .. } => assert!(f.verified(), "Photon's photon verifies here"),
-            f => panic!("we read Photon's photon as {f:?}"),
-        }
+    // The tail-less pong the identity service answers with.
+    let bare = wire::pong(&kp, T, &ask, None);
+    match FgtwMessage::from_vsf_bytes(&bare).expect("Photon parses our bare pong") {
+        FgtwMessage::StatusPong { observed_addr, provenance_hash, .. } => assert_eq!((observed_addr, provenance_hash), (None, ask)),
+        m => panic!("Photon read our bare pong as {m:?}"),
     }
-}
-
-#[test]
-fn ack_matches() {
-    let k = key();
-    let (tok, hash) = ([0x44u8; 32], [0x55u8; 32]);
-    let acked = T - 1_000_000;
-    let hp = wire::ack_provenance(&tok, acked, &hash);
-    let theirs = FgtwMessage::MessageAck { timestamp: T, conversation_token: tok, acked_eagle_time: acked, plaintext_hash: hash, sender_pubkey: pk(&k), signature: k.sign(&hp).to_bytes() }.to_vsf_bytes();
-    let ours = wire::ack(&k, T, &tok, acked, &hash);
-    assert_eq!(ours, theirs, "ack bytes");
 }
 
 fn active() -> Vec<u8> {
