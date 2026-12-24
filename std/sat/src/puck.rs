@@ -56,9 +56,16 @@ pub fn main() {
     let mut tried: Option<(f64, f64)> = None;
     // The view last drawn, and whether what it shows has changed since.
     let (mut drawn, mut dirty) = (None, true);
+    // What the console was last told of the puck's state (on the glass, a place kept): said again only when it changes, and never where the place is.
+    let mut told: Option<(bool, bool)> = None;
     loop {
         let seen = rt::bell();
         let v = rt::view();
+        let state = (v.shown && v.d != 0, rt::place::current().is_some());
+        if told != Some(state) {
+            told = Some(state);
+            println!("sat: {}, {}", if state.0 { format!("its circle on the glass at A#{} pixels", v.d) } else { "its circle not on the glass".into() }, if state.1 { "a place kept" } else { "no place kept" });
+        }
         if !v.shown || v.d == 0 {
             // Off the glass it fetches and draws nothing; the next view rings.
             rt::wait_ticks(seen, u64::MAX);
@@ -142,7 +149,10 @@ pub fn main() {
                 }
                 (None, None) => None,
             };
-            if status.is_some() {
+            if let Some(status) = status {
+                if status != 0 {
+                    println!("sat: the display answered its square with status A#{status}");
+                }
                 drawn = Some(v);
                 dirty = false;
             }
