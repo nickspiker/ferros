@@ -13,11 +13,34 @@ description = "The satellite puck's own code (owner, 2026-12-19 and 2026-12-20):
 name = "ferros_sat"
 path = "src/lib.rs"
 
+[[bin]]
+name = "sat"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "ferros")'.dependencies]
+# The puck's side of the deck: the view's watch, the kept place, the square handed to the display (ferros_puck `rt`), as ferros's own pucks use it.
+ferros_puck = { path = "../../crates/puck", features = ["sys"] }
+ferros_sys = { path = "../../crates/sys" }
+# The face the puck says its few words in, the display's own.
+ferros_glyphs = { path = "../../crates/glyphs" }
+# The runtime as a library beside std's own copy: its TCP client without its entry and symbols.
+ferros-rt = { path = "../../crates/rt", default-features = false }
+
 [dependencies]
 # The grid, the cells and their decoder are Mahere's.
 mahere-tiles = { path = "../../../mahere/crates/mahere-tiles" }
 mahere-coord = { path = "../../../mahere/crates/mahere-coord" }
+# The fetch: Mahere's plain HTTP client over a platform's dial (its `plain_http`), the same on the host and the device.
+mahere-engine = { path = "../../../mahere/crates/mahere-engine" }
 # The lists are VSF documents; the version Mahere takes.
 vsf = { version = "0.11", features = ["text"] }
 # A fetched cell is checked against the hash its list names.
 blake3 = "1"
+
+[profile.release]
+panic = "abort"
+debug = false
+
+# target_os = "ferros" is a device running ferros (docs/STD-TARGET.md): rustc does not know the name, so the cfg is declared here.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("ferros"))'] }

@@ -209,6 +209,107 @@ impl View {
     }
 }
 
+impl View {
+    /// The side, in pixels, of the square that holds everything `depth` has of this view: one pixel a texel.
+    /// A puck paints that once a fetch and turns and sizes it for the glass (`turned`), so a pinch or a turn costs no walk over the grid.
+    pub fn full(&self, depth: u8) -> usize {
+        (self.km * 1000. / mahere_tiles::texel_m(depth)) as usize
+    }
+}
+
+/// A light (VSF RGB, paper white 1) as an opaque pixel of a puck's square: fluor's G2t16, α in bits 48 to 63, then each channel's darkness (the complement of its gamma 2 tanh code at 16 bits), red in bits 32 to 47 (ferros_puck `square`).
+pub fn pixel(light: [f32; 3]) -> u64 {
+    let dark = |l: f32| 65535 - vsf::colour::convert::delinearize_gamma2tanh_u16_f32(l) as u64;
+    0xFFFF << 48 | dark(light[0]) << 32 | dark(light[1]) << 16 | dark(light[2])
+}
+
+/// The upright square `from` (`m` a side, north up) drawn into `out` (`d` a side) filling it, turned by `turn` (cos, sin) about the middle, as a puck's square is: a point of the picture at (fx, fy) from the middle lands at (c fx - s fy, s fx + c fy).
+/// Each pixel is the mean of the four of `from` around its place, weighted by nearness, every lane alike (the pixels are premultiplied, so a lane's mean is the light's); a pixel whose place has no value is nothing (0), as a neighbour outside `from` is.
+pub fn turned(from: &[u64], m: usize, out: &mut [u64], d: usize, turn: (f32, f32)) {
+    let (c, s) = turn;
+    let scale = m as f32 / d as f32;
+    let half = d as f32 * 0.5;
+    // WHY the range test: a turned square's corners lie outside the upright one, and the pixels along its edge have neighbours outside it; those are nothing. Without it the index wraps into another row or past the slice.
+    let at = |x: i64, y: i64| -> u64 { if x >= 0 && y >= 0 && x < m as i64 && y < m as i64 { from[y as usize * m + x as usize] } else { 0 } };
+    for y in 0..d {
+        for x in 0..d {
+            let (dx, dy) = (x as f32 + 0.5 - half, y as f32 + 0.5 - half);
+            // Back from the square to the picture: the turn undone, then the picture's own pixels, its middle at m / 2.
+            let (fx, fy) = ((c * dx + s * dy) * scale + m as f32 * 0.5 - 0.5, (c * dy - s * dx) * scale + m as f32 * 0.5 - 0.5);
+            let (x0, y0) = (fx.floor(), fy.floor());
+            // The nearness to the far pair, in 256ths: four weights that come to one whole (65536).
+            let (wx, wy) = (((fx - x0) * 256.) as u64, ((fy - y0) * 256.) as u64);
+            let (x0, y0) = (x0 as i64, y0 as i64);
+            let (p00, p10, p01, p11) = (at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1));
+            let (w00, w10, w01, w11) = ((256 - wx) * (256 - wy), wx * (256 - wy), (256 - wx) * wy, wx * wy);
+            let lane = |sh: u32| -> u64 { ((p00 >> sh & 0xFFFF) * w00 + (p10 >> sh & 0xFFFF) * w10 + (p01 >> sh & 0xFFFF) * w01 + (p11 >> sh & 0xFFFF) * w11 >> 16) << sh };
+            out[y * d + x] = lane(48) | lane(32) | lane(16) | lane(0);
+        }
+    }
+}
+
+/// The fetch a puck and the host's tool share: a GET of `base`/path thru Mahere's plain HTTP client (its kept connections, its one dial a platform), the body of a 200 or nothing.
+pub fn source(base: &str) -> impl FnMut(&str) -> Option<Vec<u8>> + '_ {
+    move |path| match mahere_engine::plain_http::get(&format!("{base}/{path}"), None) {
+        Ok(got) if got.status == 200 => Some(got.body),
+        _ => None,
+    }
+}
+
+/// The host's dial for `source`: std's own sockets (a device dials thru the ip server, the puck's `net`).
+#[cfg(not(target_os = "ferros"))]
+pub fn dial_host() {
+    struct Stream(std::net::TcpStream);
+    impl std::io::Read for Stream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl std::io::Write for Stream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+    impl mahere_engine::plain_http::Conn for Stream {}
+    struct Host;
+    impl mahere_engine::plain_http::Dial for Host {
+        fn dial(&self, host: &str, port: u16) -> std::io::Result<Box<dyn mahere_engine::plain_http::Conn>> {
+            Ok(Box::new(Stream(std::net::TcpStream::connect((host, port))?)))
+        }
+    }
+    mahere_engine::plain_http::set_dial(std::sync::Arc::new(Host));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture turned by nothing at its own size is itself, and a quarter turn moves its right edge to the bottom.
+    #[test]
+    fn turned_places() {
+        let m = 4;
+        let from: Vec<u64> = (0..16).map(|i| 0xFFFF << 48 | (i as u64) << 8).collect();
+        let mut out = vec![0u64; 16];
+        turned(&from, m, &mut out, m, (1., 0.));
+        assert_eq!(out, from);
+        turned(&from, m, &mut out, m, (0., 1.));
+        // (fx, fy) lands at (-fy, fx): the picture's top right pixel (3, 0) is the square's bottom right (3, 3).
+        assert_eq!(out[3 * m + 3], from[3]);
+        assert_eq!(out[3], from[0]);
+    }
+
+    /// White is no darkness and black all of it, both opaque.
+    #[test]
+    fn pixel_ends() {
+        assert_eq!(pixel([0., 0., 0.]), 0xFFFF_FFFF_FFFF_FFFF);
+        assert_eq!(pixel([0., 0., 0.]) >> 48, 0xFFFF);
+        assert!(pixel([1., 1., 1.]) & 0xFFFF < 1 << 14);
+    }
+}
+
 /// Why a view has nothing to show.
 #[derive(Debug, PartialEq)]
 pub enum Refused {
@@ -216,6 +317,8 @@ pub enum Refused {
     OutOfCoverage,
     /// No list of a face the square touches could be fetched, or none was that face's.
     NoList,
+    /// The list is of the scan the caller already holds: nothing new to fetch.
+    Same,
 }
 
 /// What a view is painted from: the bird, the scan's start, the depth and the cells of it that were fetched and are what their list says.
@@ -223,6 +326,8 @@ pub struct Gathered {
     pub bird: Bird,
     pub start: VsfType,
     pub depth: u8,
+    /// The deepest depth the list has: what `View::depth` is held to.
+    pub deepest: u8,
     pub cells: Vec<(CellKey, ImgCell)>,
     /// The cells the view touches that the list names, and of them those that could not be fetched or were not what the list said.
     pub wanted: usize,
@@ -231,12 +336,16 @@ pub struct Gathered {
 
 /// Everything a square of `px` pixels needs, fetched: `get(path)` gives the bytes at a path under the server's root (`lists/...`, `cells/...`) or None.
 /// The depth is the view's own, held to the deepest the list has; a cell is decoded only when its bytes hash to what the list names, so a server can withhold a cell and never swap one.
-pub fn gather(view: &View, px: usize, mut get: impl FnMut(&str) -> Option<Vec<u8>>) -> Result<Gathered, Refused> {
+/// `unless`: the start of the scan the caller holds for this same view; a list of that scan ends the fetch there (`Refused::Same`), at the cost of the one list.
+pub fn gather(view: &View, px: usize, unless: Option<&VsfType>, mut get: impl FnMut(&str) -> Option<Vec<u8>>) -> Result<Gathered, Refused> {
     let bird = bird_for(view.lat, view.lon).ok_or(Refused::OutOfCoverage)?;
     // The middle's face first: its list says how deep the scan goes, and so the view's depth; then the lists of the other faces the square touches at that depth.
     let mut fetch = |face: usize| get(&format!("lists/{}", list_name(bird.number, face))).and_then(|d| List::parse(&d, bird.number, face));
     let middle = face_for(view.lat, view.lon);
     let mut list = fetch(middle).ok_or(Refused::NoList)?;
+    if unless == Some(&list.start) {
+        return Err(Refused::Same);
+    }
     let deepest = list.cells.iter().map(|(k, _)| k.depth).fold(0, |a, d| if d > a { d } else { a });
     let depth = view.depth(px, deepest);
     for face in view.faces(px, depth) {
@@ -247,7 +356,7 @@ pub fn gather(view: &View, px: usize, mut get: impl FnMut(&str) -> Option<Vec<u8
             }
         }
     }
-    let mut out = Gathered { bird, start: list.start.clone(), depth, cells: Vec::new(), wanted: 0, failed: 0 };
+    let mut out = Gathered { bird, start: list.start.clone(), depth, deepest, cells: Vec::new(), wanted: 0, failed: 0 };
     for key in view.cells(px, depth) {
         let Some((_, hash)) = list.cells.iter().find(|(k, _)| *k == key) else { continue };
         out.wanted += 1;

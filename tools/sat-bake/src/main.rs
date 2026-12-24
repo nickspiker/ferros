@@ -36,7 +36,7 @@ fn main() {
         Some("bake") => bake(&args[1..]),
         Some("view") => view(&args[1..]),
         Some("list") => list(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf"),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf"),
     }
 }
 
@@ -193,10 +193,18 @@ fn view(args: &[String]) {
     let (km, px) = (need("--km"), need("--px") as usize);
     let v = ferros_sat::View { lat: need("--lat"), lon: need("--lon"), km };
     let (depth, cells) = if let Some(root) = arg(args, "--served") {
-        let root = PathBuf::from(root);
+        let root = std::path::Path::new(&root);
         let (mut asked, mut bytes) = (0usize, 0usize);
-        let g = ferros_sat::gather(&v, px, |path| {
-            let b = std::fs::read(root.join(path)).ok();
+        // A folder, or with `http://` in front a server of one (the device's own fetch, over the host's sockets).
+        let mut web = root.to_str().filter(|r| r.starts_with("http://")).map(|r| {
+            ferros_sat::dial_host();
+            ferros_sat::source(r)
+        });
+        let g = ferros_sat::gather(&v, px, None, |path| {
+            let b = match web.as_mut() {
+                Some(get) => get(path),
+                None => std::fs::read(root.join(path)).ok(),
+            };
             asked += 1;
             bytes += b.as_ref().map_or(0, Vec::len);
             b
