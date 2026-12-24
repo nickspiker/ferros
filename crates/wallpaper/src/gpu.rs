@@ -241,6 +241,20 @@ mod tests {
         assert!(kept_same >= 7, "the GPU kept the CPU's candidate for {kept_same} of 8 seeds");
     }
 
+    /// Every kernel fits the code area the GPU service gives a client: 32 pages less 16 words (payloads/wallgen `CODE_WORDS`, said again here because a kernel over it draws no wallpaper on a device and nothing on the host said so: 2026-12-24, the refining kernel at 24749 words).
+    #[test]
+    fn kernels_fit_the_service() {
+        let _turn = RECORDING.lock().unwrap();
+        const CODE_WORDS: usize = (32 << 12) / 8 - 16;
+        for s in [0u64, 3, 41] {
+            let p = params(&seed_of(s), W, H);
+            for (what, k) in [("survey", survey_kernel(&p)), ("render", render_kernel(&p)), ("refine", refine_kernel(&p))] {
+                println!("seed {s}: the {what} kernel is {} words of {CODE_WORDS}", k.words.len());
+                assert!(k.words.len() <= CODE_WORDS, "the {what} kernel is {} words, more than the GPU service's {CODE_WORDS}", k.words.len());
+            }
+        }
+    }
+
     /// The first pass and the refining pass on the GPU, compiled and run in the emulator, against the CPU's frame at an eighth of husky's size: ΔE in the perceptual space, printed, and held to "looks the same".
     #[test]
     fn picture_twin() {
