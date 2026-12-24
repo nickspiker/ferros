@@ -23,7 +23,7 @@ pub const SCALES: usize = 5;
 /// The running means' weights a read, as shifts: 2^-2, 2^-4, 2^-6, 2^-8.
 const EMA_LOG2: [u32; SCALES - 1] = [2, 4, 6, 8];
 /// A read's noise floor in chip counts squared, one integration: the FIFO's counts are multiples of 4 (docs/SENSORS.md "ferros drives the TMD3719", 2026-12-05), and a level between two of them reads one or the other, a variance of up to (4 / 2)², 2^2.
-/// Measured, not only reasoned: the Pro's reads of one or two integrations in a still room (2026-12-07, the pair lines) spread 1.7 to 6 counts squared in green, blue and clear, blue at 7 counts and clear at 31 alike; and the 2026-12-05 captures (keys/husky/cal-2026-12-05/illuminants.raw, 97000 pair lines, each a read) 1.3 to 6 from 1 count to 150 at codes 3 to 11.
+/// Measured, not only reasoned: the Pro's reads of one or two integrations in a still room (2026-12-07, the pair lines) spread 1.7 to 6 counts squared in green, blue and clear, blue at 7 counts and clear at 31 alike; and the 2026-12-05 captures (/mnt/Harbor/Android/husky/cal-2026-12-05/illuminants.raw, 97000 pair lines, each a read) 1.3 to 6 from 1 count to 150 at codes 3 to 11.
 const FLOOR: f32 = (1 << 2) as f32;
 /// The part that grows with the count, as photon noise does, at the chip's own gain: count · 2^(code − 14) counts squared, an eighth of the count at code 11 and a 128th at code 7.
 /// Fitted to the same reads within their own factor of two (code 11: red at 50 counts 6 to 11 a read, wideband at 32 6 to 8; code 7 at 120 counts under 3): the chip is far quieter than one count a photon, so the count itself is not the variance. None of those captures holds single integrations in a row, hence `loud`.

@@ -13,7 +13,7 @@ use ferros_sys::mailbox::{light, Got, Reader, LIGHT};
 #[path = "room.rs"]
 mod room;
 
-/// The room's light from the chip's own counts (2026-12-05 evening, the coordinator's fit of the owner's calibration: the chip's dark-window captures against the Sekonic C-7000 thru VSF's Stockman and Sharpe 10° observer; keys/husky/cal-2026-12-05/illuminants.txt and sekonic/, the pairs and the fit in the coordinator's scratch, pairs.txt and cal5-fit.py). Units: the dark window's sums per integration, each channel to gain code 8 (`to_gain8`, wideband by clear's column as Cal takes it), at the window the fit was read with (`ITIME_REF`), the panel's leak off (`DIP_SHARE`).
+/// The room's light from the chip's own counts (2026-12-05 evening, the coordinator's fit of the owner's calibration: the chip's dark-window captures against the Sekonic C-7000 thru VSF's Stockman and Sharpe 10° observer; /mnt/Harbor/Android/husky/cal-2026-12-05/illuminants.txt and sekonic/, the pairs and the fit in the coordinator's scratch, pairs.txt and cal5-fit.py). Units: the dark window's sums per integration, each channel to gain code 8 (`to_gain8`, wideband by clear's column as Cal takes it), at the window the fit was read with (`ITIME_REF`), the panel's leak off (`DIP_SHARE`).
 /// Two pieces, blended by wideband over clear (`blend`):
 /// - the LEDs and the sky (`TO_VSF`): a 3 by 5 over clear, red, green, blue and wideband to VSF RGB, rows R, G, B; held out one at a time, mean 0.010 and worst 0.037 in chromaticity over the overcast sky, the fake daylight and the fake tungsten at three levels each, both passes; the sky exact;
 /// - the filament (`fil_rg`, `FIL_SUM`): its chromaticity as a quadratic in wideband over clear thru the three temperatures captured (2170, 1919, 1678 K at 3.40, 4.34, 6.18): exact at those three, nothing held out; its luminance a share of clear.
@@ -33,7 +33,7 @@ const FIL_SUM: f32 = 7e-5;
 const BLEND_MID: f32 = 2.;
 const BLEND_SCALE: f32 = 0.5;
 
-/// The sensor's gain steps by channel (clear, red, green, blue), each gain's count as a share of gain 8's for the same light, from this unit's AoC registry (keys/husky/vault-export-2026-11-24/aoc.reg.3, `<channel>_gain<n>_ratio`, Google's own per-unit calibration; found 2026-12-05 after a night of trying to measure them from the report, SENSORS.md "The ladder's first runs"): gain 6 to 11, gain 8 one by definition; below gain 6 the nominal doubling from gain 6's measured share.
+/// The sensor's gain steps by channel (clear, red, green, blue), each gain's count as a share of gain 8's for the same light, from this unit's AoC registry (/mnt/Harbor/Android/husky/vault-export-2026-11-24/aoc.reg.3, `<channel>_gain<n>_ratio`, Google's own per-unit calibration; found 2026-12-05 after a night of trying to measure them from the report, SENSORS.md "The ladder's first runs"): gain 6 to 11, gain 8 one by definition; below gain 6 the nominal doubling from gain 6's measured share.
 /// The steps are near the nominal doubling but not it (gain 10 reads 4.17 times gain 8, gain 11 8.9 times), and the four channels agree within a percent; `TO_VSF` was fitted with these.
 /// A read of the registry at run time, for a unit whose numbers differ, belongs to the sensors process (it holds the registry text for its overrides) and the light mailbox: later.
 const GAIN_SHARE: [[f32; 6]; 4] = [
@@ -65,7 +65,7 @@ const WEIGHT_INTEGRATIONS: f32 = (1 << 7) as f32;
 /// The illuminance of E at 1 W/m² per nm (VSF RGB 1, 1, 1): 683 lm/W times the photopic curve's integral, 106.857 nm (CIE 1924 V(λ) at 1 nm). Physics, not a knob. Against the Sekonic's own lux the fit's VSF RGB gives 68000 to 71400 a unit for daylight and LEDs and 80000 for the filament (the 10° observer against the meter's 2°).
 const LUX_PER_E: f32 = 683. * 106.857;
 
-/// The panel's leak at the sensor (Cal's grid sweep, 2026-12-04, keys/husky/cal-2026-12-04/grid-sweep-top-stop.txt, the brightness at the top stop, HBM; docs/SENSORS.md "The panel leak map, measured"): per primary, a 16 by 16 grid of 21 px squares on a 21 px pitch, the square (i, j) centred at x `LEAK_X0` + 21 i, y `LEAK_Y0` + 21 j of the 1344 by 2992 glass, each the sum of the raw report's clear, red, green and blue counts over its two samples, in quarter counts at gain 10, with that square alone lit in that primary at the panel's top code.
+/// The panel's leak at the sensor (Cal's grid sweep, 2026-12-04, /mnt/Harbor/Android/husky/cal-2026-12-04/grid-sweep-top-stop.txt, the brightness at the top stop, HBM; docs/SENSORS.md "The panel leak map, measured"): per primary, a 16 by 16 grid of 21 px squares on a 21 px pitch, the square (i, j) centred at x `LEAK_X0` + 21 i, y `LEAK_Y0` + 21 j of the 1344 by 2992 glass, each the sum of the raw report's clear, red, green and blue counts over its two samples, in quarter counts at gain 10, with that square alone lit in that primary at the panel's top code.
 /// Only the squares within 84 px (four pitches) of the bump's peak (x 425, y 199) are kept: past it nothing read above a quarter count but single-quantum strays (the grid's far 0.5s), which would add their noise to every estimate. Kept 1505 of 1607 quarter counts in red, 1317 of 1407 in green, 330 of 374 in blue.
 const LEAK: [[[u16; 16]; 16]; 3] = [
     [
