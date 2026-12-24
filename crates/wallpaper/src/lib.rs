@@ -125,11 +125,19 @@ const FAR_T: [f32; 2] = [3. / 8., 5. / 8.];
 const RAYS_T: [f32; 2] = [1. / 4., 5. / 8.];
 const HALO_T: [f32; 2] = [5. / 8., 7. / 8.];
 
-/// The soft flame (tapuwae's, owner 2026-11-07: "more flames"): two waves along the flame's contours at FLAME_F times its own scale, fading in away from the set as (d²/(d² + FLAME_FADE²)) in pixels, so they read in the open field and never crowd near the set: a hue wave from its real part, moving where the field reads the map by FLAME_T either way (the map's neighbouring stops are other hues), and a lightness wave from its imaginary part that only darkens, by FLAME_L at most (owner: "pretty dark").
-const FLAME_F: f32 = (1u32 << 2) as f32;
+/// Which picture a seed draws: counted up at every change to how a seed is drawn, so a device that keeps a wallpaper made by an earlier count draws it again (payloads/wallgen's made key).
+/// 0 was every picture before 2026-12-24; 1 is the chromatic flame.
+pub const PICTURE: u32 = 1;
+
+/// The soft flame (tapuwae's, owner 2026-11-07: "more flames"): waves along the flame's contours at FLAME_F times its own scale, fading in away from the set as (d²/(d² + FLAME_FADE²)) in pixels, so they read in the open field and never crowd near the set: a hue wave from its real part, moving where the field reads the map by FLAME_T either way (the map's neighbouring stops are other hues), and a lightness wave from its imaginary part that only darkens, by FLAME_L at most (owner: "pretty dark").
+/// Chromatic since 2026-12-24 (owner: "Can we get more flames? like chromatic ones?", and of the four drawn for him, "I like the peacock looking one"): twice the waves and a wider reach along the map (FLAME_F from 4, FLAME_T from 3/16), each of red, green and blue reading the hue wave FLAME_SPLIT of a turn apart, so a flame's edge is fringed in colour, and a second wave a quarter as fine (FLAME_WIDE_F of FLAME_F, along both parts' sum) carrying the whole field FLAME_WIDE_T along the map.
+const FLAME_F: f32 = (1u32 << 3) as f32;
 const FLAME_FADE: f32 = (1u32 << 2) as f32;
-const FLAME_T: f32 = 3. / 16.;
+const FLAME_T: f32 = 5. / 16.;
 const FLAME_L: f32 = 3. / 8.;
+const FLAME_SPLIT: f32 = 1. / ((1u32 << 3) as f32);
+const FLAME_WIDE_F: f32 = 1. / ((1u32 << 2) as f32);
+const FLAME_WIDE_T: f32 = 1. / ((1u32 << 3) as f32);
 
 /// Saturation from the seed too (owner, 2026-11-07: "balanced around grey, saturation/hue dependent upon hash"): the palette's chroma times a seeded factor in this range, muted to rich, so over all people the colours average to grey.
 const SAT: [f32; 2] = [1. / 2., 1.];
@@ -650,13 +658,16 @@ impl<'a> Frame<'a> {
         put(map(rays * (RAYS_T[1] - RAYS_T[0]) + RAYS_T[0]), rays * RAYS_A / (tg * tg + 1.));
         put(map(far * (FAR_T[1] - FAR_T[0]) + FAR_T[0]), far * FAR_A);
         // The field, opaque, last: the map's dark end, by the background's seeded gradient and where escape is slow.
-        // The soft flame on the field: its hue wave moves where the field reads the map, its lightness wave darkens it, both fading in away from the set.
+        // The soft flame on the field: its hue waves move where each channel reads the map, its lightness wave darkens it, all fading in away from the set.
         let px = ds * self.span;
         let fade = px * px / (px * px + FLAME_FADE * FLAME_FADE);
-        let hue_wave = (o.f[0] * FLAME_F).sin_turns() * FLAME_T * fade;
         let dark = one - ((o.f[1] * FLAME_F).sin_turns() * 0.5 + 0.5) * FLAME_L * fade;
         let pos = sig(fx * p.grad[0] + fy * p.grad[1]);
-        put(lit(map((pos + slow * SHADE_A) * FIELD_T * (1. / (1. + SHADE_A)) + hue_wave), dark), one);
+        let base = (pos + slow * SHADE_A) * FIELD_T * (1. / (1. + SHADE_A)) + ((o.f[0] + o.f[1]) * (FLAME_F * FLAME_WIDE_F)).sin_turns() * FLAME_WIDE_T * fade;
+        // Each channel reads the map where its own hue wave puts it, the three a part of a turn apart: one colour where the waves agree, fringes where they part.
+        let wave = |split: f32| (o.f[0] * FLAME_F + split).sin_turns() * FLAME_T * fade;
+        let (r, g, b) = (map(base + wave(-FLAME_SPLIT)), map(base + wave(0.)), map(base + wave(FLAME_SPLIT)));
+        put(lit([r[0], g[1], b[2]], dark), one);
         acc
     }
 }
@@ -988,7 +999,8 @@ mod tests {
     }
 
     /// `knobs_default_is_today`'s expected values, computed from the code as it stood before the knobs (0a1304b), in release and debug alike.
-    const TODAY_PIXELS: &[(u32, u64)] = &[(9, 0xD6DD_8707_739F_8411), (9, 0x00C0_A2F4_FF7C_F056), (1, 0x21F0_B904_F9F4_C950), (1, 0x955C_065C_7E18_AB18), (3, 0x67FD_6934_1246_D3DE), (3, 0xDEAA_4EBF_F48B_D6AC), (0, 0x4AB5_094A_3D54_2807), (0, 0xCDB2_CE60_39BA_795B), (0, 0xE6AC_2E3A_1891_9771), (0, 0x095E_871E_2541_FF0C), (1, 0x6E01_4FC4_4970_BF4D), (1, 0xF5B3_4544_5F68_725B)];
+    /// The pixels were taken again on 2026-12-24 with the chromatic flame (the owner's change to the picture, `FLAME_SPLIT`); the choices (`TODAY_FULL`) are as they were, since the flame colours the field and chooses nothing.
+    const TODAY_PIXELS: &[(u32, u64)] = &[(9, 0x64BD_E84D_6F58_2EAA), (9, 0xDA6A_821A_D35A_3619), (1, 0x5B72_9A54_E6DC_F242), (1, 0xDD1A_05D0_529F_BDDD), (3, 0x4622_E460_E1A7_2C54), (3, 0xA0FF_6869_B5D4_CE7C), (0, 0xC6EF_D37C_4AA0_D9CE), (0, 0xC0E4_43C0_D970_1219), (0, 0x3483_27F8_5E45_40C8), (0, 0x681D_EB58_6AD2_80BA), (1, 0x4D8B_AB76_0C33_4FEE), (1, 0xB233_F852_7B65_48B3)];
     const TODAY_FULL: &[u64] = &[0x5648_F637_BCCA_ABA1, 0x4C49_405C_7FF2_70D0, 0x8E6E_3810_54A7_52BE, 0xC799_382D_F3AC_159A, 0x8B04_B6E0_B832_FF4F, 0x56B4_8C6E_562E_848D, 0xB11B_A6C5_A78E_8284, 0x7A30_F7E4_C3A1_A4AD];
 
     fn hash(px: &[u64]) -> u64 {

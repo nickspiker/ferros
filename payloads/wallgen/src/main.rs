@@ -155,7 +155,7 @@ fn read_small(store: u64, key: &[u8]) -> Result<Option<Vec<u8>>, ()> {
     }
 }
 
-/// What the kept wallpaper was made from (`wallpaper.made.key`'s document: BLAKE3 of the seed and the screen's size).
+/// What the kept wallpaper was made from (`wallpaper.made.key`'s document: BLAKE3 of the seed, the screen's size and the picture's count).
 fn made_key(store: u64) -> Option<[u8; 32]> {
     ferros_kept::secret::parse(ferros_kept::secret::Kind::WallpaperMade, &read_small(store, b"wallpaper.made.key").ok()??)
 }
@@ -180,11 +180,12 @@ pub extern "C" fn wall_main(g: u64, input: u64, input_len: u64) -> ! {
         ferros_sys::exit(1);
     }
     let (w, h) = (u16::from_le_bytes([q[0], q[1]]) as usize, u16::from_le_bytes([q[2], q[3]]) as usize);
-    // What this wallpaper is: its seed and the screen it is for.
+    // What this wallpaper is: its seed, the screen it is for, and which picture the crate draws of a seed (`wallpaper::PICTURE`, since 2026-12-24: a wallpaper kept from before a change to the picture is drawn again).
     let mut kh = blake3::Hasher::new();
     kh.update(&seed);
     kh.update(&(w as u32).to_le_bytes());
     kh.update(&(h as u32).to_le_bytes());
+    kh.update(&wallpaper::PICTURE.to_le_bytes());
     let key = *kh.finalize().as_bytes();
     if made_key(store) == Some(key) {
         say!("wallgen: this device already keeps the person's wallpaper for this screen");
