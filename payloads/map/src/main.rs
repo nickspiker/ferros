@@ -3705,6 +3705,9 @@ impl Map {
         // Which circles a round moved: the display is told each one's place once, after the rounds, never inside them.
         // Measured on komodo, 2026-12-23, a circle thrown thru nineteen: 9028 calls in 18 frames, 521 ms of the 557, the arithmetic here the rest.
         let mut moved = alloc::vec![false; self.deck.n()];
+        // Where each stood before the rounds: a circle a round touched and left where it was is not told.
+        // Measured on komodo, 2026-12-23, a circle held still against others for 960 frames: 7354 calls for places that had not changed, 418 ms (a pair a 256th short of apart by the root's floor is found again every frame, and its push of under a 256th moves nothing).
+        let before: Vec<deck::At> = self.deck.circles.iter().map(|c| c.at).collect();
         for _ in 0..8 {
             let mut any = false;
             for a in 0..self.deck.n() {
@@ -3738,7 +3741,7 @@ impl Map {
             }
         }
         for i in 0..moved.len() {
-            if moved[i] {
+            if moved[i] && self.deck.circles[i].at != before[i] {
                 self.send_move(i);
             }
         }
