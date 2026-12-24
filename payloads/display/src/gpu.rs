@@ -173,6 +173,8 @@ fn nearest() -> bool {
 }
 /// What a deck job leaves out, a measure (op 86's 64 to 127).
 static SKIP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Every job with circles runs the fills' kernel, filled circle or none (op 86's 10; 11 ends it): a measure of what that kernel costs a pixel that works no fill out.
+static FILLS_ALWAYS: AtomicBool = AtomicBool::new(false);
 /// The side of the deck's tiles now, log 2 (gpu_layout.rs `TILE_LOG2`; op 86 sets it, a measure).
 static TILE_NOW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(TILE_LOG2);
 
@@ -181,6 +183,10 @@ pub fn op(what: u8) -> [u8; 3] {
     // 7, 8, 9: the deck's tiles 32, 64 (the start's) or 128 pixels a side from the next job on (owner, 2026-12-13: "do we try 32x32 and 128x128 and bench it?"); the once-a-second line says the side with the whole frames' numbers (`deck_stats`).
     if (7..=9).contains(&what) {
         TILE_NOW.store(TILE_LOG2_LEAST + (what - 7) as u32, Ordering::Release);
+    }
+    // 10, 11: the fills' kernel for every job with circles, or only where a filled circle reaches (the start's), from the next job on (komodo, 2026-12-23: whole frames about 7.0 ms on the GPU with it and 6.0 ms with the circles' kernel, on different scenes; this says it for one scene). A measure, until the display starts again.
+    if what == 10 || what == 11 {
+        FILLS_ALWAYS.store(what == 10, Ordering::Release);
     }
     // 64 to 127: what a deck job leaves out, to say what a pixel's time is made of (the Pro, 2026-12-13: a whole glass's job about 7 ms at every tile side, and 5.5 ms with the first four out): bit 0 the wallpaper's read, bit 1 the canvas's, bit 2 the front's (every pixel as `PASS`: no bars, no glass edge), bit 3 the present (the glass shows nonsense), bit 4 the circles' walk, bit 5 the glows'. 64 is all of it again. A measure, until the display starts again.
     if (64..128).contains(&what) {
@@ -1348,7 +1354,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         None
     };
     // The kernel with the fills only where a circle that reaches the rect has one (`table` names a fill only while that kernel is loaded, `fills`).
-    let filled = (0..ni).any(|n| reaches(n) && table[n * ITEM_WORDS as usize + item::RESAMPLE as usize] & item::FILLED != 0);
+    let filled = (0..ni).any(|n| reaches(n) && table[n * ITEM_WORDS as usize + item::RESAMPLE as usize] & item::FILLED != 0) || FILLS_ALWAYS.load(Ordering::Relaxed);
     marks[4] = ferros_sys::now();
     // Which kernel the frame's jobs run: the plain one, the circles', the fills'.
     let kind = if !reach { 0 } else if filled && c.dfkernel.is_some() { 2 } else if c.dikernel.is_some() { 1 } else { 0 };
