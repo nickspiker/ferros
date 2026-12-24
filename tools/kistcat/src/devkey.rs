@@ -121,7 +121,7 @@ pub fn record(r: &Record, key: &SigningBundle) -> Result<Vec<u8>, String> {
     s.add_field("ed25519", VsfType::ke(public.ed25519().to_vec()));
     s.add_field("falcon512", VsfType::kvf(public.pubkey(scheme::FALCON512).ok_or("no Falcon-512 key")?.to_vec()));
     s.add_field("sphincs", VsfType::kvs(public.pubkey(scheme::SPHINCS_PLUS).ok_or("no SPHINCS+ key")?.to_vec()));
-    let unsigned = vsf::VsfBuilder::new().creation_time_oscillations(r.created).signed_only_eggs(VsfType::ke(public.ed25519().to_vec()), &fgtw::release::release_slots()).add_section_direct(s).build()?;
+    let unsigned = vsf::VsfBuilder::new().creation_time_oscillations(r.created).signed_only_eggs(VsfType::ke(public.ed25519().to_vec()), &fgtw::pq::reserve_eggs(public.mask())).add_section_direct(s).build()?;
     fgtw::release::sign_release(unsigned, key)
 }
 

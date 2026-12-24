@@ -182,9 +182,9 @@ fn idea_of(v: &VsfType) -> Option<Id> {
 }
 
 impl Sheet {
-    /// The unsigned sheet `signer` signs: stamped `made` (Eagle oscillations), its header naming `signer` with an egg slot per scheme (`fgtw::release::release_slots`), a section per phrasing then per link. Sign it with `fgtw::release::sign_release` and the author's `SigningBundle`.
+    /// The unsigned sheet `signer` signs: stamped `made` (Eagle oscillations), its header naming `signer` with an egg slot per scheme of an author's bundle (Ed25519, Falcon-512 and SLH-DSA; fgtw's `release_slots` until the release key left Falcon on 2026-12-23), a section per phrasing then per link. Sign it with `fgtw::release::sign_release` and the author's `SigningBundle`.
     pub fn unsigned(signer: &[u8; 32], made: i64, phrasings: &[Phrasing], links: &[Link]) -> Result<Vec<u8>, String> {
-        let mut b = vsf::VsfBuilder::new().creation_time_oscillations(made).signed_only_eggs(VsfType::ke(signer.to_vec()), &fgtw::release::release_slots());
+        let mut b = vsf::VsfBuilder::new().creation_time_oscillations(made).signed_only_eggs(VsfType::ke(signer.to_vec()), &fgtw::pq::reserve_eggs(fgtw::release::RELEASE_MASK));
         for p in phrasings {
             if !is_shown(&p.text) {
                 return Err(String::from("a phrasing's text not in its shown form"));
@@ -359,7 +359,7 @@ pub(crate) mod tests {
         let link = link_schema().build().set("kind", VsfType::u(5, false)).unwrap().set_multi("ideas", alloc::vec![VsfType::hi(p.idea.to_vec()), VsfType::hi(p.idea.to_vec())]).unwrap().encode().unwrap();
         let u = vsf::VsfBuilder::new()
             .creation_time_oscillations(1)
-            .signed_only_eggs(VsfType::ke(k.public().ed25519().to_vec()), &fgtw::release::release_slots())
+            .signed_only_eggs(VsfType::ke(k.public().ed25519().to_vec()), &fgtw::pq::reserve_eggs(fgtw::release::RELEASE_MASK))
             .add_unboxed(PHRASING, p.section().unwrap())
             .add_unboxed(PHRASING, later)
             .add_unboxed(LINK, link)
@@ -388,7 +388,7 @@ pub(crate) mod tests {
             .unwrap()
             .encode()
             .unwrap();
-        let u = vsf::VsfBuilder::new().creation_time_oscillations(1).signed_only_eggs(VsfType::ke(k.public().ed25519().to_vec()), &fgtw::release::release_slots()).add_unboxed(PHRASING, section).build().unwrap();
+        let u = vsf::VsfBuilder::new().creation_time_oscillations(1).signed_only_eggs(VsfType::ke(k.public().ed25519().to_vec()), &fgtw::pq::reserve_eggs(fgtw::release::RELEASE_MASK)).add_unboxed(PHRASING, section).build().unwrap();
         assert!(Sheet::read(&fgtw::release::sign_release(u, &k).unwrap()).is_err());
     }
 }

@@ -661,7 +661,7 @@ mod tests {
             .add_section_direct(k)
             .add_section_direct(w.unwrap())
             .add_section_direct(c)
-            .signed_only_eggs(VsfType::ke(ed.to_vec()), &fgtw::release::release_slots())
+            .signed_only_eggs(VsfType::ke(ed.to_vec()), &fgtw::pq::reserve_eggs(key.public().mask()))
             .build()
             .unwrap();
         fgtw::release::sign_release(unsigned, key).unwrap()

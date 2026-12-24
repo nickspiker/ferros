@@ -1,6 +1,6 @@
 //! A kist's entry (docs/KIST-DISTRIBUTION.md 1.0; owner, 2026-11-24: "One entry format, yes."): one kist version as its developer states it, signed by the developer with every egg, so it verifies alone whoever passed it.
 //!
-//! - **The file**: a complete VSF document, its header naming the developer's Ed25519 key (`ke`) with an egg slot per scheme (`fgtw::release::release_slots`, as a capsule's), stamped with Eagle time, its provenance `hp`. One section `kist_entry`:
+//! - **The file**: a complete VSF document, its header naming the developer's Ed25519 key (`ke`) with an egg slot per scheme its bundle holds (`capsule::slots`, as a capsule's), stamped with Eagle time, its provenance `hp`. One section `kist_entry`:
 //!   `option` (`hR`), `name` (`a`), `developer_name` (`a`, optional), `version` (a `z` per part, as written), `channel` (`u`, 1 for a development build; absent for a release, docs/KISTS.md "The development channel"), `capsule` (`hb`, the capsule's BLAKE3), `size` (`u`), `kb` (the developer's public bundle: `ke`, `kvf`, `kvs`, read by type marker), `about` (`a`), `web` (`nu`, one or more: plain-http URLs where the developer hosts the capsule).
 //! - **Where it lives**: beside its capsule on its developer's host and on fgtw.org's phonebook, both at `capsules/<blake3>.entry.vsf` ([`path`]), the capsule at `capsules/<blake3>.vsf`.
 //! - **At stow** the capsule's own signed declaration must agree with the entry ([`agrees`]): developer, option, name, version, channel and the bundle it carries. One that does not is refused and the entry dropped.
@@ -89,7 +89,7 @@ pub fn unsigned(e: &Entry, made: i64) -> Result<Vec<u8>, String> {
         }
     }
     s.add_field_multi("web", e.web.iter().map(|u| VsfType::nu(u.clone())).collect());
-    vsf::VsfBuilder::new().creation_time_oscillations(made).signed_only_eggs(VsfType::ke(e.developer.to_vec()), &fgtw::release::release_slots()).add_section_direct(s).build()
+    vsf::VsfBuilder::new().creation_time_oscillations(made).signed_only_eggs(VsfType::ke(e.developer.to_vec()), &crate::capsule::slots(&e.bundle)).add_section_direct(s).build()
 }
 
 /// A field's first value of the wanted type (the type marker says what a value is).
@@ -144,7 +144,7 @@ pub fn read(doc: &[u8]) -> Result<Entry, &'static str> {
 /// The entry, if every egg verifies against the bundle it carries and that bundle's Ed25519 key is the header's signer: an entry verifies alone, with no capsule in hand. For Photon's release key the carried bundle must be the one fgtw pins. Whether the bundle is the one the person pins for this developer is the caller's (`Kists::judge`), as for a capsule.
 pub fn verify(doc: &[u8]) -> Result<Entry, String> {
     let e = read(doc).map_err(String::from)?;
-    if e.developer == fgtw::release::RELEASE_ED25519 && e.bundle != fgtw::release::release_bundle() {
+    if e.developer == fgtw::release::RELEASE_ED25519 && !fgtw::release::release_bundles().contains(&e.bundle) {
         return Err(String::from("an entry under Photon's release key with another bundle"));
     }
     fgtw::release::verify_signed_by(doc, &e.developer, &e.bundle)?;

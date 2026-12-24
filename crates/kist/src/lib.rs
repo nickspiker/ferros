@@ -2380,16 +2380,24 @@ pub mod capsule {
         s
     }
 
+    /// Whether a bundle's schemes are every family, with one lattice key: Ed25519, SLH-DSA and Falcon-512 or the Spirix lattice scheme (fgtw `release::verify_signed_by`'s rule). No single eggs, and never both lattice keys.
+    pub fn whole(mask: scheme::Mask) -> bool {
+        mask == scheme::MASK_ALL || mask == scheme::MASK_SPIRIX
+    }
+
+    /// The header slots a document signed by `bundle` reserves: an egg per scheme that bundle holds.
+    /// Until 2026-12-23 every builder here reserved fgtw's `release_slots`, the release key's own slots, which were Falcon's for every signer; since the release key signs on the Spirix scheme they are that key's alone, and a Falcon developer's egg does not fit them.
+    pub fn slots(bundle: &KeyBundle) -> Vec<(u8, usize)> {
+        fgtw::pq::reserve_eggs(bundle.mask())
+    }
+
     /// A bundle's keys as the `kb` field's values, each by its own type: Err for a scheme VSF has no key type for here.
     pub fn bundle_values(b: &KeyBundle) -> Result<Vec<VsfType>, &'static str> {
         let mut v = Vec::with_capacity(3);
-        for s in [scheme::ED25519, scheme::FALCON512, scheme::SPHINCS_PLUS] {
+        // The lattice key by its own scheme's type (vsf `eggs::key_type`): `kvf` for Falcon-512, `kvn` for the Spirix lattice scheme, which the release key signs with since fgtw 3b0930e (2026-12-23).
+        for s in [scheme::ED25519, scheme::FALCON512, scheme::FN_DSA_512_SPIRIX, scheme::SPHINCS_PLUS] {
             let Some(k) = b.pubkey(s) else { continue };
-            v.push(match s {
-                scheme::ED25519 => VsfType::ke(k.to_vec()),
-                scheme::FALCON512 => VsfType::kvf(k.to_vec()),
-                _ => VsfType::kvs(k.to_vec()),
-            });
+            v.push(vsf::eggs::key_type(s, k.to_vec()).ok_or("a bundle with a scheme a kist cannot carry")?);
         }
         if v.len() as u32 != b.mask().count_ones() {
             return Err("a bundle with a scheme a kist cannot carry");
@@ -2401,15 +2409,11 @@ pub mod capsule {
     pub fn bundle_from_values(values: &[VsfType]) -> Result<KeyBundle, &'static str> {
         let mut keys = Vec::with_capacity(values.len());
         for v in values {
-            keys.push(match v {
-                VsfType::ke(k) => (scheme::ED25519, k.clone()),
-                VsfType::kvf(k) => (scheme::FALCON512, k.clone()),
-                VsfType::kvs(k) => (scheme::SPHINCS_PLUS, k.clone()),
-                _ => return Err("a value in the bundle that is no signing key"),
-            });
+            let (VsfType::ke(k) | VsfType::kvf(k) | VsfType::kvn(k) | VsfType::kvs(k)) = v else { return Err("a value in the bundle that is no signing key") };
+            keys.push((vsf::eggs::scheme_of_key(v).ok_or("a value in the bundle that is no signing key")?, k.clone()));
         }
-        let b = KeyBundle::new(keys)?;
-        if b.mask() != fgtw::release::RELEASE_MASK {
+        let b = KeyBundle::new_within(keys, scheme::MASK_KNOWN)?;
+        if !whole(b.mask()) {
             return Err("a bundle without every scheme");
         }
         Ok(b)
@@ -2434,7 +2438,7 @@ pub mod capsule {
         Ok(b)
     }
 
-    /// A kist's capsule, unsigned: stamped `made` (Eagle oscillations), its header naming the bundle's Ed25519 key with an empty egg slot per scheme (`fgtw::release::release_slots`); then the `kist` section (name, option, the version when given, the developer's name when given, `kb`), the `wants` section, the code, and the `icon` section when given ([`crate::Icon`]). Sign it with `fgtw::release::sign_release` and the developer's `SigningBundle`.
+    /// A kist's capsule, unsigned: stamped `made` (Eagle oscillations), its header naming the bundle's Ed25519 key with an empty egg slot per scheme the bundle holds (`slots`); then the `kist` section (name, option, the version when given, the developer's name when given, `kb`), the `wants` section, the code, and the `icon` section when given ([`crate::Icon`]). Sign it with `fgtw::release::sign_release` and the developer's `SigningBundle`.
     pub fn unsigned(d: &Decl, option: [u8; 32], version: Option<&Version>, developer_name: Option<&str>, icon: Option<&crate::Icon>, bundle: &KeyBundle, code: &Code, made: i64) -> Result<Vec<u8>, String> {
         unsigned_with_items(d, &ItemsDecl::default(), option, version, channel::RELEASE, developer_name, icon, bundle, code, made)
     }
@@ -2458,7 +2462,7 @@ pub mod capsule {
             k.add_field("developer", VsfType::a(vsf::Ascii::new(n).map_err(|e| alloc::format!("the developer's name {n:?}: {e} (a kist's text is ASCII, read by a no_std stower)"))?));
         }
         k.add_field_multi(BUNDLE, bundle_values(bundle).map_err(String::from)?);
-        let mut b = vsf::VsfBuilder::new().creation_time_oscillations(made).signed_only_eggs(VsfType::ke(bundle.ed25519().to_vec()), &fgtw::release::release_slots()).add_section_direct(k);
+        let mut b = vsf::VsfBuilder::new().creation_time_oscillations(made).signed_only_eggs(VsfType::ke(bundle.ed25519().to_vec()), &slots(bundle)).add_section_direct(k);
         if let Some(w) = w {
             b = b.add_section_direct(w);
         }
@@ -2510,15 +2514,22 @@ pub mod capsule {
         let carried = bundle_of(first).map_err(|_| Refused::NoBundle)?;
         let name = developer_name_of(first).ok().flatten();
         let release = developer == fgtw::release::RELEASE_ED25519;
+        // Photon's release key has two pinned bundles, one a lattice scheme (fgtw `release_bundles`: Falcon-512 thru v164, the Spirix scheme after): a carried one must be one of them, and a capsule that carries none is held to the one whose schemes its eggs are of.
+        let pinned = fgtw::release::release_bundles();
+        let laid = fgtw::pq::egg_mask(eggs);
         let bundle = match (release, carried) {
-            (true, None) => fgtw::release::release_bundle(),
-            (true, Some(b)) if b == fgtw::release::release_bundle() => b,
+            (true, None) => match pinned.into_iter().find(|p| p.mask() == laid) {
+                Some(p) => p,
+                None => return Err(Refused::Eggs),
+            },
+            (true, Some(b)) if pinned.contains(&b) => b,
             (true, Some(_)) => return Err(Refused::NotItsKey),
             (false, None) => return Err(Refused::NoBundle),
             (false, Some(b)) if b.ed25519() == developer => b,
             (false, Some(_)) => return Err(Refused::NotItsKey),
         };
-        if !fgtw::pq::verify_eggs(eggs, &bundle, file_hash, fgtw::release::RELEASE_MASK) {
+        // Every egg of the bundle's own schemes, which `bundle_of` and the pins hold to every family (`whole`).
+        if !whole(bundle.mask()) || !fgtw::pq::verify_eggs(eggs, &bundle, file_hash, bundle.mask()) {
             return Err(Refused::Eggs);
         }
         if release {
@@ -2583,6 +2594,26 @@ pub mod capsule {
             // No icon given, none carried.
             assert_eq!(crate::icon_of(&c).unwrap(), None);
             assert_eq!(crate::icon_hp(&c).unwrap(), None);
+        }
+
+        /// A key on the Spirix lattice scheme, as Photon's release key signs since fgtw 3b0930e: its bundle is carried by its own key type, its capsule reserves its own slots, and the stower's check holds it to every egg of that bundle.
+        #[test]
+        fn a_key_on_the_spirix_scheme_is_carried_and_admitted() {
+            let key = SigningBundle::developer_moved(&[3; 32], "TEST_DEVELOPER");
+            assert_eq!(key.public().mask(), scheme::MASK_SPIRIX);
+            let c = signed(&key, Some("Test Developer"));
+            assert_eq!(carried(&c).unwrap(), key.public());
+            let (signer, eggs, file_hash) = vsf::verification::header_eggs(&c).unwrap();
+            assert_eq!(fgtw::pq::egg_mask(&eggs), scheme::MASK_SPIRIX);
+            assert!(admit(&c, &signer, &eggs, &file_hash, &crate::Kists::default()).is_ok());
+            // The same developer's Falcon eggs under the Spirix bundle's capsule are no signature of it.
+            let falcon = SigningBundle::developer(&[3; 32], "TEST_DEVELOPER");
+            let other = signed(&falcon, Some("Test Developer"));
+            let (_, falcon_eggs, falcon_hash) = vsf::verification::header_eggs(&other).unwrap();
+            assert!(matches!(admit(&c, &signer, &falcon_eggs, &falcon_hash, &crate::Kists::default()), Err(Refused::Eggs)));
+            // A bundle with both lattice keys, or with one family short, is no kist's bundle.
+            assert!(!whole(scheme::MASK_ALL | scheme::MASK_SPIRIX));
+            assert!(!whole(scheme::MASK_BASE));
         }
 
         #[test]
@@ -2684,7 +2715,7 @@ pub mod capsule {
             let (k, w) = declaration_sections(&decl(), Some([5; 32]));
             let code = Code { image: &[1u8; 16], masked: false, text: None, fixed: None, bti: false };
             let key = SigningBundle::release(&[6; 32]);
-            let u = vsf::VsfBuilder::new().signed_only_eggs(VsfType::ke(key.keypair().public.to_bytes().to_vec()), &fgtw::release::release_slots()).add_section_direct(k).add_section_direct(w.unwrap()).add_section_direct(code_section(&code)).build().unwrap();
+            let u = vsf::VsfBuilder::new().signed_only_eggs(VsfType::ke(key.keypair().public.to_bytes().to_vec()), &slots(&key.public())).add_section_direct(k).add_section_direct(w.unwrap()).add_section_direct(code_section(&code)).build().unwrap();
             let c = fgtw::release::sign_release(u, &key).unwrap();
             assert_eq!(bundle_of(&c), Ok(None));
             assert!(carried(&c).is_err());
@@ -2738,7 +2769,7 @@ pub mod capsule {
             // Without the bundle the eggs cannot be checked: a capsule with no kb is not admitted (not the release key's).
             let (k, w) = declaration_sections(&decl(), Some([5; 32]));
             let code = Code { image: &[1u8; 16], masked: true, text: Some(16), fixed: None, bti: false };
-            let u = vsf::VsfBuilder::new().signed_only_eggs(VsfType::ke(key.public().ed25519().to_vec()), &fgtw::release::release_slots()).add_section_direct(k).add_section_direct(w.unwrap()).add_section_direct(code_section(&code)).build().unwrap();
+            let u = vsf::VsfBuilder::new().signed_only_eggs(VsfType::ke(key.public().ed25519().to_vec()), &slots(&key.public())).add_section_direct(k).add_section_direct(w.unwrap()).add_section_direct(code_section(&code)).build().unwrap();
             let bare = fgtw::release::sign_release(u, &key).unwrap();
             assert_eq!(stow(&mut Kists::default(), &bare), Err(Refused::NoBundle));
             // A capsule whose eggs do not verify against the bundle it carries.
@@ -2881,9 +2912,9 @@ pub mod directory {
         Ok(out)
     }
 
-    /// The directory as a complete VSF document stamped `made` (Eagle oscillations), its header naming `signer` (the project key's Ed25519 half) with an empty egg slot per scheme for the signer to fill (`fgtw::release::sign_release`).
-    pub fn build_unsigned(entries: &[Vec<u8>], made: i64, signer: [u8; 32]) -> Result<Vec<u8>, String> {
-        let mut b = vsf::VsfBuilder::new().creation_time_oscillations(made).signed_only_eggs(VsfType::ke(signer.to_vec()), &fgtw::release::release_slots());
+    /// The directory as a complete VSF document stamped `made` (Eagle oscillations), its header naming `signer` (the project key's Ed25519 half) with an empty egg slot per scheme of `mask`, the signer's own schemes, for the signer to fill (`fgtw::release::sign_release`).
+    pub fn build_unsigned(entries: &[Vec<u8>], made: i64, signer: [u8; 32], mask: fgtw::fleet::scheme::Mask) -> Result<Vec<u8>, String> {
+        let mut b = vsf::VsfBuilder::new().creation_time_oscillations(made).signed_only_eggs(VsfType::ke(signer.to_vec()), &fgtw::pq::reserve_eggs(mask));
         for s in sections(entries)? {
             b = b.add_section_direct(s);
         }
@@ -2975,7 +3006,7 @@ pub mod directory {
             let dev = SigningBundle::developer(&[3; 32], "TEST_DEVELOPER");
             let project = SigningBundle::developer(&[9; 32], "TEST_PROJECT");
             let entries = alloc::vec![entry(&dev, 1, &[0, 1, 0]), entry(&dev, 4, &[2])];
-            let unsigned = build_unsigned(&entries, 5, project.keypair().public.to_bytes()).unwrap();
+            let unsigned = build_unsigned(&entries, 5, project.keypair().public.to_bytes(), project.public().mask()).unwrap();
             let doc = fgtw::release::sign_release(unsigned, &project).unwrap();
             let d = verify_directory(&doc, &project.public()).unwrap();
             assert_eq!(d.kists.len(), 2);

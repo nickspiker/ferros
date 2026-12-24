@@ -117,7 +117,7 @@ fn capsule_url(base: &str, capsule: &[u8; 32]) -> Result<String, String> {
 /// The developer's signed entry for a capsule (KIST-DISTRIBUTION.md 1.0). The capsule is checked as the device's stower checks it, with nothing pinned (every egg against the bundle it carries, or Photon's release bundle), the signing key must be its developer's own, and the entry is verified and checked against the capsule's declaration before it is returned. `hosts` are the developer's web hosts' bases.
 fn make_entry(key: &SigningBundle, c: &[u8], about: &str, hosts: &[String]) -> Result<(Entry, Vec<u8>), String> {
     let (signer, eggs, file_hash) = vsf::verification::header_eggs(c).map_err(|e| format!("the capsule is not signed with eggs ({e})"))?;
-    if fgtw::pq::egg_mask(&eggs) != fgtw::release::RELEASE_MASK {
+    if !ferros_kist::capsule::whole(fgtw::pq::egg_mask(&eggs)) {
         return Err("the capsule is signed with only some schemes; a kist carries every egg".into());
     }
     ferros_kist::capsule::admit(c, &signer, &eggs, &file_hash, &ferros_kist::Kists::default()).map_err(|r| format!("the device would refuse the capsule: {}", ferros_kist::capsule::refusal_words(&r)))?;
@@ -258,7 +258,7 @@ fn build(args: &[String]) {
     let made = vsf::eagle_time_oscillations();
     let (doc, dir) = match &key {
         Some(key) => {
-            let unsigned = directory::build_unsigned(&entries, made, key.public().ed25519()).unwrap_or_else(|e| fail(e));
+            let unsigned = directory::build_unsigned(&entries, made, key.public().ed25519(), key.public().mask()).unwrap_or_else(|e| fail(e));
             let doc = fgtw::release::sign_release(unsigned, key).unwrap_or_else(|e| fail(e));
             let dir = directory::verify_directory(&doc, &key.public()).unwrap_or_else(|e| fail(format!("the directory just built does not verify: {e}")));
             (doc, dir)
