@@ -136,6 +136,8 @@ fn view(args: &[String]) {
     let mut held: Vec<(CellKey, Option<ImgCell>)> = Vec::new();
     let mut samples = vec![0u16; 3 * px * px];
     let mut lit = 0usize;
+    // Each channel's light inside the square's inscribed circle, to set beside the trial tool's numbers for the same disc.
+    let mut seen: [Vec<f32>; 3] = Default::default();
     for y in 0..px {
         for x in 0..px {
             // The pixel's centre east and north of the middle, as an arc from it: the point that far along that bearing.
@@ -150,6 +152,9 @@ fn view(args: &[String]) {
                 if plane[i] != 0 {
                     samples[c * px * px + y * px + x] = vsf::colour::convert::delinearize_gamma2tanh_u16_f32(table[plane[i] as usize]);
                     lit += 1;
+                    if e * e + n * n <= km * km * 0.25 {
+                        seen[c].push(table[plane[i] as usize]);
+                    }
                 }
             }
         }
@@ -160,5 +165,11 @@ fn view(args: &[String]) {
     let v = Visual { title: "satellite daylight layer".into(), text: "Baked cells seen from straight above, north up.".into(), planes: vec![plane], ..Default::default() };
     let file = v.write().unwrap_or_else(|e| die(format!("visual: {e:?}")));
     std::fs::write(&out, &file).unwrap_or_else(|e| die(format!("{out}: {e}")));
+    for (name, v) in ["red", "green", "blue"].into_iter().zip(seen.iter_mut()) {
+        v.sort_by(f32::total_cmp);
+        if let (Some(lo), Some(hi)) = (v.first(), v.last()) {
+            println!("  {name}: light {lo:.4} to {hi:.4} in the circle, middle {:.4} (paper white 1)", v[v.len() / 2]);
+        }
+    }
     println!("{out}: {px} px a side, {} cells read, {lit} of {} samples lit", held.iter().filter(|(_, c)| c.is_some()).count(), 3 * px * px);
 }
