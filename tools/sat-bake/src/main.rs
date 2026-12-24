@@ -64,13 +64,19 @@ fn bake(args: &[String]) {
     let t0 = std::time::Instant::now();
     let bands: Vec<goes::Band> = scan.keys.iter().map(|k| goes::Band::read(&bird, k, &keys).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect();
     println!("three bands read in {} s", t0.elapsed().as_secs());
+    if !bands.iter().all(|b| b.same_view(&bands[0])) {
+        die("the scan's bands are not of one view: their files disagree on the ellipsoid, the height or the longitude");
+    }
     let t1 = std::time::Instant::now();
     let base: Vec<(CellKey, ImgCell)> = keys.par_iter().map(|&key| (key, bake_cell(key, &bands, white))).filter(|(_, c)| !c.is_empty()).collect();
     println!("{} cells hold the disc, baked in {} s", base.len(), t1.elapsed().as_secs());
     let above = img_pyramid(&base, min_depth);
-    for (key, img) in base.iter().chain(above.iter()) {
+    let t2 = std::time::Instant::now();
+    // Each cell is a file of its own: written on every thread.
+    base.par_iter().chain(above.par_iter()).for_each(|(key, img)| {
         write_cell(&out, *key, &Cell { img: Some(img.clone()), ..Default::default() }, &Loss::LOSSLESS).unwrap_or_else(|e| die(e));
-    }
+    });
+    println!("written in {} s", t2.elapsed().as_secs());
     // What was baked, beside the cells: the bird and the scan's start, for the lists.
     let mut s = vsf::VsfSection::new("sat_scan");
     s.add_field("bird", VsfType::u(bird.parse().unwrap_or_else(|_| die("--bird: a number")), false));
@@ -164,8 +170,10 @@ fn bake_cell(key: CellKey, bands: &[goes::Band], white: f32) -> ImgCell {
                         let u = u0 + (tx as f64 + (gx as f64 + off) * 0.25) * step;
                         let v = v0 + (ty as f64 + (gy as f64 + off) * 0.25) * step;
                         let (lat, lon) = uv_to_lat_lon(d, u, v);
+                        // Where the bird sees the place, once for the three bands (`bake` checked they share the view).
+                        let Some(angles) = bands[0].angles(lat, lon) else { continue };
                         for (b, band) in bands.iter().enumerate() {
-                            if let Some(r) = band.at(lat, lon) {
+                            if let Some(r) = band.at_angles(angles) {
                                 acc[b] += r;
                                 hits[b] += 1;
                             }

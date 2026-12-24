@@ -111,8 +111,9 @@ pub struct Band {
 }
 
 impl Band {
-    /// The fractional row and column of a place, geodetic degrees (PUG 4.2.8.2): None where the bird does not see it.
-    fn index(&self, lat: f64, lon: f64) -> Option<(f64, f64)> {
+    /// The scan angles (x, y; radians) at which the bird sees a place, geodetic degrees (PUG 4.2.8.2): None where it does not see it.
+    /// They are the bird's, not the band's: every band of one scan has the same ellipsoid, height and longitude, so a bake works them out once a place and asks each band with them (`at_angles`).
+    pub fn angles(&self, lat: f64, lon: f64) -> Option<(f64, f64)> {
         let (la, lo) = (lat.to_radians(), lon.to_radians() - self.lon0);
         let ratio = (self.b * self.b) / (self.a * self.a);
         let lc = (ratio * la.tan()).atan();
@@ -122,13 +123,17 @@ impl Band {
         if self.h * (self.h - sx) < sy * sy + sz * sz / ratio {
             return None;
         }
-        let (ax, ay) = ((-sy / (sx * sx + sy * sy + sz * sz).sqrt()).asin(), (sz / sx).atan());
-        Some(((ay - self.y.0) / self.y.1, (ax - self.x.0) / self.x.1))
+        Some(((-sy / (sx * sx + sy * sy + sz * sz).sqrt()).asin(), (sz / sx).atan()))
     }
 
-    /// The reflectance factor of the sample nearest a place: None off the disc, outside the window, or where the file holds no value.
-    pub fn at(&self, lat: f64, lon: f64) -> Option<f32> {
-        let (r, c) = self.index(lat, lon)?;
+    /// Whether `other` is seen from the same place over the same ellipsoid: its scan angles are then this band's.
+    pub fn same_view(&self, other: &Band) -> bool {
+        (self.a, self.b, self.h, self.lon0) == (other.a, other.b, other.h, other.lon0)
+    }
+
+    /// The reflectance factor of the sample nearest scan angles (x, y): None outside the window, or where the file holds no value.
+    pub fn at_angles(&self, (ax, ay): (f64, f64)) -> Option<f32> {
+        let (r, c) = ((ay - self.y.0) / self.y.1, (ax - self.x.0) / self.x.1);
         // The nearest sample's index: the floor of the place plus a half.
         let (r, c) = ((r + 0.5).floor() as i64 - self.r0, (c + 0.5).floor() as i64 - self.c0);
         // WHY the bounds: a place the bird sees can lie outside the window read (the window is the asked cells' reach, cut to the file's shape), and the index comes from geometry, not from a loop over the window.
@@ -168,7 +173,7 @@ impl Band {
             for j in 0..=STEPS {
                 for i in 0..=STEPS {
                     let (lat, lon) = mahere_coord::uv_to_lat_lon(k.diamond(), u0 + size * i as f64 / STEPS as f64, v0 + size * j as f64 / STEPS as f64);
-                    if let Some((r, c)) = band.index(lat, lon) {
+                    if let Some((r, c)) = band.angles(lat, lon).map(|(ax, ay)| ((ay - band.y.0) / band.y.1, (ax - band.x.0) / band.x.1)) {
                         (r0, r1, c0, c1) = (r0.min(r as i64), r1.max(r as i64), c0.min(c as i64), c1.max(c as i64));
                     }
                 }
