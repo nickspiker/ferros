@@ -5,39 +5,36 @@
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU8, Ordering};
 use fgtw::fleet::{scheme, Egg, MembershipBlob};
 use fgtw::keys::Keypair;
-use fgtw::pq::{FleetSigner, KeyBundle};
-use rand_chacha::ChaCha12Rng;
-use rand_core::SeedableRng;
+use fgtw::pq::{FleetSigner, KeyBundle, SigningBundle};
 
-/// This device's keys across the three families the fleet signs with: Ed25519 (the device key itself), Falcon-512 and SLH-DSA-SHA2-128s — derived from one secret exactly as the app's `SigningBundle::derive` derives from the machine fingerprint (BLAKE3 domain seeds into rand 0.8's StdRng, which is ChaCha12), so the same secret gives the same keys here and there. On ferros the secret is the kernel's ira-derived key for the domain `photon device` (ferros_sys::ira_key): the same on every boot and after a factory reset.
+/// This device's keys across the families the fleet signs with: Ed25519 (the device key itself), its lattice key and SLH-DSA-SHA2-128s, all derived from one secret.
+/// They are fgtw's own `SigningBundle`, the one derivation the app runs, held here and not copied (until 2026-12-23 this crate derived the same keys a second time, from when the bundle needed std).
+/// Both lattice keys are held across the fleet's move from Falcon-512 to the Spirix scheme, as Photon's live signer holds them (photon fleet.rs `DeviceSigner::Live`): one Ed25519 key and one SLH-DSA key under both.
+/// Which lattice key signs is the chain's word and never these keys' choice: a chain op is asked for by the mask the chain declares for the device, and the egg comes from the key that mask names; an envelope and the stated bundle follow `lattice_now`.
 pub struct DeviceKeys {
-    ed: Keypair,
-    falcon_sk: Vec<u8>,
-    falcon_vk: Vec<u8>,
-    sphincs_sk: [u8; fips205::slh_dsa_sha2_128s::SK_LEN],
-    sphincs_pk: [u8; fips205::slh_dsa_sha2_128s::PK_LEN],
+    /// The keys on the Falcon lattice scheme.
+    falcon: SigningBundle,
+    /// The same keys with the lattice key of the Spirix scheme (fgtw's `SigningBundle::on_spirix`).
+    spirix: SigningBundle,
     /// The device's anchor, where it has one: the public half of the key its kernel derives from the die's own secret (`stated_on`), stated beside its signature on the chain ops that record the hardware.
     anchor: Option<[u8; 32]>,
+    /// The lattice scheme the device's own chain declares for it (`scheme::FALCON512` or `scheme::FN_DSA_512_SPIRIX`), `LATTICE_NO_WORD` until a chain says (`chain_says`).
+    /// In memory only: the chain kept in the vault is the record, and it is read again at every start before anything is signed.
+    lattice: AtomicU8,
 }
 
+/// No chain has said which lattice key it knows this device by: before the device's own chain is first held, and on a device that is in no chain.
+const LATTICE_NO_WORD: u8 = u8::MAX;
+
 impl DeviceKeys {
+    /// Two lattice keygens, one a scheme.
     pub fn derive(fingerprint: &[u8]) -> Self {
-        use fips205::slh_dsa_sha2_128s;
-        use fips205::traits::SerDes;
-        use fn_dsa::{sign_key_size, vrfy_key_size, KeyPairGenerator, KeyPairGenerator512, FN_DSA_LOGN_512};
-        let ed = fgtw::keys::derive_device_keypair(fingerprint);
-        let seed_for = |domain: &str| -> [u8; 32] { blake3::derive_key(domain, fingerprint) };
-        let mut rng = ChaCha12Rng::from_seed(seed_for("PHOTON_DEVICE_FALCON512_v1"));
-        let mut falcon_sk = vec![0u8; sign_key_size(FN_DSA_LOGN_512)];
-        let mut falcon_vk = vec![0u8; vrfy_key_size(FN_DSA_LOGN_512)];
-        // The degree-512-only generator and signing key: the same bytes as the app's Standard ones for this degree, a third of the stack (a device thread's stack is small).
-        KeyPairGenerator512::default().keygen(FN_DSA_LOGN_512, &mut rng, &mut falcon_sk, &mut falcon_vk);
-        let mut rng = ChaCha12Rng::from_seed(seed_for("PHOTON_DEVICE_SPHINCS_PLUS_v1"));
-        // Keygen from a seeded CSPRNG is deterministic; the only failure is an internal invariant, which is a bug, not a condition.
-        let (pk, sk) = slh_dsa_sha2_128s::try_keygen_with_rng(&mut rng).expect("slh-dsa keygen from a seeded rng");
-        DeviceKeys { ed, falcon_sk, falcon_vk, sphincs_sk: sk.into_bytes(), sphincs_pk: pk.into_bytes(), anchor: None }
+        let falcon = SigningBundle::derive(fingerprint);
+        let spirix = falcon.on_spirix().expect("a derived bundle holds the seed of its successor");
+        DeviceKeys { falcon, spirix, anchor: None, lattice: AtomicU8::new(LATTICE_NO_WORD) }
     }
 
     /// These keys as a ferros device's own, on the hardware whose anchor is `anchor` (none from a kernel with no anchor, which then states nothing).
@@ -46,52 +43,67 @@ impl DeviceKeys {
         self
     }
 
+    /// The chain's word for this device's lattice key, taken from a chain this device is a current member of (the caller has folded it); a chain that names this device nowhere says nothing.
+    /// One way only: a chain that declares the Spirix key never declares Falcon again (the fold refuses it), so an older copy arriving late does not turn the keys back.
+    /// True when this call turned the keys from Falcon to the Spirix scheme: what was signed for readers that check against the chain's bundle for this device (an alias binding, a device list's vouch) no longer verifies and is signed again.
+    pub fn chain_says(&self, blob: &MembershipBlob) -> bool {
+        if self.lattice.load(Ordering::Acquire) == scheme::FN_DSA_512_SPIRIX {
+            return false;
+        }
+        let me = self.device_pubkey();
+        if !blob.is_member(&me) {
+            return false;
+        }
+        let mask = blob.declared_mask(&me);
+        let Some(word) = [scheme::FN_DSA_512_SPIRIX, scheme::FALCON512].into_iter().find(|s| mask & (1 << s) != 0) else { return false };
+        let before = self.lattice.swap(word, Ordering::AcqRel);
+        before == scheme::FALCON512 && word == scheme::FN_DSA_512_SPIRIX
+    }
+
+    /// Whether this device signs its envelopes and states its bundle under the Spirix lattice key: the chain's word when it has given one, else the move's switch (a device in no chain yet joins under the key the build declares).
+    pub fn lattice_now(&self) -> bool {
+        match self.lattice.load(Ordering::Acquire) {
+            scheme::FN_DSA_512_SPIRIX => true,
+            scheme::FALCON512 => false,
+            _ => fgtw::pq::LATTICE_MOVE,
+        }
+    }
+
+    /// The signer of this device's Declare (photon fleet.rs `declare_device`): once the move's switch is thrown (`fgtw::pq::LATTICE_MOVE`) the Spirix bundle, which signs its own declaration, and holding the chain that carries it turns these keys over (`chain_says`).
+    /// With the switch off, these keys as the chain knows them.
+    pub fn declares(&self) -> Declares<'_> {
+        self.declares_on(fgtw::pq::LATTICE_MOVE)
+    }
+
+    /// `declares` with the switch said outright (as fgtw's `epoch_bundle_on`): what the tests hold both sides of the move with.
+    pub fn declares_on(&self, moved: bool) -> Declares<'_> {
+        Declares { keys: self, moved }
+    }
+
     pub fn device_pubkey(&self) -> [u8; 32] {
-        self.ed.public.to_bytes()
+        self.falcon.keypair().public.to_bytes()
     }
 
-    /// The Ed25519 half as a dalek signing key — what pings, pongs and PT SPECs are signed with (photon_core::wire, pt).
+    /// The Ed25519 half as a dalek signing key: what PT SPECs are signed with (pt).
     pub fn signing_key(&self) -> ed25519_dalek::SigningKey {
-        ed25519_dalek::SigningKey::from_bytes(&self.ed.secret.to_bytes())
+        ed25519_dalek::SigningKey::from_bytes(&self.falcon.keypair().secret.to_bytes())
     }
 
-    /// The public bundle this device declares.
+    /// The public bundle this device states now (`lattice_now`).
     pub fn public(&self) -> KeyBundle {
-        KeyBundle::new(vec![(scheme::ED25519, self.ed.public.to_bytes().to_vec()), (scheme::FALCON512, self.falcon_vk.clone()), (scheme::SPHINCS_PLUS, self.sphincs_pk.to_vec())]).expect("a derived bundle is well-formed by construction")
+        if self.lattice_now() { self.spirix.public() } else { self.falcon.public() }
     }
 }
 
 impl FleetSigner for DeviceKeys {
     fn keypair(&self) -> &Keypair {
-        &self.ed
+        self.falcon.keypair()
     }
 
-    /// One egg per scheme in `schemes` that this device holds, Ed25519 first. The PQ signatures are seeded from the secret and the message (the app's rule), so a given (key, message) always yields the same egg.
+    /// One egg per scheme in `schemes` that this device holds (fgtw's bundle lays them; seeded from the secret and the message, so a given key and message always yield the same egg).
+    /// By the scheme asked for: the mask is the chain's word for this device on a chain op, and these keys' own stated bundle on an envelope.
     fn eggs(&self, msg: &[u8], schemes: scheme::Mask) -> Vec<Egg> {
-        let mut out = self.ed.eggs(msg, schemes);
-        if scheme::covers(schemes, 1 << scheme::FALCON512) {
-            use fn_dsa::{signature_size, SigningKey, SigningKey512, DOMAIN_NONE, HASH_ID_RAW};
-            let mut h = blake3::Hasher::new_derive_key("PHOTON_FALCON512_SIGN_NONCE_v1");
-            h.update(&self.falcon_sk);
-            h.update(msg);
-            let mut rng = ChaCha12Rng::from_seed(*h.finalize().as_bytes());
-            let mut sk = SigningKey512::decode(&self.falcon_sk).expect("stored falcon key decodes");
-            let mut sig = vec![0u8; signature_size(sk.get_logn())];
-            sk.sign(&mut rng, &DOMAIN_NONE, &HASH_ID_RAW, msg, &mut sig);
-            out.push(Egg { scheme: scheme::FALCON512, sig });
-        }
-        if scheme::covers(schemes, 1 << scheme::SPHINCS_PLUS) {
-            use fips205::slh_dsa_sha2_128s::PrivateKey;
-            use fips205::traits::{SerDes, Signer};
-            let mut h = blake3::Hasher::new_derive_key("PHOTON_SPHINCS_PLUS_SIGN_NONCE_v1");
-            h.update(&self.sphincs_sk);
-            h.update(msg);
-            let mut rng = ChaCha12Rng::from_seed(*h.finalize().as_bytes());
-            let sk = PrivateKey::try_from_bytes(&self.sphincs_sk).expect("stored slh-dsa key decodes");
-            let sig = sk.try_sign_with_rng(&mut rng, msg, &[], true).expect("slh-dsa sign");
-            out.push(Egg { scheme: scheme::SPHINCS_PLUS, sig: sig.to_vec() });
-        }
-        out
+        if schemes & (1 << scheme::FN_DSA_512_SPIRIX) != 0 { self.spirix.eggs(msg, schemes) } else { self.falcon.eggs(msg, schemes) }
     }
 
     fn bundle(&self) -> Option<KeyBundle> {
@@ -104,6 +116,30 @@ impl FleetSigner for DeviceKeys {
             Some(a) => (Some(a), fgtw::fleet::plate::FERROS),
             None => (None, fgtw::fleet::plate::UNSTATED),
         }
+    }
+}
+
+/// A device's keys as its Declare is signed (`DeviceKeys::declares`): the Spirix bundle alone once the move's switch is thrown, else the keys as they are.
+pub struct Declares<'a> {
+    keys: &'a DeviceKeys,
+    moved: bool,
+}
+
+impl FleetSigner for Declares<'_> {
+    fn keypair(&self) -> &Keypair {
+        self.keys.keypair()
+    }
+
+    fn eggs(&self, msg: &[u8], schemes: scheme::Mask) -> Vec<Egg> {
+        if self.moved { self.keys.spirix.eggs(msg, schemes) } else { self.keys.eggs(msg, schemes) }
+    }
+
+    fn bundle(&self) -> Option<KeyBundle> {
+        if self.moved { self.keys.spirix.bundle() } else { self.keys.bundle() }
+    }
+
+    fn hardware(&self) -> (Option<[u8; 32]>, u8) {
+        self.keys.hardware()
     }
 }
 
@@ -159,10 +195,9 @@ pub fn adopt_chain(handle_proof: &[u8; 32], identity_seed: &[u8; 32], me: &[u8; 
 /// A fan-out blob handed to this device: `Some((revision, fleet key))` when it holds a wrap for our ira and its header's epoch bundle is the one the key derives (a header we cannot reproduce is refused — the app's `open_checked`); None when no wrap is ours.
 pub fn open_fanout(handle_proof: &[u8; 32], blob: &[u8], keys: &DeviceKeys, identity_seed: &[u8; 32]) -> Result<Option<(u64, [u8; 32])>, String> {
     let f = fgtw::fanout::fanout_from_bytes_full(blob)?;
-    let Some(k) = fgtw::fanout::fanout_open(handle_proof, &f.kfp, &f.wraps, &keys.ed, identity_seed) else { return Ok(None) };
-    // The epoch signing bundle derives from the fleet key under its own domain (fgtw pq.rs `epoch_bundle`).
-    let epoch = DeviceKeys::derive(&blake3::derive_key("PHOTON_FLEET_EPOCH_SIGNING_v1", &k));
-    if epoch.public() != f.epoch_pub {
+    let Some(k) = fgtw::fanout::fanout_open(handle_proof, &f.kfp, &f.wraps, keys.keypair(), identity_seed) else { return Ok(None) };
+    // The epoch signing bundle derives from the fleet key under its own domain, on either side of the lattice move (fgtw pq.rs `epoch_bundle_named`): a header written before it names the Falcon bundle until the fan-out is next written.
+    if fgtw::pq::epoch_bundle_named(&k, &f.epoch_pub).is_none() {
         return Err("fanout: header epoch bundle does not match the fleet key — tampered header".into());
     }
     Ok(Some((f.revision, k)))

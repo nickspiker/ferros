@@ -36,8 +36,8 @@ fn beacon_matches_the_app() {
     let ours = join::beacon(hp(), 4383, [9u8; 32], T);
     // The app stamps its own clock; everything but the time must agree, so compare with the time field cut out by re-parsing both.
     let src: std::net::SocketAddr = "192.168.1.9:4384".parse().unwrap();
-    let (h, ip, port, dev) = photon::network::udp::parse_lan_discovery(&ours, src).expect("the app parses our beacon");
-    assert_eq!((h, ip, port, dev), (hp(), "192.168.1.9".parse().unwrap(), 4383, Some([9u8; 32])));
+    let (h, at, dev) = photon::network::udp::parse_lan_discovery(&ours, src).expect("the app parses our beacon");
+    assert_eq!((h, at, dev), (hp(), "192.168.1.9:4383".parse().unwrap(), Some([9u8; 32])));
     let theirs = photon::network::udp::build_lan_discovery(hp(), 4383, [9u8; 32]);
     let parsed = join::parse_beacon(&theirs).expect("we parse the app's beacon");
     assert_eq!(parsed, (hp(), 4383, Some([9u8; 32])));

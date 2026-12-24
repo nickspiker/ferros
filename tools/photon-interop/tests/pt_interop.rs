@@ -29,7 +29,7 @@ fn app_takes(mgr: &mut PTManager, from: SocketAddr, d: &[u8], sender: [u8; 32]) 
         let data = PTData::from_bytes(d).expect("the app parses our DATA packet");
         let sid = data.stream_id;
         let mut out = Vec::new();
-        if let Some(ack) = mgr.handle_data(from, data) {
+        if let Some(ack) = mgr.handle_data(from, data, photon::network::pt_now()) {
             out.push(ack);
         }
         if let Some(done) = mgr.check_inbound_complete(from, sid) {
@@ -44,9 +44,9 @@ fn app_takes(mgr: &mut PTManager, from: SocketAddr, d: &[u8], sender: [u8; 32]) 
     };
     if let Some(f) = header.fields.iter().find(|f| f.name.starts_with("pt_") && f.offset_bytes == 0 && f.size_bytes == 0) {
         return match f.name.as_str() {
-            "pt_ack" => mgr.handle_ack(from, PTAck::from_vsf_header(prov, &f.inline_values).expect("the app parses our ack")),
+            "pt_ack" => mgr.handle_ack(from, PTAck::from_vsf_header(prov, &f.inline_values).expect("the app parses our ack"), photon::network::pt_now()).into_iter().map(|(_, b)| b).collect(),
             "pt_done" => {
-                mgr.handle_complete(from, PTComplete::from_vsf_header(prov, &f.inline_values).expect("the app parses our done"));
+                mgr.handle_complete(from, PTComplete::from_vsf_header(prov, &f.inline_values).expect("the app parses our done"), photon::network::pt_now());
                 Vec::new()
             }
             other => panic!("unexpected control {other}"),
@@ -56,7 +56,7 @@ fn app_takes(mgr: &mut PTManager, from: SocketAddr, d: &[u8], sender: [u8; 32]) 
     assert_eq!(section.name, "pt_spec", "a section datagram from the phone's PT is its SPEC");
     let fields: Vec<(String, vsf::VsfType)> = section.fields.iter().filter_map(|f| f.values.first().map(|v| (f.name.clone(), v.clone()))).collect();
     let spec = PTSpec::from_vsf_fields(&fields).expect("the app parses our SPEC");
-    vec![mgr.handle_spec(from, spec, Some(sender))]
+    vec![mgr.handle_spec(from, spec, Some(sender), photon::network::pt_now())]
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn app_to_phone_transfer() {
     let their_key = kp.public.to_bytes();
     let mut theirs = PTManager::new(kp);
     let f = frame(45_000);
-    let mut wire: Vec<Vec<u8>> = vec![theirs.send_tagged(sa, None, f.clone(), Some([9u8; 32]), None)];
+    let mut wire: Vec<Vec<u8>> = vec![theirs.send_tagged(sa, None, f.clone(), Some([9u8; 32]), None, photon::network::pt_now())];
     let mut now = 1_000u64;
     for _ in 0..200 {
         if wire.is_empty() {
@@ -131,11 +131,11 @@ fn small_frames_and_packet_acks_both_ways() {
     assert_eq!(ours.take_events(), vec![Event::Sent { to: pa, hash: *blake3::hash(&f).as_bytes(), ok: true }]);
     // Our packet ack for a small frame the app sent advances its stop-and-wait queue.
     let g = frame(500);
-    let sent = theirs.send_tagged(sa, None, g.clone(), None, None);
+    let sent = theirs.send_tagged(sa, None, g.clone(), None, None, photon::network::pt_now());
     assert_eq!(sent, g);
     let ours_ack = pt::packet_ack(T, &g);
     let _ = app_takes(&mut theirs, sa, &ours_ack, [0u8; 32]);
     // Nothing further queued: the ack matched (a mismatched ack leaves the packet in flight, which a second send would queue behind).
     let h = frame(600);
-    assert_eq!(theirs.send_tagged(sa, None, h.clone(), None, None), h, "the queue was free, so the next frame goes out at once");
+    assert_eq!(theirs.send_tagged(sa, None, h.clone(), None, None, photon::network::pt_now()), h, "the queue was free, so the next frame goes out at once");
 }

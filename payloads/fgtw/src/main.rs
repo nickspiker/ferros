@@ -764,6 +764,8 @@ struct Client {
     sessions: session::Sessions,
     /// This device's address set at fgtw.org's phonebook (announce.rs, `announce_step`).
     announce: announce::Announce,
+    /// The edge `declare_step` last looked at: INFO's flags and how many ops the chain held had.
+    declare_seen: Option<(u8, usize)>,
 }
 
 impl Client {
@@ -1522,7 +1524,8 @@ impl Client {
             self.log.line();
             return FanCheck::NoWrap;
         };
-        if fgtw::pq::epoch_bundle(&key).public() != f.epoch_pub {
+        // Either side of the lattice move (fgtw `epoch_bundle_named`): a header written before it names the key's Falcon epoch bundle until the fan-out is next written.
+        if fgtw::pq::epoch_bundle_named(&key, &f.epoch_pub).is_none() {
             wipe(&mut key);
             self.log.put(b"fgtw: fan-out: REFUSED: its header's epoch bundle is not the one the key derives (a tampered header)");
             self.log.line();
@@ -1593,6 +1596,12 @@ impl Client {
             self.say_chain(blob);
             // The held copy too (fgtw::held): what a sponsor's Add extends when the seed does not answer.
             fgtw::held::ChainHold::hold(&self.held, blob);
+            // The chain's word for this device's lattice key (join.rs `chain_says`). On the turn to the Spirix key every binding answered this run was signed by the Falcon key, which the chain no longer knows: the answers go, and the next be you signs anew (a kept one is checked against the chain as it stands, `binding_kept`).
+            if self.keys.chain_says(blob) {
+                self.forget_made();
+                self.log.put(b"fgtw: the chain knows this device by its Spirix lattice key; it signs with that key from here on");
+                self.log.line();
+            }
             self.add_fold(blob);
             // A change of the fleet may come with a new fan-out: a space pull waiting on an event asks again.
             if changed {
@@ -1946,6 +1955,57 @@ impl Client {
             self.join_confirmed = false;
             self.radios(None);
             self.verdict = V_OWNED;
+        }
+    }
+
+    /// This device's Declare (fgtw `held::declare_device_held`, as Photon declares at each launch, photon fleet.rs `declare_device`): its key bundle and its anchor written to its fleet's chain where the chain does not hold them yet.
+    /// The fleet's move to the Spirix lattice scheme rides on it: once fgtw's switch is thrown (`fgtw::pq::LATTICE_MOVE`) the bundle declared is the Spirix one, signed by that bundle itself (join.rs `DeviceKeys::declares`), and adopting the chain that carries it turns the keys over (`note_members`).
+    /// With the switch off a device the chain already knows by its Falcon bundle and its anchor has nothing to declare, and nothing is sent.
+    /// When: at an edge alone, as `announce_step`: a change of INFO's flags or of the chain held, while bound with a route to fgtw.org. A try that fails is made again at the next edge.
+    fn declare_step(&mut self, fl: u8) {
+        if !self.bound || fl & 3 == 0 || eagle() == 0 {
+            return;
+        }
+        let Some(hp) = self.hp else { return };
+        let Some(chain) = self.held.borrow().get(&hp).cloned().filter(|c| c.is_member(&self.me)) else { return };
+        let edge = Some((fl & announce::FLAGS, chain.ops.len()));
+        if edge == self.declare_seen {
+            return;
+        }
+        self.declare_seen = edge;
+        use fgtw::pq::FleetSigner as _;
+        let (plate, kind, want) = {
+            let signer = self.keys.declares();
+            let (plate, kind) = signer.hardware();
+            (plate, kind, signer.bundle().map(|b| b.mask()).unwrap_or(fgtw::fleet::scheme::MASK_BASE))
+        };
+        // What fgtw's Declare checks before it writes, read here off the held chain so a device with nothing to declare sends nothing.
+        let plate_known = (plate.is_none() || chain.declared_plate(&self.me) == plate) && (kind == fgtw::fleet::plate::UNSTATED || chain.declared_plate_kind(&self.me) == kind);
+        if fgtw::fleet::scheme::settled(chain.declared_mask(&self.me), want) && plate_known {
+            return;
+        }
+        fgtw::set_clock(eagle());
+        // On the X3, as every signature with this device's member key is made (`binding_make`).
+        ferros_sys::pin(ferros_sys::CORES_BIG);
+        let (r, ip) = {
+            let s = self.seed();
+            let r = fgtw::held::declare_device_held(&s, &self.held, &self.keys.declares(), &hp, plate, kind);
+            (r, s.ip.get())
+        };
+        ferros_sys::pin(0);
+        self.seed_ip = ip;
+        match r {
+            Ok(()) => {
+                self.log.put(b"fgtw: declare: this device's bundle and anchor are on its fleet's chain");
+                self.log.line();
+                // The chain as it now stands, adopted and kept: the turn of the keys is taken there.
+                self.refresh_chain();
+            }
+            Err(e) => {
+                self.log.put(b"fgtw: declare: not written: ");
+                self.log.put(e.as_bytes());
+                self.log.line();
+            }
         }
     }
 
@@ -3099,6 +3159,7 @@ impl Client {
                 self.add_event(fgtw::flow::Event::LinkUp);
             }
             // This device's addresses to fgtw.org's phonebook, when being bound or the network's flags changed (`announce_step`).
+            self.declare_step(fl);
             self.announce_step(fl);
             lap.mark(b"announce");
             // Also the moment FGTW's answer window closes (`lookup`), so fgtw.org follows a silent network a quarter second later, not at the next 2 s.
@@ -3438,7 +3499,7 @@ extern "C" fn work(_: u64) -> ! {
     // What peers' transfers may hold here (photon_core `bound_inbound`): a SPEC asks up to 4 MiB and its buffer is made whole at once, a sender has 26 letters, and this heap is 8 MiB. The largest frame this service takes is a fleet chain (A#225840 bytes at 30 ops on the Pro, 2026-11-22, about 7.5 KB an op), so 2 MiB for one leaves room for about 270 ops, and half the heap for all in flight together.
     pt.bound_inbound(IN_MOST, IN_BUDGET);
     let given = unsafe { GIVEN };
-    let mut c = Client { log, udp, keys, me, asked: [[0; 32]; 2], identity_seed: None, hp: None, bound: false, fleet_key: None, fleet_rev: 0, unhandled_said: Vec::new(), lock_epoch: 0, members: Vec::new(), chain_seen: 0, pt, sponsors: Vec::new(), request_t: 0, request_frame: Vec::new(), join_confirmed: false, owner_asked: false, owner_due_us: 0, holder: 0, holder_asked: false, request: None, request_posted: 0, registry_asked: false, registry_due_us: 0, radios_on: false, radios_last: None, radios_missed: false, radios_at: 0, dep: depart::Departing::new(), removing: None, sec: None, sec_check: false, net_up: false, offline_looks: 0, last_beacon_us: 0, last_ping_us: 0, last_words_us: 0, persist: false, chain_held: Vec::new(), verdict: V_NONE, last_lookup_us: 0, seed_heard_us: 0, join_checked_us: 0, seed_ip: None, given, given_asked_t: 0, held: core::cell::RefCell::new(fgtw::held::HeldChains::new()), held_fan: core::cell::RefCell::new(fgtw::held::HeldFanouts::new()), add: add::Sponsoring::new(), listening: (false, false), depart_shown: false, listen_pass: 0, listen_said: (255, 255), offered: Vec::new(), select_waiting: None, selected_by: None, entry: 0, space: space::SpaceSync::new(), watchers: Vec::new(), watch_gen: 0, watch_seen: Vec::new(), fgtw_asked_us: 0, facets: facets::Facets::new(), capsules: capsule::Capsules::default(), sessions: session::Sessions::new(me), announce: announce::Announce::new() };
+    let mut c = Client { log, udp, keys, me, asked: [[0; 32]; 2], identity_seed: None, hp: None, bound: false, fleet_key: None, fleet_rev: 0, unhandled_said: Vec::new(), lock_epoch: 0, members: Vec::new(), chain_seen: 0, pt, sponsors: Vec::new(), request_t: 0, request_frame: Vec::new(), join_confirmed: false, owner_asked: false, owner_due_us: 0, holder: 0, holder_asked: false, request: None, request_posted: 0, registry_asked: false, registry_due_us: 0, radios_on: false, radios_last: None, radios_missed: false, radios_at: 0, dep: depart::Departing::new(), removing: None, sec: None, sec_check: false, net_up: false, offline_looks: 0, last_beacon_us: 0, last_ping_us: 0, last_words_us: 0, persist: false, chain_held: Vec::new(), verdict: V_NONE, last_lookup_us: 0, seed_heard_us: 0, join_checked_us: 0, seed_ip: None, given, given_asked_t: 0, held: core::cell::RefCell::new(fgtw::held::HeldChains::new()), held_fan: core::cell::RefCell::new(fgtw::held::HeldFanouts::new()), add: add::Sponsoring::new(), listening: (false, false), depart_shown: false, listen_pass: 0, listen_said: (255, 255), offered: Vec::new(), select_waiting: None, selected_by: None, entry: 0, space: space::SpaceSync::new(), watchers: Vec::new(), watch_gen: 0, watch_seen: Vec::new(), fgtw_asked_us: 0, facets: facets::Facets::new(), capsules: capsule::Capsules::default(), sessions: session::Sessions::new(me), announce: announce::Announce::new(), declare_seen: None };
     c.run()
 }
 

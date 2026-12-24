@@ -58,8 +58,8 @@ extern "C" fn watch(_: u64) -> ! {
 
 pub(crate) struct Sessions {
     end: HostEnd<Peer>,
-    /// The fleet key in hand when the epoch's public bundle was last derived, and that bundle: derived once a key (two post-quantum key generations), not once a hello.
-    epoch: Option<([u8; 32], KeyBundle)>,
+    /// The fleet key in hand and the held fan-out's revision when the epoch's public bundle was last worked out, and that bundle: once a key and a fan-out (post-quantum key generations), not once a hello.
+    epoch: Option<([u8; 32], u64, KeyBundle)>,
     /// A document asked of the kernel and not built yet (the log, the console or the sources): the job it answers.
     waiting: Option<Job<Peer>>,
     /// A restart asked over the network: the answer's frame, restarted once Photon Transport says it was taken or given up on.
@@ -99,7 +99,7 @@ impl Client {
 
     /// THE LOCK: every session dropped, its keys overwritten, and the epoch bundle with the key it came from.
     pub(crate) fn session_lock(&mut self) {
-        if let Some((key, _)) = self.sessions.epoch.as_mut() {
+        if let Some((key, _, _)) = self.sessions.epoch.as_mut() {
             crate::wipe(key);
         }
         self.sessions.epoch = None;
@@ -147,8 +147,14 @@ impl Client {
         // What this device holds while a person is attested on it: the chain, and the epoch its own fleet key derives. The asker must prove that very key.
         let chain = match (self.bound, self.hp, self.fleet_key) {
             (true, Some(hp), Some(key)) => {
-                if self.sessions.epoch.as_ref().map(|(k, _)| *k) != Some(key) {
-                    self.sessions.epoch = Some((key, fgtw::pq::epoch_bundle(&key).public()));
+                let (rev, named) = {
+                    let h = self.held_fan.borrow();
+                    (h.revision(&hp), h.blob(&hp).and_then(fgtw::fanout_blob_epoch_pub))
+                };
+                if self.sessions.epoch.as_ref().map(|(k, r, _)| (*k, *r)) != Some((key, rev)) {
+                    // The asker signs its proof with the epoch bundle the published fan-out names (fgtw bridge.rs `hello_signed`): a header written before the lattice move names the Falcon bundle until the fan-out is next written. So the bundle held to here is the held fan-out's when the key derives it, and with no fan-out held the one a new header would name.
+                    let epoch = named.and_then(|n| fgtw::pq::epoch_bundle_named(&key, &n)).unwrap_or_else(|| fgtw::pq::epoch_bundle(&key)).public();
+                    self.sessions.epoch = Some((key, rev, epoch));
                 }
                 self.held.borrow().get(&hp).cloned()
             }
@@ -156,7 +162,7 @@ impl Client {
         };
         let step = {
             let fleet = match (&chain, &self.sessions.epoch) {
-                (Some(chain), Some((_, epoch))) => Some(Fleet { signer: &self.keys, chain, epoch }),
+                (Some(chain), Some((_, _, epoch))) => Some(Fleet { signer: &self.keys, chain, epoch }),
                 _ => None,
             };
             self.sessions.end.on_message(&peer, bytes, fleet.as_ref())

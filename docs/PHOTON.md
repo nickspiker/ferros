@@ -11,10 +11,22 @@ The device as a device of the owner's Photon fleet (Claude memories/photon_on_fe
 - **`photon_core`** (no_std, host-tested, byte-pinned against the stock app by `tools/photon-interop`):
   - `wire.rs` — ping / pong / photon / ack frames.
   - `pt.rs` — Photon Transport over UDP: a frame up to 1024 bytes as one datagram with its packet ack; larger as a signed `pt_spec`, DATA chunks, chunk acks and a `pt_done`. Interop: a 30 KB frame device → app and 45 KB app → phone through Photon's own `PTManager`, plus packet acks both ways.
-  - `join.rs` — the device's keys across the three families (Ed25519, Falcon-512, SLH-DSA-SHA2-128s), derived and signing exactly as fgtw's `SigningBundle`; the LAN beacon; the binding request and its `bind_req` envelope; `fleet_resp` / `fanout_resp` parsing, the chain folded against our roots (fgtw's fold), the fan-out opened with our ira; the 23 pairing words; eagle time from a UTC clock.
+  - `join.rs` — the device's keys across the three families (Ed25519, a lattice key, SLH-DSA-SHA2-128s), which are fgtw's own `SigningBundle` ("The lattice move" below); the LAN beacon; the binding request and its `bind_req` envelope; `fleet_resp` / `fanout_resp` parsing, the chain folded against our roots (fgtw's fold), the fan-out opened with our ira; the 23 pairing words; eagle time from a UTC clock.
   - `fgtw` (the fleet substrate) and `voca` (the wordlist) build `no_std` since 2026-10-26 so the device runs the same fold and codec the desktop and the worker run.
 - **`payloads/fgtw`** — the client process: beacons as the app does (`pt_disc` to 239.104.199.144 and ff02::68c7:9014, port 4384), hears the fleet's devices beaconing under the same handle, hands the nearest its binding request over PT, takes the chain and the fan-out back, keeps them in the vault, answers pings once bound. 128 KiB thread stack, 160 KiB heap in `.data` (sized to a 1 MiB arc).
 - **Kernel**: `SYS_IRA` (23) with an Ira capability (spawn kind 9, `ferros-bridge --ira`) hands a process `blake3::derive_key("ferros process ira v1 " ‖ domain, ira)` — the Photon device key's root, the same after a factory reset ([[ira_network_owns_assignment]]); the vault scope `photon`.
+
+## The lattice move (2026-12-23)
+
+The fleet's lattice key moves from Falcon-512 to the Spirix lattice scheme in one release across Photon and ferros (owner, 2026-12-23: "My priority is getting Photon shipped with all the key migration steps done so ideally we don't have another flag day"). ferros's part, as built:
+
+- **The keys.** `DeviceKeys` holds fgtw's `SigningBundle` twice, on Falcon and on the Spirix scheme (`on_spirix`), one Ed25519 key and one SLH-DSA key under both. ferros no longer derives them a second time.
+- **Which lattice key signs is the chain's word.** A chain op, a binding, a device list's vouch and the phonebook's record are signed under the mask the chain declares for this device (`declared_mask`), and the egg comes from the key that mask names. An envelope and the stated bundle follow the chain's word once a chain has given one (`chain_says`, taken at every chain the service adopts, `note_members`), else fgtw's switch `LATTICE_MOVE`.
+- **The Declare** (`declare_step` in the identity service, as Photon declares at each launch). At an edge (INFO's flags or the held chain changed, bound, a route to fgtw.org) the device writes its bundle and its anchor to the chain where the chain does not hold them. With the switch thrown the bundle declared is the Spirix one, signed by that bundle itself (`DeviceKeys::declares`).
+- **The turn.** Adopting the chain that carries the Spirix Declare turns the keys, one way. The binding answers kept for the run are dropped, a kept binding that no longer verifies against the chain is signed again at the next be you (`binding_kept`), and a vouch is signed at each ask under the chain's mask.
+- **The fleet key's epoch bundle** is read on either side of the move (fgtw `epoch_bundle_named`): a fan-out header written before it names the Falcon bundle until the fan-out is next written, so the header check (`open_fanout`, the service's fan-out check) takes either, and a fleet session's far end holds the asker to the bundle the held fan-out names.
+- **Not built:** nothing tells a kist that is running across the turn to ask again, so a Photon open at that moment holds a Falcon-signed binding until it next asks.
+- **Tested** (crates/photon_core/tests/keys.rs, against fgtw's own fold): the moving Declare folds, the turn is one way, eggs after it verify against the chain's bundle and eggs from before do not. With the switch off no ferros device has made the move.
 
 ## Identity and the vault
 

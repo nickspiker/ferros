@@ -209,6 +209,11 @@ impl Client {
         }
     }
 
+    /// The answers kept for the run forgotten: this device's lattice key turned (main.rs `note_members`), so each was signed by a key the chain no longer knows it by.
+    pub(crate) fn forget_made(&mut self) {
+        self.facets.made.clear();
+    }
+
     /// The identity forgotten (a lock): the bindings and the add go with it; a be you still held is refused (nobody present now), so its kist is not left waiting on a call nobody answers; the op 2 waits and their count stay, and the next pass rings them with the readiness gone.
     pub fn facets_forget(&mut self) {
         for (tok, _, _) in core::mem::take(&mut self.facets.held) {
