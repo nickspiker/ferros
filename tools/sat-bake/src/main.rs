@@ -37,7 +37,7 @@ fn main() {
         Some("view") => view(&args[1..]),
         Some("list") => list(&args[1..]),
         Some("disc") => disc(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19 (--px N | --icon) --out FILE.vsf [--white R] [--scan START]"),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START]"),
     }
 }
 
@@ -89,13 +89,15 @@ fn bake(args: &[String]) {
 
 /// The Earth as a bird sees it, one scan, in the daylight view's light: the three bands read whole and each pixel the mean of its block of samples, a sample with no value no light, so space and the night side are dark and the limb is smooth.
 /// Without `--icon`: the whole window, `--px` a side, written as `view` writes (one Display plane, VSF RGB, gamma2tanh at 16 bits), for a look at a scan.
-/// With `--icon`: the source of the puck's icon for tools/app-icons, 256 a side as 8-bit codes (section `image`, a tensor [256, 256, 3]: what that tool takes in place of Photon's resize, its codes read as gamma2tanh by its default). The icon is cut to its circle, so the Earth is drawn a little larger than that circle (`ICON_OVER`) and the circle's own edge is the planet's: no limb of ours inside it, no sliver of space.
+/// With `--icon`: the source of the puck's icon for tools/app-icons, 256 a side as 8-bit codes (section `image`, a tensor [256, 256, 3]: what that tool takes in place of Photon's resize, its codes read as gamma2tanh by its default). The icon is cut to its circle, and the Earth's lesser radius, the pole's, is that circle's (owner, 2026-12-24: "cut right to the edge"): the circle's edge is the limb, the equator's 0.3 percent more reaching 0.4 of a pixel past it. `--over F` draws the Earth that share larger, for a circle that must cut inside the limb.
 fn disc(args: &[String]) {
     let bird = arg(args, "--bird").unwrap_or_else(|| die("--bird 18 or 19"));
     let out = arg(args, "--out").unwrap_or_else(|| die("--out FILE.vsf"));
     let icon = args.iter().any(|a| a == "--icon");
     let px = if icon { ICON } else { num(args, "--px").unwrap_or_else(|| die("--px N, or --icon")) as usize };
     let white = num(args, "--white").unwrap_or(1.) as f32;
+    // How much larger than the icon's circle the Earth's lesser radius is drawn, as a share of that radius: nothing unless asked.
+    let over = num(args, "--over").unwrap_or(0.);
     let scan = goes::find_scan(&bird, arg(args, "--scan").as_deref(), &BANDS).unwrap_or_else(|e| die(e));
     println!("scan {} of GOES-{bird}", scan.start);
     let bands: Vec<goes::Band> = scan.keys.par_iter().map(|k| goes::Band::read(&bird, k, None).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect();
@@ -114,7 +116,7 @@ fn disc(args: &[String]) {
                 let (r, c, polar, equator) = band.disc();
                 // The pole's radius is the lesser (the Earth is flattened), so it sets the square; the columns' half side is the same angle in the columns' own step.
                 let _ = equator;
-                let half = polar / (1. + ICON_OVER);
+                let half = polar / (1. + over);
                 let (y_step, x_step) = band.steps();
                 (r, c, half, half * (y_step / x_step).abs())
             } else {
@@ -160,9 +162,6 @@ fn disc(args: &[String]) {
 
 /// An icon's side (the one icon format: 256).
 const ICON: usize = 1 << 8;
-/// How much larger than the icon's circle the Earth's lesser radius is drawn: a 64th, two pixels of the circle's 128, past the display's own soft edge.
-const ICON_OVER: f64 = 1. / (1 << 6) as f64;
-
 /// The bake's own record in its folder.
 const SCAN_FILE: &str = "scan.vsf";
 
