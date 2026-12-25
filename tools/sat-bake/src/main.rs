@@ -8,6 +8,7 @@
 //! Nothing here signs or uploads: the lists are unsigned until the weather key exists, and they are read from a folder or a server on this machine.
 
 mod goes;
+mod himawari;
 
 use mahere_coord::uv_to_lat_lon;
 use mahere_tiles::{Cell, CellKey, ImgCell, Loss, TEX, cells_covering, decode_cell, img_pyramid, tone, tri_children, tri_idx, tri_off, write_cell};
@@ -37,12 +38,14 @@ fn main() {
         Some("view") => view(&args[1..]),
         Some("list") => list(&args[1..]),
         Some("disc") => disc(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START]"),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START]"),
     }
 }
 
 /// The bands of the daylight view in the cell's order: red, green, blue.
 const BANDS: [u8; 3] = [5, 3, 1];
+/// The same three wavelengths on Himawari's imager: its bands 5, 4 and 1.
+const AHI_BANDS: [u8; 3] = [5, 4, 1];
 
 fn bake(args: &[String]) {
     let bird = arg(args, "--bird").unwrap_or_else(|| die("--bird 18 or 19"));
@@ -91,17 +94,29 @@ fn bake(args: &[String]) {
 /// Without `--icon`: the whole window, `--px` a side, written as `view` writes (one Display plane, VSF RGB, gamma2tanh at 16 bits), for a look at a scan.
 /// With `--icon`: the source of the puck's icon for tools/app-icons, 256 a side as 8-bit codes (section `image`, a tensor [256, 256, 3]: what that tool takes in place of Photon's resize, its codes read as gamma2tanh by its default). The icon is cut to its circle, and the Earth's lesser radius, the pole's, is that circle's (owner, 2026-12-24: "cut right to the edge"): the circle's edge is the limb, the equator's 0.3 percent more reaching 0.4 of a pixel past it. `--over F` draws the Earth that share larger, for a circle that must cut inside the limb.
 fn disc(args: &[String]) {
-    let bird = arg(args, "--bird").unwrap_or_else(|| die("--bird 18 or 19"));
+    let bird = arg(args, "--bird").unwrap_or_else(|| die("--bird 18, 19 or h9"));
     let out = arg(args, "--out").unwrap_or_else(|| die("--out FILE.vsf"));
     let icon = args.iter().any(|a| a == "--icon");
     let px = if icon { ICON } else { num(args, "--px").unwrap_or_else(|| die("--px N, or --icon")) as usize };
     let white = num(args, "--white").unwrap_or(1.) as f32;
     // How much larger than the icon's circle the Earth's lesser radius is drawn, as a share of that radius: nothing unless asked.
     let over = num(args, "--over").unwrap_or(0.);
-    let scan = goes::find_scan(&bird, arg(args, "--scan").as_deref(), &BANDS).unwrap_or_else(|e| die(e));
-    println!("scan {} of GOES-{bird}", scan.start);
-    let bands: Vec<goes::Band> = scan.keys.par_iter().map(|k| goes::Band::read(&bird, k, None).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect();
-    for (b, band) in BANDS.iter().zip(&bands) {
+    // A bird named `h9` is Himawari-9, whose imager's 1.6, 0.86 and 0.47 um bands are its 5, 4 and 1; a bare number is a GOES.
+    let (name, start, numbers, bands): (String, String, [u8; 3], Vec<goes::Band>) = match bird.strip_prefix('h') {
+        Some(h) => {
+            let scan = himawari::find_scan(h, arg(args, "--scan").as_deref(), &AHI_BANDS).unwrap_or_else(|e| die(e));
+            println!("scan {} of Himawari-{h}", scan.start);
+            let bands = AHI_BANDS.par_iter().zip(&scan.bands).map(|(&b, k)| himawari::read(h, b, k).unwrap_or_else(|e| die(format!("band {b}: {e}")))).collect();
+            (format!("Himawari-{h}"), scan.start, AHI_BANDS, bands)
+        }
+        None => {
+            let scan = goes::find_scan(&bird, arg(args, "--scan").as_deref(), &BANDS).unwrap_or_else(|e| die(e));
+            println!("scan {} of GOES-{bird}", scan.start);
+            let bands = scan.keys.par_iter().map(|k| goes::Band::read(&bird, k, None).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect();
+            (format!("GOES-{bird}"), scan.start, BANDS, bands)
+        }
+    };
+    for (b, band) in numbers.iter().zip(&bands) {
         let (_, _, polar, equator) = band.disc();
         let (up, down, left, right) = band.reach();
         println!("  band {b}: values reach {up} up, {down} down, {left} left, {right} right of the point under the bird; the ellipsoid's limb is {polar:.1} toward a pole and {equator:.1} along the equator (samples)");
@@ -155,7 +170,7 @@ fn disc(args: &[String]) {
     use vsf::types::BitPackedTensor;
     use vsf::visual::{Encoding, Plane, Primaries, Visual};
     let plane = Plane::encoded("display", "disc", px, px, Primaries::Vsf, Encoding::Gamma2Tanh, BitPackedTensor::pack(16, vec![3, px, px], &samples));
-    let v = Visual { title: format!("GOES-{bird} daylight, scan {}", scan.start), text: "The Earth as the bird sees it: bands 5, 3 and 1 as red, green and blue.".into(), planes: vec![plane], ..Default::default() };
+    let v = Visual { title: format!("{name} daylight, scan {start}"), text: format!("The Earth as the bird sees it: bands {}, {} and {} as red, green and blue.", numbers[0], numbers[1], numbers[2]), planes: vec![plane], ..Default::default() };
     std::fs::write(&out, v.write().unwrap_or_else(|e| die(format!("visual: {e:?}")))).unwrap_or_else(|e| die(format!("{out}: {e}")));
     println!("{out}: {px} px a side");
 }

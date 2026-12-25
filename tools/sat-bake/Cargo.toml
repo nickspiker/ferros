@@ -19,6 +19,8 @@ ferros-sat = { path = "../../std/sat" }
 hdf5-reader = "0.9"
 ureq = "3"
 chrono = "0.4"
+# Himawari Standard Data arrives as bzip2 files; the crate's default decoder is Rust.
+bzip2 = "0.6"
 rayon = "1"
 # A published cell is named by the BLAKE3 of its bytes.
 blake3 = "1"

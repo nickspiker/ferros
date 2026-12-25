@@ -12,14 +12,19 @@ fn bucket(bird: &str) -> String {
 }
 
 /// One HTTP agent for every request, with a limit on each: a connection that goes quiet would otherwise block for good.
-fn agent() -> &'static ureq::Agent {
+pub(crate) fn agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     AGENT.get_or_init(|| ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(120))).build().into())
 }
 
 /// The object keys under a prefix (an hour's folder is well under the listing's page of 1000).
 fn list(bird: &str, prefix: &str) -> Result<Vec<String>, String> {
-    let xml = agent().get(&format!("{}/?list-type=2&prefix={prefix}", bucket(bird))).call().map_err(|e| e.to_string())?.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    keys(&bucket(bird), prefix)
+}
+
+/// The object keys under a prefix of a bucket, by the bucket's address.
+pub(crate) fn keys(bucket: &str, prefix: &str) -> Result<Vec<String>, String> {
+    let xml = agent().get(&format!("{bucket}/?list-type=2&prefix={prefix}")).call().map_err(|e| e.to_string())?.body_mut().read_to_string().map_err(|e| e.to_string())?;
     Ok(xml.split("<Key>").skip(1).filter_map(|s| s.split("</Key>").next()).map(str::to_string).collect())
 }
 
@@ -99,6 +104,10 @@ pub struct Band {
     b: f64,
     h: f64,
     lon0: f64,
+    /// Which mirror axis the other rides on.
+    /// ABI's fixed grid: x is the angle off the plane thru the poles and y is measured within that plane's turn about the east-west axis (PUG 4.2.8).
+    /// The CGMS normalised projection, Himawari's: the other way about, y the angle off the equator's plane and x measured within it (CGMS LRIT/HRIT Global Specification, 4.4.3.2).
+    cgms: bool,
     /// Scan angle of index i is offset + i times step, for the columns (x) and the rows (y).
     x: (f64, f64),
     y: (f64, f64),
@@ -123,12 +132,13 @@ impl Band {
         if self.h * (self.h - sx) < sy * sy + sz * sz / ratio {
             return None;
         }
-        Some(((-sy / (sx * sx + sy * sy + sz * sz).sqrt()).asin(), (sz / sx).atan()))
+        let s = (sx * sx + sy * sy + sz * sz).sqrt();
+        Some(if self.cgms { ((-sy / sx).atan(), (sz / s).asin()) } else { ((-sy / s).asin(), (sz / sx).atan()) })
     }
 
     /// Whether `other` is seen from the same place over the same ellipsoid: its scan angles are then this band's.
     pub fn same_view(&self, other: &Band) -> bool {
-        (self.a, self.b, self.h, self.lon0) == (other.a, other.b, other.h, other.lon0)
+        (self.a, self.b, self.h, self.lon0, self.cgms) == (other.a, other.b, other.h, other.lon0, other.cgms)
     }
 
     /// The reflectance factor of the sample nearest scan angles (x, y): None outside the window, or where the file holds no value.
@@ -191,6 +201,12 @@ impl Band {
         (-self.y.0 / self.y.1 - self.r0 as f64, -self.x.0 / self.x.1 - self.c0 as f64, (polar / self.y.1).abs(), (equator / self.x.1).abs())
     }
 
+    /// A band read whole by another bird's reader, on the CGMS projection: the ellipsoid's axes and the bird's distance from the Earth's centre (m), the longitude below it (radians), each axis's scan angle (offset, step; radians) and the samples, `rows` rows of `cols`.
+    pub fn cgms(a: f64, b: f64, h: f64, lon0: f64, x: (f64, f64), y: (f64, f64), rows: i64, cols: i64, refl: Vec<f32>) -> Band {
+        assert_eq!(refl.len() as i64, rows * cols);
+        Band { a, b, h, lon0, cgms: true, x, y, r0: 0, c0: 0, rows, cols, refl }
+    }
+
     /// The band's file opened and the window under `keys` read; with no keys, the whole of it.
     pub fn read(bird: &str, key: &str, keys: Option<&[CellKey]>) -> Result<Band, String> {
         let f = open(bird, key)?;
@@ -204,6 +220,7 @@ impl Band {
             b: attr(&proj, "semi_minor_axis").ok_or("no semi_minor_axis")?,
             h: attr(&proj, "perspective_point_height").ok_or("no perspective_point_height")? + a,
             lon0: attr(&proj, "longitude_of_projection_origin").ok_or("no longitude_of_projection_origin")?.to_radians(),
+            cgms: false,
             x: (attr(&x, "add_offset").unwrap_or(0.), attr(&x, "scale_factor").ok_or("no x scale")?),
             y: (attr(&y, "add_offset").unwrap_or(0.), attr(&y, "scale_factor").ok_or("no y scale")?),
             r0: 0,
