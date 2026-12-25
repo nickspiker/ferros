@@ -38,7 +38,7 @@ fn main() {
         Some("view") => view(&args[1..]),
         Some("list") => list(&args[1..]),
         Some("disc") => disc(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START]"),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]"),
     }
 }
 
@@ -101,6 +101,8 @@ fn disc(args: &[String]) {
     let white = num(args, "--white").unwrap_or(1.) as f32;
     // How much larger than the icon's circle the Earth's lesser radius is drawn, as a share of that radius: nothing unless asked.
     let over = num(args, "--over").unwrap_or(0.);
+    // South at the top: the picture turned half a turn, never mirrored (owner, 2026-12-24, of the Australia icon: "180").
+    let half_turn = args.iter().any(|a| a == "--half-turn");
     // A bird named `h9` is Himawari-9, whose imager's 1.6, 0.86 and 0.47 um bands are its 5, 4 and 1; a bare number is a GOES.
     let (name, start, numbers, bands): (String, String, [u8; 3], Vec<goes::Band>) = match bird.strip_prefix('h') {
         Some(h) => {
@@ -143,6 +145,10 @@ fn disc(args: &[String]) {
                 for i in 0..px {
                     light[j * px + i] = band.mean(edge(r_mid, r_half, j), edge(r_mid, r_half, j + 1), edge(c_mid, c_half, i), edge(c_mid, c_half, i + 1)) / white;
                 }
+            }
+            // Half a turn is the same pixels read from the far end.
+            if half_turn {
+                light.reverse();
             }
             light
         })
