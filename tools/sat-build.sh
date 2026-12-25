@@ -1,7 +1,7 @@
 #!/bin/bash
 # The satellite puck for a ferros device (std/sat, docs/PUCKS.md): the std/sat package on the ferros target, std from the ferros-rust fork, then the flat image the kernel loads.
 # std/sat names Mahere's crates by path (a sibling of this tree) and ferros's own puck, sys, glyphs and rt crates.
-# FERROS_SAT_SOURCE (`http://host[:port]`, no slash at the end) is where the built puck fetches its lists and cells; without it the puck says it has no source. It is the build's alone and never written in this tree.
+# FERROS_SAT_SOURCE (`http://host[:port]`, no slash at the end) is where the built puck fetches its lists and cells; without it the puck says so on the console and its circle keeps its icon. It is the build's alone and never written in this tree.
 # Pass extra cargo arguments after the script name.
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)

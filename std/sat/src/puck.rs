@@ -2,7 +2,9 @@
 //! The place is the kept one every place-bound puck shares the rule of (ferros_puck `rt::place`): a fix only when the person granted GPS, cut to its coarse cell before it is kept; the view is centred on that cell's middle, and nothing finer leaves the process. Nothing of the place is ever said on the console.
 //! What it asks the source for names the bird, the face (one of twenty) and cells of some hundreds of km: the source learns the region, never the place.
 //! It asks again only while shown: when the next scan is due (a scan every ten minutes; `AGAIN_S`), paying one list when the scan is still the one held, and after a failure (`RETRY_S`: nothing rings when the network comes back).
-//! The source is the build's (`FERROS_SAT_SOURCE`, `http://host[:port]`): no address is the puck's own until the owner names one, and a build without one says so on its face.
+//! The source is the build's (`FERROS_SAT_SOURCE`, `http://host[:port]`): no address is the puck's own until the owner names one, and a build without one says so on the console.
+//! Until it has a picture it shows nothing, so its circle keeps the icon its capsule was signed with (owner, 2026-12-24: "icon if nothing has rendered on the puck yet, no text, no grey"): no source, no place yet and a source that does not answer are said on the console only.
+//! Words go on its face in two cases: no satellite sees the place (owner, 2026-12-19: an out-of-coverage message), and a picture already shown is for a place left behind while the source does not answer.
 
 use crate::net::Net;
 use ferros_puck::rt::{self, Link};
@@ -49,9 +51,13 @@ pub fn main() {
     };
     mahere_engine::plain_http::set_dial(Arc::new(Net(Ip::at(S_UDP))));
     let mut held: Option<Held> = None;
-    // The counter tick before which nothing is fetched again (a fetch's `AGAIN_S` or a failure's `RETRY_S`), and what the face says while there is no picture.
+    // The counter tick before which nothing is fetched again (a fetch's `AGAIN_S` or a failure's `RETRY_S`), and what the face says in place of a picture.
     let mut not_before = 0u64;
     let mut says: Option<[&str; 2]> = None;
+    // Whether the last fetch came back with nothing: a size that wants another depth then waits for `not_before` like any other ask.
+    let mut refused = false;
+    // Whether a square has ever been shown: until one is, the circle is the capsule's icon and stays so.
+    let mut shown = false;
     // The place the last fetch was tried for: another place is asked for at once, whatever the last answer was.
     let mut tried: Option<(f64, f64)> = None;
     // The view last drawn, and whether what it shows has changed since.
@@ -77,14 +83,14 @@ pub fn main() {
         // What the wait below is held to: the next fetch's tick when there is something to fetch, else nothing but the bell.
         let mut wake = u64::MAX;
         match (SOURCE, place) {
-            (None, _) => says = Some(["no source yet", "this build names none"]),
-            (_, None) => says = Some(["no place yet", "its place comes from GPS"]),
+            // Nothing to fetch and nothing new to say: what is on the circle stays, the icon if nothing was ever shown.
+            (None, _) | (_, None) => {}
             (Some(base), Some((lat, lon))) => {
                 let view = View { lat, lon, km: SPAN_KM };
                 let d = v.d as usize;
                 // Held for this place at the depth this size wants: the same scan costs one list.
                 let fits = held.as_ref().is_some_and(|h| h.at == (lat, lon) && view.depth(d, h.g.deepest) == h.g.depth);
-                if now >= not_before || tried != Some((lat, lon)) || (!fits && says.is_none()) {
+                if now >= not_before || tried != Some((lat, lon)) || (!fits && !refused) {
                     tried = Some((lat, lon));
                     let began = std::time::Instant::now();
                     let (mut asked, mut bytes) = (0usize, 0usize);
@@ -107,23 +113,27 @@ pub fn main() {
                             println!("sat: GOES-{} at depth A#{}: A#{} of A#{} cells, A#{} fetches, A#{} bytes in A#{} ms; painted A#{} a side in A#{} ms", g.bird.number, g.depth, g.wanted - g.failed, g.wanted, asked, bytes, fetched, m, began.elapsed().as_millis() - fetched);
                             held = Some(Held { at: (lat, lon), g, m, picture });
                             says = None;
+                            refused = false;
                             dirty = true;
                         }
                         Err(Refused::Same) => println!("sat: the scan held is still the newest (A#{} ms)", began.elapsed().as_millis()),
                         Err(Refused::OutOfCoverage) => {
                             // No bird will see the place later either: nothing to ask again until the place changes, which rings.
                             not_before = u64::MAX;
+                            refused = true;
                             held = None;
                             says = Some(["no satellite", "sees this place"]);
                         }
                         Err(Refused::NoList) => {
                             println!("sat: no list (A#{} fetches in A#{} ms); again in A#{} s", asked, began.elapsed().as_millis(), RETRY_S);
                             not_before = ferros_sys::now() + RETRY_S * ferros_sys::freq();
-                            // A picture held for this place stays up; with none the face says why.
-                            if !fits {
+                            refused = true;
+                            // A picture held for this place stays up, whatever depth this size wants.
+                            // One for another place goes, and the face says why only where a square was shown before: over the icon nothing is written.
+                            if held.as_ref().is_some_and(|h| h.at != (lat, lon)) {
                                 held = None;
-                                says = Some(["no picture", "the source did not answer"]);
                             }
+                            says = (held.is_none() && shown).then_some(["no picture", "the source did not answer"]);
                         }
                     }
                 }
@@ -155,6 +165,7 @@ pub fn main() {
                 }
                 drawn = Some(v);
                 dirty = false;
+                shown = true;
             }
         }
         // Until the view changes, the place does, or the next fetch is due.
