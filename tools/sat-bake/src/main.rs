@@ -38,7 +38,8 @@ fn main() {
         Some("view") => view(&args[1..]),
         Some("list") => list(&args[1..]),
         Some("disc") => disc(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]"),
+        Some("mix") => mix(&args[1..]),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake mix --bird h9 --px N --out DIR [--scan START] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: BAND:DARK:BRIGHT or BAND-BAND:DARK:BRIGHT)"),
     }
 }
 
@@ -179,6 +180,96 @@ fn disc(args: &[String]) {
     let v = Visual { title: format!("{name} daylight, scan {start}"), text: format!("The Earth as the bird sees it: bands {}, {} and {} as red, green and blue.", numbers[0], numbers[1], numbers[2]), planes: vec![plane], ..Default::default() };
     std::fs::write(&out, v.write().unwrap_or_else(|e| die(format!("visual: {e:?}")))).unwrap_or_else(|e| die(format!("{out}: {e}")));
     println!("{out}: {px} px a side");
+}
+
+/// One channel of a trial mix: a band's value, or one band's less another's, and the two values that are no light and full light.
+/// The value is the band's own (a reflectance factor, or kelvin for a thermal band), and the light is linear between the two: one subtraction and one division, the same for every pixel of every scan.
+struct Channel {
+    band: u8,
+    less: Option<u8>,
+    dark: f32,
+    bright: f32,
+}
+
+/// A channel as typed: `13:320:180` is band 13 with 320 as no light and 180 as full light; `15-13:-4:2` is band 15 less band 13.
+fn channel(spec: &str) -> Channel {
+    let bad = || -> ! { die(format!("{spec}: a channel is BAND:DARK:BRIGHT or BAND-BAND:DARK:BRIGHT")) };
+    let parts: Vec<&str> = spec.split(':').collect();
+    let [bands, dark, bright] = parts[..] else { bad() };
+    let (band, less) = match bands.split_once('-') {
+        Some((a, b)) => (a, Some(b.parse().unwrap_or_else(|_| bad()))),
+        None => (bands, None),
+    };
+    Channel { band: band.parse().unwrap_or_else(|_| bad()), less, dark: dark.parse().unwrap_or_else(|_| bad()), bright: bright.parse().unwrap_or_else(|_| bad()) }
+}
+
+/// Trial pictures of one Himawari scan, to choose a view from: each named mix is three channels, red, green and blue, drawn as `disc` draws and written to DIR/NAME.vsf.
+/// Every band any mix names is read once. A pixel is each band's mean over its block of samples (`Band::mean_held`), the channel's light from that, weighed by the share of the block that holds a value: space and the frame's corners are no light.
+fn mix(args: &[String]) {
+    let bird = arg(args, "--bird").unwrap_or_else(|| die("--bird h9"));
+    let Some(h) = bird.strip_prefix('h') else { die("mix reads Himawari only so far: --bird h9") };
+    let out = PathBuf::from(arg(args, "--out").unwrap_or_else(|| die("--out DIR")));
+    let px = num(args, "--px").unwrap_or_else(|| die("--px N")) as usize;
+    let mixes: Vec<(&str, Vec<Channel>)> = args
+        .iter()
+        .filter_map(|a| a.split_once('='))
+        .map(|(name, spec)| {
+            let c: Vec<Channel> = spec.split(',').map(channel).collect();
+            if c.len() != 3 {
+                die(format!("{name}: a mix is three channels"));
+            }
+            (name, c)
+        })
+        .collect();
+    let mut numbers: Vec<u8> = mixes.iter().flat_map(|(_, c)| c.iter().flat_map(|c| std::iter::once(c.band).chain(c.less))).collect();
+    numbers.sort();
+    numbers.dedup();
+    let scan = himawari::find_scan(h, arg(args, "--scan").as_deref(), &numbers).unwrap_or_else(|e| die(e));
+    println!("scan {} of Himawari-{h}, bands {numbers:?}", scan.start);
+    // Each band's mean and share, `px` rows of `px`, over the whole of its own grid.
+    let means: Vec<Vec<(f32, f32)>> = numbers
+        .par_iter()
+        .zip(&scan.bands)
+        .map(|(&b, k)| {
+            let band = himawari::read(h, b, k).unwrap_or_else(|e| die(format!("band {b}: {e}")));
+            let (rows, cols) = band.shape();
+            let edge = |n: i64, k: usize| (n as f64 * k as f64 / px as f64).floor() as i64;
+            let mut m = Vec::with_capacity(px * px);
+            for j in 0..px {
+                for i in 0..px {
+                    m.push(band.mean_held(edge(rows, j), edge(rows, j + 1), edge(cols, i), edge(cols, i + 1)));
+                }
+            }
+            m
+        })
+        .collect();
+    // A band's place among those read: every band a mix names is in `numbers`, which was made from the mixes.
+    let of = |b: u8| &means[numbers.iter().position(|&n| n == b).unwrap()];
+    std::fs::create_dir_all(&out).unwrap_or_else(|e| die(format!("{}: {e}", out.display())));
+    use vsf::types::BitPackedTensor;
+    use vsf::visual::{Encoding, Plane, Primaries, Visual};
+    for (name, channels) in &mixes {
+        let mut samples = vec![0u16; 3 * px * px];
+        for (c, ch) in channels.iter().enumerate() {
+            let (a, b) = (of(ch.band), ch.less.map(of));
+            for i in 0..px * px {
+                let (mut v, mut share) = a[i];
+                if let Some(b) = b {
+                    v -= b[i].0;
+                    share *= b[i].1;
+                }
+                // Where nothing is held the mean has no value and the share is nothing: no light, said outright, since nothing times no value is no value.
+                let light = if share > 0. { (v - ch.dark) / (ch.bright - ch.dark) * share } else { 0. };
+                samples[c * px * px + i] = vsf::colour::convert::delinearize_gamma2tanh_u16_f32(light);
+            }
+        }
+        let plane = Plane::encoded("display", "disc", px, px, Primaries::Vsf, Encoding::Gamma2Tanh, BitPackedTensor::pack(16, vec![3, px, px], &samples));
+        let text = channels.iter().map(|c| format!("band {}{} from {} to {}", c.band, c.less.map(|l| format!(" less band {l}")).unwrap_or_default(), c.dark, c.bright)).collect::<Vec<_>>().join("; ");
+        let v = Visual { title: format!("Himawari-{h} trial mix {name}, scan {}", scan.start), text: format!("Red, green and blue: {text}."), planes: vec![plane], ..Default::default() };
+        let file = out.join(format!("{name}.vsf"));
+        std::fs::write(&file, v.write().unwrap_or_else(|e| die(format!("visual: {e:?}")))).unwrap_or_else(|e| die(format!("{}: {e}", file.display())));
+        println!("{}: {text}", file.display());
+    }
 }
 
 /// An icon's side (the one icon format: 256).

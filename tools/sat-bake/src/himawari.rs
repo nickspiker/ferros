@@ -88,10 +88,14 @@ struct Segment {
     /// The counts that mean an error and a sample outside the scan.
     error: u16,
     outside: u16,
-    /// Count to radiance (slope, intercept) and radiance to reflectance factor.
+    /// Count to radiance (slope, intercept; W / (m^2 sr um)) and, for a reflective band, radiance to reflectance factor.
     slope: f64,
     intercept: f64,
     albedo: f64,
+    /// A thermal band's own numbers: its central wavelength (um), the correction from the Planck temperature at that wavelength to brightness temperature (c0 + c1 T + c2 T^2), and the file's own c, h and k.
+    wave: f64,
+    fix: [f64; 3],
+    chk: [f64; 3],
     /// How many segments the band has, and the first line of this one, counted from 1.
     total: u8,
     first: usize,
@@ -108,7 +112,7 @@ fn segment(bird: &str, key: &str) -> Result<Segment, String> {
     if d.len() != header + data {
         return Err(format!("{} bytes, where the header says {header} and {data}", d.len()));
     }
-    let mut s = Segment { cols: 0, lines: 0, lon0: 0., fac: (0, 0), off: (0., 0.), rs: 0., a: 0., b: 0., band: 0, error: 0, outside: 0, slope: 0., intercept: 0., albedo: 0., total: 0, first: 0, counts: Vec::new() };
+    let mut s = Segment { cols: 0, lines: 0, lon0: 0., fac: (0, 0), off: (0., 0.), rs: 0., a: 0., b: 0., band: 0, error: 0, outside: 0, slope: 0., intercept: 0., albedo: 0., wave: 0., fix: [0.; 3], chk: [0.; 3], total: 0, first: 0, counts: Vec::new() };
     let (mut at, mut seen) = (0usize, 0u32);
     while at < header {
         let len = u16_at(&d, at + 1)? as usize;
@@ -126,6 +130,12 @@ fn segment(bird: &str, key: &str) -> Result<Segment, String> {
             5 => {
                 (s.band, s.error, s.outside) = (u16_at(b, 3)?, u16_at(b, 15)?, u16_at(b, 17)?);
                 (s.slope, s.intercept, s.albedo) = (f64_at(b, 19)?, f64_at(b, 27)?, f64_at(b, 35)?);
+                // The block's tail is the band kind's own: a reflective band's ends with the albedo coefficient just read, a thermal band's (7 and up) holds these in the same place and after.
+                if s.band >= THERMAL {
+                    s.wave = f64_at(b, 5)?;
+                    s.fix = [f64_at(b, 35)?, f64_at(b, 43)?, f64_at(b, 51)?];
+                    s.chk = [f64_at(b, 83)?, f64_at(b, 91)?, f64_at(b, 99)?];
+                }
             }
             7 => (s.total, s.first) = (bytes::<1>(b, 3)?[0], u16_at(b, 5)? as usize),
             _ => {}
@@ -144,20 +154,21 @@ fn segment(bird: &str, key: &str) -> Result<Segment, String> {
     Ok(s)
 }
 
+/// AHI's first thermal band: 1 to 6 are reflective, 7 (3.9 um) to 16 are read as temperature.
+const THERMAL: u16 = 7;
+
 /// The blocks a segment must hold: 2 (data), 3 (projection), 5 (calibration), 7 (segment).
 const G_NEEDED: u32 = 1 << 2 | 1 << 3 | 1 << 5 | 1 << 7;
 
-/// A band of a scan, whole: its segments fetched together, checked against one another and joined north to south, each count a reflectance factor and NaN where the file holds none.
-/// Space inside the scan holds a count like anywhere else, so the air above the limb is in the picture; only the frame's corners, outside the scan, hold none.
+/// A band of a scan, whole: its segments fetched together, checked against one another and joined north to south, each count a reflectance factor (bands 1 to 6) or a brightness temperature in kelvin (7 to 16), and NaN where the file holds none.
+/// Space inside the scan holds a count like anywhere else, so in a reflective band the air above the limb is in the picture; only the frame's corners, outside the scan, hold none.
+/// A thermal band holds no value past the ellipsoid's limb: space's radiance is noise about nothing, and noise has no temperature.
 pub fn read(bird: &str, band: u8, keys: &[String]) -> Result<Band, String> {
     let mut segs: Vec<Segment> = keys.par_iter().map(|k| segment(bird, k).map_err(|e| format!("{k}: {e}"))).collect::<Result<_, _>>()?;
     segs.sort_by_key(|s| s.first);
     let s0 = &segs[0];
     if s0.band != band as u16 {
         return Err(format!("band {} in a file named for band {band}", s0.band));
-    }
-    if s0.albedo == 0. {
-        return Err(format!("band {band} is not a reflective band"));
     }
     if segs.len() != s0.total as usize {
         return Err(format!("{} segments of {}: the scan is not all there yet", segs.len(), s0.total));
@@ -169,16 +180,51 @@ pub fn read(bird: &str, band: u8, keys: &[String]) -> Result<Band, String> {
         }
         rows += s.lines;
     }
+    let thermal = s0.band >= THERMAL;
     let mut refl = Vec::with_capacity(rows * cols);
     for s in &segs {
-        refl.extend(s.counts.chunks_exact(2).map(|c| {
-            let q = u16::from_le_bytes([c[0], c[1]]);
-            if q == s.error || q == s.outside { f32::NAN } else { ((q as f64 * s.slope + s.intercept) * s.albedo) as f32 }
-        }));
+        // Every count's value once, then each sample a lookup: a count is 16 bits.
+        let table: Vec<f32> = (0..=u16::MAX)
+            .map(|q| {
+                let rad = q as f64 * s.slope + s.intercept;
+                if q == s.error || q == s.outside {
+                    f32::NAN
+                } else if !thermal {
+                    (rad * s.albedo) as f32
+                } else if rad <= 0. {
+                    // No radiance has no temperature (the logarithm below has no value there).
+                    f32::NAN
+                } else {
+                    // Planck's law turned about at the band's central wavelength, then the file's correction for the band's width (User's Guide, block 5).
+                    // The wavelength is in um and the radiance a um: metres and a metre for the constants, which are SI.
+                    let ([c, h, k], l) = (s.chk, s.wave * 1e-6);
+                    let te = h * c / (k * l) / (2. * h * c * c / (l.powi(5) * rad * 1e6) + 1.).ln();
+                    (s.fix[0] + s.fix[1] * te + s.fix[2] * te * te) as f32
+                }
+            })
+            .collect();
+        refl.extend(s.counts.chunks_exact(2).map(|c| table[u16::from_le_bytes([c[0], c[1]]) as usize]));
     }
     // The CGMS scaling: column = COFF + x times CFAC / 2^16 with x in degrees and the columns counted from 1, lines the same and counted from the north.
     // So a column's step is 2^16 / CFAC degrees and index 0 sits at (1 - COFF) steps; the lines run south, a negative step from (LOFF - 1) steps.
     let step = |fac: u32| ((1u64 << 16) as f64 / fac as f64).to_radians();
     let (sx, sy) = (step(s0.fac.0), step(s0.fac.1));
-    Ok(Band::cgms(s0.a * 1000., s0.b * 1000., s0.rs * 1000., s0.lon0.to_radians(), ((1. - s0.off.0 as f64) * sx, sx), ((s0.off.1 as f64 - 1.) * sy, -sy), rows as i64, cols as i64, refl))
+    let (a, b, h) = (s0.a * 1000., s0.b * 1000., s0.rs * 1000.);
+    let (x, y) = (((1. - s0.off.0 as f64) * sx, sx), ((s0.off.1 as f64 - 1.) * sy, -sy));
+    if thermal {
+        // A line of sight at scan angles (x, y) leaves the bird along (cos y cos x, cos y sin x, sin y), the first toward the Earth's centre.
+        // It meets the ellipsoid where the quadratic in the distance along it has a root: the discriminant is not negative.
+        refl.par_chunks_mut(cols).enumerate().for_each(|(r, row)| {
+            let ay = y.0 + r as f64 * y.1;
+            for (c, v) in row.iter_mut().enumerate() {
+                let ax = x.0 + c as f64 * x.1;
+                let (dx, dy, dz) = (ay.cos() * ax.cos(), ay.cos() * ax.sin(), ay.sin());
+                let (qa, qb, qc) = ((dx * dx + dy * dy) / (a * a) + dz * dz / (b * b), -2. * h * dx / (a * a), h * h / (a * a) - 1.);
+                if qb * qb - 4. * qa * qc < 0. {
+                    *v = f32::NAN;
+                }
+            }
+        });
+    }
+    Ok(Band::cgms(a, b, h, s0.lon0.to_radians(), x, y, rows as i64, cols as i64, refl))
 }

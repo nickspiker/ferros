@@ -170,6 +170,24 @@ impl Band {
         (sum / ((r1 - r0) * (c1 - c0)) as f64) as f32
     }
 
+    /// The mean of the samples that hold a value over rows [r0, r1) and columns [c0, c1) of the window, and the share of the rectangle they are.
+    /// For a quantity that is not light, a temperature: no value cannot count as zero in its mean, so the share is given beside it for the caller to weigh the light it makes of the mean.
+    /// WHY the range test: as `mean`'s.
+    pub fn mean_held(&self, r0: i64, r1: i64, c0: i64, c1: i64) -> (f32, f32) {
+        let (mut sum, mut held) = (0f64, 0u64);
+        for r in r0.max(0)..r1.min(self.rows) {
+            for c in c0.max(0)..c1.min(self.cols) {
+                let v = self.refl[(r * self.cols + c) as usize];
+                if v.is_finite() {
+                    sum += v as f64;
+                    held += 1;
+                }
+            }
+        }
+        // No sample held: the mean has no value (0 / 0), and the share is nothing.
+        ((sum / held as f64) as f32, (held as f64 / ((r1 - r0) * (c1 - c0)) as f64) as f32)
+    }
+
     /// The window's rows and columns.
     pub fn shape(&self) -> (i64, i64) {
         (self.rows, self.cols)
