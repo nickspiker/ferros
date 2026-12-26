@@ -2097,11 +2097,7 @@ fn camera_service(cam: camera::Camera, calibration: Option<bool>, vault: Option<
         if !preview_async {
             last_preview_us = (t_after - t_integrate).as_micros() as u64;
         }
-        // While slits run, the shutter fits a slit's least frame (`Camera::slit_exposure_most_ns`): the UI's shutter slider tops out there (lumis_core `platform::set_shutter_most`), and until its next pass rewrites the shutter, the shorter of the two is sent (the camera agent, 2026-11-22: the stills' 15.6 ms made the driver lengthen every tele slit from 293 lines to 2562, 63 slits a second against 559). Whole frames: the camera's own longest.
-        let ceiling = if src.is_slit() { cam.slit_exposure_most_ns.unwrap_or(0) } else { 0 };
-        lumis_core::platform::set_shutter_most(ceiling);
-        // WHY the min: the shutter is the UI's, written before this ceiling reached it; a longer one stretches every slit's frame.
-        let shutter_ns = if ceiling > 0 { shutter_ns.min(ceiling as i64) } else { shutter_ns };
+        // The shutter is the person's in every mode, sent as set: in Slitscan one past a slit's least frame (`Camera::slit_exposure_most_ns`) makes the driver lengthen every slit's frame to hold it, fewer slits a second (the owner, 2026-12-26: "overwrite immediately"; till 0.2.134 the slider stopped there and a longer shutter was cut to it).
         if dev_knobs2() & DEV_NO_SET != 0 {
             sent = (iso, shutter_ns, focus);
         }
