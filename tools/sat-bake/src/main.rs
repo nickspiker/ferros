@@ -217,6 +217,8 @@ fn range(args: &[String]) {
     const STEPS: usize = 50_000;
     let mut counts = vec![vec![0u64; STEPS]; wanted.len()];
     let mut outside = vec![0u64; wanted.len()];
+    // Every value added up, for the mean: a sum of a billion values of a few hundred at most, well inside what a double holds exactly enough.
+    let mut sums = vec![0f64; wanted.len()];
     for start in scans.split(',') {
         let found = match bird.strip_prefix('h') {
             Some(h) => himawari::find_scan(h, Some(start), &numbers).map(|_| ()),
@@ -230,7 +232,7 @@ fn range(args: &[String]) {
         // A band's place among those read: every band wanted is in `numbers`, which was made from them.
         let of = |b: u8| bands[numbers.iter().position(|&n| n == b).unwrap()].values();
         let um = |b: u8| bands[numbers.iter().position(|&n| n == b).unwrap()].um as f32;
-        for ((name, ch), (count, out)) in wanted.iter().zip(counts.iter_mut().zip(&mut outside)) {
+        for ((name, ch), ((count, out), sum)) in wanted.iter().zip(counts.iter_mut().zip(&mut outside).zip(&mut sums)) {
             let len = of(ch.terms[0].band).len();
             if ch.terms.iter().flat_map(Term::bands).any(|b| of(b).len() != len) {
                 die(format!("{name}: its bands are not on one grid"));
@@ -241,20 +243,32 @@ fn range(args: &[String]) {
                 // WHY the test: a value comes from a file, and one outside the table is counted apart, where an index made of it would be out of the table; no value at all is not a sample.
                 if at >= 0. && at < STEPS as f32 {
                     count[at as usize] += 1;
+                    *sum += v as f64;
                 } else if v.is_finite() {
                     *out += 1;
+                    *sum += v as f64;
                 }
             }
         }
     }
-    for ((name, _), (count, out)) in wanted.iter().zip(counts.iter().zip(&outside)) {
+    for ((name, _), ((count, out), sum)) in wanted.iter().zip(counts.iter().zip(&outside).zip(&sums)) {
         let total: u64 = count.iter().sum();
         // The value the share `q` of the samples lies below.
         let below = |q: f64| {
             let (mut sum, want) = (0u64, (total as f64 * q) as u64);
             count.iter().position(|&c| { sum += c; sum > want }).map_or(f64::NAN, |i| i as f64 / 100. + LOW as f64)
         };
-        println!("{name}: {total} samples, {out} outside the table; least {:.2}, most {:.2}; a ten-thousandth below {:.2} and above {:.2}; a thousandth below {:.2} and above {:.2}; a hundredth below {:.2} and above {:.2}; middle {:.2}", below(0.), below(1. - 0.5 / total as f64), below(1e-4), below(1. - 1e-4), below(1e-3), below(1. - 1e-3), below(1e-2), below(1. - 1e-2), below(0.5));
+        // The mean of the samples between the two ten-thousandth tails, from the table: a ratio's few wild samples (a radiance near nothing under it) would carry the plain mean off.
+        let (lo, hi) = (below(1e-4), below(1. - 1e-4));
+        let (mut n, mut s) = (0u64, 0f64);
+        for (i, &c) in count.iter().enumerate() {
+            let v = i as f64 / 100. + LOW as f64;
+            if v >= lo && v <= hi {
+                n += c;
+                s += c as f64 * (v + 0.005);
+            }
+        }
+        println!("{name}: {total} samples, {out} outside the table; least {:.2}, most {:.2}; a ten-thousandth below {:.2} and above {:.2}; a thousandth below {:.2} and above {:.2}; a hundredth below {:.2} and above {:.2}; middle {:.2}; mean {:.4}, between the ten-thousandths {:.4}", below(0.), below(1. - 0.5 / total as f64), below(1e-4), below(1. - 1e-4), below(1e-3), below(1. - 1e-3), below(1e-2), below(1. - 1e-2), below(0.5), sum / (total + out) as f64, s / n as f64);
     }
 }
 
