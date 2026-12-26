@@ -35,6 +35,9 @@ const SEED: &str = "seed";
 /// The mark that an identity's fleet bound this device (`\0id.bound`): section `identity_bound`, field `bound`, a boolean.
 const BOUND_SECTION: &str = "identity_bound";
 const BOUND: &str = "bound";
+/// Whose the bound device is, in the same `device_secret` document since 2026-12-25: field `identity`, a one-way tag of the bound identity's vault key (`hb`, made by the kernel from keys held in registers), present once the device is bound.
+/// A device bound before that day has the mark and no tag until its identity next unlocks it (`bound_verdict`).
+const IDENTITY: &str = "identity";
 /// The vault's genesis value (`genesis`): section `genesis`, read back at every boot to show the vault opens under this ira; field `written`, when it was first written (Eagle time), present only when the clock was known then.
 const GENESIS_SECTION: &str = "genesis";
 const WRITTEN: &str = "written";
@@ -56,7 +59,7 @@ fn secret_schema() -> SectionSchema {
     SectionSchema::new(SECRET_SECTION).field(SECRET, TypeConstraint::AnyHash)
 }
 fn device_secret_schema() -> SectionSchema {
-    SectionSchema::new(DEVICE_SECRET_SECTION).field(SECRET, TypeConstraint::AnyHash).field(BOUND, TypeConstraint::AnyUnsigned)
+    SectionSchema::new(DEVICE_SECRET_SECTION).field(SECRET, TypeConstraint::AnyHash).field(BOUND, TypeConstraint::AnyUnsigned).field(IDENTITY, TypeConstraint::Blake3Rolling)
 }
 fn kept_schema() -> SectionSchema {
     SectionSchema::new(KEPT_SECTION).field(SEAL, TypeConstraint::Wrapped(b'e'))
@@ -213,11 +216,48 @@ pub fn device_secret_mix(fresh: &[u8; 32], session: &[u8; 32]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-/// The device-only secret with the bound mark (`device_secret`).
-pub fn device_secret_document(secret: &[u8; 32], bound: bool, now: i64) -> Option<Vec<u8>> {
+/// The device-only secret with the bound mark, and with the bound identity's tag when there is one (`device_secret`).
+pub fn device_secret_document(secret: &[u8; 32], bound: bool, identity: Option<&[u8; 32]>, now: i64) -> Option<Vec<u8>> {
     let name = String::from(DEVICE_SECRET_SECTION);
-    let section = device_secret_schema().build().set(SECRET, VsfType::hR(secret.to_vec())).ok()?.set(BOUND, VsfType::u0(bound)).ok()?.encode().ok()?;
-    document(&name, section, now)
+    let mut section = device_secret_schema().build().set(SECRET, VsfType::hR(secret.to_vec())).ok()?.set(BOUND, VsfType::u0(bound)).ok()?;
+    if let Some(tag) = identity {
+        section = section.set(IDENTITY, VsfType::hb(tag.to_vec())).ok()?;
+    }
+    document(&name, section.encode().ok()?, now)
+}
+
+/// The bound identity's tag out of a `device_secret` document: None when the document carries none (not bound, or bound before 2026-12-25) or is not that document.
+/// The caller wipes the document it came in.
+pub fn bound_identity_of(doc: &[u8]) -> Option<[u8; 32]> {
+    let s = SectionBuilder::parse_document(device_secret_schema(), doc, None).ok()?;
+    match s.get_fields(IDENTITY).first().and_then(|x| x.values.first()).cloned()? {
+        VsfType::hb(b) => k32(&b),
+        _ => None,
+    }
+}
+
+/// What a bound mark, the tag kept with it and an identity's own tag say of that identity's unlock (owner, 2026-12-25: "it's either present or not and it either matches or not").
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bound {
+    /// The device is not bound, or the tag kept is this identity's: it opens.
+    Opens,
+    /// The device was bound before tags were kept, and this identity has a space here: it opens and its tag is kept now.
+    OpensAndTags,
+    /// The device is bound to another identity.
+    Refused,
+}
+
+/// One identity per device (AUTH.md): on a bound device the tag kept with the mark is the whole answer, whatever spaces other identities left here before the bind.
+/// Until 2026-12-25 the answer was "does this identity have a name list here", which any identity attested before the bind passes (komodo, 2026-12-24: bound to the identity minted on it, opened by the handle looked up eight minutes before the mint).
+/// A device bound before tags were kept has none: there the old answer stands once more, and the identity it lets in is tagged.
+pub fn bound_verdict(bound: bool, kept: Option<&[u8; 32]>, tag: &[u8; 32], has_names: bool) -> Bound {
+    match (bound, kept) {
+        (false, _) => Bound::Opens,
+        (true, Some(k)) if k == tag => Bound::Opens,
+        (true, Some(_)) => Bound::Refused,
+        (true, None) if has_names => Bound::OpensAndTags,
+        (true, None) => Bound::Refused,
+    }
 }
 
 /// The device-only secret and the bound mark out of a `device_secret` document; None for anything else (an `identity_secret` document is read by `secret_of`).
@@ -315,8 +355,8 @@ mod tests {
         assert_eq!(bound_of(&bound_document(true, NOW).unwrap()), Some(true));
         assert_eq!(genesis_of(&genesis_document(NOW).unwrap()), Some(Some(NOW)));
         assert_eq!(genesis_of(&genesis_document(0).unwrap()), Some(None));
-        assert_eq!(device_secret_of(&device_secret_document(&[5; 32], true, NOW).unwrap()), Some(([5; 32], true)));
-        assert_eq!(device_secret_of(&device_secret_document(&[6; 32], false, NOW).unwrap()), Some(([6; 32], false)));
+        assert_eq!(device_secret_of(&device_secret_document(&[5; 32], true, None, NOW).unwrap()), Some(([5; 32], true)));
+        assert_eq!(device_secret_of(&device_secret_document(&[6; 32], false, None, NOW).unwrap()), Some(([6; 32], false)));
         assert_eq!(kept_of(&kept_document(env.clone(), NOW).unwrap()), Some(env));
     }
 
@@ -332,10 +372,37 @@ mod tests {
         assert_ne!(a, session);
     }
 
+    /// The bound identity's tag rides in the secret's document and reads back; a document without one says so, and the secret and the mark read the same either way.
+    #[test]
+    fn the_bound_identity_reads_back() {
+        let tagged = device_secret_document(&[5; 32], true, Some(&[7; 32]), NOW).unwrap();
+        assert_eq!(bound_identity_of(&tagged), Some([7; 32]));
+        assert_eq!(device_secret_of(&tagged), Some(([5; 32], true)));
+        let bare = device_secret_document(&[5; 32], true, None, NOW).unwrap();
+        assert_eq!(bound_identity_of(&bare), None);
+        assert_eq!(bound_identity_of(&secret_document(&[5; 32], NOW).unwrap()), None);
+    }
+
+    /// One identity per device: a bound device opens for the tag kept and nothing else, whatever name lists are here; one bound before tags were kept takes the old answer once.
+    #[test]
+    fn a_bound_device_opens_for_its_identity_alone() {
+        let (mine, other) = ([1u8; 32], [2u8; 32]);
+        // Not bound: any handle opens, with a space here or without.
+        assert_eq!(bound_verdict(false, None, &other, false), Bound::Opens);
+        assert_eq!(bound_verdict(false, None, &other, true), Bound::Opens);
+        // Bound and tagged: its identity opens; another is refused even with a space left here before the bind (komodo, 2026-12-24).
+        assert_eq!(bound_verdict(true, Some(&mine), &mine, true), Bound::Opens);
+        assert_eq!(bound_verdict(true, Some(&mine), &other, true), Bound::Refused);
+        assert_eq!(bound_verdict(true, Some(&mine), &other, false), Bound::Refused);
+        // Bound before tags were kept: a space here opens and is tagged, none is refused.
+        assert_eq!(bound_verdict(true, None, &mine, true), Bound::OpensAndTags);
+        assert_eq!(bound_verdict(true, None, &other, false), Bound::Refused);
+    }
+
     /// The two secret documents are never read for each other, and a kept seed is never read as the old plain one.
     #[test]
     fn the_secret_formats_stay_apart() {
-        let new = device_secret_document(&[1; 32], true, NOW).unwrap();
+        let new = device_secret_document(&[1; 32], true, None, NOW).unwrap();
         let old = secret_document(&[1; 32], NOW).unwrap();
         assert_eq!(secret_of(&new), None);
         assert_eq!(device_secret_of(&old), None);

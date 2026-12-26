@@ -93,6 +93,8 @@ const ID_SECRET_CONTEXT: &str = "ferros identity secret v1";
 /// The context KOHI extracts a device secret's fresh egg under (`fresh_secret`).
 const ID_SECRET_EGG_CONTEXT: &str = "ferros 2026-11-24 device secret egg v0";
 const KEPT_CONTEXT: &str = "ferros 2026-11-24 kept seed v0";
+/// The bound identity's tag, from its address key (`bound_tag`): what the device-only secret's document keeps beside the bound mark.
+const BOUND_TAG_CONTEXT: &str = "ferros 2026-12-25 bound identity tag v0";
 const KEPT_DEVICE_CONTEXT: &str = "ferros 2026-11-24 kept seed device";
 /// The person's ledger key, from the identity root as the vault keys are (`IdKeys.ledger`).
 const ID_LEDGER_CONTEXT: &str = "ferros 2026-11-17 identity ledger v0";
@@ -953,7 +955,7 @@ impl KVault {
                     return Err(KvError::NoEntropy);
                 }
                 // The secret and the bound mark in one document (not bound yet).
-                let doc = ferros_pieces::kv::device_secret_document(&secret, false, now());
+                let doc = ferros_pieces::kv::device_secret_document(&secret, false, None, now());
                 let Some(mut doc) = doc else {
                     crate::keys::wipe_to_dram(&mut secret);
                     return Err(KvError::Document("the device-only secret"));
@@ -988,9 +990,26 @@ impl KVault {
         })();
         crate::keys::wipe_to_dram(&mut secret);
         self.id = Some(made.ok_or(KvError::NoIra)?);
-        // One identity per device (owner, 2026-11-24: "1 device, 1 identity"): a seed whose key opens no name list is not the bound identity's, refused before anything marks a person present, so a handle mistyped and another identity's are refused alike and leave nothing behind (until 2026-11-24 the person-present mark, the flash log's personal key and the migration flag were set first and undone by the lock); on a device not bound yet, a different handle from the last one, whose leftovers go.
+        // One identity per device (owner, 2026-11-24: "1 device, 1 identity"): on a bound device only the identity whose tag the secret's document keeps opens (ferros_pieces::kv `bound_verdict`; owner, 2026-12-25: "it's either present or not and it either matches or not"), refused before anything marks a person present, so a handle mistyped and another identity's are refused alike and leave nothing behind.
+        // Until 2026-12-25 the test was the name list alone, which an identity attested here before the bind still has (komodo, 2026-12-24).
+        // A device bound before tags were kept has none: its name list answers once more and that identity's tag is kept now.
+        // On a device not bound yet any handle opens, a different one from the last leaving the last one's leftovers where they are.
         // Read or refused, the keys are dropped (`lock`) on any way out before the person is present: a refusal or a read that failed leaves nothing open.
-        let checked = self.raw_get_in(Class::Identity, ID_NAMES).and_then(|names| if names.is_none() && self.bound()? { Err(KvError::Belongs) } else { Ok(names) });
+        let checked = (|| {
+            let names = self.raw_get_in(Class::Identity, ID_NAMES)?;
+            let bound = self.bound()?;
+            let kept = if bound { self.bound_kept()? } else { None };
+            let tag = self.bound_tag()?;
+            match ferros_pieces::kv::bound_verdict(bound, kept.as_ref(), &tag, names.is_some()) {
+                ferros_pieces::kv::Bound::Opens => {}
+                ferros_pieces::kv::Bound::OpensAndTags => {
+                    self.bound_write()?;
+                    crate::flashlog::line("identity: this device was bound before a bound device kept whose it is; the identity unlocking it now is kept as that");
+                }
+                ferros_pieces::kv::Bound::Refused => return Err(KvError::Belongs),
+            }
+            Ok(names)
+        })();
         let names = match checked {
             Ok(n) => n,
             Err(e) => {
@@ -1116,9 +1135,27 @@ impl KVault {
         if self.raw_get_in(Class::Identity, ID_NAMES)?.is_none() {
             self.put_names(Class::Identity, &[])?;
         }
-        // The mark written into the secret's document, the same secret (one write, as the separate mark was).
+        self.bound_write()
+    }
+
+    /// The unlocked identity's tag: one way from its address key under a context of its own, so it says nothing of the seed or the handle, and it is this device's alone (the key is made from the ira and the device-only secret).
+    fn bound_tag(&self) -> Result<[u8; 32], KvError> {
+        crate::keys::held_derive(&self.id_keys()?.addr_key, BOUND_TAG_CONTEXT, &[]).ok_or(KvError::NoIra)
+    }
+
+    /// The tag the secret's document keeps for the bound identity: none on a device not bound, or bound before 2026-12-25.
+    fn bound_kept(&mut self) -> Result<Option<[u8; 32]>, KvError> {
+        let Some(mut doc) = self.raw_get(ID_SECRET)? else { return Ok(None) };
+        let tag = ferros_pieces::kv::bound_identity_of(&doc);
+        crate::keys::wipe_to_dram(&mut doc);
+        Ok(tag)
+    }
+
+    /// The bound mark and the unlocked identity's tag written into the secret's document, the same secret (one write).
+    fn bound_write(&mut self) -> Result<(), KvError> {
+        let tag = self.bound_tag()?;
         let Some((mut secret, _)) = self.secret_read()? else { return Err(KvError::Document("the device-only secret")) };
-        let doc = ferros_pieces::kv::device_secret_document(&secret, true, now());
+        let doc = ferros_pieces::kv::device_secret_document(&secret, true, Some(&tag), now());
         crate::keys::wipe_to_dram(&mut secret);
         let Some(mut doc) = doc else { return Err(KvError::Document("the device-only secret")) };
         let r = self.raw_put(ID_SECRET, &doc);
@@ -1237,7 +1274,7 @@ impl KVault {
         if !fresh_secret(&mut secret) {
             return Err(KvError::NoEntropy);
         }
-        let doc = ferros_pieces::kv::device_secret_document(&secret, false, now());
+        let doc = ferros_pieces::kv::device_secret_document(&secret, false, None, now());
         crate::keys::wipe_to_dram(&mut secret);
         let Some(mut doc) = doc else { return Err(KvError::Document("the device-only secret")) };
         // The cached mark forgotten first: a write that fails leaves it read again from the flash.
