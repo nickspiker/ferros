@@ -135,6 +135,8 @@ pub struct Band {
     rows: i64,
     cols: i64,
     refl: Vec<f32>,
+    /// The band's central wavelength (um), as its file names it.
+    pub um: f64,
 }
 
 impl Band {
@@ -258,9 +260,9 @@ impl Band {
     }
 
     /// A band read whole by another bird's reader, on the CGMS projection: the ellipsoid's axes and the bird's distance from the Earth's centre (m), the longitude below it (radians), each axis's scan angle (offset, step; radians) and the samples, `rows` rows of `cols`.
-    pub fn cgms(a: f64, b: f64, h: f64, lon0: f64, x: (f64, f64), y: (f64, f64), rows: i64, cols: i64, refl: Vec<f32>) -> Band {
+    pub fn cgms(a: f64, b: f64, h: f64, lon0: f64, x: (f64, f64), y: (f64, f64), rows: i64, cols: i64, refl: Vec<f32>, um: f64) -> Band {
         assert_eq!(refl.len() as i64, rows * cols);
-        Band { a, b, h, lon0, cgms: true, x, y, r0: 0, c0: 0, rows, cols, refl }
+        Band { a, b, h, lon0, cgms: true, x, y, r0: 0, c0: 0, rows, cols, refl, um }
     }
 
     /// The band's file opened and the window under `keys` read; with no keys, the whole of it.
@@ -285,6 +287,7 @@ impl Band {
             rows: 0,
             cols: 0,
             refl: Vec::new(),
+            um: scalar(&f, "band_wavelength").ok_or("no band_wavelength")?,
         };
         // The window: the rows and columns the cells' edges and insides reach, on a lattice of sixteen steps a side, and a margin; cut to the file's shape.
         let (mut r0, mut r1, mut c0, mut c1) = (i64::MAX, i64::MIN, i64::MAX, i64::MIN);

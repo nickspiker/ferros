@@ -229,5 +229,5 @@ pub fn read(bird: &str, band: u8, keys: &[String], radiance: bool) -> Result<Ban
             }
         });
     }
-    Ok(Band::cgms(a, b, h, s0.lon0.to_radians(), x, y, rows as i64, cols as i64, refl))
+    Ok(Band::cgms(a, b, h, s0.lon0.to_radians(), x, y, rows as i64, cols as i64, refl, s0.wave))
 }
