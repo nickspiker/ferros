@@ -36,16 +36,19 @@ pub fn bird_for(lat: f64, lon: f64) -> Option<Bird> {
 
 /// The Earth's limb as a bird sees it, as the angle at the Earth's centre between the point below the bird and the limb: the arc cosine of the Earth's radius over the bird's distance from the centre, 6371 km over 42164 km, 81.3 degrees.
 const LIMB_RAD: f64 = 1.419_115;
+/// How far inside the limb a view stops, as the same angle: ten degrees (owner, 2026-12-26, of the smeared and coloured ground at the disc's edge: "should we make sure it's always within say ten degrees instead of 0 at the edge").
+/// At the limb the bird looks along the ground; ten degrees inside it the bird stands about ten degrees above the horizon.
+const INSIDE_RAD: f64 = 10. * core::f64::consts::PI / 180.;
 
-/// The widest view about a place that a bird's disc holds whole: the place in the middle and the circle about it reaching the limb at its far side (owner, 2026-12-26: "as zoomed out as we can get whilist keeping me center and not going off the disk edge").
-/// A point an arc r from the place is at most the place's own angle from the point below the bird plus r from that point, so the circle of arc (limb less the place's angle) is all on the disc, and touches the limb where it is farthest from the bird.
+/// The widest view about a place that a bird's disc holds well: the place in the middle and the circle about it reaching `INSIDE_RAD` short of the limb at its far side (owner, 2026-12-26: "as zoomed out as we can get whilist keeping me center and not going off the disk edge").
+/// A point an arc r from the place is at most the place's own angle from the point below the bird plus r from that point, so the circle of arc (limb less the margin less the place's angle) is all that far inside the disc, and comes nearest the limb where it is farthest from the bird.
 /// None where no bird sees the place well (`bird_for`).
 pub fn widest(lat: f64, lon: f64) -> Option<View> {
     let bird = bird_for(lat, lon)?;
     let (la, lo) = (lat.to_radians(), lon.to_radians());
     let to = (la.cos() * (lo - bird.lon.to_radians()).cos()).acos();
-    // `bird_for` gave a bird, so the place is within 65 degrees of the point below it and the arc left is 16 degrees or more: never nothing.
-    Some(View { lat, lon, km: 2. * (LIMB_RAD - to) * EARTH_KM })
+    // `bird_for` gave a bird, so the place is within 65 degrees of the point below it and the arc left is 6 degrees or more: never nothing.
+    Some(View { lat, lon, km: 2. * (LIMB_RAD - INSIDE_RAD - to) * EARTH_KM })
 }
 
 /// Which picture of a scan: the bake makes each from the scan's bands by its own sums (tools/sat-bake `PICTURES`), and a list is one picture's.
@@ -343,11 +346,13 @@ mod tests {
 
     /// The widest view holds the place in its middle and reaches the limb: under the bird it is the whole disc's width, and at the edge of a bird's reach 16 degrees of arc a side.
     #[test]
-    fn widest_reaches_the_limb() {
+    fn widest_stops_inside_the_limb() {
+        let reach = LIMB_RAD - 10f64.to_radians();
         let under = widest(0., BIRDS[1].lon).unwrap();
-        assert!((under.km - 2. * LIMB_RAD * EARTH_KM).abs() < 1e-6);
+        assert!((under.km - 2. * reach * EARTH_KM).abs() < 1e-6);
         let edge = widest(0., BIRDS[1].lon - 64.9).unwrap();
-        assert!((edge.km - 2. * (LIMB_RAD - 64.9f64.to_radians()) * EARTH_KM).abs() < 1e-6);
+        assert!((edge.km - 2. * (reach - 64.9f64.to_radians()) * EARTH_KM).abs() < 1e-6);
+        assert!(edge.km > 0.);
         assert!(widest(0., 140.).is_none());
         // The limb's angle is the arc cosine it is said to be.
         assert!((LIMB_RAD - (EARTH_KM / 42164.16f64).acos()).abs() < 1e-5);

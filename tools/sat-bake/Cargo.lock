@@ -449,7 +449,7 @@ version = "0.1.0"
 
 [[package]]
 name = "ferros-sat"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "blake3",
  "ferros-rt",
@@ -984,11 +984,11 @@ dependencies = [
 
 [[package]]
 name = "mahere-coord"
-version = "0.7.60"
+version = "0.7.63"
 
 [[package]]
 name = "mahere-dem"
-version = "0.7.60"
+version = "0.7.63"
 dependencies = [
  "flate2",
  "las",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "mahere-engine"
-version = "0.7.60"
+version = "0.7.63"
 dependencies = [
  "mahere-coord",
  "mahere-tiles",
@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "mahere-osm"
-version = "0.7.60"
+version = "0.7.63"
 dependencies = [
  "mahere-coord",
  "osmpbf",
@@ -1021,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "mahere-tiles"
-version = "0.7.60"
+version = "0.7.63"
 dependencies = [
  "mahere-coord",
  "mahere-dem",
