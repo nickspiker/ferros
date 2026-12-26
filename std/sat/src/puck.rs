@@ -5,6 +5,7 @@
 //! What it asks the source for names the bird, the face (one of twenty), the picture and cells of hundreds of km: the source learns the region, never the place.
 //! It asks again only while shown: when the next scan is due (a scan every ten minutes; `AGAIN_S`), paying one list when the scan is still the one held, and after a failure (`RETRY_S`: nothing rings when the network comes back).
 //! The source is the build's (`FERROS_SAT_SOURCE`, `http://host[:port]`): no address is the puck's own until the owner names one, and a build without one says so on the console.
+//! Its place and the network are asked for at the person's tap on its circle while it lacks them (docs/KISTS.md "Asking at use"; owner, 2026-12-26: "Both"): that tap asks and goes no picture on, and a yes reaches the running puck on its rights' bell.
 //! Until it has a picture it shows nothing, so its circle keeps the icon its capsule was signed with (owner, 2026-12-24: "icon if nothing has rendered on the puck yet, no text, no grey"): no source, no place yet and a source that does not answer are said on the console only.
 //! Words go on its face in two cases: no satellite sees the place (owner, 2026-12-19: an out-of-coverage message), and a picture already shown is for a place left behind while the source does not answer.
 
@@ -20,6 +21,27 @@ use std::sync::Arc;
 const S_PUCK: u64 = ferros_sys::kist::asked(0);
 const S_GPS: u64 = ferros_sys::kist::asked(1);
 const S_UDP: u64 = ferros_sys::kist::asked(2);
+
+/// The codes of `gps` and `udp` in ferros_kist::RIGHTS, what an ask names.
+const RIGHT_GPS: u64 = 6;
+const RIGHT_UDP: u64 = 7;
+/// The word the kernel rings at every end of a question of this puck's and at every slot filled while it runs (`ferros_sys::BELL_RIGHTS`).
+static RIGHTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the want in `slot` is given: an empty slot's token is 32 zero bytes.
+fn given(slot: u64) -> bool {
+    let token = ferros_sys::cap(0, slot);
+    (0..32).any(|i| ferros_sys::arc_u8(token + i) != 0)
+}
+
+/// Ask the person for a right at their tap (docs/KISTS.md "Asking at use"), and say what came of the call; the answer comes on the rights' bell.
+fn ask(right: u64, name: &str) {
+    match ferros_sys::claim::ask(right) {
+        Some(true) => println!("sat: asked for {name} at the person's tap"),
+        Some(false) => println!("sat: holds {name} already, nothing asked"),
+        None => println!("sat: the kernel took no ask for {name}"),
+    }
+}
 
 /// How long after a fetch the next scan is asked for: 2^9 s, inside the ten minutes between GOES's full discs.
 const AGAIN_S: u64 = 1 << 9;
@@ -84,6 +106,22 @@ pub fn main() {
     let link = Link { grants: 0, slot: S_PUCK, square: ferros_sys::kist::SURFACE };
     let domain = ferros_sys::cap(0, ferros_sys::kist::DOMAIN);
     rt::watch(link, false);
+    // A right given while the puck runs fills its slot and rings this word; each ring is handed to the puck's own bell, so the place thread and the loop below look again.
+    if ferros_sys::bell(ferros_sys::BELL_RIGHTS, &RIGHTS) {
+        let handed = std::thread::Builder::new().name("sat-rights".into()).spawn(|| loop {
+            let seen = RIGHTS.load(std::sync::atomic::Ordering::Acquire);
+            ferros_sys::wait_world(&RIGHTS, seen, 0);
+            if RIGHTS.load(std::sync::atomic::Ordering::Acquire) != seen {
+                println!("sat: the rights' bell rang: its place {}, the network {}", if given(S_GPS) { "given" } else { "not given" }, if given(S_UDP) { "given" } else { "not given" });
+                rt::ring();
+            }
+        });
+        if handed.is_err() {
+            println!("sat: no thread for the rights' bell: a right given shows at the next view");
+        }
+    } else {
+        println!("sat: no rights' bell from this kernel: a right given at a tap relaunches the puck");
+    }
     rt::place::start(0, domain, Some(S_GPS));
     let Some(mut glyphs) = ferros_glyphs::Glyphs::with_arena(ferros_glyphs::FONT, 1 << 16) else {
         println!("sat: ferros's face does not load");
@@ -110,13 +148,19 @@ pub fn main() {
         // Each tap since the last look goes one picture on; the one landed on is kept before anything is fetched for it.
         let mut taps = [(0i16, 0i16); call::TAPS];
         let tapped = rt::taps(&mut taps);
-        if tapped > 0 {
-            for _ in 0..tapped {
-                which = which.next();
+        // A tap that finds the puck without what a picture needs asks for it and goes no picture on: its place where none is kept, then the network. One question a gesture, and the card names the other want too.
+        let lacks = if !state.1 && !given(S_GPS) { Some((RIGHT_GPS, "its place")) } else if !given(S_UDP) { Some((RIGHT_UDP, "the network")) } else { None };
+        match (tapped > 0, lacks) {
+            (false, _) => {}
+            (true, Some((right, name))) => ask(right, name),
+            (true, None) => {
+                for _ in 0..tapped {
+                    which = which.next();
+                }
+                let saved = keep(domain, which);
+                println!("sat: tapped to the {which:?} picture{}", if saved { "" } else { ", which the store did not keep" });
+                dirty = true;
             }
-            let saved = keep(domain, which);
-            println!("sat: tapped to the {which:?} picture{}", if saved { "" } else { ", which the store did not keep" });
-            dirty = true;
         }
         if !v.shown || v.d == 0 {
             // Off the glass it fetches and draws nothing; the next view rings.
@@ -132,6 +176,8 @@ pub fn main() {
         match (SOURCE, place) {
             // Nothing to fetch and nothing new to say: what is on the circle stays, the icon if nothing was ever shown.
             (None, _) | (_, None) => {}
+            // No network given: nothing is asked of the source, and the rights' bell wakes the loop when it is.
+            (Some(_), Some(_)) if !given(S_UDP) => {}
             (Some(base), Some((lat, lon))) => {
                 let view = widest(lat, lon);
                 let d = v.d as usize;
