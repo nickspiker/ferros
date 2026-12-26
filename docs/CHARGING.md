@@ -160,6 +160,16 @@ Interrupts Android unmasks (`max77759_int_mask`, :101): CHG_INT AICL, CHGIN, WCI
 It masks CHG_STA_CC, CHG_STA_CV and CHG_I because the CV and input loops chatter at the end of charge.
 These come in on gpa8-0, which a ferros driver can wait on instead of polling.
 
+### komodo, 2026-12-26
+
+komodo's charger is the MAX77779 at G#69 on its hsi2c 6, its CHG_CNFG registers three numbers above the MAX77759's and the fields ferros writes coded the same (bms max77779_charger.c).
+Measured on the cable, the owner's report "it's at 33% and falling": CHG_CNFG_09 at G#13 (500 mA), the cell's average -105 mA with the panel on and Photon open, VBUS 4.625 V at the port controller and AICL_OK clear, so the input voltage loop (4.6 V) was already holding that port under 500 mA.
+The limit written live to 3 A changed nothing in half a minute: -105 mA still, VBUS the same.
+The kernel now makes husky's three boot writes on komodo (safety timer off, the cap's default, 3 A with NO_AUTOIBUS) and applies the kept cap as on akita; run from a boot there: G#99 to G#98, G#13 to G#F7, the kept 4.00 V read back.
+After that restart, at the home screen, the cell's average read +33 mA on the same port; what of the gain is the restart and what the lighter load was not separated.
+That port (a hub's, default USB power by its CC line) is the limit: a wall charger or a port that gives more is what charges it at a rate.
+Not built for komodo: its cell's charging steps (husky's table is not applied to it), the limit from the source, wireless charging.
+
 ## Android's algorithm on husky
 
 ### The layers

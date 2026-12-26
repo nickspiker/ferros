@@ -1937,25 +1937,23 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // Which way this kernel was entered, and the seed's stage word and stage times as its block held them at entry (platform.rs `entered`, `seed_line`): every boot records the seed's timeline.
     flashlog::line(&alloc::format!("boot: {}; {}", platform::entered(), platform::seed_line()));
     // The charger's fast-charge safety timer off at every boot, as Android's driver does at probe (hsi2c.rs `charger::safety_timer_off`, docs/CHARGING.md; owner, 2026-11-24: "Turn the safety timer off, yes."). One try: a failure is said and the boot goes on.
-    // Not on komodo: its charger is not husky's chip at husky's bus until its device tree says so.
-    if !board::komodo() {
+    // On komodo too since 2026-12-26: its MAX77779 takes the same three writes on its own bus and registers (hsi2c.rs `charger::bus`, `charger::reg`), and Android's driver for it turns the timer off at probe as well; the cell there ran down on the cable at the chip's 500 mA (owner: "it's at 33% and falling").
     flashlog::line(&match hsi2c::charger::safety_timer_off() {
         Ok((b, a, p)) if a & hsi2c::charger::FCHGTIME_MASK == 0 => alloc::format!("charger safety timer off: CHG_CNFG_01 G#{b:02X} -> G#{a:02X} (CHG_CNFG_06 G#{p:02X})"),
         Ok((b, a, p)) => alloc::format!("charger safety timer NOT off: CHG_CNFG_01 G#{b:02X}, reads G#{a:02X} after the write (CHG_CNFG_06 G#{p:02X}, CHGPROT [3:2] 3 = open); booting on"),
-        Err(e) => alloc::format!("charger safety timer NOT off: hsi2c_11 G#{e:X}; booting on"),
+        Err(e) => alloc::format!("charger safety timer NOT off: the charger's bus G#{e:X}; booting on"),
     });
     // The charge voltage cap's default at once, so the bootloader's 4.35 V never stands (owner, 2026-11-24: 4.20 V by default); the kept cap follows on the service loop's first pass, once the settings are read (service.rs `charge_poll`).
     flashlog::line(&match hsi2c::charger::set_cv(process::CHARGE_CV_DEFAULT as u32) {
         Ok(mv) => alloc::format!("charge cap at boot: A#{mv} mV (the default) until the kept setting is read"),
-        Err(e) => alloc::format!("charge cap NOT set at boot: hsi2c_11 G#{e:X}; booting on"),
+        Err(e) => alloc::format!("charge cap NOT set at boot: the charger's bus G#{e:X}; booting on"),
     });
     // The charger's USB input limit as wide as Type-C gives, at every boot: the chip's reset value of 500 mA is less than the device draws (hsi2c.rs `charger::input_limit_wide`; owner, 2026-12-13: "We need MAX!"). One try: a failure is said and the boot goes on.
     flashlog::line(&match hsi2c::charger::input_limit_wide() {
         Ok((was, now)) if now == hsi2c::charger::ILIM_3A => alloc::format!("charger input limit 3 A: CHG_CNFG_09 G#{was:02X} -> G#{now:02X}"),
         Ok((was, now)) => alloc::format!("charger input limit NOT taken: CHG_CNFG_09 G#{was:02X}, reads G#{now:02X} after the write; booting on"),
-        Err(e) => alloc::format!("charger input limit NOT set: hsi2c_11 G#{e:X}; booting on"),
+        Err(e) => alloc::format!("charger input limit NOT set: the charger's bus G#{e:X}; booting on"),
     });
-    }
     checklist::step(checklist::Step::Log);
     // The wall clock before the vault opens (docs/VSF-AUDIT.md P10, 2026-11-17): every commit and document the vault writes is stamped with Eagle time from it (kvault `now`). A failed read leaves it unknown (0, the Eagle epoch: settings.rs), never made up; the service reads it again at its start and every hour.
     // Not on komodo yet: the RTC's bus and chip are husky's.

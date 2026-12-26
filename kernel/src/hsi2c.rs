@@ -8,7 +8,7 @@ pub const HSI2C_11: usize = 0x10CB_0000;
 /// komodo's bus for its port controller (max77759tcpc at G#25), charger and gauge: hsi2c 6 in its device tree (`hsi2c@108D0000`).
 pub const KOMODO_HSI2C_6: usize = 0x108D_0000;
 
-/// The bus the Type-C port controller answers on: husky's and akita's hsi2c 11, komodo's hsi2c 6. The charger and the gauge stay on `HSI2C_11`, which komodo refuses: its are other chips (max77779).
+/// The bus the Type-C port controller answers on: husky's and akita's hsi2c 11, komodo's hsi2c 6. The charger and the gauge name their own bus by board (`charger::bus`, `gauge::bus`): komodo's are the MAX77779's on its hsi2c 6.
 pub fn tcpc_bus() -> usize {
     if crate::board::komodo() { KOMODO_HSI2C_6 } else { HSI2C_11 }
 }
@@ -202,29 +202,37 @@ pub fn write_byte(base: usize, target: u8, reg: u8, val: u8) -> Result<(), u32> 
     transfer(base, target, &[reg, val], &mut [], false)
 }
 
-/// The MAX77759 charger, on the same bus at G#69: its MODE field (CHG_CNFG_00 [3:0]; 5 = charger + buck on, 4 = buck only, 0 = all off). With the buck off the system runs from the battery while USB data carries on, so the gauge's current is the system's draw: how display power gets measured on a tethered phone.
+/// The charger at G#69 (husky's and akita's MAX77759 on hsi2c 11, komodo's MAX77779 on its hsi2c 6; `bus`, `reg`): its MODE field (CHG_CNFG_00 [3:0]; 5 = charger + buck on, 4 = buck only, 0 = all off). With the buck off the system runs from the battery while USB data carries on, so the gauge's current is the system's draw: how display power gets measured on a tethered phone.
 pub mod charger {
     pub const TARGET: u8 = 0x69;
+    /// The charger's bus by board: komodo's MAX77779 answers at the same target on its hsi2c 6 (its device tree's `max77779chrg@69`).
+    fn bus() -> usize {
+        if crate::board::komodo() { super::KOMODO_HSI2C_6 } else { super::HSI2C_11 }
+    }
+    /// A setting's register on this board's charger: the MAX77779 keeps CHG_CNFG_00 to 12 three numbers above the MAX77759's (Google's register list, bms max77779_regs: CHG_CNFG_00 G#BC), with the fields this module writes laid out and coded the same (MODE, FCHGTIME, CHGCC, CHG_CV_PRM, CHGPROT, CHGIN_ILIM with NO_AUTOIBUS, CHGINSEL; bms max77779_charger.c).
+    fn reg(r: u8) -> u8 {
+        if crate::board::komodo() { r + 3 } else { r }
+    }
     pub const CHG_CNFG_00: u8 = 0xB9;
     pub const MODE_MASK: u8 = 0x0F;
 
     pub fn mode() -> Result<u8, u32> {
-        super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_00)
+        super::read_byte(bus(), TARGET, reg(CHG_CNFG_00))
     }
 
     /// Writes MODE and leaves the other bits; returns the previous register value for the restore.
     pub fn set_mode(mode: u8) -> Result<u8, u32> {
         let prev = mode_raw()?;
-        super::write_byte(super::HSI2C_11, TARGET, CHG_CNFG_00, (prev & !MODE_MASK) | (mode & MODE_MASK))?;
+        super::write_byte(bus(), TARGET, reg(CHG_CNFG_00), (prev & !MODE_MASK) | (mode & MODE_MASK))?;
         Ok(prev)
     }
 
     fn mode_raw() -> Result<u8, u32> {
-        super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_00)
+        super::read_byte(bus(), TARGET, reg(CHG_CNFG_00))
     }
 
     pub fn restore(raw: u8) -> Result<(), u32> {
-        super::write_byte(super::HSI2C_11, TARGET, CHG_CNFG_00, raw)
+        super::write_byte(bus(), TARGET, reg(CHG_CNFG_00), raw)
     }
 
     /// CHG_CNFG_12: CHGINSEL (bit 5) selects the wired input at all; cleared, the CHGIN path is open regardless of MODE. The stronger "battery only" for a measurement (2026-10-17: MODE 0 alone read 40 % less system current than the day before at the same screen, so something still fed the system from USB).
@@ -232,13 +240,13 @@ pub mod charger {
     pub const CHGINSEL: u8 = 1 << 5;
 
     pub fn input_select(sel: bool) -> Result<u8, u32> {
-        let prev = super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_12)?;
-        super::write_byte(super::HSI2C_11, TARGET, CHG_CNFG_12, if sel { prev | CHGINSEL } else { prev & !CHGINSEL })?;
+        let prev = super::read_byte(bus(), TARGET, reg(CHG_CNFG_12))?;
+        super::write_byte(bus(), TARGET, reg(CHG_CNFG_12), if sel { prev | CHGINSEL } else { prev & !CHGINSEL })?;
         Ok(prev)
     }
 
     pub fn restore_input(raw: u8) -> Result<(), u32> {
-        super::write_byte(super::HSI2C_11, TARGET, CHG_CNFG_12, raw)
+        super::write_byte(bus(), TARGET, reg(CHG_CNFG_12), raw)
     }
 
     /// CHG_CNFG_01: FCHGTIME [2:0] is the fast-charge safety timer, 0 = off; the bootloader leaves the reset value G#99 (timer on).
@@ -251,12 +259,12 @@ pub mod charger {
     /// Left on, it ends a slow charge in a timer fault: the Pro on the dev box's 500 mA sat at 88 % with CHG_DTLS 6 (docs/CHARGING.md).
     /// One try: returns CHG_CNFG_01 before and after the write, and CHG_CNFG_06, for the boot's log line.
     pub fn safety_timer_off() -> Result<(u8, u8, u8), u32> {
-        let before = super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_01)?;
+        let before = super::read_byte(bus(), TARGET, reg(CHG_CNFG_01))?;
         if before & FCHGTIME_MASK != 0 {
-            super::write_byte(super::HSI2C_11, TARGET, CHG_CNFG_01, before & !FCHGTIME_MASK)?;
+            super::write_byte(bus(), TARGET, reg(CHG_CNFG_01), before & !FCHGTIME_MASK)?;
         }
-        let after = super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_01)?;
-        let prot = super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_06)?;
+        let after = super::read_byte(bus(), TARGET, reg(CHG_CNFG_01))?;
+        let prot = super::read_byte(bus(), TARGET, reg(CHG_CNFG_06))?;
         Ok((before, after, prot))
     }
 
@@ -267,10 +275,10 @@ pub mod charger {
     /// The charge voltage, mV (4000 to 4500 in 10 mV steps; the caller checks the range), written as Android's driver writes it: a read-modify-write of CHG_CV_PRM, CHGPROT left as found.
     /// One try: returns the voltage read back, mV.
     pub fn set_cv(mv: u32) -> Result<u32, u32> {
-        let was = super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_04)?;
+        let was = super::read_byte(bus(), TARGET, reg(CHG_CNFG_04))?;
         let code = ((mv - 4000) / 10) as u8 & CV_MASK;
         if was & CV_MASK != code {
-            super::write_byte(super::HSI2C_11, TARGET, CHG_CNFG_04, (was & !CV_MASK) | code)?;
+            super::write_byte(bus(), TARGET, reg(CHG_CNFG_04), (was & !CV_MASK) | code)?;
         }
         cv()
     }
@@ -282,12 +290,12 @@ pub mod charger {
     /// The fast-charge current, mA, as Android's driver writes it: a read-modify-write of CHGCC.
     /// One try: returns the current read back, mA.
     pub fn set_cc(ma: u32) -> Result<u32, u32> {
-        let was = super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_02)?;
+        let was = super::read_byte(bus(), TARGET, reg(CHG_CNFG_02))?;
         let code = ferros_charge::chgcc_code(ma) & CC_MASK;
         if was & CC_MASK != code {
-            super::write_byte(super::HSI2C_11, TARGET, CHG_CNFG_02, (was & !CC_MASK) | code)?;
+            super::write_byte(bus(), TARGET, reg(CHG_CNFG_02), (was & !CC_MASK) | code)?;
         }
-        Ok(ferros_charge::chgcc_ma(super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_02)? & CC_MASK))
+        Ok(ferros_charge::chgcc_ma(super::read_byte(bus(), TARGET, reg(CHG_CNFG_02))? & CC_MASK))
     }
 
     /// CHG_CNFG_09: CHGIN_ILIM [6:0], the USB input's current limit, and NO_AUTOIBUS [7], set so the chip does not put its own limit back (Android always sets it; docs/CHARGING.md, bms max77759_charger.c :1482-1535).
@@ -300,16 +308,16 @@ pub mod charger {
     /// The USB input limit set to 3 A ([`ILIM_3A`]).
     /// One try: returns the register as found and as read back.
     pub fn input_limit_wide() -> Result<(u8, u8), u32> {
-        let was = super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_09)?;
+        let was = super::read_byte(bus(), TARGET, reg(CHG_CNFG_09))?;
         if was != ILIM_3A {
-            super::write_byte(super::HSI2C_11, TARGET, CHG_CNFG_09, ILIM_3A)?;
+            super::write_byte(bus(), TARGET, reg(CHG_CNFG_09), ILIM_3A)?;
         }
-        Ok((was, super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_09)?))
+        Ok((was, super::read_byte(bus(), TARGET, reg(CHG_CNFG_09))?))
     }
 
     /// The charge voltage the charger holds now, mV: codes past G#32 are not a voltage in the 10 mV range (G#38 and G#39 are 3.8 and 3.9 V), read as such.
     pub fn cv() -> Result<u32, u32> {
-        let code = (super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_04)? & CV_MASK) as u32;
+        let code = (super::read_byte(bus(), TARGET, reg(CHG_CNFG_04))? & CV_MASK) as u32;
         Ok(match code {
             0x38 => 3800,
             0x39 => 3900,

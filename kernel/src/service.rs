@@ -3310,7 +3310,8 @@ fn charge_poll() {
     use core::sync::atomic::Ordering::Relaxed;
     use crate::process::{charge_cv_ok, CHARGE_CV_DEFAULT, CONTROL, CONTROL_BATTERY, CONTROL_CHARGE_CV, CONTROL_GEN};
     // On husky the cap is a ceiling on the charging steps, which write the float themselves (`msc_poll`).
-    if !crate::board::akita() {
+    // komodo is with akita here: its cell's table is not read yet, so it keeps the cap alone.
+    if !(crate::board::akita() || crate::board::komodo()) {
         return;
     }
     let block_gen = CONTROL_GEN[CONTROL_BATTERY].load(Relaxed);
@@ -3329,7 +3330,7 @@ fn charge_poll() {
     crate::flashlog::line(&match crate::hsi2c::charger::set_cv(mv as u32) {
         Ok(back) if back as u64 == mv => alloc::format!("charge cap A#{mv} mV ({why}), read back A#{back} mV"),
         Ok(back) => alloc::format!("charge cap A#{mv} mV ({why}) NOT taken: the charger reads back A#{back} mV"),
-        Err(e) => alloc::format!("charge cap A#{mv} mV ({why}) NOT written: hsi2c_11 G#{e:X}"),
+        Err(e) => alloc::format!("charge cap A#{mv} mV ({why}) NOT written: the charger's bus G#{e:X}"),
     });
 }
 
@@ -3344,7 +3345,8 @@ fn msc_poll() {
     use core::sync::atomic::Ordering::Relaxed;
     use crate::process::{charge_cv_ok, CHARGE_CV_DEFAULT, CONTROL, CONTROL_BATTERY, CONTROL_CHARGE_CV, FACT_UNKNOWN};
     use ferros_charge::Ask;
-    if crate::board::akita() {
+    // The steps are husky's cell's: akita's and komodo's tables are not read yet (`charge_poll` holds their cap).
+    if crate::board::akita() || crate::board::komodo() {
         return;
     }
     let kept = CONTROL[CONTROL_BATTERY][CONTROL_CHARGE_CV].load(Relaxed);
