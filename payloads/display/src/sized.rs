@@ -149,7 +149,7 @@ fn roomy(slot: &mut (usize, usize), words: usize, spare: bool) -> bool {
 }
 
 /// A base buffer's side, pixels: what a circle with no buffer of its own art is sampled from until its own is drawn, made once an icon.
-/// The icon's own side (ferros_kept::icon `SIDE`, 512 KiB a buffer), so a circle on its base shows all the art has (owner, 2026-12-13: "the first is the original 256x256"; 2026-12-26, of icons seen blocky: "before that happens the 256x256 icon gets sampled directly"). Until 2026-12-26 half that.
+/// The icon's own side (ferros_kept::icon `SIDE`, 512 KiB a buffer), so a circle on its base shows all the art has (owner, 2026-12-13: "the first is the original 256x256"; 2026-12-26, of icons seen blocky: "before that happens the 256x256 icon gets sampled directly"). Until 2026-12-26 half that. An icon shown larger than this has no other buffer (`place`'s `large`).
 const BASE: u32 = 1 << 8;
 /// The circle in a base buffer: centred, its radius three pixels inside the half side, so its art two pixels past its edge (`paint`) lies inside the buffer.
 const BASE_AT: (i64, i64, i64) = ((BASE as i64) << 7, (BASE as i64) << 7, ((BASE as i64 >> 1) - 3) << 8);
@@ -590,6 +590,21 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
             drawn = true;
         }
     }
+    // An icon larger on the glass than its art is sampled from its base, the art at its own side, and has no buffer of its own: one drawn at the circle's size would hold the same art sampled up, and nothing more (owner, 2026-12-26: "If we're sampling against the icon, there's no reason to create a larger buffer").
+    // The circle's edge is the GPU's own at the glass's pixels (the art runs two pixels past it in every buffer), so it is as sharp from a base as from a buffer at size.
+    // Only with the circles' thread, which draws the bases; without it every buffer is drawn where it is placed, as before.
+    let large = thread && matches!(what, What::Icon(_)) && d > BASE;
+    // On a buffer of its own, or on the grey while its base was not drawn: to its base once that is, its rooms given back. Not while the circles' thread holds a job of this circle's, whose room it writes.
+    // Nothing points at the rooms given back: this scene's entry is written below from the base, and every deck job is waited for.
+    if large && b.valid && (b.on == NO_BASE || b.on as usize == SLATE_BASE) && STATE[i].load(Ordering::SeqCst) == IDLE {
+        if let Some((k, off)) = base_for(what, slot).filter(|&(k, _)| k != SLATE_BASE) {
+            give(b.rooms[0]);
+            give(b.rooms[1]);
+            b.rooms = [(0, 0); 2];
+            *b = Buf { off, d: BASE, at: BASE_AT, want: (i64::MIN, 0, 0), c: 1 << 14, s: 0, key, valid: true, on: k as u16, rooms: b.rooms, cur: b.cur };
+            drawn = true;
+        }
+    }
     // At rest a buffer is drawn for the circle as it lies now, part of a pixel and all, so the sampler reads texels' centres and the circle is sharp; while it moves the buffer it has is sampled where the circle is.
     let resized = b.want != want || b.c as i64 != tc || b.s as i64 != ts;
     let words_of = |side: u32| ferros_puck::row(side as u64) as usize * side as usize;
@@ -602,7 +617,8 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
         }
     };
     // A buffer of its own is owed: it shows a base, or its own is of an earlier state (a pie's step, lit), or it rests at another size or turn.
-    let owed = !b.valid || b.on != NO_BASE || b.key != key || (resized && !moving);
+    // A large icon on a buffer it can show is owed none: its base is what it shows.
+    let owed = !b.valid || (!large && (b.on != NO_BASE || b.key != key || (resized && !moving)));
     if !b.valid || (owed && !thread) {
         // Drawn here, by the render thread: the circle has nothing to show and no base is drawn yet (the first moments after the start), or there is no circles' thread.
         // Into the room its arrow is on, never the other, which the circles' thread may be writing: its own when that holds the side, else new room past what is taken, at a multiple of 64 bytes as a puck's square lies.
@@ -647,7 +663,6 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
     } else if owed && STATE[i].load(Ordering::SeqCst) == IDLE {
         // The circles' thread draws the new one into the circle's other room, and the arrow stays where it is until that is done.
         let other = b.cur ^ 1;
-        let art = slot;
         let mut slot = b.rooms[other];
         let mut side = d;
         let mut fits = roomy(&mut slot, words_of(side), true);
@@ -658,18 +673,6 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
             while b.on != NO_BASE && side > BASE && !fits {
                 side >>= 1;
                 fits = roomy(&mut slot, words_of(side), true);
-            }
-            // An icon left on a buffer of its own smaller than the icon itself (drawn while the circle lay small, and no room now for its size) goes back to its base, the art at its own side, and gives its room back (komodo, 2026-12-26: four circles refused at every rest and sampled up from what they had; owner: "if we have an icon only, it should stay 256x256").
-            // Nothing points at the room given back: this scene's entry is written below from the base, and every deck job is waited for.
-            if !fits && b.on == NO_BASE && b.d < BASE && b.d < d {
-                if let (What::Icon(_), Some((k, off))) = (what, base_for(what, art)) {
-                    if k != SLATE_BASE {
-                        give(b.rooms[b.cur]);
-                        b.rooms[b.cur] = (0, 0);
-                        *b = Buf { off, d: BASE, at: BASE_AT, want: (i64::MIN, 0, 0), c: 1 << 14, s: 0, key, valid: true, on: k as u16, rooms: b.rooms, cur: b.cur };
-                        drawn = true;
-                    }
-                }
             }
         }
         b.rooms[other] = slot;
