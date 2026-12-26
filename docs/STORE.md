@@ -259,6 +259,15 @@ This is the clipboard's model (owner, 2026-11-10, clipboard_capability_handoff: 
 
 A handle is the store's token for one item to one process (part 2), not the item's id: a kist cannot pass it to another kist, and nothing it learns lets it name other items.
 
+Decided (owner, 2026-12-26), for the hand-over from the find page to the kist that opens an item, and from any kist to another:
+
+- **Who receives.** A kist whose signed capsule declares it opens the item's kind ("Agreed on the reciever kind and declaration. prolly match on VSF types there rather than weird hardcoded names."): the kind is matched as the typed value it is, and no kist carries a table of other kists' names. With several such kists the person chooses among them.
+- **Read only.** A handed item is read, with its card, and nothing more: no change, no removal, no handing it on ("Correct, read only. We'll work on capabilities and permissions as they become a priority.").
+- **Remembered.** A hand-over is kept, so the receiver opens the item again at its next launch until the person takes it back ("Remembered, yes"; open question 3).
+- **One mechanism.** A kist that wants to hand something over keeps it in the hold first, as its own item ("It should be storing it in the ferros vault under its domain, then we can pass it a direct hash and it just works"): Photon's images on ferros are items Photon made, and an image opened in Photon is handed to Opsin as any item is. No kist serves bytes to another.
+
+Built so far: ferros_items `hand` (a handle of one caller's becomes a read-only handle for another's tag; host tested). Not built: the offer op, the map's part under the gesture's ticket, the kept list, the receiver's side.
+
 ---
 
 ## 2. Indexing and finding
@@ -533,7 +542,7 @@ What this spec would add, and what it would not:
 0. **The name.** Decided (owner, 2026-11-11): the store is **the hold**, and what is in it is an **item** ("Yes, item."). Still open: the find page's name.
 1. **Kinds replace the common area's names?** VAULT-OUT.md decision 2 made the common area a small set of named grants (`wallpaper`, `images`, `contacts`, `theme`); this spec makes them kinds (ideas), with developers minting their own. Same idea, wider, or keep names for system state and kinds for items?
 2. **May a kist open what it made itself without asking?** Proposed yes (it is the `items` right); a rebuild under another key asks per kind.
-3. **Picks remembered.** Proposed: a picked item stays openable by that kist until the person takes it back, kept with their answers. Or a pick lasts only while the kist runs?
+3. **Picks remembered.** Decided (owner, 2026-12-26): "Remembered, yes". As proposed: a picked item stays openable by that kist until the person takes it back, kept with their answers. Or a pick lasts only while the kist runs?
 4. **A kist's own items.** Do their cards (title and size, never the body) show to the person, so a download can be seen and removed? When the kist is removed, are they kept until cleared, or dropped with it? Removing them needs the kist's keys: wait for its next call, or a drop the kernel stamps as at release? Answered for removal (owner, 2026-11-12: "upon kist removal, I suspect it may be good to ask if the user wants to clear data? and if so, what categories?", then "Please." to the design): the unstow sheet asks, cleared by default, by a drop the kernel stamps for the stower (KISTS.md "The unstow sheet"). Their cards still open.
 5. **How many versions.** Decided (owner, 2026-11-11): none. "always overwrite for same reason. No (1) versioned bullshit": keeping an item replaces it in place; rolling back is the snaps' job ("we do have snaps so you can roll back (or at least it's in the roadmap)"), not the hold's. Every part of this spec that keeps versions is withdrawn.
 6. **Words in bodies.** Owner, 2026-11-11: "Search inside, kinda? This goes under the idea thing, don't focus too much on it." Searching inside items belongs to the ideas work (IDEAS.md); the hold indexes titles and attributes and leaves room for it.
