@@ -40,7 +40,7 @@ fn main() {
         Some("disc") => disc(&args[1..]),
         Some("mix") => mix(&args[1..]),
         Some("range") => range(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: VALUE:DARK:BRIGHT, the value a band, A-B, W*A+W*B, or A/B)"),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: VALUE:DARK:BRIGHT, the value a band, A-B, W*A+W*B, A/B, or ~A/B)"),
     }
 }
 
@@ -273,6 +273,8 @@ fn terms(spec: &str) -> Option<Vec<(f32, u8)>> {
 struct Channel {
     /// With `over`, the value is not the weighted sum: it is the first band's radiance over a black body's at that band's wavelength and the second band's temperature.
     over: bool,
+    /// The ratio turned over: the black body's glow over the radiance seen.
+    turned: bool,
     terms: Vec<(f32, u8)>,
     dark: f32,
     bright: f32,
@@ -284,11 +286,13 @@ fn channel(spec: &str) -> Channel {
     let parts: Vec<&str> = spec.split(':').collect();
     let [value, dark, bright] = parts[..] else { bad() };
     // `8/13`: how much of the glow a black body at band 13's temperature would give at band 8's wavelength the bird sees in band 8, a pure number.
+    // `~8/13` is that ratio turned over: the black body's glow over the radiance seen.
+    let (turned, value) = value.strip_prefix('~').map_or((false, value), |v| (true, v));
     if let Some((a, b)) = value.split_once('/') {
         let band = |t: &str| t.parse().unwrap_or_else(|_| bad());
-        return Channel { over: true, terms: vec![(1., band(a)), (1., band(b))], dark: dark.parse().unwrap_or_else(|_| bad()), bright: bright.parse().unwrap_or_else(|_| bad()) };
+        return Channel { over: true, turned, terms: vec![(1., band(a)), (1., band(b))], dark: dark.parse().unwrap_or_else(|_| bad()), bright: bright.parse().unwrap_or_else(|_| bad()) };
     }
-    Channel { over: false, terms: terms(value).unwrap_or_else(|| bad()), dark: dark.parse().unwrap_or_else(|_| bad()), bright: bright.parse().unwrap_or_else(|_| bad()) }
+    Channel { over: false, turned: false, terms: terms(value).unwrap_or_else(|| bad()), dark: dark.parse().unwrap_or_else(|_| bad()), bright: bright.parse().unwrap_or_else(|_| bad()) }
 }
 
 /// Trial pictures of one scan, to choose a view from: each named mix is three channels, red, green and blue, written to DIR/NAME.vsf; the bird's whole frame as `disc` draws it, or with `--lat --lon --km` the ground about a place, north up, as the puck would show it.
@@ -367,6 +371,9 @@ fn mix(args: &[String]) {
                     // The band's width is left out (each bird's file corrects for it by its own numbers): a trial view.
                     let x = 14387.77 / um(ch.terms[0].1);
                     v = ((x / of[1].1[i].0).exp() - 1.) / ((x / of[0].1[i].0).exp() - 1.);
+                    if ch.turned {
+                        v = 1. / v;
+                    }
                 }
                 // Where nothing is held the mean has no value and the share is nothing: no light, said outright, since nothing times no value is no value.
                 let part = (v - ch.dark) / (ch.bright - ch.dark);
@@ -376,7 +383,7 @@ fn mix(args: &[String]) {
             }
         }
         let plane = Plane::encoded("display", "disc", px, px, Primaries::Vsf, Encoding::Gamma2Tanh, BitPackedTensor::pack(16, vec![3, px, px], &samples));
-        let text = channels.iter().map(|c| format!("{}{} from {} to {}", if c.over { "the first's radiance over a black body's at the second's temperature: " } else { "" }, c.terms.iter().map(|(w, b)| format!("{w} of band {b}")).collect::<Vec<_>>().join(" and "), c.dark, c.bright)).collect::<Vec<_>>().join("; ");
+        let text = channels.iter().map(|c| format!("{}{} from {} to {}", if c.turned { "a black body's radiance at the second's temperature over the first's: " } else if c.over { "the first's radiance over a black body's at the second's temperature: " } else { "" }, c.terms.iter().map(|(w, b)| format!("{w} of band {b}")).collect::<Vec<_>>().join(" and "), c.dark, c.bright)).collect::<Vec<_>>().join("; ");
         let v = Visual { title: format!("bird {bird} trial mix {name}"), text: format!("Red, green and blue: {text}."), planes: vec![plane], ..Default::default() };
         let file = out.join(format!("{name}.vsf"));
         std::fs::write(&file, v.write().unwrap_or_else(|e| die(format!("visual: {e:?}")))).unwrap_or_else(|e| die(format!("{}: {e}", file.display())));
