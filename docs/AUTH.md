@@ -256,7 +256,6 @@ The page is one model in fgtw (`fgtw::security`, fgtw c7a1bff): the rows in orde
 | lock | none (it only tightens) | the kernel (`SYS_UNLOCK` op 21) | the identity locked as at any lock (its keys wiped, the identity service's bell), the attest screen started again; nothing deleted |
 | revoke, one row a device | the approve (REVOKE) | the identity service (payloads/fgtw security.rs) | the chain's Lock op, the worker's refusal that survives a wipe of that device (`client::device_lock`), a fresh fleet key wrapped to the live members alone (rotate on remove, photon docs/device-lifecycle.md 3), adopted here, the space and the person key sealed again under it to the fleet and to fgtw.org at once (`space_reseal`): the revoked device can no longer announce, write, or open anything sealed after |
 | reinstate, a revoked device's row | the approve (REINSTATE) | the identity service | the chain's Unlock op, the refusal lifted, the fan-out grown to it with the key held (never a mint) |
-
 | shred | the approve (SHRED) | the identity service, then the kernel (op 15, the shred bit) | below |
 | unbind this device | the approve (REMOVE_DEVICE) | as "Unbind this device" above | the same button as the Fleet page's |
 
