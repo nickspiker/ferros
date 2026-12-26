@@ -2532,6 +2532,101 @@ fn rfs_data(link: &mut SitLink, p: &RfsXfer, file: &[u8]) -> Result<(), alloc::s
     ring_send(link, true, CH_RFS, &m)
 }
 
+// The UE capability file service on the gipc channel (132), komodo's S5400: Pigweed RPC, where husky's S5300 asks the modem service on channel 130 (`modem_svc`).
+// A packet is {1 type, 2 channel, 3 service (fixed32), 4 method (fixed32), 5 payload, 6 status, 7 call id}; a service's and a method's numbers are Pigweed's 65599 hash of their names.
+// The names are read from Android's /vendor/bin/shared_modem_platform on komodo: `gems.uecap_file.UecapFileService` hashes to the service the CP names and `Read` to its method.
+// Its handler there (uecap_file.cpp, read from the machine code): the file's bytes written to a server stream in blocks of the request's block size, each block a message {1 data}, then the call finished with a status, tried up to four times.
+const GIPC_UECAP_FILE: u64 = 0xE62D_33E2;
+const GIPC_READ: u64 = 0x5B78_66DA;
+/// Pigweed RPC packet types: a stream's message from the server, and the response that ends a call.
+const PW_SERVER_STREAM: u8 = 7;
+const PW_RESPONSE: u8 = 1;
+/// Pigweed's NOT_FOUND, the status of a read whose file is not there.
+const PW_NOT_FOUND: u64 = 5;
+
+/// A UE capability file from the vendor partition's /firmware/uecapconfig, where Android's service reads it ("[UECAP] Reading a file /vendor/firmware/uecapconfig/..." in komodo's own log), or why not.
+fn uecap_vendor_file(name: &str) -> Result<Vec<u8>, alloc::string::String> {
+    // The name is the CP's: only a plain file name is looked up.
+    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.') {
+        return Err(alloc::format!("not a plain file name"));
+    }
+    let mut m = crate::partfs::mount("vendor")?;
+    let ino = m.open(&alloc::format!("/firmware/uecapconfig/{name}"))?;
+    if !ino.is_file() {
+        return Err(alloc::format!("not a file"));
+    }
+    let mut v = alloc::vec![0u8; (ino.size as usize + 4095) & !4095];
+    m.read(&ino, 0, &mut v)?;
+    v.truncate(ino.size as usize);
+    Ok(v)
+}
+
+/// One read of the UE capability file service answered: the request is {1 the most bytes the CP takes, 2 its block size, 3 a directory, 4 the file's name, 5 a band filter}.
+/// The whole file goes, filter or not: Android on this device answered a request with a 30-byte filter with all 125955 bytes of the file ("Successfully sent125955 bytes").
+fn gipc_file_read(rep: &mut Vec<u8>, t_ms: u64, link: &mut SitLink, call: u64, req: &[u8]) {
+    let Some(rf) = pb_fields(req) else {
+        line(rep, alloc::format!("t={t_ms} ms: gipc file read: a request that does not read, not answered\n"));
+        return;
+    };
+    let g = |n: u32| rf.iter().find(|f| f.num == n);
+    let name = alloc::string::String::from_utf8_lossy(g(4).map(|f| f.bytes).unwrap_or(&[])).into_owned();
+    let packet = |ty: u8, data: Option<&[u8]>, status: u64| {
+        let mut r = alloc::vec![0x08, ty, 0x10, 0x84, 0x01, 0x1D];
+        r.extend_from_slice(&(GIPC_UECAP_FILE as u32).to_le_bytes());
+        r.push(0x25);
+        r.extend_from_slice(&(GIPC_READ as u32).to_le_bytes());
+        if let Some(d) = data {
+            let mut msg = Vec::new();
+            pb_put_bytes(&mut msg, 1, d);
+            pb_put_bytes(&mut r, 5, &msg);
+        }
+        if status != 0 {
+            r.push(0x30);
+            pb_put_varint(&mut r, status);
+        }
+        r.push(0x38);
+        pb_put_varint(&mut r, call);
+        r
+    };
+    // The FMT ring is 4 KiB and a block is most of it: each packet waits for the CP to drain the ring, up to 200 ms, as the modem service's replies do.
+    let mut send = |link: &mut SitLink, p: &[u8]| {
+        let t1 = now();
+        let mut r = fmt_send(link, 132, p);
+        while r.is_err() && since_us(t1) < 200_000 {
+            nap();
+            r = fmt_send(link, 132, p);
+        }
+        r
+    };
+    let file = uecap_vendor_file(&name);
+    let (sent, end) = match &file {
+        Ok(v) => {
+            // WHY the filter: the block size is the CP's input and divides the file; zero would never end and a size past 32 KiB is no block of this ring, so such a request gets the 4000 this firmware asks for.
+            let bsz = g(2).map(|f| f.val as usize).filter(|&n| (1..=1 << 15).contains(&n)).unwrap_or(4000);
+            // WHY the min: the CP names the most it takes (field 1), and Android's handler sends that much of a longer file and no more.
+            let most = g(1).map(|f| f.val as usize).unwrap_or(v.len()).min(v.len());
+            let mut sent = 0;
+            let mut end = Ok(());
+            for b in v[..most].chunks(bsz) {
+                end = send(link, &packet(PW_SERVER_STREAM, Some(b), 0));
+                if end.is_err() {
+                    break;
+                }
+                sent += b.len();
+            }
+            (sent, end.and_then(|()| send(link, &packet(PW_RESPONSE, None, 0))))
+        }
+        Err(_) => (0, send(link, &packet(PW_RESPONSE, None, PW_NOT_FOUND))),
+    };
+    let what = match (&file, &end) {
+        (Ok(v), Ok(())) => alloc::format!("A#{sent} of A#{} bytes sent and the call ended", v.len()),
+        (Ok(v), Err(e)) => alloc::format!("A#{sent} of A#{} bytes sent, then {e}", v.len()),
+        (Err(e), Ok(())) => alloc::format!("not found told ({e})"),
+        (Err(e), Err(s)) => alloc::format!("{e}; not found not sent: {s}"),
+    };
+    line(rep, alloc::format!("t={t_ms} ms: gipc file read {name} (call A#{call}): {what}\n"));
+}
+
 /// A carrier-config file from the vendor partition, or why not. Paths are the CP's: only plain names under the root, no "..", are looked up.
 fn rfs_vendor_file(path: &str) -> Result<Vec<u8>, alloc::string::String> {
     let rel = path.strip_prefix(CARRIER_CONFIG_ROOT).filter(|r| r.starts_with('/') && !r.contains("..") && r.bytes().all(|c| c.is_ascii_graphic())).ok_or_else(|| alloc::string::String::from("outside the carrier-config root"))?;
@@ -3591,7 +3686,11 @@ impl Online {
                 let body: Vec<u8> = (0..flen - 12).map(|i| at(12 + i)).collect();
                 if let Some(f) = pb_fields(&body) {
                     let g = |n: u32| f.iter().find(|x| x.num == n).map(|x| x.val);
-                    if let (Some(0), Some(svc), Some(m), Some(seq)) = (g(1), g(3), g(4), g(7)) {
+                    if let (Some(0), Some(GIPC_UECAP_FILE), Some(GIPC_READ), Some(seq)) = (g(1), g(3), g(4), g(7)) {
+                        // A UE capability file read is a stream of its own (`gipc_file_read`): the bare response below would end the call with no file in it.
+                        let req = f.iter().find(|x| x.num == 5).map(|x| x.bytes).unwrap_or(&[]);
+                        gipc_file_read(rep, since_us(t0) / 1000, &mut self.link, seq, req);
+                    } else if let (Some(0), Some(svc), Some(m), Some(seq)) = (g(1), g(3), g(4), g(7)) {
                         let mut r = alloc::vec![0x08, 0x01, 0x10, 0x84, 0x01, 0x1D];
                         r.extend_from_slice(&(svc as u32).to_le_bytes());
                         r.push(0x25);
