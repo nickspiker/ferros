@@ -6,6 +6,7 @@
 //! It asks again only while shown: when the next scan is due (a scan every ten minutes; `AGAIN_S`), paying one list when the scan is still the one held, and after a failure (`RETRY_S`: nothing rings when the network comes back).
 //! The source is the build's (`FERROS_SAT_SOURCE`, `http://host[:port]`): no address is the puck's own until the owner names one, and a build without one says so on the console.
 //! Its place and the network are asked for at the person's tap on its circle while it lacks them (docs/KISTS.md "Asking at use"; owner, 2026-12-26: "Both"): that tap asks and goes no picture on, and a yes reaches the running puck on its rights' bell.
+//! While a tap's picture is fetched the one on the glass stays up under the deck's loading pie (ferros_glow `pie`, `look`; owner, 2026-12-26: "no text, whatever makes sense for the pie load"): the share of its cells asked for is swept from the top in colour, the rest wears the not-loaded look. A newer scan of the picture shown is fetched with no pie.
 //! Until it has a picture it shows nothing, so its circle keeps the icon its capsule was signed with (owner, 2026-12-24: "icon if nothing has rendered on the puck yet, no text, no grey"): no source, no place yet and a source that does not answer are said on the console only.
 //! Words go on its face in two cases: no satellite sees the place (owner, 2026-12-19: an out-of-coverage message), and a picture already shown is for a place left behind while the source does not answer.
 
@@ -40,6 +41,30 @@ fn ask(right: u64, name: &str) {
         Some(true) => println!("sat: asked for {name} at the person's tap"),
         Some(false) => println!("sat: holds {name} already, nothing asked"),
         None => println!("sat: the kernel took no ask for {name}"),
+    }
+}
+
+/// `picture` turned into the square `px` (`n` a side) as `turned` draws it, then worn as a loading circle: where the sweep of `share` of a turn (from the picture's own top, clockwise) has not passed, the not-loaded look.
+/// A pixel is α and darkness (ferros_sat `pixel`), so the look and the mix are the darkness ones (`not_loaded_darkness`, `assemble_darkness`); a pixel of no α is left nothing.
+fn loading(look: &ferros_glow::look::Tables, picture: &[u64], m: usize, px: &mut [u64], n: usize, turn: (f32, f32), share: f32) {
+    turned(picture, m, px, n, turn);
+    let (c, s) = turn;
+    let half = n as f32 * 0.5;
+    for y in 0..n {
+        for x in 0..n {
+            let p = px[y * n + x];
+            let alpha = (p >> 48) as u16;
+            if alpha == 0 {
+                continue;
+            }
+            // The pixel's place in the picture's own frame: the turn undone.
+            let (sx, sy) = (x as f32 + 0.5 - half, y as f32 + 0.5 - half);
+            let (u, v) = (c * sx + s * sy, c * sy - s * sx);
+            let swept = ferros_glow::pie::cover(u, v, [share; 3]);
+            let d = [(p >> 32) as u16, (p >> 16) as u16, p as u16];
+            let d = ferros_glow::look::assemble_darkness(d, look.not_loaded_darkness(alpha, d), swept);
+            px[y * n + x] = (alpha as u64) << 48 | (d[0] as u64) << 32 | (d[1] as u64) << 16 | d[2] as u64;
+        }
     }
 }
 
@@ -131,6 +156,11 @@ pub fn main() {
     // The picture shown, the kept one or daylight, and what is held of each of the three.
     let mut which = kept(domain).unwrap_or(Picture::Daylight);
     let mut pers: [Per; Picture::ALL.len()] = Default::default();
+    // Which picture's square is on the glass, if one is: what a tap's fetch wears its pie over.
+    let mut glass: Option<Picture> = None;
+    // The not-loaded look's two curves, on the heap.
+    let (mut look_light, mut look_code) = (vec![0f32; ferros_glow::look::TABLE], vec![0f32; ferros_glow::look::TABLE]);
+    let look = ferros_glow::look::Tables::fill(&mut look_light, &mut look_code);
     // Whether a square has ever been shown: until one is, the circle is the capsule's icon and stays so.
     let mut shown = false;
     // The view last drawn, and whether what it shows has changed since.
@@ -167,6 +197,8 @@ pub fn main() {
             rt::wait_ticks(seen, u64::MAX);
             continue;
         }
+        // The picture on the glass when it is another than the one wanted now, lent out of its place for the fetch to wear the pie over, and put back at the loop's end.
+        let lent = glass.filter(|&g| g != which).and_then(|g| pers[g as usize].held.take().map(|h| (g, h)));
         let per = &mut pers[which as usize];
         let place = rt::place::current().map(|(cell, _)| cell.centre());
         let now = ferros_sys::now();
@@ -196,9 +228,19 @@ pub fn main() {
                             asked += 1;
                             bytes += b.as_ref().map_or(0, Vec::len);
                             b
+                        }, |done, of| {
+                            // The pie over the picture on the glass: the share of the cells asked for. A fetch of no cells says nothing, so nothing is divided by 0.
+                            if let (Some((_, h)), true) = (&lent, of > 0) {
+                                let share = done as f32 / of as f32;
+                                rt::show_with(link, &rt::view(), |px, n, turn| loading(&look, &h.picture, h.m, px, n, turn, share));
+                            }
                         })
                         .map(|g| (view, g)),
                     };
+                    // A fetch that brought no picture leaves the one on the glass as it was, its pie taken off.
+                    if let (Some((_, h)), false) = (&lent, matches!(got, Ok(_))) {
+                        rt::show_with(link, &rt::view(), |px, n, turn| turned(&h.picture, h.m, px, n, turn));
+                    }
                     per.not_before = ferros_sys::now() + AGAIN_S * ferros_sys::freq();
                     match got {
                         Ok((view, g)) => {
@@ -244,7 +286,10 @@ pub fn main() {
         let v = rt::view();
         if dirty || drawn != Some(v) {
             let status = match (&per.held, per.says) {
-                (Some(h), _) => rt::show_with(link, &v, |px, n, turn| turned(&h.picture, h.m, px, n, turn)),
+                (Some(h), _) => {
+                    glass = Some(which);
+                    rt::show_with(link, &v, |px, n, turn| turned(&h.picture, h.m, px, n, turn))
+                }
                 (None, Some(lines)) => {
                     let mut buf = [0u8; LIST_MAX];
                     let mut w = Writer::new(&mut buf);
@@ -265,6 +310,9 @@ pub fn main() {
                 dirty = false;
                 shown = true;
             }
+        }
+        if let Some((g, h)) = lent {
+            pers[g as usize].held = Some(h);
         }
         // Until the view changes, the place does, or the next fetch is due.
         rt::wait_ticks(seen, wake);

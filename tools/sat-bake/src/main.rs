@@ -628,7 +628,7 @@ fn view(args: &[String]) {
             asked += 1;
             bytes += b.as_ref().map_or(0, Vec::len);
             b
-        })
+        }, |_, _| {})
         .unwrap_or_else(|e| die(format!("nothing to show: {e:?}")));
         println!("  GOES-{}, depth {}: {} cells wanted, {} failed; {asked} fetches, {bytes} bytes", g.bird.number, g.depth, g.wanted, g.failed);
         (g.depth, g.cells)

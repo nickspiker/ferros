@@ -397,7 +397,8 @@ pub struct Gathered {
 /// Everything a square of `px` pixels needs of one picture, fetched: `get(path)` gives the bytes at a path under the server's root (`lists/...`, `cells/...`) or None.
 /// The depth is the view's own, held to the deepest the list has; a cell is decoded only when its bytes hash to what the list names, so a server can withhold a cell and never swap one.
 /// `unless`: the start of the scan the caller holds for this same view; a list of that scan ends the fetch there (`Refused::Same`), at the cost of the one list.
-pub fn gather(view: &View, picture: Picture, px: usize, unless: Option<&VsfType>, mut get: impl FnMut(&str) -> Option<Vec<u8>>) -> Result<Gathered, Refused> {
+/// `progress(done, of)`: how many of the cells the square needs have been asked for, said once the lists are read (0) and after each cell, had or not.
+pub fn gather(view: &View, picture: Picture, px: usize, unless: Option<&VsfType>, mut get: impl FnMut(&str) -> Option<Vec<u8>>, mut progress: impl FnMut(usize, usize)) -> Result<Gathered, Refused> {
     let bird = bird_for(view.lat, view.lon).ok_or(Refused::OutOfCoverage)?;
     // The middle's face first: its list says how deep the scan goes, and so the view's depth; then the lists of the other faces the square touches at that depth.
     let mut fetch = |face: usize| get(&format!("lists/{}", list_name(bird.number, face, picture))).and_then(|d| List::parse(&d, bird.number, face, picture));
@@ -417,14 +418,17 @@ pub fn gather(view: &View, picture: Picture, px: usize, unless: Option<&VsfType>
         }
     }
     let mut out = Gathered { bird, start: list.start.clone(), depth, deepest, cells: Vec::new(), wanted: 0, failed: 0 };
-    for key in view.cells(px, depth) {
-        let Some((_, hash)) = list.cells.iter().find(|(k, _)| *k == key) else { continue };
+    // The cells the lists name of those the square touches: what is fetched, and the whole the progress is a share of.
+    let named: Vec<_> = view.cells(px, depth).into_iter().filter_map(|key| list.cells.iter().find(|(k, _)| *k == key).map(|(_, hash)| (key, hash))).collect();
+    progress(0, named.len());
+    for (key, hash) in named.iter().copied() {
         out.wanted += 1;
         let img = get(&format!("cells/{}", cell_name(hash))).filter(|b| blake3::hash(b).as_bytes() == hash).and_then(|b| mahere_tiles::publish::decode_layers(None, None, Some(&b), None).ok()).and_then(|p| p.img);
         match img {
             Some(img) => out.cells.push((key, img)),
             None => out.failed += 1,
         }
+        progress(out.wanted, named.len());
     }
     Ok(out)
 }

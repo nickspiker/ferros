@@ -1,6 +1,6 @@
 [package]
 name = "ferros-sat"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -23,6 +23,8 @@ ferros_puck = { path = "../../crates/puck", features = ["sys"] }
 ferros_sys = { path = "../../crates/sys" }
 # The face the puck says its few words in, the display's own.
 ferros_glyphs = { path = "../../crates/glyphs" }
+# The loading pie and the not-loaded look, the deck's own (ferros_glow `pie`, `look`).
+ferros_glow = { path = "../../crates/glow" }
 # The runtime as a library beside std's own copy: its TCP client without its entry and symbols.
 ferros-rt = { path = "../../crates/rt", default-features = false }
 
