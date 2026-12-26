@@ -15,3 +15,9 @@ The owner, 2026-12-26, asked how far GPS on komodo was and told it waits on komo
 My readings, not his words: "carrier choice" means the person picks which network the Hologram profile roams on; whether that is a setting on the device or Hologram's side is not settled. The same day he put the hand-off (Kūaha's open, Opsin as a kist) and a per-value storage breakdown in motion; he has not said how those rank against the radio work, so ask before dropping either.
 
 **How to apply:** the modem on komodo comes before GPS there. Never place a call, an SMS or an emergency call myself ([[cellular_start_authorized]]). See [[roadmap_2026_12_09]], [[owner_decision_2026_12_15_wateo_route]] and [[komodo_test_device]].
+
+Later the same day, his words:
+- Of Hologram and the carrier choice: "Yeah, we'll have to screw around. might have to have hologram do something custom. Letting the user choose their carrier on the fly is basically a requirement." So carrier choice at the person's will, on the device, is a requirement of the eSIM work, not a nice to have; if Hologram's stock profiles cannot do it, ask Hologram for something custom rather than drop it.
+- Of komodo: "it appears that the charging isn't switched on in ferros either. Wireless charging negotiation, rates and all that need added at some point too." then "at least not on the komodo". A to-do, no priority given: wired charging on komodo first (its charger's words are still as the bootloader left them), wireless charging (negotiation, rates) after.
+
+State at the end of 2026-12-26 (fe750c6c, docs/oracle/MODEM-BOOT-RECON.md "komodo: the S5400"): on komodo the CP's ROM, its bootloader and the image's sections load under ferros; RF_CFG, the NV, START, the handshake, the interrupt lines and the eSIM client are next. Linux's S5400 driver source is at /mnt/Harbor/ferros-ref/radio-s5400, zumapro's pin tables at /mnt/Harbor/ferros-ref/soc-gs-caimito-pinctrl.
