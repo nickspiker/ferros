@@ -3,6 +3,7 @@
 //! - **The bird** (`bird_for`): one bird for a place, never two blended (owner, 2026-12-20: "so we don't have seams between birds"): the nearer of the GOES pair by the angle between the place and the point below each, and none where neither sees the place well (owner, 2026-12-19: "show an out of coverage error for shit like the south pole or japan").
 //! - **The face** (`face_for`): the icosahedron's face the place is on, Mahere's own.
 //! - **The list** (`List::parse`): a face's cells for the current scan, each its depth, its world cell and the BLAKE3 of its published imagery layer.
+//! - **The picture** (`Picture`): which of the pictures a scan is baked into is shown, a daylight one and two of the ground's and the air's own glow; a list is one picture's.
 //! - **The view** (`View`): a square of ground seen from straight above its middle, north up; `depth` picks the cells' depth for a square's pixels, `cells` names the cells it touches, `paint` gives each pixel the light of the texel under its centre.
 //! - **The fetch** (`gather`): the list, then each cell the view needs that the list names, by hash, each checked against its hash before it is decoded. How bytes are fetched is the caller's (a folder on the host, the ip server on the device).
 
@@ -33,6 +34,44 @@ pub fn bird_for(lat: f64, lon: f64) -> Option<Bird> {
     (cos_to(&best) >= REACH_COS).then_some(best)
 }
 
+/// The Earth's limb as a bird sees it, as the angle at the Earth's centre between the point below the bird and the limb: the arc cosine of the Earth's radius over the bird's distance from the centre, 6371 km over 42164 km, 81.3 degrees.
+const LIMB_RAD: f64 = 1.419_115;
+
+/// The widest view about a place that a bird's disc holds whole: the place in the middle and the circle about it reaching the limb at its far side (owner, 2026-12-26: "as zoomed out as we can get whilist keeping me center and not going off the disk edge").
+/// A point an arc r from the place is at most the place's own angle from the point below the bird plus r from that point, so the circle of arc (limb less the place's angle) is all on the disc, and touches the limb where it is farthest from the bird.
+/// None where no bird sees the place well (`bird_for`).
+pub fn widest(lat: f64, lon: f64) -> Option<View> {
+    let bird = bird_for(lat, lon)?;
+    let (la, lo) = (lat.to_radians(), lon.to_radians());
+    let to = (la.cos() * (lo - bird.lon.to_radians()).cos()).acos();
+    // `bird_for` gave a bird, so the place is within 65 degrees of the point below it and the arc left is 16 degrees or more: never nothing.
+    Some(View { lat, lon, km: 2. * (LIMB_RAD - to) * EARTH_KM })
+}
+
+/// Which picture of a scan: the bake makes each from the scan's bands by its own sums (tools/sat-bake `PICTURES`), and a list is one picture's.
+/// A tap on the puck goes to the next.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Picture {
+    /// Sunlight off the ground and the cloud, three reflective bands: dark at night.
+    Daylight = 0,
+    /// The ground's and the air's own glow, thermal bands only: the same day and night.
+    Emitted = 1,
+    /// Thermal bands with the one that also takes sunlight (3.9 um): the day shows as a cast.
+    Crossover = 2,
+}
+
+impl Picture {
+    pub const ALL: [Picture; 3] = [Picture::Daylight, Picture::Emitted, Picture::Crossover];
+    /// The picture a number names, as a list or a kept setting holds it; None for any other number.
+    pub fn from_number(n: usize) -> Option<Picture> {
+        Picture::ALL.into_iter().find(|p| *p as usize == n)
+    }
+    /// The one a tap goes to.
+    pub fn next(self) -> Picture {
+        Picture::ALL[(self as usize + 1) % Picture::ALL.len()]
+    }
+}
+
 /// The icosahedron's face a place is on (0 to 19, mahere-coord `face_map`'s): the one whose centre is nearest, as Mahere's encoder picks it.
 pub fn face_for(lat: f64, lon: f64) -> usize {
     let (la, lo) = (lat.to_radians(), lon.to_radians());
@@ -44,10 +83,11 @@ pub fn face_for(lat: f64, lon: f64) -> usize {
     (1..mahere_coord::FACE_COUNT).fold(0, |best, f| if dot(f) > dot(best) { f } else { best })
 }
 
-/// A list's address under a server's `lists/`: its bird and face as VSF values spelled base64url, as tools/sat-bake names it.
-pub fn list_name(bird: usize, face: usize) -> String {
+/// A list's address under a server's `lists/`: its bird, face and picture as VSF values spelled base64url, as tools/sat-bake names it.
+pub fn list_name(bird: usize, face: usize, picture: Picture) -> String {
     let mut address = VsfType::u(bird, false).flatten();
     address.extend(VsfType::u(face, false).flatten());
+    address.extend(VsfType::u(picture as usize, false).flatten());
     format!("{}.vsf", mahere_tiles::base64url(&address))
 }
 
@@ -64,9 +104,9 @@ pub struct List {
 }
 
 impl List {
-    /// The list from its document, checked to be the one asked for (its bird and its face); None for anything else.
+    /// The list from its document, checked to be the one asked for (its bird, its face and its picture); None for anything else.
     /// The values are told by their types, never by their place alone: a cell is a depth, then a world cell, then a hash, and an entry short of one of them ends the list as refused.
-    pub fn parse(doc: &[u8], bird: usize, face: usize) -> Option<List> {
+    pub fn parse(doc: &[u8], bird: usize, face: usize, picture: Picture) -> Option<List> {
         let fields = mahere_tiles::section_fields(doc, "sat_list")?;
         let number = |n: &str| match fields.get(n)?.first()? {
             VsfType::u(v, _) => Some(*v),
@@ -74,7 +114,7 @@ impl List {
             VsfType::u4(v) => Some(*v as usize),
             _ => None,
         };
-        if number("bird")? != bird || number("face")? != face {
+        if number("bird")? != bird || number("face")? != face || number("picture")? != picture as usize {
             return None;
         }
         let start = fields.get("start")?.first()?.clone();
@@ -301,6 +341,26 @@ mod tests {
         assert_eq!(out[3], from[0]);
     }
 
+    /// The widest view holds the place in its middle and reaches the limb: under the bird it is the whole disc's width, and at the edge of a bird's reach 16 degrees of arc a side.
+    #[test]
+    fn widest_reaches_the_limb() {
+        let under = widest(0., BIRDS[1].lon).unwrap();
+        assert!((under.km - 2. * LIMB_RAD * EARTH_KM).abs() < 1e-6);
+        let edge = widest(0., BIRDS[1].lon - 64.9).unwrap();
+        assert!((edge.km - 2. * (LIMB_RAD - 64.9f64.to_radians()) * EARTH_KM).abs() < 1e-6);
+        assert!(widest(0., 140.).is_none());
+        // The limb's angle is the arc cosine it is said to be.
+        assert!((LIMB_RAD - (EARTH_KM / 42164.16f64).acos()).abs() < 1e-5);
+    }
+
+    /// A tap goes round the three pictures, and a number that names none is none.
+    #[test]
+    fn pictures_go_round() {
+        assert_eq!(Picture::Daylight.next().next().next(), Picture::Daylight);
+        assert_eq!(Picture::from_number(2), Some(Picture::Crossover));
+        assert_eq!(Picture::from_number(3), None);
+    }
+
     /// White is no darkness and black all of it, both opaque.
     #[test]
     fn pixel_ends() {
@@ -334,13 +394,13 @@ pub struct Gathered {
     pub failed: usize,
 }
 
-/// Everything a square of `px` pixels needs, fetched: `get(path)` gives the bytes at a path under the server's root (`lists/...`, `cells/...`) or None.
+/// Everything a square of `px` pixels needs of one picture, fetched: `get(path)` gives the bytes at a path under the server's root (`lists/...`, `cells/...`) or None.
 /// The depth is the view's own, held to the deepest the list has; a cell is decoded only when its bytes hash to what the list names, so a server can withhold a cell and never swap one.
 /// `unless`: the start of the scan the caller holds for this same view; a list of that scan ends the fetch there (`Refused::Same`), at the cost of the one list.
-pub fn gather(view: &View, px: usize, unless: Option<&VsfType>, mut get: impl FnMut(&str) -> Option<Vec<u8>>) -> Result<Gathered, Refused> {
+pub fn gather(view: &View, picture: Picture, px: usize, unless: Option<&VsfType>, mut get: impl FnMut(&str) -> Option<Vec<u8>>) -> Result<Gathered, Refused> {
     let bird = bird_for(view.lat, view.lon).ok_or(Refused::OutOfCoverage)?;
     // The middle's face first: its list says how deep the scan goes, and so the view's depth; then the lists of the other faces the square touches at that depth.
-    let mut fetch = |face: usize| get(&format!("lists/{}", list_name(bird.number, face))).and_then(|d| List::parse(&d, bird.number, face));
+    let mut fetch = |face: usize| get(&format!("lists/{}", list_name(bird.number, face, picture))).and_then(|d| List::parse(&d, bird.number, face, picture));
     let middle = face_for(view.lat, view.lon);
     let mut list = fetch(middle).ok_or(Refused::NoList)?;
     if unless == Some(&list.start) {

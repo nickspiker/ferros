@@ -40,7 +40,7 @@ fn main() {
         Some("disc") => disc(&args[1..]),
         Some("mix") => mix(&args[1..]),
         Some("range") => range(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: VALUE:DARK:BRIGHT, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART)"),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--picture daylight|emitted|crossover] [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON [--km SPAN] [--picture 0|1|2] --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: VALUE:DARK:BRIGHT, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART)"),
     }
 }
 
@@ -48,6 +48,13 @@ fn main() {
 const BANDS: [u8; 3] = [5, 3, 1];
 /// The same three wavelengths on Himawari's imager: its bands 5, 4 and 1.
 const AHI_BANDS: [u8; 3] = [5, 4, 1];
+
+/// The two pictures of the ground's and the air's own glow, each three channels (red, green, blue) as `channel` reads them: `VALUE:DARK:BRIGHT:GAIN` (owner, 2026-12-26, from the trial mixer: "Red=-1 * vap-high + 2 * vap-mid, Green=temp, Blue=phase" with the temperature turned over, and "red=split inverted, green=phase, blue=sun").
+/// The ends are where all but a ten-thousandth of a year's samples of GOES-18 lie (`range`, 48 scans of 2026): 10.3 um's temperature 317.0 to 193.2 K, the 6.2 um ratio 0.08 to 1.38, the 7.3 um ratio 0.23 to 1.17, the 8.4 um ratio 0.82 to 1.26, the 12.3 um ratio 0.70 to 1.03, the 3.9 um ratio turned over 0 to 1.30.
+/// Emitted's red is the two water vapour ratios, each as its share of its range, the 7.3 um one twice less the 6.2 um one, written out as one sum of the ratios and its two ends.
+/// The gains bring a year's mean colour to grey at the mean's own lightness (owner, 2026-12-26: "scale them all so the whitepoint is white"), the mean of the three birds' (GOES-18, GOES-19, Himawari-9: within 4 percent of each other but the 12.3 um channel, where Himawari's band is 12.4 um).
+const EMITTED: [&str; 3] = ["-0.76923*8/13+2.12766*10/13:0.459029:1.459029:0.7763", "13:317.0:193.2:1.1276", "11/13:0.82:1.26:1.2127"];
+const CROSSOVER: [&str; 3] = ["15/13:1.03:0.70:1.5755", "11/13:0.82:1.26:1.2235", "~7/13:0:1.30:0.6479"];
 
 fn bake(args: &[String]) {
     let bird = arg(args, "--bird").unwrap_or_else(|| die("--bird 18 or 19"));
@@ -65,16 +72,49 @@ fn bake(args: &[String]) {
         let v: Vec<f64> = (1..=4).map(|k| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("--box takes four numbers"))).collect();
         cells_covering(v[0], v[1], v[2], v[3], depth)
     };
-    let scan = goes::find_scan(&bird, arg(args, "--scan").as_deref(), &BANDS).unwrap_or_else(|e| die(e));
-    println!("scan {} of GOES-{bird}, {} cells asked at depth {depth}", scan.start, keys.len());
+    // Which picture: the daylight one, or one of the two of the glow (ferros_sat `Picture`).
+    let picture = match arg(args, "--picture").as_deref() {
+        None | Some("daylight") => ferros_sat::Picture::Daylight,
+        Some("emitted") => ferros_sat::Picture::Emitted,
+        Some("crossover") => ferros_sat::Picture::Crossover,
+        Some(p) => die(format!("--picture {p}: daylight, emitted or crossover")),
+    };
+    let channels: Vec<Channel> = match picture {
+        ferros_sat::Picture::Daylight => Vec::new(),
+        ferros_sat::Picture::Emitted => EMITTED.iter().map(|c| channel(c)).collect(),
+        ferros_sat::Picture::Crossover => CROSSOVER.iter().map(|c| channel(c)).collect(),
+    };
+    // The bands read: daylight's three, or every band the picture's channels name.
+    let mut numbers: Vec<u8> = channels.iter().flat_map(|c| c.terms.iter().flat_map(Term::bands)).collect();
+    numbers.sort();
+    numbers.dedup();
+    if channels.is_empty() {
+        numbers = BANDS.to_vec();
+    }
+    let scan = goes::find_scan(&bird, arg(args, "--scan").as_deref(), &numbers).unwrap_or_else(|e| die(e));
+    println!("scan {} of GOES-{bird}, the {picture:?} picture, {} cells asked at depth {depth}", scan.start, keys.len());
     let t0 = std::time::Instant::now();
-    let bands: Vec<goes::Band> = scan.keys.iter().map(|k| goes::Band::read(&bird, k, Some(&keys), false).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect();
-    println!("three bands read in {} s", t0.elapsed().as_secs());
+    let bands: Vec<goes::Band> = scan.keys.par_iter().map(|k| goes::Band::read(&bird, k, Some(&keys), false).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect();
+    println!("{} bands read in {} s", bands.len(), t0.elapsed().as_secs());
     if !bands.iter().all(|b| b.same_view(&bands[0])) {
         die("the scan's bands are not of one view: their files disagree on the ellipsoid, the height or the longitude");
     }
     let t1 = std::time::Instant::now();
-    let base: Vec<(CellKey, ImgCell)> = keys.par_iter().map(|&key| (key, bake_cell(key, &bands, white))).filter(|(_, c)| !c.is_empty()).collect();
+    // A sample's three lights where the bird sees it at scan angles `a`, each None where its bands hold no value there.
+    let lights = |a: (f64, f64)| -> [Option<f32>; 3] {
+        if channels.is_empty() {
+            return [0, 1, 2].map(|b| bands[b].at_angles(a).map(|r| r / white));
+        }
+        // A band's value there, no value at all where it holds none: the sum of the parts is then no value either, and the channel has none.
+        let of = |b: u8| bands[numbers.iter().position(|&n| n == b).unwrap()].at_angles(a).unwrap_or(f32::NAN);
+        let um = |b: u8| bands[numbers.iter().position(|&n| n == b).unwrap()].um as f32;
+        [0, 1, 2].map(|c| {
+            let ch = &channels[c];
+            let light = (value(&ch.terms, of, um) - ch.dark) / (ch.bright - ch.dark) * ch.gain;
+            light.is_finite().then_some(light)
+        })
+    };
+    let base: Vec<(CellKey, ImgCell)> = keys.par_iter().map(|&key| (key, bake_cell(key, &bands[0], &lights))).filter(|(_, c)| !c.is_empty()).collect();
     println!("{} cells hold the disc, baked in {} s", base.len(), t1.elapsed().as_secs());
     let above = img_pyramid(&base, min_depth);
     let t2 = std::time::Instant::now();
@@ -87,6 +127,7 @@ fn bake(args: &[String]) {
     let mut s = vsf::VsfSection::new("sat_scan");
     s.add_field("bird", VsfType::u(bird.parse().unwrap_or_else(|_| die("--bird: a number")), false));
     s.add_field("start", VsfType::e(scan_time(&scan.start).unwrap_or_else(|| die("the scan's start is not a time")).et_type().clone()));
+    s.add_field("picture", VsfType::u(picture as usize, false));
     let doc = VsfBuilder::new().add_section_direct(s).build().unwrap_or_else(|e| die(format!("scan: {e:?}")));
     std::fs::write(out.join(SCAN_FILE), doc).unwrap_or_else(|e| die(format!("{SCAN_FILE}: {e}")));
     println!("{} cells written under {} ({} above the base depth)", base.len() + above.len(), out.display(), above.len());
@@ -344,14 +385,20 @@ struct Channel {
     terms: Vec<Term>,
     dark: f32,
     bright: f32,
+    /// What the light between the two ends is multiplied by: 1 unless typed.
+    gain: f32,
 }
 
 /// A channel as typed: `13:320:180` is band 13 with 320 as no light and 180 as full light; `15-13:-4:2` is band 15 less band 13.
 fn channel(spec: &str) -> Channel {
-    let bad = || -> ! { die(format!("{spec}: a channel is VALUE:DARK:BRIGHT, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART")) };
+    let bad = || -> ! { die(format!("{spec}: a channel is VALUE:DARK:BRIGHT or VALUE:DARK:BRIGHT:GAIN, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART")) };
     let parts: Vec<&str> = spec.split(':').collect();
-    let [value, dark, bright] = parts[..] else { bad() };
-    Channel { terms: terms(value).unwrap_or_else(|| bad()), dark: dark.parse().unwrap_or_else(|_| bad()), bright: bright.parse().unwrap_or_else(|_| bad()) }
+    let number = |t: &str| t.parse().unwrap_or_else(|_| bad());
+    match parts[..] {
+        [value, dark, bright] => Channel { terms: terms(value).unwrap_or_else(|| bad()), dark: number(dark), bright: number(bright), gain: 1. },
+        [value, dark, bright, gain] => Channel { terms: terms(value).unwrap_or_else(|| bad()), dark: number(dark), bright: number(bright), gain: number(gain) },
+        _ => bad(),
+    }
 }
 
 /// Trial pictures of one scan, to choose a view from: each named mix is three channels, red, green and blue, written to DIR/NAME.vsf; the bird's whole frame as `disc` draws it, or with `--lat --lon --km` the ground about a place, north up, as the puck would show it.
@@ -427,7 +474,7 @@ fn mix(args: &[String]) {
                 let v = value(&ch.terms, |b| of(b)[i].0, um);
                 let share: f32 = read.iter().map(|&b| of(b)[i].1).product();
                 // Where nothing is held the mean has no value and the share is nothing: no light, said outright, since nothing times no value is no value.
-                let part = (v - ch.dark) / (ch.bright - ch.dark);
+                let part = (v - ch.dark) / (ch.bright - ch.dark) * ch.gain;
                 // A code's light is its square; a share below nothing stays below nothing (its square would not).
                 let light = if share > 0. { if code { part * part.abs() * share } else { part * share } } else { 0. };
                 samples[c * px * px + i] = vsf::colour::convert::delinearize_gamma2tanh_u16_f32(light);
@@ -463,7 +510,7 @@ fn list(args: &[String]) {
     let scan = std::fs::read(dir.join(SCAN_FILE)).unwrap_or_else(|e| die(format!("{SCAN_FILE}: {e}")));
     let fields = mahere_tiles::section_fields(&scan, "sat_scan").unwrap_or_else(|| die("scan.vsf holds no sat_scan"));
     let one = |n: &str| fields.get(n).and_then(|v| v.first()).cloned().unwrap_or_else(|| die(format!("scan.vsf: no {n}")));
-    let (bird, start) = (one("bird"), one("start"));
+    let (bird, start, picture) = (one("bird"), one("start"), one("picture"));
     for d in ["cells", "lists"] {
         std::fs::create_dir_all(out.join(d)).unwrap_or_else(|e| die(format!("{d}: {e}")));
     }
@@ -501,10 +548,12 @@ fn list(args: &[String]) {
         s.add_field("bird", bird.clone());
         s.add_field("face", face.clone());
         s.add_field("start", start.clone());
+        s.add_field("picture", picture.clone());
         s.add_field_multi("cells", entries);
         let doc = VsfBuilder::new().add_section_direct(s).build().unwrap_or_else(|e| die(format!("list: {e:?}")));
         let mut address = bird.flatten();
         address.extend(face.flatten());
+        address.extend(picture.flatten());
         std::fs::write(out.join("lists").join(format!("{}.vsf", mahere_tiles::base64url(&address))), &doc).unwrap_or_else(|e| die(format!("list: {e}")));
         lists += 1;
         most = most.max(doc.len());
@@ -513,7 +562,7 @@ fn list(args: &[String]) {
 }
 
 /// One cell: every texel the mean of sixteen samples of each band's reflectance at the centroids of its grandchild triangles, as Mahere's own imagery bake (`bake_img_filtered`), each sample the scan's nearest; a band with no sample there stays no data (0).
-fn bake_cell(key: CellKey, bands: &[goes::Band], white: f32) -> ImgCell {
+fn bake_cell(key: CellKey, bird: &goes::Band, lights: &(dyn Fn((f64, f64)) -> [Option<f32>; 3] + Sync)) -> ImgCell {
     let (u0, v0, size) = key.uv_rect();
     let d = key.diamond();
     let step = size / TEX as f64;
@@ -528,11 +577,11 @@ fn bake_cell(key: CellKey, bands: &[goes::Band], white: f32) -> ImgCell {
                         let u = u0 + (tx as f64 + (gx as f64 + off) * 0.25) * step;
                         let v = v0 + (ty as f64 + (gy as f64 + off) * 0.25) * step;
                         let (lat, lon) = uv_to_lat_lon(d, u, v);
-                        // Where the bird sees the place, once for the three bands (`bake` checked they share the view).
-                        let Some(angles) = bands[0].angles(lat, lon) else { continue };
-                        for (b, band) in bands.iter().enumerate() {
-                            if let Some(r) = band.at_angles(angles) {
-                                acc[b] += r;
+                        // Where the bird sees the place, once for every band (`bake` checked they share the view).
+                        let Some(angles) = bird.angles(lat, lon) else { continue };
+                        for (b, light) in lights(angles).into_iter().enumerate() {
+                            if let Some(l) = light {
+                                acc[b] += l;
                                 hits[b] += 1;
                             }
                         }
@@ -542,7 +591,7 @@ fn bake_cell(key: CellKey, bands: &[goes::Band], white: f32) -> ImgCell {
                 let planes = [&mut cell.red, &mut cell.green, &mut cell.blue];
                 for (b, plane) in planes.into_iter().enumerate() {
                     if hits[b] > 0 {
-                        plane[i] = tone::roll(tone::IMG_TAG, acc[b] / hits[b] as f32 / white);
+                        plane[i] = tone::roll(tone::IMG_TAG, acc[b] / hits[b] as f32);
                     }
                 }
             }
@@ -556,8 +605,13 @@ fn bake_cell(key: CellKey, bands: &[goes::Band], white: f32) -> ImgCell {
 fn view(args: &[String]) {
     let need = |n: &str| num(args, n).unwrap_or_else(|| die(format!("{n} is needed")));
     let out = arg(args, "--out").unwrap_or_else(|| die("--out FILE.vsf"));
-    let (km, px) = (need("--km"), need("--px") as usize);
-    let v = ferros_sat::View { lat: need("--lat"), lon: need("--lon"), km };
+    let px = need("--px") as usize;
+    // `--km SPAN`, or without it the widest view the bird's disc holds about the place, as the puck draws.
+    let v = match num(args, "--km") {
+        Some(km) => ferros_sat::View { lat: need("--lat"), lon: need("--lon"), km },
+        None => ferros_sat::widest(need("--lat"), need("--lon")).unwrap_or_else(|| die("no bird sees the place well")),
+    };
+    let picture = num(args, "--picture").map_or(ferros_sat::Picture::Daylight, |n| ferros_sat::Picture::from_number(n as usize).unwrap_or_else(|| die("--picture: 0 daylight, 1 emitted, 2 crossover")));
     let (depth, cells) = if let Some(root) = arg(args, "--served") {
         let root = std::path::Path::new(&root);
         let (mut asked, mut bytes) = (0usize, 0usize);
@@ -566,7 +620,7 @@ fn view(args: &[String]) {
             ferros_sat::dial_host();
             ferros_sat::source(r)
         });
-        let g = ferros_sat::gather(&v, px, None, |path| {
+        let g = ferros_sat::gather(&v, picture, px, None, |path| {
             let b = match web.as_mut() {
                 Some(get) => get(path),
                 None => std::fs::read(root.join(path)).ok(),
@@ -604,7 +658,7 @@ fn view(args: &[String]) {
     use vsf::types::BitPackedTensor;
     use vsf::visual::{Encoding, Plane, Primaries, Visual};
     let plane = Plane::encoded("display", "view", px, px, Primaries::Vsf, Encoding::Gamma2Tanh, BitPackedTensor::pack(16, vec![3, px, px], &samples));
-    let v = Visual { title: "satellite daylight layer".into(), text: "Baked cells seen from straight above, north up.".into(), planes: vec![plane], ..Default::default() };
+    let v = Visual { title: format!("satellite {picture:?} picture"), text: "Baked cells seen from straight above, north up.".into(), planes: vec![plane], ..Default::default() };
     let file = v.write().unwrap_or_else(|e| die(format!("visual: {e:?}")));
     std::fs::write(&out, &file).unwrap_or_else(|e| die(format!("{out}: {e}")));
     for (name, v) in ["red", "green", "blue"].into_iter().zip(seen.iter_mut()) {
