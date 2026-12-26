@@ -1913,6 +1913,13 @@ pub mod claim {
     pub fn settle(settings: u64, capsule: &[u8; 32]) -> bool {
         svc(nr::CLAIM, 10, 0, settings, off(capsule.as_ptr()), 0) == 0
     }
+    /// The right code of an offer among the questions ([`asks`]): no right, a kist's offer of an item of the hold to be opened by another kist (ferros_items `kist::Hold::offer`; docs/STORE.md "Handing an item from one kist to another").
+    /// The map takes it under the ticket of the gesture in that kist, reads the offer's kind and gives it (the hold's calls 18 and 19 thru [`super::items_call`] with Settings), then settles it as a question.
+    pub const OFFER: u8 = 0xFF;
+    /// A hand-over reached the running kist whose capsule is `capsule` (kernel op 12), given Settings: its rights' bell rung, so it asks the hold what it was handed. False when no kist of that capsule runs, or without the capability.
+    pub fn handed(settings: u64, capsule: &[u8; 32]) -> bool {
+        svc(nr::CLAIM, 12, 0, settings, off(capsule.as_ptr()), 0) == 0
+    }
     /// The questions' doorbell (kernel op 11), given Settings: a count written into `word` now and each time a kist puts a question or one waiting goes with its kist. False without the capability.
     pub fn asks_doorbell(settings: u64, word: &core::sync::atomic::AtomicU64) -> bool {
         svc(nr::CLAIM, 11, off(word as *const _ as *const u8), settings, 0, 0) == 0
@@ -2779,6 +2786,7 @@ pub fn store_delete_addr(cap: u64, addr: &[u8; 32]) -> Option<bool> {
 pub const STORE_ITEMS: u64 = 1 << 7;
 
 /// One call on the hold: `call` as ferros_items `wire::call` makes it (at most a transfer and its head), the answer's bytes into `reply`; the value (ERR refused, NOTHING gone). ferros_items `kist::Hold` makes the calls; a payload hands it `kist::Sys { cap }` with this grant's token, or calls this.
+/// With Settings as `cap` (the input path, never a kist) the call is the person's side of a hand-over and only that: ferros_items `wire::OP_OFFERED`, `OP_GIVE` and `OP_TAKE_BACK`.
 pub fn items_call(cap: u64, call: &[u8], reply: &mut [u8]) -> u64 {
     svc(nr::STORE, cap, STORE_ITEMS | (reply.len() as u64) << 8, off(call.as_ptr()), call.len() as u64, off(reply.as_mut_ptr()))
 }

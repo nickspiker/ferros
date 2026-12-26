@@ -5905,6 +5905,13 @@ pub fn vault_stamp_items(call: &[u8]) -> Option<Vec<u8>> {
 
 /// ferros_items `wire::OP_USAGE`: what is on the device, read only.
 pub const ITEMS_OP_USAGE: u8 = 16;
+/// ferros_items `wire::OP_OFFER`: a kist offers an item to be opened elsewhere.
+pub const ITEMS_OP_OFFER: u8 = 10;
+/// ferros_items `wire::OP_OFFERED` to `wire::OP_TAKE_BACK`: the person's side of a hand-over, the input path's alone.
+pub const ITEMS_OP_OFFERED: u8 = 18;
+pub const ITEMS_OP_TAKE_BACK: u8 = 20;
+/// The right code of an offer among the questions (`ASKS`): no right of ferros_kist::RIGHTS, a kist's offer of an item (ferros_sys `claim::OFFER`).
+pub const ASK_OFFER: u8 = 0xFF;
 /// The most kists one usage call names (ferros_items `wire::USAGE_KISTS`): each one's domain keys are derived in the call, under the kernel lock.
 pub const ITEMS_USAGE_KISTS: usize = 1 << 6;
 /// The person's list of stowed kists' scope, read by the vault for a usage call's names.
@@ -5937,17 +5944,35 @@ fn items_forward(f: &mut Frame, cur: usize, ep: usize) -> u64 {
         return 0;
     };
     let token = p.read(f.x[0], 32);
-    let held = p.lookup(&token).is_some_and(|i| p.cspace[i].object == Object::Items && p.cspace[i].rights & RIGHT_SEND != 0);
+    let object = p.lookup(&token).filter(|&i| p.cspace[i].rights & RIGHT_SEND != 0).map(|i| p.cspace[i].object);
+    let held = object == Some(Object::Items);
+    // The person's side of a hand-over (docs/STORE.md "Handing an item from one kist to another"): the input path, a system process holding Settings (the map, under the gesture's ticket), settles an offer; its call is stamped as the person's.
+    let persons = !p.kist && object == Some(Object::Settings);
     let (len, call) = (((f.x[1] >> 8) & 0xFF_FFFF) as usize, f.x[3] as usize);
     // WHY: the lengths are the caller's: a call of at least its head and at most one transfer, a reply no larger than the vault answers.
-    let Some(stamp) = items_stamp(p).filter(|_| held && call >= 45 && call <= ITEMS_CALL_MAX && len <= vault_get_max(ep)) else {
+    let sized = call >= 45 && call <= ITEMS_CALL_MAX && len <= vault_get_max(ep);
+    let Some(b) = p.view(f.x[2], call).filter(|_| sized) else {
         f.x[0] = ERR;
         return 0;
     };
-    let Some(b) = p.view(f.x[2], call) else {
+    let op = b[0];
+    let stamp = if persons && (ITEMS_OP_OFFERED..=ITEMS_OP_TAKE_BACK).contains(&op) { Some(items_person_stamp()) } else { items_stamp(p).filter(|_| held) };
+    let Some(stamp) = stamp else {
         f.x[0] = ERR;
         return 0;
     };
+    // A kist's offer waits on the person's side: put among the questions for the map (`ASKS`, the right `ASK_OFFER`), whose bell rings; the map takes it under the ticket of the gesture in that kist, as it takes a question, and settles it (SYS_CLAIM op 10), which rings the offerer's rights' bell.
+    // The vault serves its calls in order, so the offer is in the hold before the map's first call about it.
+    if op == ITEMS_OP_OFFER && p.kist {
+        if let Some(capsule) = p.capsule {
+            let asks = unsafe { &mut *(&raw mut ASKS) };
+            asks.retain(|a| a.0 != p.epoch);
+            let slots = unsafe { &*(&raw const SLOTS) };
+            let (surface, generation) = slots.iter().position(|s| s.owner == p.epoch).map_or((0xFF, 0), |s| (s as u8, slots[s].generation as u8));
+            asks.push((p.epoch, capsule, ASK_OFFER, surface, generation));
+            bell_count(BELL_ASKS);
+        }
+    }
     let Some(doms) = items_domains(b) else {
         f.x[0] = ERR;
         return 0;
@@ -8544,6 +8569,17 @@ fn el0_trap(f: &mut Frame) -> u64 {
                             if let Some(qi) = k().procs.iter().position(|q| matches!(q, Some(q) if q.epoch == epoch && !q.dying)) {
                                 rights_ring(qi);
                             }
+                            0
+                        }
+                        None => NOTHING,
+                    }
+                }
+                // A hand-over reached a running kist (the map gave it an item, ferros_items `give`): the rights' bell of the kist whose capsule is at x3 rung, so it asks the hold what it was handed. 0, or NOTHING when no kist of that capsule runs.
+                12 if !p.kist && matches!(held(f.x[2]), Some(Object::Settings)) => {
+                    let capsule = p.read(f.x[3], 32);
+                    match k().procs.iter().position(|q| matches!(q, Some(q) if q.kist && !q.dying && q.capsule.is_some_and(|c| c[..] == capsule[..]))) {
+                        Some(qi) => {
+                            rights_ring(qi);
                             0
                         }
                         None => NOTHING,

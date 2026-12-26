@@ -266,7 +266,12 @@ Decided (owner, 2026-12-26), for the hand-over from the find page to the kist th
 - **Remembered.** A hand-over is kept, so the receiver opens the item again at its next launch until the person takes it back ("Remembered, yes"; open question 3).
 - **One mechanism.** A kist that wants to hand something over keeps it in the hold first, as its own item ("It should be storing it in the ferros vault under its domain, then we can pass it a direct hash and it just works"): Photon's images on ferros are items Photon made, and an image opened in Photon is handed to Opsin as any item is. No kist serves bytes to another.
 
-Built so far, in ferros_items and host tested over the whole call path (the stamp, the wire, the server, the kist's side): `offer` (op 10), the person's side's `offered`, `give` and `take back` (ops 18 to 20), the kept list (the items domain's `handed` value: the receiver's tag, the item and when it was made), and the receiver's `taken` (op 17). Not built: the kernel's call for the input path and its bell, the map's part under the gesture's ticket (the kists that open the kind, the chooser among several, the receiver started or brought forward), a kist calling `offer` (Kūaha's "open") and one calling `taken` (a receiver), and a page where the person takes a hand-over back.
+Built so far, in ferros_items and host tested over the whole call path (the stamp, the wire, the server, the kist's side): `offer` (op 10), the person's side's `offered`, `give` and `take back` (ops 18 to 20), the kept list (the items domain's `handed` value: the receiver's tag, the item and when it was made), and the receiver's `taken` (op 17). The kernel's part is built too (2026-12-26, not yet run on a device):
+- A kist's `offer` joins the questions waiting for the map (SYS_CLAIM op 9's records, the right code `ferros_sys::claim::OFFER`, G#FF), and the questions' bell rings. The map takes it under the ticket of the gesture in that kist, as it takes a question, and settles it (op 10), which rings the offerer's rights' bell.
+- The map calls the hold as the person: `ferros_sys::items_call` with its Settings capability, for ops 18 to 20 and no other. A kist's call is never stamped so.
+- `ferros_sys::claim::handed` (SYS_CLAIM op 12) rings the rights' bell of a running receiver, so it asks `taken` again.
+
+Not built: the map's part under the gesture's ticket (the kists that open the kind, the chooser among several, `give`, the receiver started or brought forward), a kist calling `offer` (Kūaha's "open") and one calling `taken` (a receiver), and a page where the person takes a hand-over back.
 
 ---
 
