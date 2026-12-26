@@ -174,6 +174,35 @@ impl Band {
         v.is_finite().then_some(v)
     }
 
+    /// A thermal band (its samples brightness temperatures, K) with every sample the temperature of the mean radiance of the samples within `half` of it each way, at the band's own wavelength (Planck's law at one wavelength: a sample's radiance goes as 1 / (e^(x / T) - 1), x = 14387.77 um K over the wavelength).
+    /// For a ratio of two bands, taken after the mean (owner, 2026-12-26: "divide after average"): two bands of one scan lie a few hundredths of a sample apart and are not equally sharp, and at a coast the ratio of single samples draws that as a dark line on one side and a bright one on the other.
+    /// A sample with no value stays none; a neighbour with none is left out of its mean.
+    pub fn widened(&self, half: i64) -> Band {
+        let x = 14387.77 / self.um as f32;
+        let mut refl = vec![f32::NAN; self.refl.len()];
+        for r in 0..self.rows {
+            for c in 0..self.cols {
+                if !self.refl[(r * self.cols + c) as usize].is_finite() {
+                    continue;
+                }
+                let (mut sum, mut held) = (0f64, 0u32);
+                // WHY the two bounds a way: a sample at the window's edge has no neighbour past it, and the index would be before the slice or in another row.
+                for rr in (r - half).max(0)..=(r + half).min(self.rows - 1) {
+                    for cc in (c - half).max(0)..=(c + half).min(self.cols - 1) {
+                        let t = self.refl[(rr * self.cols + cc) as usize];
+                        if t.is_finite() {
+                            sum += 1. / ((x / t).exp() as f64 - 1.);
+                            held += 1;
+                        }
+                    }
+                }
+                // The sample itself holds a value, so the mean is of one at least.
+                refl[(r * self.cols + c) as usize] = x / ((held as f64 / sum) as f32 + 1.).ln();
+            }
+        }
+        Band { a: self.a, b: self.b, h: self.h, lon0: self.lon0, cgms: self.cgms, x: self.x, y: self.y, r0: self.r0, c0: self.c0, rows: self.rows, cols: self.cols, refl, um: self.um }
+    }
+
     /// The mean reflectance factor over rows [r0, r1) and columns [c0, c1) of the window, a sample with no value counted as no light.
     /// Space past the limb holds no value, so a block the limb crosses comes out as the share of it the Earth covers: the limb is smooth at any size, where a mean of only the samples that hold a value drew it as a stair of whole blocks (owner, 2026-12-24: "the edge looks like someone hacked it off with a chisel").
     /// WHY the range test: a caller's rectangle comes from the picture's geometry and may reach past the window; what lies outside is no light, as space is.

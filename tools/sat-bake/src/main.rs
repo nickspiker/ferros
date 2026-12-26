@@ -53,6 +53,9 @@ const AHI_BANDS: [u8; 3] = [5, 4, 1];
 /// The ends are where all but a ten-thousandth of a year's samples of GOES-18 lie (`range`, 48 scans of 2026): 10.3 um's temperature 317.0 to 193.2 K, the 6.2 um ratio 0.08 to 1.38, the 7.3 um ratio 0.23 to 1.17, the 8.4 um ratio 0.82 to 1.26, the 12.3 um ratio 0.70 to 1.03, the 3.9 um ratio turned over 0 to 1.30.
 /// Emitted's red is the two water vapour ratios, each as its share of its range, the 7.3 um one twice less the 6.2 um one, written out as one sum of the ratios and its two ends.
 /// The gains bring a year's mean colour to grey at the mean's own lightness (owner, 2026-12-26: "scale them all so the whitepoint is white"), the mean of the three birds' (GOES-18, GOES-19, Himawari-9: within 4 percent of each other but the 12.3 um channel, where Himawari's band is 12.4 um).
+/// How far each way a ratio's bands are averaged before it is taken, in the bird's samples: one, so the mean of nine (6 km at the point below the bird).
+/// Measured over Baja by day (GOES-18, 2026-12-26 19:30 UTC, the 8.4 um ratio): the ratio's fine detail along strong edges fell by a third with one and by more than half with two; one is under two pixels of the puck's widest view.
+const WIDE: i64 = 1;
 const EMITTED: [&str; 3] = ["-0.76923*8/13+2.12766*10/13:0.459029:1.459029:0.7763", "13:317.0:193.2:1.1276", "11/13:0.82:1.26:1.2127"];
 const CROSSOVER: [&str; 3] = ["15/13:1.03:0.70:1.5755", "11/13:0.82:1.26:1.2235", "~7/13:0:1.30:0.6479"];
 
@@ -99,6 +102,9 @@ fn bake(args: &[String]) {
     if !bands.iter().all(|b| b.same_view(&bands[0])) {
         die("the scan's bands are not of one view: their files disagree on the ellipsoid, the height or the longitude");
     }
+    // Each band a ratio names, as the mean of the samples about each of its own (`Band::widened`): a ratio is taken of these, a band alone of the samples as they are (owner, 2026-12-26: "divide after average").
+    let ratio = |c: &Channel| c.terms.iter().any(|t| t.over.is_some());
+    let wide: Vec<Option<goes::Band>> = numbers.par_iter().zip(&bands).map(|(&n, band)| channels.iter().any(|c| ratio(c) && c.terms.iter().flat_map(Term::bands).any(|b| b == n)).then(|| band.widened(WIDE))).collect();
     let t1 = std::time::Instant::now();
     // A sample's three lights where the bird sees it at scan angles `a`, each None where its bands hold no value there.
     let lights = |a: (f64, f64)| -> [Option<f32>; 3] {
@@ -107,10 +113,13 @@ fn bake(args: &[String]) {
         }
         // A band's value there, no value at all where it holds none: the sum of the parts is then no value either, and the channel has none.
         let of = |b: u8| bands[numbers.iter().position(|&n| n == b).unwrap()].at_angles(a).unwrap_or(f32::NAN);
+        // The same from the widened bands: every band a ratio names has one (`wide`).
+        let of_wide = |b: u8| wide[numbers.iter().position(|&n| n == b).unwrap()].as_ref().unwrap().at_angles(a).unwrap_or(f32::NAN);
         let um = |b: u8| bands[numbers.iter().position(|&n| n == b).unwrap()].um as f32;
         [0, 1, 2].map(|c| {
             let ch = &channels[c];
-            let light = (value(&ch.terms, of, um) - ch.dark) / (ch.bright - ch.dark) * ch.gain;
+            let v = if ratio(ch) { value(&ch.terms, of_wide, um) } else { value(&ch.terms, of, um) };
+            let light = (v - ch.dark) / (ch.bright - ch.dark) * ch.gain;
             light.is_finite().then_some(light)
         })
     };
