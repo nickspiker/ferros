@@ -2752,6 +2752,8 @@ pub static IRQS: &[IrqLine] = &[
     IrqLine { name: "modem-msi", intid: 32 + 416 },
     // The CP's CP2AP_WAKEUP: gpa6-5, EINT 25 of the alive bank (pinctrl-gs.c zuma_pin_alive gpa6 from EINT 20), zuma.h IRQ_ALIVE_EINT25 = SPI 35, level high (the EINT block's own pending bit). What the CP raises when it wants the link back from its idle suspend, when no MSI can come (modem_ctrl_s5100.c ap_wakeup_handler).
     IrqLine { name: "modem-wakeup", intid: 32 + 35 },
+    // The same line on komodo: gpa5-1, EINT 51 of the far alive bank (pinctrl-gs.c zumapro: gpa5 from EINT 50), SPI 61, level high (the device's own tree: gpa5's `interrupts` from G#3C). Given in `modem-wakeup`'s place there (`build_from`). The MSI's line is the same on both boards (the tree: G#1A0).
+    IrqLine { name: "modem-wakeup-komodo", intid: 32 + 61 },
     // The NFC controller's IRQ: gpa7-6, EINT 32 of the alive bank (gpa7 from EINT 26), zuma.h IRQ_ALIVE_EINT32 = SPI 42, level high. For payloads/nfc's wait on the chip instead of reading the pin every millisecond (2026-11-13).
     IrqLine { name: "nfc-irq", intid: 32 + 42 },
     // The Bluetooth UART (APM USI1, serial_18): zuma.h IRQ_APM_USI1_UART_INT_ALIVE, SPI 71, level high. For payloads/bt's wait on received bytes instead of a 4 ms look (2026-11-13).
@@ -12769,6 +12771,8 @@ fn build_from(name: &[u8], mut arc: Arc, code_len: usize, input: &[u8], objects:
             continue;
         }
         for line in lines.iter() {
+            // komodo's CP raises its wakeup on another pin, so another line (IRQS).
+            let line = if *line == "modem-wakeup" && crate::board::komodo() { &"modem-wakeup-komodo" } else { line };
             if !cspace.iter().any(|c| matches!(c.object, Object::Irq(i) if IRQS[i].name == *line)) && TOKENS + 4 + 32 * (cspace.len() + 1) <= PREFS_HI {
                 if let Some(i) = IRQS.iter().position(|l| l.name == *line) {
                     let object = Object::Irq(i);

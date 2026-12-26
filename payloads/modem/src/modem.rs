@@ -947,6 +947,7 @@ fn phy_pwrdn() {
 
 /// Drop the link the way `exynos_pcie_rc_poweroff` does (pcie-exynos-rc.c 4005-4050), which is more than PERST and the LTSSM: the PHY input clock goes back to the oscillator first, and a SOFT_PWR_RESET pulse (ELBI G#3A4 bit 1, 20 us low) runs before the PHY powers down. Without those two the CP's endpoint never retrains (2026-10-20).
 fn link_down() {
+    pme_turn_off();
     PERST.out(false);
     clr(SOC + 0x4000, 0x3);
     wr(ELBI + 0x054, 0);
@@ -955,6 +956,46 @@ fn link_down() {
     us(20);
     wr(ELBI + 0x3A4, v | 2);
     phy_pwrdn();
+}
+
+/// Link drops that sent PME_Turn_Off, those the CP acknowledged, and those that reached L2 (`pme_turn_off`), for the service's line at a CP's crash.
+pub static PME_SENT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub static PME_ACKED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub static PME_L2: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The link told it is going down, before PERST (`exynos_pcie_rc_send_pme_turn_off`, the first step of `exynos_pcie_rc_poweroff` on a link that is up): the exit from L1 asked (ELBI G#6C, and G#3BC's mode bit 0 cleared with bit 4 set), PME_Turn_Off sent (G#118), the endpoint's acknowledgement awaited (IRQ0 bit 29), the message taken back, then the link's L2 awaited (LTSSM G#15).
+/// Each wait is Linux's: 2000 looks 10 us apart, 20 ms; a CP that answers neither is dropped all the same, as there.
+/// Without it komodo's S5400, online, lost PHONE_ACTIVE after the first idle suspend (2026-12-26: the link dropped under it with no word); the S5300 took the bare drop.
+fn pme_turn_off() {
+    use core::sync::atomic::Ordering::Relaxed;
+    // komodo alone for now: husky's and akita's S5300 run with the bare drop, and this step has not been run on either (the Pro was not on the cable, 2026-12-26). Linux sends it on every board; to be tried there and this line removed.
+    if !ferros_sys::komodo() {
+        return;
+    }
+    // WHY the test: Linux sends the message only on a link that is up (LTSSM from recovery G#D to L1 idle G#14); on a link already down there is no one to tell.
+    if !(0xD..=0x14).contains(&(rd(ELBI + 0x2C8) & 0x3F)) {
+        return;
+    }
+    PME_SENT.fetch_add(1, Relaxed);
+    wr(ELBI + 0x06C, 1);
+    wr(ELBI + 0x3BC, rd(ELBI + 0x3BC) & !1 | 1 << 4);
+    wr(ELBI + 0x118, 1);
+    let t = now();
+    while since_us(t) < 20_000 {
+        if rd(ELBI) & 1 << 29 != 0 {
+            PME_ACKED.fetch_add(1, Relaxed);
+            us(10);
+            break;
+        }
+    }
+    wr(ELBI + 0x118, 0);
+    let t = now();
+    while since_us(t) < 20_000 {
+        if rd(ELBI + 0x2C8) & 0x3F == 0x15 {
+            PME_L2.fetch_add(1, Relaxed);
+            break;
+        }
+    }
 }
 
 /// The PHY and the link, up to `tries` attempts: Gen3 x2 as the driver asks for after the ROM stage, then Gen1 x1, alternating. Each attempt is a full PHY configuration with the link dropped in between, and a run that fails them all leaves the PHY up so the next ELBI read does not stall the core.
@@ -2122,22 +2163,50 @@ fn ring_send(link: &mut SitLink, raw: bool, ch: u8, payload: &[u8]) -> Result<()
 /// The link is down because the CP went idle (`Online::step` suspended it, as Android's driver powers the link off then): nothing may go to the CP's BAR until `resume` brings it back.
 static LINK_DOWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// The link's last 32 events for the line at a CP's crash (`trace_text`): when (the counter), what, and CP2AP_WAKEUP and PHONE_ACTIVE as they read then. Written by the service's one thread.
+static mut TRACE: [(u64, u8, u8, u8); 32] = [(0, 0, 0, 0); 32];
+static TRACE_AT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const TRACE_NAMES: [&str; 9] = ["", "suspend", "down", "resume", "up", "resume failed", "ack on a link up", "wake rose", "wake fell"];
+
+fn trace(what: u8) {
+    let k = TRACE_AT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) as usize & 31;
+    unsafe { (*(&raw mut TRACE))[k] = (now(), what, CP2AP_WAKEUP.get() as u8, PHONE_ACTIVE.get() as u8) };
+}
+
+/// The trace, oldest first: each event's age in ms, its name, and the two lines.
+fn trace_text() -> alloc::string::String {
+    let end = TRACE_AT.load(core::sync::atomic::Ordering::Relaxed) as usize;
+    let mut s = alloc::string::String::new();
+    for k in end..end + 32 {
+        let (t, what, wake, active) = unsafe { (*(&raw const TRACE))[k & 31] };
+        if what != 0 {
+            s.push_str(&alloc::format!(" [-A#{} ms {} wake {wake} active {active}]", since_us(t) / 1000, TRACE_NAMES[what as usize]));
+        }
+    }
+    s
+}
+
 /// The CP idle and nothing waiting to go up: AP2CP_WAKEUP low and the link down (s5100_poweroff_pcie: AP2CP_WAKEUP 0, then exynos_pcie_poweroff). The CP raises CP2AP_WAKEUP when it next has something for the AP.
 fn suspend() {
+    trace(1);
     AP2CP_WAKEUP.out(false);
     link_down();
     LINK_DOWN.store(true, core::sync::atomic::Ordering::Relaxed);
+    trace(2);
 }
 
 /// The link back for a CP that raised CP2AP_WAKEUP: AP2CP_WAKEUP high, the link retrained and the endpoint set up again (the boot link cycle's steps), then the link acknowledgement (s5100_poweron_pcie).
 fn resume() -> Result<(), alloc::string::String> {
+    trace(3);
     AP2CP_WAKEUP.out(true);
     ms(5);
     let mut rep = Vec::new();
     if !link_tries(&mut rep, 6) || !endpoint(&mut rep) {
         crate::hw::say(&rep);
+        trace(5);
         return Err(alloc::format!("the link did not come back"));
     }
+    trace(4);
     // The link is back before its acknowledgement is rung: `ring_doorbell` rings nothing while the link is marked down.
     LINK_DOWN.store(false, core::sync::atomic::Ordering::Relaxed);
     unsafe { core::arch::asm!("dsb sy") };
@@ -3374,6 +3443,10 @@ impl Online {
             unsafe { core::arch::asm!("dsb sy") };
             ring_doorbell(DB_LINK_ACK);
             self.link_acks += 1;
+            trace(6);
+        }
+        if wake != self.cp_wake {
+            trace(if wake { 7 } else { 8 });
         }
         // The CP idle (its line low) for 30 ms with nothing waiting to go up in any ring: the link down, as Android's driver does (cp2ap_suspend_work -> s5100_poweroff_pcie, its 30 ms wait and its pending-transmit check). Kept up, the CP sat half-suspended and did not ask for the link when downlink came: a TCP reply waited 32 s (2026-10-31). The service only: the diag stages keep the link as they find it.
         if !wake && self.cp_wake {
@@ -3416,6 +3489,7 @@ impl Online {
         if self.last.2 && !now_s.2 {
             let ago = |t: Option<u64>| t.map_or(alloc::string::String::from("never"), |t| alloc::format!("A#{} ms before", since_us(t) / 1000));
             crate::hw::keep(&alloc::format!("modem: t={} ms: PHONE_ACTIVE fell with the service online: the CP crashed or reset itself; the service goes on and the CP is left as it is. cp2ap_msg G#{:X} cp2ap_status G#{:X}; link down {}, CP2AP_WAKEUP {}, AP2CP_WAKEUP {}; link suspends A#{} (the last {}), acknowledgements A#{} (the last resume {}), sends the CP's wakeup line left unanswered A#{}, doorbells refused A#{}; DL packets A#{}, UL sent A#{}, refused full A#{}; raw rx A#{}/A#{} fmt rx A#{}/A#{} raw tx A#{}/A#{} fmt tx A#{}/A#{} (head/tail)", since_us(t0) / 1000, now_s.0, now_s.1, LINK_DOWN.load(core::sync::atomic::Ordering::Relaxed) as u8, CP2AP_WAKEUP.get() as u8, AP2CP_WAKEUP.get() as u8, self.suspends, ago(self.suspended_at), self.link_acks, ago(self.resumed_at), WAKES_UNANSWERED.load(core::sync::atomic::Ordering::Relaxed), DOORBELLS_REFUSED.load(core::sync::atomic::Ordering::Relaxed), self.packets, self.ul_sent, self.ul_full, rd(RXQ_HEAD), rd(RXQ_TAIL), rd(FMT_RXQ_HEAD), rd(FMT_RXQ_TAIL), rd(TXQ_HEAD), rd(TXQ_TAIL), rd(FMT_TXQ_HEAD), rd(FMT_TXQ_TAIL)));
+            crate::hw::keep(&alloc::format!("modem: link drops told to the CP A#{}, acknowledged A#{}, in L2 A#{}; the link's last events:{}", PME_SENT.load(core::sync::atomic::Ordering::Relaxed), PME_ACKED.load(core::sync::atomic::Ordering::Relaxed), PME_L2.load(core::sync::atomic::Ordering::Relaxed), trace_text()));
         }
         self.last = now_s;
         if probe == SERVICE {
@@ -3958,23 +4032,27 @@ pub fn msi_arm() -> bool {
     true
 }
 
-/// gpa6's external-interrupt words in gpio-alive (pinctrl-gs.c zuma_pin_alive: gpa6's EINT offset G#14; the wakeup block's ECON G#700, EMASK G#900, EPEND G#A00).
-const GPA6_ECON: usize = GPIO_ALIVE + 0x700 + 0x14;
-const GPA6_EMASK: usize = GPIO_ALIVE + 0x900 + 0x14;
-const GPA6_EPEND: usize = GPIO_ALIVE + 0xA00 + 0x14;
+/// CP2AP_WAKEUP's external-interrupt words: ECON, EMASK, EPEND.
+/// husky and akita: gpa6's in gpio-alive (pinctrl-gs.c zuma_pin_alive: gpa6's EINT offset G#14; the wakeup block's ECON G#700, EMASK G#900, EPEND G#A00).
+/// komodo: gpa5's in the far alive block (zumapro: EINT offset 0), which the kernel reaches for this driver (hw.rs `line_bank`).
+fn wake_words() -> [usize; 3] {
+    let base = if ferros_sys::komodo() { K_GPA5 } else { GPIO_ALIVE + 0x14 };
+    [base + 0x700, base + 0x900, base + 0xA00]
+}
 
-/// CP2AP_WAKEUP (gpa6-5) as an external interrupt on both edges (ECON type 4), so a rise (the CP wants the link) and a fall (its idle) each raise SPI 35. The pin's function G#F (EINT); its data word still reads the level (`Pad::get`). Once, before the first wait.
+/// CP2AP_WAKEUP (husky's gpa6-5, komodo's gpa5-1) as an external interrupt on both edges (ECON type 4), so a rise (the CP wants the link) and a fall (its idle) each raise its line (SPI 35, komodo's 61). The pin's function G#F (EINT); its data word still reads the level (`Pad::get`). Once, before the first wait.
 pub fn wakeup_setup() {
     let p = CP2AP_WAKEUP.at().1;
+    let [econ, emask, _] = wake_words();
     CP2AP_WAKEUP.func(0xF);
-    wr(GPA6_ECON, rd(GPA6_ECON) & !(0x7 << (4 * p)) | 4 << (4 * p));
+    wr(econ, rd(econ) & !(0x7 << (4 * p)) | 4 << (4 * p));
     wakeup_arm();
-    wr(GPA6_EMASK, rd(GPA6_EMASK) & !(1 << p));
+    wr(emask, rd(emask) & !(1 << p));
 }
 
 /// CP2AP_WAKEUP's pending edge cleared (write 1 to clear), before its line is acked.
 pub fn wakeup_arm() {
-    wr(GPA6_EPEND, 1 << CP2AP_WAKEUP.at().1);
+    wr(wake_words()[2], 1 << CP2AP_WAKEUP.at().1);
 }
 
 /// `rmnet` WATCH (op 9), the IP stack's doorbell (2026-11-13): one held ask, answered [1] once DL packets wait or the call's state differs from what the last answer saw, [0] when a newer ask replaces it. Until then the stack asked RECV every idle millisecond while the call was up and INFO every second while it was not.

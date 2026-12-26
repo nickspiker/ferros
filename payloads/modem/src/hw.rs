@@ -87,7 +87,8 @@ pub fn win_wr64(a: usize, v: u64) {
 
 /// Whether `a` lies in one of komodo's line banks (modem.rs `K_GPP8` to `K_GPA5`): blocks this driver is not granted, whose modem pins the kernel reaches for it (kernel modem.rs `line_word`, by the grant of the link's controller, the first hardware slot).
 fn line_bank(a: usize) -> bool {
-    ferros_sys::komodo() && matches!(a & !0x1F, 0x1084_0100 | 0x1084_0180 | 0x1084_0220 | 0x10C4_0040 | 0x154E_0000)
+    // The five banks' words, and the wakeup line's three interrupt words in the far alive block (G#700, G#900, G#A00 from gpa5).
+    ferros_sys::komodo() && (matches!(a & !0x1F, 0x1084_0100 | 0x1084_0180 | 0x1084_0220 | 0x10C4_0040 | 0x154E_0000) || matches!(a, 0x154E_0700 | 0x154E_0900 | 0x154E_0A00))
 }
 /// A line bank's word thru the kernel. A refusal is a kernel and a driver out of step, or a word that is no line's: fail loud.
 fn line_word(a: usize, write: Option<u32>) -> u32 {

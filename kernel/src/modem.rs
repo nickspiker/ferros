@@ -51,11 +51,21 @@ const KOMODO_LINES: [(usize, u32, bool); 11] = [
 ];
 
 /// One word of a modem line's bank on komodo (SYS_LINES): read whole, or written in the modem's own pins' bits alone, the rest of the word kept.
-/// None for an address that is no CON, DAT or PUD word of a listed bank, and on any other board.
+/// None for an address that is no CON, DAT or PUD word of a listed bank nor one of the wakeup line's three interrupt words, and on any other board.
 /// Called under the kernel lock: the read and the write back are one step against the kernel's own writers of these banks.
 pub fn line_word(addr: usize, write: Option<u32>) -> Option<u32> {
     if !crate::board::komodo() {
         return None;
+    }
+    // CP2AP_WAKEUP's external-interrupt words (gpa5-1; pinctrl-gs.c zumapro's far alive bank: gpa5 at EINT offset 0, the wakeup block's ECON G#700, EMASK G#900, EPEND G#A00): the pin's own bits alone. EPEND clears on a written 1, so only the pin's bit is ever written there, never the word read back.
+    if let Some(k) = [GPA5 + 0x700, GPA5 + 0x900, GPA5 + 0xA00].iter().position(|&a| a == addr) {
+        let mask: u32 = if k == 0 { 0xF << 4 } else { 1 << 1 };
+        let old = rd(addr);
+        if let Some(v) = write {
+            let keep = if k == 2 { 0 } else { old & !mask };
+            unsafe { core::ptr::write_volatile(addr as *mut u32, keep | v & mask) };
+        }
+        return Some(old);
     }
     let (bank, word) = (addr & !0x1F, addr & 0x1F);
     let mut mask = 0u32;
