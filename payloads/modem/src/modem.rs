@@ -100,6 +100,8 @@ const CFG: usize = 0x40FF_E000;
 const MEM_CPU: u32 = 0x4000_0000;
 const MEM_BUS: u32 = 0x14E0_0000;
 const DOORBELL_BUS: u32 = 0x14E6_0000;
+/// komodo's BAR0, bus and CPU address alike.
+const KOMODO_BAR0: u32 = 0x4040_0000;
 /// The doorbell's CPU address, as s51xx_pcie_probe derives it: window start + (G#14E6_0000 - BAR0's readback). Linux ends up at G#4006_0000 (the census of 2026-10-19 saw the G#1_0000 write there). Set by stage 4.
 static DOORBELL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0x4006_0000);
 const GPIO_ALIVE: usize = 0x154D_0000;
@@ -167,20 +169,27 @@ fn gate_open(v: u32) -> bool {
     !(v & (1 << 20) != 0 && v & (1 << 21) == 0)
 }
 
-/// A GPIO pad: bank base (CON at +0, DAT +4, PUD +8, DRV +C) and pin.
+/// One of the CP's lines, by its place in `PADS`: where it sits differs by board.
 #[derive(Clone, Copy)]
-struct Pad(usize, u32);
+struct Pad(usize);
 impl Pad {
+    /// The line's GPIO pad on this board: bank base (CON at +0, DAT +4, PUD +8, DRV +C) and pin.
+    fn at(self) -> (usize, u32) {
+        PADS[ferros_sys::komodo() as usize][self.0]
+    }
     fn func(self, f: u32) {
-        let c = rd(self.0);
-        wr(self.0, (c & !(0xF << (self.1 * 4))) | (f & 0xF) << (self.1 * 4));
+        let (bank, pin) = self.at();
+        let c = rd(bank);
+        wr(bank, (c & !(0xF << (pin * 4))) | (f & 0xF) << (pin * 4));
     }
     fn pud(self, p: u32) {
-        let c = rd(self.0 + 8);
-        wr(self.0 + 8, (c & !(0xF << (self.1 * 4))) | (p & 0xF) << (self.1 * 4));
+        let (bank, pin) = self.at();
+        let c = rd(bank + 8);
+        wr(bank + 8, (c & !(0xF << (pin * 4))) | (p & 0xF) << (pin * 4));
     }
     fn level(self, high: bool) {
-        if high { set(self.0 + 4, 1 << self.1) } else { clr(self.0 + 4, 1 << self.1) }
+        let (bank, pin) = self.at();
+        if high { set(bank + 4, 1 << pin) } else { clr(bank + 4, 1 << pin) }
     }
     /// Output at `high`: level first, then direction, so it never glitches.
     fn out(self, high: bool) {
@@ -188,7 +197,8 @@ impl Pad {
         self.func(1);
     }
     fn get(self) -> bool {
-        rd(self.0 + 4) & (1 << self.1) != 0
+        let (bank, pin) = self.at();
+        rd(bank + 4) & (1 << pin) != 0
     }
 }
 // MODEM-BOOT-RECON.md section 1 table.
@@ -197,19 +207,34 @@ const GPH1: usize = GPIO_HSI1 + 0x20;
 const GPA0: usize = GPIO_ALIVE;
 const GPA6: usize = GPIO_ALIVE + 0xA0;
 const GPA7: usize = GPIO_ALIVE + 0xC0;
-const CP_PWR: Pad = Pad(GPH1, 2);
-const NRESET: Pad = Pad(GPH1, 7);
-const CP_WRST_N: Pad = Pad(GPH1, 1);
-const AP_ACTIVE: Pad = Pad(GPH1, 0);
-const AP2CP_WAKEUP: Pad = Pad(GPH0, 2);
-const DUMP_NOTI: Pad = Pad(GPH0, 3);
-const PM_WRST_N: Pad = Pad(GPA0, 2);
-const CP2AP_WRST_N: Pad = Pad(GPA0, 1);
-const PS_HOLD: Pad = Pad(GPA6, 4);
-const CP2AP_WAKEUP: Pad = Pad(GPA6, 5);
-const PHONE_ACTIVE: Pad = Pad(GPA7, 0);
-const PERST: Pad = Pad(GPH0, 0);
-const CLKREQ: Pad = Pad(GPH0, 1);
+/// komodo's banks (zumapro-board-cp-s5400-sit.dtsi; places from pinctrl-gs.c's zumapro tables): three in PERIC0, one in PERIC1, the far alive bank.
+/// None of those blocks is granted here: the kernel holds them and lets this driver reach its own pins in them (crate::hw `line_bank`, kernel modem.rs `line_word`).
+const K_GPP8: usize = 0x1084_0100;
+const K_GPP12: usize = 0x1084_0180;
+const K_GPP16: usize = 0x1084_0220;
+const K_GPP21: usize = 0x10C4_0040;
+const K_GPA5: usize = 0x154E_0000;
+/// Every line's pad, husky's and akita's first (the S5300), then komodo's (the S5400), in the order of the names below.
+/// The S5300 has no partial reset line: its place holds no register, and a use of it there stops the driver ("no grant holds register").
+const PADS: [[(usize, u32); 14]; 2] = [
+    [(GPH1, 2), (GPH1, 7), (GPH1, 1), (GPH1, 0), (GPH0, 2), (GPH0, 3), (GPA0, 2), (GPA0, 1), (GPA6, 4), (GPA6, 5), (GPA7, 0), (GPH0, 0), (GPH0, 1), (0, 0)],
+    [(K_GPP12, 2), (K_GPP12, 3), (K_GPP16, 3), (K_GPP16, 2), (K_GPP16, 0), (K_GPP16, 1), (K_GPP8, 3), (GPA7, 3), (K_GPA5, 0), (K_GPA5, 1), (K_GPA5, 2), (GPH0, 0), (GPH0, 1), (K_GPP21, 6)],
+];
+const CP_PWR: Pad = Pad(0);
+const NRESET: Pad = Pad(1);
+const CP_WRST_N: Pad = Pad(2);
+const AP_ACTIVE: Pad = Pad(3);
+const AP2CP_WAKEUP: Pad = Pad(4);
+const DUMP_NOTI: Pad = Pad(5);
+const PM_WRST_N: Pad = Pad(6);
+const CP2AP_WRST_N: Pad = Pad(7);
+const PS_HOLD: Pad = Pad(8);
+const CP2AP_WAKEUP: Pad = Pad(9);
+const PHONE_ACTIVE: Pad = Pad(10);
+const PERST: Pad = Pad(11);
+const CLKREQ: Pad = Pad(12);
+/// komodo alone: AP2CP_PARTIAL_RST_N, which Linux drives high at every power-on (modem_ctrl_s5100.c `power_on_cp`).
+const PARTIAL_RST_N: Pad = Pad(13);
 
 fn cp2ap(rep: &mut Vec<u8>, at: &str) {
     line(rep, alloc::format!("{at}: PS_HOLD {} CP_WRST_N {} WAKEUP {} PHONE_ACTIVE {}\n", PS_HOLD.get() as u8, CP2AP_WRST_N.get() as u8, CP2AP_WAKEUP.get() as u8, PHONE_ACTIVE.get() as u8));
@@ -272,6 +297,9 @@ fn power_on(rep: &mut Vec<u8>, watch: bool) {
     PM_WRST_N.func(1);
     AP_ACTIVE.out(true);
     DUMP_NOTI.out(false);
+    if ferros_sys::komodo() {
+        PARTIAL_RST_N.out(true);
+    }
     wr(IPC + 0x800, 0);
     wr(IPC + 0x804, 0);
     // Off: WAKEUP pulse, then everything low.
@@ -520,7 +548,10 @@ fn endpoint(rep: &mut Vec<u8>) -> bool {
     for (off, v) in [(0x08usize, CFG as u32), (0x0C, 0), (0x10, CFG as u32 + 0x1FFF), (0x14, 0x0100_0000), (0x18, 0), (0x00, 0x4), (0x04, 0x8000_0000)] {
         wr(ATU + off, v);
     }
-    for (off, v) in [(0x200usize, 0u32), (0x208, MEM_CPU), (0x20C, 0), (0x210, MEM_CPU + 0x00FE_FFFF), (0x214, MEM_BUS), (0x218, 0), (0x204, 0x8000_0000)] {
+    // komodo's memory window is the same on both sides (zumapro-pcie.dtsi `ranges`: CPU G#4000_0000 = bus G#4000_0000), husky's is not.
+    let komodo = ferros_sys::komodo();
+    let mem_bus = if komodo { MEM_CPU } else { MEM_BUS };
+    for (off, v) in [(0x200usize, 0u32), (0x208, MEM_CPU), (0x20C, 0), (0x210, MEM_CPU + 0x00FE_FFFF), (0x214, mem_bus), (0x218, 0), (0x204, 0x8000_0000)] {
         wr(ATU + off, v);
     }
     // The CP's endpoint may not answer configuration at once after the link trains: all ones until it does. Up to 256 ms (2026-10-24 night: G#FFFFFFFF 113 µs after L0, twice).
@@ -536,14 +567,29 @@ fn endpoint(rep: &mut Vec<u8>) -> bool {
         line(rep, alloc::format!("not the Samsung CP: stopping\n"));
         return false;
     }
-    cfg_wr(0x10, DOORBELL_BUS);
-    let bar = cfg_rd(0x10);
-    kv(rep, "cp.bar0 readback", bar);
-    let db = MEM_CPU as usize + (DOORBELL_BUS - (bar & !0xF)) as usize;
+    let db = if komodo {
+        // The S5400's BAR0 is a real one, 64 bits and 64 KiB, and the tree names no doorbell address (`pci_db_addr` 0): the doorbell is BAR0's start, where the bus puts it (s51xx_pcie.c, its second branch). Placed where Linux's allocator put it on this device (dmesg of 2026-12-15: "BAR 0: assigned [mem G#40400000-G#4040ffff 64bit]").
+        cfg_wr(0x10, KOMODO_BAR0);
+        cfg_wr(0x14, 0);
+        let bar = cfg_rd(0x10);
+        kv(rep, "cp.bar0 readback", bar);
+        if bar & !0xF != KOMODO_BAR0 {
+            line(rep, alloc::format!("BAR0 did not take its address: stopping\n"));
+            return false;
+        }
+        // Bridge memory window G#4000_0000..G#404F_FFFF.
+        wr(DBI + 0x20, (KOMODO_BAR0 & 0xFFF0_0000) | (MEM_CPU >> 16));
+        KOMODO_BAR0 as usize
+    } else {
+        cfg_wr(0x10, DOORBELL_BUS);
+        let bar = cfg_rd(0x10);
+        kv(rep, "cp.bar0 readback", bar);
+        // Bridge memory window around bus G#14E0_0000..G#14EF_FFFF.
+        wr(DBI + 0x20, (MEM_BUS + 0x000F_0000) | (MEM_BUS >> 16));
+        MEM_CPU as usize + (DOORBELL_BUS - (bar & !0xF)) as usize
+    };
     DOORBELL.store(db, core::sync::atomic::Ordering::Relaxed);
     kv(rep, "doorbell at", db as u32);
-    // Bridge memory window around bus G#14E0_0000..G#14EF_FFFF.
-    wr(DBI + 0x20, (MEM_BUS + 0x000F_0000) | (MEM_BUS >> 16));
     let cmd = cfg_rd(0x4);
     cfg_wr(0x4, cmd | 0x6);
     // MSI capability (s51xx: control G#50, address G#54, data G#58): the MSI page, 4 vectors, enabled; the RC's receiver at the same address.
@@ -574,23 +620,39 @@ fn rom_boot(rep: &mut Vec<u8>) {
         Ok(i) => i,
         Err(e) => return line(rep, alloc::format!("{e}\n")),
     };
-    let mut head = alloc::vec![0u8; 0x1_8000];
-    if let Err(e) = m.read(&ino, 0, &mut head) {
+    // The TOC is the image's first block; each stage's section is then read whole from where the TOC puts it, whatever its size (until 2026-12-26 the first G#18000 bytes were read and BOOT had to lie in them, which komodo's does not).
+    let mut first = alloc::vec![0u8; 4096];
+    if let Err(e) = m.read(&ino, 0, &mut first) {
         return line(rep, alloc::format!("{e}\n"));
     }
-    let Some(boot) = toc(&head[..4096]).into_iter().find(|s| s.name() == "BOOT") else {
+    let sections = toc(&first);
+    let mut names = alloc::string::String::from("TOC:");
+    for s in &sections {
+        names.push_str(&alloc::format!(" {} G#{:X}+G#{:X}", s.name(), s.offset, s.size));
+    }
+    names.push('\n');
+    line(rep, names);
+    let Some(boot) = sections.iter().find(|s| s.name() == "BOOT") else {
         return line(rep, alloc::format!("no BOOT in the TOC\n"));
     };
-    let (o, n) = (boot.offset as usize, boot.size as usize);
-    if o + n > head.len() {
-        return line(rep, alloc::format!("BOOT outside the first G#{:X} bytes\n", head.len()));
+    let mut img = alloc::vec![0u8; boot.size as usize];
+    if let Err(e) = m.read(&ino, boot.offset as u64, &mut img) {
+        return line(rep, alloc::format!("{e}\n"));
     }
-    for (i, w) in head[o..o + n].chunks(4).enumerate() {
-        let mut b = [0u8; 4];
-        b[..w.len()].copy_from_slice(w);
-        wr(ROM_IMG + i * 4, u32::from_le_bytes(b));
-    }
-    line(rep, alloc::format!("BOOT G#{n:X} bytes at G#{ROM_IMG:X}\n"));
+    // The S5300's ROM takes BOOT whole, done at G#3FFF.
+    // The S5400's takes two images in turn, each at the same place (modem_ctrl_s5100.c `start_normal_boot_bl1`, then `start_normal_boot_bootloader`): its first loader, done at G#3FFF, then its bootloader, done at G#FFFF. Both lie in BOOT, the first padded with zeros up to the second.
+    // Where the second starts is read from the image, not written here: its header carries the word "head" (bytes `daeh`) 8 bytes in, and nothing else in BOOT does (komodo's g5400c-251201 radio: one, at G#B408, and Linux's log of that device names the two sizes G#B400 and G#16800, which is that split). Any other count is an image this driver does not know: it stops and says so.
+    let split = if ferros_sys::komodo() {
+        let marks: Vec<usize> = (0..img.len() / 4).map(|k| k * 4).filter(|&k| &img[k..k + 4] == b"daeh").collect();
+        if marks.len() != 1 || marks[0] < 8 {
+            return line(rep, alloc::format!("BOOT holds A#{} bootloader headers, not one: stopping\n", marks.len()));
+        }
+        marks[0] - 8
+    } else {
+        img.len()
+    };
+    let (one, two) = img.split_at(split);
+    let n = rom_image(rep, "BOOT's first image", one);
     // init_control_messages, as captured: srinfo offset, capability offset, capability words, united status (DS detect G#4000).
     wr(IPC + 0x64, 0x40_0000);
     wr(IPC + 0x70, 0xA0);
@@ -614,31 +676,56 @@ fn rom_boot(rep: &mut Vec<u8>) {
     wr(IPC + 0x4, 1);
     unsafe { core::arch::asm!("dsb sy") };
     line(rep, alloc::format!("magic G#{:X} mem_access G#{:X}; rings zeroed\n", rd(IPC), rd(IPC + 0x4)));
+    wr(BOOT_STAGE, 0);
+    let mut last = rom_send(rep, n, 0x3FFF);
+    if last == 0x3FFF && !two.is_empty() {
+        let n = rom_image(rep, "BOOT's second image", two);
+        last = rom_send(rep, n, rom_done());
+    }
+    line(rep, alloc::format!("{}; msi status G#{:X}, cp2ap_msg G#{:X}, err_report G#{:X}\n", if last == rom_done() { "CP ROM DONE" } else { "boot_stage did not reach its end" }, rd(DBI + 0x830), rd(IPC + 0x804), rd(MSI_PAGE + 0x8)));
+    cp2ap(rep, "cp2ap");
+}
+
+/// What boot_stage reads when the CP's ROM has taken all it takes: every stage bit of the S5400's sixteen, of the S5300's fourteen (modem_ctrl.h `BOOT_STAGE_5400_DONE_MASK`, `BOOT_STAGE_5300_DONE_MASK`).
+fn rom_done() -> u32 {
+    if ferros_sys::komodo() { 0xFFFF } else { 0x3FFF }
+}
+
+/// An image into the ROM's image place, a word at a time; its length.
+fn rom_image(rep: &mut Vec<u8>, what: &str, img: &[u8]) -> usize {
+    for (i, w) in img.chunks(4).enumerate() {
+        let mut b = [0u8; 4];
+        b[..w.len()].copy_from_slice(w);
+        wr(ROM_IMG + i * 4, u32::from_le_bytes(b));
+    }
+    line(rep, alloc::format!("{what}: G#{:X} bytes at G#{ROM_IMG:X}\n", img.len()));
+    img.len()
+}
+
+/// The image's place and length told to the CP's ROM and its doorbell rung, then up to four seconds for boot_stage to read `want`; the stage as last read.
+fn rom_send(rep: &mut Vec<u8>, n: usize, want: u32) -> u32 {
     wr(MSI_PAGE + 0x14, ROM_IMG as u32);
     wr(MSI_PAGE + 0x18, 0);
     wr(MSI_PAGE + 0x1C, n as u32);
-    wr(BOOT_STAGE, 0);
     unsafe { core::arch::asm!("dsb sy") };
     ring_doorbell(0x1_0000);
     let t0 = now();
     let mut last = 0xFFFF_FFFFu32;
     let mut trace = alloc::string::String::from("boot_stage:");
     while since_us(t0) < 4_000_000 {
-        
         let s = rd(BOOT_STAGE);
         if s != last {
             trace.push_str(&alloc::format!(" G#{s:X}@A#{}ms", since_us(t0) / 1000));
             last = s;
         }
-        if s == 0x3FFF {
+        if s == want {
             break;
         }
         us(1000);
     }
     trace.push('\n');
     line(rep, trace);
-    line(rep, alloc::format!("{}; msi status G#{:X}, cp2ap_msg G#{:X}, err_report G#{:X}\n", if last == 0x3FFF { "CP ROM DONE (G#3FFF)" } else { "boot_stage did not reach G#3FFF" }, rd(DBI + 0x830), rd(IPC + 0x804), rd(MSI_PAGE + 0x8)));
-    cp2ap(rep, "cp2ap");
+    last
 }
 
 /// `diag modem sN`: stages 0..=N.
@@ -663,8 +750,8 @@ pub fn stages(rep: &mut Vec<u8>, n: u8) {
         return;
     }
     let stage = rd(BOOT_STAGE);
-    if stage != 0x3FFF {
-        return line(rep, alloc::format!("boot_stage G#{stage:X} before the link cycle, not the ROM's G#3FFF: stopping\n"));
+    if stage != rom_done() {
+        return line(rep, alloc::format!("boot_stage G#{stage:X} before the link cycle, not the ROM's G#{:X}: stopping\n", rom_done()));
     }
     if !link_cycle(rep) || n < 7 {
         return;
@@ -1184,10 +1271,20 @@ fn download(rep: &mut Vec<u8>, seq_out: &mut Option<u16>) {
     }
     // MAIN, VSS and APM from the TOC, and the reader started on their bytes (`Feed`): it reads ahead thru the opening pause.
     let mut secs = Vec::new();
-    for name in ["MAIN", "VSS", "APM"] {
-        match toc.iter().find(|s| s.name() == name) {
-            Some(s) => secs.push((name, s)),
-            None => return line(rep, alloc::format!("{name}: not in the TOC\n")),
+    if ferros_sys::komodo() {
+        // The S5400's bootloader takes the image's sections in the TOC's own order, each under its TOC number (cbd's `load_cp_image_by_stage`; komodo's TOC: PSP 2, MAIN 3, APM 4, VSS 5, DBGCORE 6): every entry after BOOT that lies in modem.bin (an offset), but INFO, which the CP sends and no one loads. MAIN alone sent after the TOC went unanswered (2026-12-26).
+        for s in toc.iter().filter(|s| s.offset != 0 && !matches!(s.name(), "BOOT" | "INFO")) {
+            secs.push((s.name(), s));
+        }
+        if secs.is_empty() {
+            return line(rep, alloc::format!("no section to load in the TOC\n"));
+        }
+    } else {
+        for name in ["MAIN", "VSS", "APM"] {
+            match toc.iter().find(|s| s.name() == name) {
+                Some(s) => secs.push((name, s)),
+                None => return line(rep, alloc::format!("{name}: not in the TOC\n")),
+            }
         }
     }
     let lo = secs.iter().map(|(_, s)| s.offset as u64).min().unwrap();
@@ -1238,19 +1335,24 @@ fn download(rep: &mut Vec<u8>, seq_out: &mut Option<u16>) {
             let mut b = alloc::vec::Vec::new();
             b.extend_from_slice(&0u16.to_le_bytes());
             b.extend_from_slice(&s.crc.to_le_bytes());
-            // Its answer is G#C3n0, not the G#C3n1 the generic Axxx → Cxxx rule gives (cbd waits for C320 after A321; 2026-10-24 night it came).
-            if let Err(e) = send_frame(&mut seq, 0xA321, &b) {
+            // Its answer is G#C3n0, not the G#C3n1 the generic Axxx → Cxxx rule gives (cbd waits for C320 after A321; 2026-10-24 night it came). n is MAIN's TOC number: 2 on the S5300, 3 on the S5400.
+            let n = ((s.id & 0xF) << 4) as u16;
+            if let Err(e) = send_frame(&mut seq, 0xA301 | n, &b) {
                 return line(rep, alloc::format!("MAIN CRC: {e}\n"));
             }
             match recv_frame(4000) {
-                Ok(0xC320) => line(rep, alloc::format!("MAIN CRC accepted (G#C320)\n")),
-                Ok(c) => return line(rep, alloc::format!("MAIN CRC: got G#{c:04X}, expected G#C320\n")),
+                Ok(c) if c == 0xC300 | n => line(rep, alloc::format!("MAIN CRC accepted (G#{c:04X})\n")),
+                Ok(c) => return line(rep, alloc::format!("MAIN CRC: got G#{c:04X}, expected G#{:04X}\n", 0xC300 | n)),
                 Err(e) => return line(rep, alloc::format!("MAIN CRC: {e}\n")),
             }
         }
     }
     drop(feed);
     line(rep, alloc::format!("read beside the frames: G#{:X} bytes in A#{} partition reads of up to G#{FEED_CHUNK:X}, A#{} ms of the reader's time\n", hi - (lo & !0xFFF), FEED_CALLS.load(core::sync::atomic::Ordering::Relaxed), FEED_TICKS.load(core::sync::atomic::Ordering::Relaxed) * 1000 / crate::hw::freq()));
+    if ferros_sys::komodo() {
+        // Not yet: the S5400 takes an RF configuration (RF_CFG, TOC number 7, a file the image's hardware_config.json picks by the board's fields) before its NV, and the NV under other numbers (8, 9 and the replay region after). Unsent until that order is measured.
+        return line(rep, alloc::format!("the image's sections are loaded; RF_CFG and the NV are not sent on komodo yet: stopping\n"));
+    }
     // The three NV sections in the captured order (NV_NORM 5, NV_PROT 6, REPLAY sent as section 7), straight from the f2fs files; their contents are never logged.
     for (path, id, v) in &nv {
         let r = send_section(rep, &mut seq, *id, v.len() as u32, |off, out| {
@@ -3641,7 +3743,7 @@ fn up_phases(rep: &mut Vec<u8>, marks: &mut Vec<(&'static str, u64)>) -> bool {
     LINK_DOWN.store(false, core::sync::atomic::Ordering::Relaxed);
     marks.push(("link up", now()));
     rom_boot(rep);
-    if rd(BOOT_STAGE) != 0x3FFF {
+    if rd(BOOT_STAGE) != rom_done() {
         return false;
     }
     marks.push(("CP ROM done", now()));
@@ -3731,7 +3833,7 @@ const GPA6_EPEND: usize = GPIO_ALIVE + 0xA00 + 0x14;
 
 /// CP2AP_WAKEUP (gpa6-5) as an external interrupt on both edges (ECON type 4), so a rise (the CP wants the link) and a fall (its idle) each raise SPI 35. The pin's function G#F (EINT); its data word still reads the level (`Pad::get`). Once, before the first wait.
 pub fn wakeup_setup() {
-    let p = CP2AP_WAKEUP.1;
+    let p = CP2AP_WAKEUP.at().1;
     CP2AP_WAKEUP.func(0xF);
     wr(GPA6_ECON, rd(GPA6_ECON) & !(0x7 << (4 * p)) | 4 << (4 * p));
     wakeup_arm();
@@ -3740,7 +3842,7 @@ pub fn wakeup_setup() {
 
 /// CP2AP_WAKEUP's pending edge cleared (write 1 to clear), before its line is acked.
 pub fn wakeup_arm() {
-    wr(GPA6_EPEND, 1 << CP2AP_WAKEUP.1);
+    wr(GPA6_EPEND, 1 << CP2AP_WAKEUP.at().1);
 }
 
 /// `rmnet` WATCH (op 9), the IP stack's doorbell (2026-11-13): one held ask, answered [1] once DL packets wait or the call's state differs from what the last answer saw, [0] when a newer ask replaces it. Until then the stack asked RECV every idle millisecond while the call was up and INFO every second while it was not.

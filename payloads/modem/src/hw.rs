@@ -80,9 +80,22 @@ pub fn win_wr64(a: usize, v: u64) {
     match window(a) { (0, o) => Pktproc::write64(o, v), (1, o) => Ipc::write64(o, v), (_, o) => Msi::write64(o, v) }
 }
 
+/// Whether `a` lies in one of komodo's line banks (modem.rs `K_GPP8` to `K_GPA5`): blocks this driver is not granted, whose modem pins the kernel reaches for it (kernel modem.rs `line_word`, by the grant of the link's controller, the first hardware slot).
+fn line_bank(a: usize) -> bool {
+    ferros_sys::komodo() && matches!(a & !0x1F, 0x1084_0100 | 0x1084_0180 | 0x1084_0220 | 0x10C4_0040 | 0x154E_0000)
+}
+/// A line bank's word thru the kernel. A refusal is a kernel and a driver out of step, or a word that is no line's: fail loud.
+fn line_word(a: usize, write: Option<u32>) -> u32 {
+    let v = ferros_sys::modem_line(cap(S_HW), a as u64, write);
+    assert!(v != ferros_sys::ERR, "the kernel refused the modem line word G#{a:X}");
+    v as u32
+}
 pub fn rd(a: usize) -> u32 {
     if in_window(a) {
         return win_rd32(a);
+    }
+    if line_bank(a) {
+        return line_word(a, None);
     }
     let (slot, off) = block(a);
     ferros_sys::mmio_read(cap(slot), off) as u32
@@ -91,6 +104,10 @@ pub fn rd(a: usize) -> u32 {
 pub fn wr(a: usize, v: u32) {
     if in_window(a) {
         return win_wr32(a, v);
+    }
+    if line_bank(a) {
+        line_word(a, Some(v));
+        return;
     }
     let (slot, off) = block(a);
     ferros_sys::mmio_write(cap(slot), off, v);

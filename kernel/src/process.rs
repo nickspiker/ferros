@@ -2443,6 +2443,9 @@ const SYS_CENSUS: u64 = 54;
 /// Op 3, the identity service: the identity's level and mute for one kist, x1 a node in the caller's arc (`NODE` bytes: [thing 32][down u8][muted u8]) → 0 or ERR.
 /// Nothing here hands a value of this device's to the identity service: settings flow identity to device only.
 const SYS_FOLLOW: u64 = 55;
+/// komodo's modem lines (modem.rs `line_word`): x0 the caller's grant of the modem link's controller (`pcie0-elbi`), which only the modem driver holds; x1 the word's address; x2 1 to write, 0 to read; x3 the value.
+/// → the word as it read before any write, or ERR without that grant, for a word that is not a modem line's, and on a board whose driver holds its lines' blocks itself.
+const SYS_LINES: u64 = 56;
 
 /// Whether `p` is the process that owes proof `what` (ferros_kist::proving `WHO`): the system process of that name, never a kist, holding what only that service is given: the GPU service its blocks' window (`arena`), the display its endpoint's receive right, the attest screen the Unlock capability.
 fn proved_by(p: &Process, what: u64) -> bool {
@@ -8771,6 +8774,15 @@ fn el0_trap(f: &mut Frame) -> u64 {
         SYS_CENSUS => {
             // It lets the kernel lock go between its holds (census.rs): no reference into the tables taken above is used after it. Its vault ops are a call on the vault process, the caller parked for the reply as for a forwarded store call.
             census::syscall(f, cur)
+        }
+        SYS_LINES => {
+            let token = p.read(f.x[0], 32);
+            let holds = matches!(p.lookup(&token).map(|i| p.cspace[i].object), Some(Object::Hardware(g)) if HARDWARE[g].name == "pcie0-elbi");
+            f.x[0] = match holds.then(|| crate::modem::line_word(f.x[1] as usize, (f.x[2] == 1).then_some(f.x[3] as u32))).flatten() {
+                Some(v) => v as u64,
+                None => ERR,
+            };
+            0
         }
         SYS_FOLLOW => {
             let settings = |at: u64| {

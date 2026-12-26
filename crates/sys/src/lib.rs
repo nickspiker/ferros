@@ -118,6 +118,7 @@ pub mod nr {
     pub const PROVED: u64 = 53;
     pub const CENSUS: u64 = 54;
     pub const FOLLOW: u64 = 55;
+    pub const LINES: u64 = 56;
 }
 
 /// A boot slot proving itself before the kernel marks it successful (kernel proving.rs, SYS_PROVED; ferros_kist::proving has the rules; docs/BOOT.md "The slot proves itself"): each proof is one event, said once by the system process whose job it is, and taken from no other.
@@ -3632,6 +3633,16 @@ pub fn caller_alive(token: &[u8; 32]) -> Option<bool> {
 /// Read a 32-bit register of a hardware grant (ERR if the offset is unaligned or outside it).
 pub fn mmio_read(cap: u64, offset: u64) -> u64 {
     svc(nr::MMIO_READ, cap, offset, 0, 0, 0)
+}
+
+/// One word of a modem line's bank on komodo (kernel modem.rs `line_word`): `cap` the grant of the modem link's controller, `addr` the word's address, `write` the value to put in the modem's own pins' bits.
+/// The word as it read before any write, or ERR.
+pub fn modem_line(cap: u64, addr: u64, write: Option<u32>) -> u64 {
+    let (writes, value) = match write {
+        Some(v) => (1, v as u64),
+        None => (0, 0),
+    };
+    svc(nr::LINES, cap, addr, writes, value, 0)
 }
 
 /// Write a 32-bit register of a hardware grant.

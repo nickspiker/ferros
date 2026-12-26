@@ -20,6 +20,68 @@ fn line(rep: &mut Vec<u8>, s: alloc::string::String) {
 }
 
 // ---------------------------------------------------------------------------
+// komodo's modem lines (zumapro-board-cp-s5400-sit.dtsi; bank places from pinctrl-gs.c `zumapro_pin_peric0`, `zumapro_pin_peric1`, `zumapro_pin_far`).
+// On husky every line of the CP sits in two blocks the driver holds whole (gpio-hsi1, gpio-alive). On komodo eleven of them sit in three blocks shared with other parts (PERIC0: the touch controller's reset, the buses; PERIC1; the far alive bank), so the driver is not given those blocks: it reaches these pins and no others thru SYS_LINES.
+// A bank is three words here: CON at +0 (4 bits a pin), DAT at +4 (1 bit a pin), PUD at +8 (4 bits a pin).
+
+const GPP8: usize = 0x1084_0100;
+const GPP12: usize = 0x1084_0180;
+const GPP16: usize = 0x1084_0220;
+const GPP21: usize = 0x10C4_0040;
+const GPA5: usize = 0x154E_0000;
+
+/// Each line: its bank, its pin, and whether the AP drives it (the CP's own lines are read only: their DAT bit is never written).
+const KOMODO_LINES: [(usize, u32, bool); 11] = [
+    // AP2CP_WAKEUP, DUMP_NOTI, AP_ACTIVE (the tree's pda_active), CP_WRST_N.
+    (GPP16, 0, true),
+    (GPP16, 1, true),
+    (GPP16, 2, true),
+    (GPP16, 3, true),
+    // CP_PWR, NRESET.
+    (GPP12, 2, true),
+    (GPP12, 3, true),
+    // PM_WRST_N.
+    (GPP8, 3, true),
+    // PARTIAL_RST_N.
+    (GPP21, 6, true),
+    // PS_HOLD, CP2AP_WAKEUP, PHONE_ACTIVE.
+    (GPA5, 0, false),
+    (GPA5, 1, false),
+    (GPA5, 2, false),
+];
+
+/// One word of a modem line's bank on komodo (SYS_LINES): read whole, or written in the modem's own pins' bits alone, the rest of the word kept.
+/// None for an address that is no CON, DAT or PUD word of a listed bank, and on any other board.
+/// Called under the kernel lock: the read and the write back are one step against the kernel's own writers of these banks.
+pub fn line_word(addr: usize, write: Option<u32>) -> Option<u32> {
+    if !crate::board::komodo() {
+        return None;
+    }
+    let (bank, word) = (addr & !0x1F, addr & 0x1F);
+    let mut mask = 0u32;
+    let mut listed = false;
+    for &(b, pin, driven) in KOMODO_LINES.iter() {
+        if b != bank {
+            continue;
+        }
+        listed = true;
+        mask |= match word {
+            0 | 8 => 0xF << (pin * 4),
+            4 if driven => 1 << pin,
+            _ => 0,
+        };
+    }
+    if !listed || !matches!(word, 0 | 4 | 8) {
+        return None;
+    }
+    let old = rd(addr);
+    if let Some(v) = write {
+        unsafe { core::ptr::write_volatile(addr as *mut u32, old & !mask | v & mask) };
+    }
+    Some(old)
+}
+
+// ---------------------------------------------------------------------------
 // The handover block: `struct t_handover_block_info` (modem_prj.h 179-196), G#A1 bytes at ap2cp_handover_block_info (IPC+G#82C), which cbd fills before the boot (`update_handover_block_info`, decoded from cbd's own symbols 2026-10-29; both captures show its memcpy first of all). It tells the CP which board it is in, so it can pick its RF configuration. Layout and sources, for a normal boot of a user build:
 //   G#00 version 1 · G#04 project_id = cdt[0] (platform) · G#08 revision = `hwinfo` from hardware_config.json · G#0C major_id = cdt[3] · G#10 minor_id = cdt[4] · G#14 modem_sku = cdt[6] · G#18 modem_hw = cdt[7] · G#1C cpinfo0 = 0 (set only for factory boot modes) · G#20 cpinfo1 = 0 (set only after an EFS clear) · G#24 cpinfo2 = /chosen/config/modem_flag · G#28 rf_sub = cdt[8] · G#2C rf_config = `rfid` from hardware_config.json, else /chosen/plat/rfid · G#30, G#34, G#38 reserved = cdt[1], cdt[2], cdt[5] · G#3C reserved = 0 (user build) · G#40, G#50 cpid = /chosen/config/imei1, imei2 (16 bytes each) · G#60 cpsig = /mnt/vendor/persist/modem/cpsha (64 bytes), then a NUL.
 // cdt[] is the bootconfig's `androidboot.cdt_hwid`, read by cbd as "0x%04x%02x%02x%04x%02x%02x%02x%02x%04x%08x". husky's radio build carries no hardware_config.json (its /images/default holds modem.bin, uecap, pw_token_db and confpack), so cbd's lookup finds nothing: revision stays 0 and rf_config comes from the device tree, as here.
