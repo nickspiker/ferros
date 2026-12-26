@@ -4353,6 +4353,11 @@ pub fn bind_identity(cap: u64) -> bool {
     svc(nr::UNLOCK, cap, 3, 0, 0, 0) == 0
 }
 
+/// The fleet locked this device out (the identity service alone, SYS_UNLOCK op 38): attest at boot off, its kept seed deleted, the identity locked and the attest screen up for the handle. True when done.
+pub fn locked_out_identity(cap: u64) -> bool {
+    svc(nr::UNLOCK, cap, 38, 0, 0, 0) == 0
+}
+
 /// Release the device (a completed departure): every identity entry deleted, the binding gone. True when done.
 pub fn release_identity(cap: u64) -> bool {
     svc(nr::UNLOCK, cap, 4, 0, 0, 0) == 0

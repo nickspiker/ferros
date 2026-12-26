@@ -1284,6 +1284,13 @@ fn store_unlock_held(op: u8, seed: Option<&[u8; 32]>) -> Result<u64, ()> {
         },
         // 18: whether `seed` (a handle typed again just now) is the person present's (`retype_matches`, compared in registers): 1 it is, 0 it is not; Err while nobody is present. Nothing written. The first step of a removal (process.rs op 15).
         (18, Some(s)) => st.retype_matches(s).map(|m| m as u64).map_err(|_| ()),
+        // 38 the fleet locked this device out (process.rs SYS_UNLOCK op 38): the seed kept for unlock at boot deleted and the identity locked. The lock stands even when the delete fails (said, and the preference is off, so the next boot deletes it).
+        (38, _) => {
+            let kept = st.forget_kept();
+            st.lock();
+            crate::flashlog::line(if kept.is_ok() { "identity locked: the fleet locked this device out; the seed kept for attest at boot is deleted, the handle is asked for" } else { "identity locked: the fleet locked this device out; the seed kept for attest at boot could NOT be deleted now (the next boot deletes it, attest at boot being off)" });
+            Ok(0)
+        }
         // 4 an unbind the fleet consented to (process.rs op 4, with the person's approve held) and a shred (op 15's shred bit), each then restarting at the attest screen; 19 an unbind carried out by op 15 (the handle typed again matched, the approve held), then the power off (`RELEASE_OFF`). Each is gated in process.rs; here the act itself: the secret renewed (`renew`: the identity locked, its keys wiped from memory, one write), nothing deleted and nothing dropped (owner, 2026-11-24: "Sand on a beach my friend."). Until 2026-11-24 this deleted every identity entry and sent the vault process a drop of every domain of the person's.
         (4 | 19, _) => {
             if st.renew().is_err() {

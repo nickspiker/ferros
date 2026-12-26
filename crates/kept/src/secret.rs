@@ -107,10 +107,30 @@ pub fn follow(on: bool, keeping: bool) -> Follow {
     }
 }
 
+/// Whether a device its fleet has locked out locks itself now (payloads/fgtw `lockout_step`): `locked`, the chain just adopted has it locked out; `auto`, attest at boot is on; `before`, what the chain looked at before with the same roots said, None when this is the first.
+/// With attest at boot on nobody typed the handle, so it locks whenever the chain says so. With it off the handle was typed this boot, and it locks only when the news comes while it is open: a handle typed on a device already locked out leaves it open, or it could never be opened again.
+pub fn locks_itself(locked: bool, auto: bool, before: Option<bool>) -> bool {
+    locked && (auto || before == Some(false))
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
+
+    /// A device locked out locks itself with attest at boot on, or when the news comes while it is open; never when it is not locked out, and never at the first chain after a typed handle.
+    #[test]
+    fn a_locked_out_device_locks_itself() {
+        for auto in [false, true] {
+            for before in [None, Some(false), Some(true)] {
+                assert!(!locks_itself(false, auto, before), "a live device never locks itself");
+                assert!(locks_itself(true, true, before), "attest at boot on: locked whenever the chain says so");
+            }
+        }
+        assert!(locks_itself(true, false, Some(false)), "the news while open");
+        assert!(!locks_itself(true, false, None), "a handle typed on a device already locked out");
+        assert!(!locks_itself(true, false, Some(true)), "already known with these roots");
+    }
 
     const KINDS: [Kind; 5] = [Kind::HandleProof, Kind::IdentitySeed, Kind::FleetKey, Kind::WallpaperSeed, Kind::WallpaperMade];
 

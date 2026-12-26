@@ -8090,6 +8090,22 @@ fn el0_trap(f: &mut Frame) -> u64 {
                             ERR
                         }
                     }
+                    // Op 38, the fleet locked this device out (owner, 2026-12-24: "remote lock, does that disable auto-attest and prompt for the handle on the locked device?"): the identity service alone (`fgtw` by name, never a kist), when the chain it adopted has this device locked out (payloads/fgtw `lockout_step`).
+                    // Attest at boot goes off and is kept so, the kept seed is deleted, the identity is locked and the attest screen started again: the device asks for the handle from then on.
+                    // It only tightens, as the Security page's lock (op 21), so it needs no approve and no person present.
+                    38 => {
+                        if !p.kist && p.name.as_slice() == b"fgtw" {
+                            set_pref_locked(PREF_UNLOCK_AT_BOOT, 0);
+                            keep_settings();
+                            APPROVED.store(0, core::sync::atomic::Ordering::Release);
+                            let r = unlock(38, None).unwrap_or(ERR);
+                            APPROVE_RESTART.store(true, core::sync::atomic::Ordering::Release);
+                            crate::machine::wake();
+                            r
+                        } else {
+                            ERR
+                        }
+                    }
                     // Op 11: the identity's doorbell, x2 a word in the caller's arc (8-aligned, as SYS_WAIT takes one).
                     // The state as op 0 answers it, with a change count above bit 8 (`ID_WORD`), is written there now and at every change, waking whatever of the process waits on it (`identity_ring`, one of the bells).
                     // The state is read live first, so an unlock at boot (before any bell existed) is in the first word.

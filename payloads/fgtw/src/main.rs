@@ -672,6 +672,10 @@ struct Client {
     sec: Option<security::Sec>,
     /// Roots were handed in since an approved revoke or reinstatement was last looked for: looked for once, as soon as this device is a bound member holding the fleet key (`security_step`).
     sec_check: bool,
+    /// The chain held changed since this device last looked for itself among the locked out (`lockout_step`).
+    lock_check: bool,
+    /// Whether the chain last looked at had this device locked out, for the roots in hand: None before any chain was looked at with them.
+    lock_seen: Option<bool>,
     /// The chain's ops said on the console so far (`note_members`): its whole history the first time this run adopts one, then each op added after.
     chain_seen: usize,
     pt: Pt,
@@ -845,6 +849,7 @@ impl Client {
     fn keep_chain(&mut self, chain: &[u8]) {
         self.chain_held.clear();
         self.chain_held.extend_from_slice(chain);
+        self.lock_check = true;
         self.persist_set(b"chain", chain);
     }
 
@@ -933,6 +938,7 @@ impl Client {
                         self.bound = bound;
                         self.note_members(&blob);
                         self.chain_held = chain.clone();
+                        self.lock_check = true;
                         self.log.put(b"fgtw: chain held, ");
                         self.log.dec(blob.ops.len() as u64);
                         self.log.put(if bound { b" op(s), this device is a member" } else { b" op(s), this device is not in it" });
@@ -1309,6 +1315,29 @@ impl Client {
             Some(m) => m,
             None => self.members.clone(),
         }
+    }
+
+    /// This device, locked out by its fleet (a revoke on another device's Security page), locks itself and asks for the handle (owner, 2026-12-24: "remote lock, does that disable auto-attest and prompt for the handle on the locked device?"; 2026-12-25, of its reach: "the moment it does go back online").
+    /// Looked at once for every chain adopted. With attest at boot on the device opened with no handle typed, so it is locked whenever the chain says so (kernel SYS_UNLOCK op 38: attest at boot off, the kept seed deleted, the identity locked, the attest screen up).
+    /// With it off the handle was typed this boot: the device is locked only when the news comes while it is open (a chain looked at with these roots had it live, and this one has it locked out). A handle typed on a device already locked out leaves it open, or it could never be opened to be read or reinstated.
+    /// It reaches a device only once it has a network; the kernel's lock wipes what this service holds (`locked_out`).
+    fn lockout_step(&mut self) {
+        if !self.lock_check {
+            return;
+        }
+        self.lock_check = false;
+        if self.hp.is_none() || self.chain_held.is_empty() {
+            return;
+        }
+        let locked = self.fleet_locked().contains(&self.me);
+        let before = self.lock_seen.replace(locked);
+        let auto = ferros_sys::pref(ferros_sys::PREF_UNLOCK_AT_BOOT) == 1;
+        if !ferros_kept::secret::locks_itself(locked, auto, before) {
+            return;
+        }
+        let done = ferros_sys::locked_out_identity(cap(unsafe { GRANTS }, S_UNLOCK));
+        self.log.put(if done { b"fgtw: the fleet locked this device out: attest at boot off, the identity locked, the handle asked for".as_slice() } else { b"fgtw: the fleet locked this device out, and the kernel did NOT lock it" });
+        self.log.line();
     }
 
     /// The members of the chain held here that it has locked out (`chain_held`; none when it does not fold).
@@ -1764,6 +1793,8 @@ impl Client {
         self.fleet_rev = 0;
         self.members.clear();
         self.chain_held.clear();
+        self.lock_check = false;
+        self.lock_seen = None;
         self.offered.clear();
         self.select_waiting = None;
         self.selected_by = None;
@@ -3111,6 +3142,7 @@ impl Client {
             self.remove_step(t);
             // An approved revoke or reinstatement (security.rs), looked for once after the roots came back.
             self.security_step();
+            self.lockout_step();
             lap.mark(b"depart_work");
             busy |= self.facets_now(&mut lap);
             // Sponsoring (add.rs): the radios listening for newcomers and for a departure's tap, the add machine's deadline, and its slow work (signing, the registry's read, the bind, the grow), here in the loop and never inside a call another process waits on.
@@ -3499,7 +3531,7 @@ extern "C" fn work(_: u64) -> ! {
     // What peers' transfers may hold here (photon_core `bound_inbound`): a SPEC asks up to 4 MiB and its buffer is made whole at once, a sender has 26 letters, and this heap is 8 MiB. The largest frame this service takes is a fleet chain (A#225840 bytes at 30 ops on the Pro, 2026-11-22, about 7.5 KB an op), so 2 MiB for one leaves room for about 270 ops, and half the heap for all in flight together.
     pt.bound_inbound(IN_MOST, IN_BUDGET);
     let given = unsafe { GIVEN };
-    let mut c = Client { log, udp, keys, me, asked: [[0; 32]; 2], identity_seed: None, hp: None, bound: false, fleet_key: None, fleet_rev: 0, unhandled_said: Vec::new(), lock_epoch: 0, members: Vec::new(), chain_seen: 0, pt, sponsors: Vec::new(), request_t: 0, request_frame: Vec::new(), join_confirmed: false, owner_asked: false, owner_due_us: 0, holder: 0, holder_asked: false, request: None, request_posted: 0, registry_asked: false, registry_due_us: 0, radios_on: false, radios_last: None, radios_missed: false, radios_at: 0, dep: depart::Departing::new(), removing: None, sec: None, sec_check: false, net_up: false, offline_looks: 0, last_beacon_us: 0, last_ping_us: 0, last_words_us: 0, persist: false, chain_held: Vec::new(), verdict: V_NONE, last_lookup_us: 0, seed_heard_us: 0, join_checked_us: 0, seed_ip: None, given, given_asked_t: 0, held: core::cell::RefCell::new(fgtw::held::HeldChains::new()), held_fan: core::cell::RefCell::new(fgtw::held::HeldFanouts::new()), add: add::Sponsoring::new(), listening: (false, false), depart_shown: false, listen_pass: 0, listen_said: (255, 255), offered: Vec::new(), select_waiting: None, selected_by: None, entry: 0, space: space::SpaceSync::new(), watchers: Vec::new(), watch_gen: 0, watch_seen: Vec::new(), fgtw_asked_us: 0, facets: facets::Facets::new(), capsules: capsule::Capsules::default(), sessions: session::Sessions::new(me), announce: announce::Announce::new(), declare_seen: None };
+    let mut c = Client { log, udp, keys, me, asked: [[0; 32]; 2], identity_seed: None, hp: None, bound: false, fleet_key: None, fleet_rev: 0, unhandled_said: Vec::new(), lock_epoch: 0, members: Vec::new(), chain_seen: 0, pt, sponsors: Vec::new(), request_t: 0, request_frame: Vec::new(), join_confirmed: false, owner_asked: false, owner_due_us: 0, holder: 0, holder_asked: false, request: None, request_posted: 0, registry_asked: false, registry_due_us: 0, radios_on: false, radios_last: None, radios_missed: false, radios_at: 0, dep: depart::Departing::new(), removing: None, sec: None, sec_check: false, lock_check: false, lock_seen: None, net_up: false, offline_looks: 0, last_beacon_us: 0, last_ping_us: 0, last_words_us: 0, persist: false, chain_held: Vec::new(), verdict: V_NONE, last_lookup_us: 0, seed_heard_us: 0, join_checked_us: 0, seed_ip: None, given, given_asked_t: 0, held: core::cell::RefCell::new(fgtw::held::HeldChains::new()), held_fan: core::cell::RefCell::new(fgtw::held::HeldFanouts::new()), add: add::Sponsoring::new(), listening: (false, false), depart_shown: false, listen_pass: 0, listen_said: (255, 255), offered: Vec::new(), select_waiting: None, selected_by: None, entry: 0, space: space::SpaceSync::new(), watchers: Vec::new(), watch_gen: 0, watch_seen: Vec::new(), fgtw_asked_us: 0, facets: facets::Facets::new(), capsules: capsule::Capsules::default(), sessions: session::Sessions::new(me), announce: announce::Announce::new(), declare_seen: None };
     c.run()
 }
 

@@ -1367,6 +1367,15 @@ impl KVault {
         self.names_in(Class::Identity).map(|n| n.len()).unwrap_or(0)
     }
 
+    /// The seed kept for unlock at boot deleted now, if one is kept (the fleet locked this device out: service.rs `store_unlock_held` op 38).
+    pub fn forget_kept(&mut self) -> Result<(), KvError> {
+        if self.raw_get(ID_UNLOCK)?.map(|mut s| crate::keys::wipe_to_dram(&mut s)).is_some() {
+            let a = self.addr(Class::Device, ID_UNLOCK)?;
+            self.vault.delete(&a, now())?;
+        }
+        Ok(())
+    }
+
     /// At boot, once the settings are loaded: with unlock at boot on, the kept seed's identity unlocks now (true when it did); off, a kept seed is deleted.
     pub fn boot_unlock(&mut self, on: bool) -> Result<bool, KvError> {
         match (on, self.raw_get(ID_UNLOCK)?) {
