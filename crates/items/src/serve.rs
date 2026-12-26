@@ -359,6 +359,35 @@ impl Server {
             }
             // The kists' part is the vault's (it reads the person's list and sizes the domains the kernel stamped, then calls `usage`); here the hold and the clips area alone.
             wire::OP_USAGE => self.usage(store, d, Vec::new(), out, room, now, clips),
+            wire::OP_OFFER => match self.items.offer(store, d, &caller, &handle) {
+                Ok(c) => card_answer(&c, &handle, now, out, room),
+                Err(e) => refused(e),
+            },
+            wire::OP_TAKEN => match self.items.taken(store, d, &caller, now).and_then(|r| wire::found(&r, now)) {
+                Ok(doc) => {
+                    // The value is the whole answer's length, as a find's is.
+                    let n = doc.len().min(room);
+                    out[..n].copy_from_slice(&doc[..n]);
+                    ok(doc.len() as u64, n)
+                }
+                Err(e) => refused(e),
+            },
+            wire::OP_OFFERED => match self.items.offered(store, d, &caller, &handle) {
+                Ok(c) => card_answer(&c, &[0; 32], now, out, room),
+                Err(e) => refused(e),
+            },
+            wire::OP_GIVE => {
+                // WHY: the payload is the caller's; a receiver's tag is 32 bytes or the call is malformed.
+                let Ok(to) = <[u8; 32]>::try_from(payload) else { return refused(Error::Format) };
+                match self.items.give(store, d, &caller, &handle, to, now) {
+                    Ok(c) => card_answer(&c, &[0; 32], now, out, room),
+                    Err(e) => refused(e),
+                }
+            }
+            wire::OP_TAKE_BACK => match self.items.take_back(store, d, &caller, &handle, None, now) {
+                Ok(n) => ok(n, 0),
+                Err(e) => refused(e),
+            },
             _ => refused(Error::Format),
         }
     }

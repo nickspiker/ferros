@@ -139,6 +139,24 @@ impl<T: Transport> Hold<T> {
         wire::parse_found(room.get(..n).ok_or(Error::TooLarge)?)
     }
 
+    /// Offer one item to be opened by another kist (the person's "open" on it): this kist's handle to an item it may open by its own rights.
+    /// It names no receiver: the tap that made the call is what lets the system hand it to a kist that opens its kind. The card comes back.
+    pub fn offer(&mut self, handle: &[u8; 32]) -> Result<Card> {
+        Ok(self.card_call(wire::OP_OFFER, handle, &[])?.1)
+    }
+
+    /// What this kist was handed, each with its handle: read with `card` and `read`, nothing more. Asked at launch and when its rights' bell rings.
+    pub fn taken(&mut self) -> Result<Found> {
+        let mut room = alloc::vec![0u8; 1 << 16];
+        let mut n = self.call(wire::OP_TAKEN, &[0; 32], 0, &[], &mut room)? as usize;
+        if n > room.len() {
+            room.resize(n, 0);
+            n = self.call(wire::OP_TAKEN, &[0; 32], 0, &[], &mut room)? as usize;
+        }
+        // WHY: the value is the vault's; an answer that grew past its room between the two asks is refused, not read short.
+        wire::parse_found(room.get(..n).ok_or(Error::TooLarge)?)
+    }
+
     pub fn card(&mut self, handle: &[u8; 32]) -> Result<Card> {
         Ok(self.card_call(wire::OP_CARD, handle, &[])?.1)
     }

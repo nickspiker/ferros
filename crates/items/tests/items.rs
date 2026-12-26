@@ -165,7 +165,7 @@ fn rights_are_the_stamps() {
 fn an_item_handed_to_a_kist_opens_for_it_alone() {
     let (mut s, d) = (store(1 << 13), domain());
     let mut items = Items::new([1; 32]);
-    let (l, h) = (lumis(), kuaha());
+    let (l, h, person) = (lumis(), kuaha(), Caller::person());
     let opsin = Caller { maker: Some(Maker { developer: [6; 32], option: [6; 32], name: "Opsin".into() }), ..Default::default() };
     let other = Caller { maker: Some(Maker { developer: [8; 32], option: [8; 32], name: "Other".into() }), ..Default::default() };
     keep(&mut items, &mut s, &d, &l, photo("first", 1), T0, b"abc");
@@ -173,27 +173,55 @@ fn an_item_handed_to_a_kist_opens_for_it_alone() {
     let found = items.find(&mut s, &d, &h, &Find::default()).unwrap();
     assert_eq!(found.total, 2);
     let first = found.items.iter().find(|x| x.1.title.as_deref() == Some("first")).unwrap().0;
-    // Opsin opens no kind: it finds nothing, and Kūaha's handle is not its own.
+    // Opsin opens no kind: it finds nothing, was handed nothing, and Kūaha's handle is not its own.
     assert_eq!(items.find(&mut s, &d, &opsin, &Find::default()).unwrap().total, 0);
+    assert_eq!(items.taken(&mut s, &d, &opsin, T0 + 2).unwrap().total, 0);
     assert!(matches!(items.card(&mut s, &d, &opsin, &first), Err(Error::Refused)));
-    // Handed, it reads that one item and its card.
-    let oh = items.hand(&mut s, &d, &h, &first, opsin.tag()).unwrap();
+    // Kūaha offers the first; the offer names no receiver, and no kist settles one.
+    assert_eq!(items.offer(&mut s, &d, &h, &first).unwrap().kind, kinds::PHOTO);
+    assert!(matches!(items.give(&mut s, &d, &h, &h.tag(), opsin.tag(), T0 + 2), Err(Error::Refused)));
+    assert!(matches!(items.offered(&mut s, &d, &opsin, &h.tag()), Err(Error::Refused)));
+    assert_eq!(items.taken(&mut s, &d, &opsin, T0 + 2).unwrap().total, 0, "an offer alone hands nothing");
+    // The person's side sees its kind and gives it to Opsin; the offer is spent.
+    assert_eq!(items.offered(&mut s, &d, &person, &h.tag()).unwrap().kind, kinds::PHOTO);
+    assert_eq!(items.give(&mut s, &d, &person, &h.tag(), opsin.tag(), T0 + 2).unwrap().title.as_deref(), Some("first"));
+    assert!(matches!(items.give(&mut s, &d, &person, &h.tag(), other.tag(), T0 + 2), Err(Error::NotFound)));
+    // Opsin reads that one item and its card.
+    let t = items.taken(&mut s, &d, &opsin, T0 + 3).unwrap();
+    assert_eq!(t.total, 1);
+    let oh = t.items[0].0;
     assert_ne!(oh, first);
     assert_eq!(items.card(&mut s, &d, &opsin, &oh).unwrap().title.as_deref(), Some("first"));
     let mut out = [0u8; 3];
     assert_eq!(items.read(&mut s, &d, &opsin, &oh, 0, &mut out).unwrap(), Read::Bytes(3, 3));
     assert_eq!(&out, b"abc");
-    // And nothing else: no find, no removal, no keeping it again, and no other kist uses its handle.
+    // And nothing else: no find, no removal, no keeping it again, no handing it on, and no other kist uses its handle.
     assert_eq!(items.find(&mut s, &d, &opsin, &Find::default()).unwrap().total, 0);
-    assert!(matches!(items.remove(&mut s, &d, &opsin, &oh, T0 + 2), Err(Error::Refused)));
-    assert!(matches!(items.keep_again(&mut s, &d, &opsin, &oh, T0 + 2), Err(Error::Refused)));
+    assert!(matches!(items.remove(&mut s, &d, &opsin, &oh, T0 + 4), Err(Error::Refused)));
+    assert!(matches!(items.keep_again(&mut s, &d, &opsin, &oh, T0 + 4), Err(Error::Refused)));
+    assert!(matches!(items.offer(&mut s, &d, &opsin, &oh), Err(Error::Refused)));
     assert!(matches!(items.card(&mut s, &d, &other, &oh), Err(Error::Refused)));
-    // A kist hands only what it may open itself: Opsin cannot pass its handle on, and no handle is no hand-over.
-    assert!(matches!(items.hand(&mut s, &d, &opsin, &oh, other.tag()), Err(Error::Refused)));
-    assert!(matches!(items.hand(&mut s, &d, &other, &first, opsin.tag()), Err(Error::Refused)));
-    // Locked, every handle is gone.
+    // Locked, every handle is gone; the hand-over is kept, and a hold opened afresh gives Opsin the item again.
     items.forget();
     assert!(matches!(items.card(&mut s, &d, &opsin, &oh), Err(Error::Refused)));
+    let mut again = Items::new([2; 32]);
+    let t = again.taken(&mut s, &d, &opsin, T0 + 5).unwrap();
+    assert_eq!(t.total, 1);
+    assert_eq!(again.read(&mut s, &d, &opsin, &t.items[0].0, 0, &mut out).unwrap(), Read::Bytes(3, 3));
+    assert_eq!(again.taken(&mut s, &d, &other, T0 + 5).unwrap().total, 0);
+    // The person takes it back: Opsin's handle stops, and it is handed nothing.
+    assert!(matches!(again.take_back(&mut s, &d, &opsin, &opsin.tag(), None, T0 + 6), Err(Error::Refused)));
+    assert_eq!(again.take_back(&mut s, &d, &person, &opsin.tag(), None, T0 + 6).unwrap(), 1);
+    assert!(matches!(again.card(&mut s, &d, &opsin, &t.items[0].0), Err(Error::Refused)));
+    assert_eq!(again.taken(&mut s, &d, &opsin, T0 + 7).unwrap().total, 0);
+    // An item removed takes its hand-over with it.
+    let f2 = again.find(&mut s, &d, &h, &Find::default()).unwrap();
+    let second = f2.items.iter().find(|x| x.1.title.as_deref() == Some("second")).unwrap().0;
+    again.offer(&mut s, &d, &h, &second).unwrap();
+    again.give(&mut s, &d, &person, &h.tag(), opsin.tag(), T0 + 8).unwrap();
+    assert_eq!(again.taken(&mut s, &d, &opsin, T0 + 9).unwrap().total, 1);
+    again.remove(&mut s, &d, &h, &second, T0 + 10).unwrap();
+    assert_eq!(again.taken(&mut s, &d, &opsin, T0 + 11).unwrap().total, 0);
 }
 
 #[test]

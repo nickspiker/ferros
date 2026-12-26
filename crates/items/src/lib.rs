@@ -49,6 +49,8 @@ const ROOT: &[u8] = b"\x02root";
 const PENDING: &[u8] = b"\x02pending";
 /// The single-copy bodies not yet sealed: each item's id and when it was made (its page), so a clip whose writer died is found again and its card corrected once the vault has closed it (`open_clips`, `amend_extent`), without reading every page.
 const CLIPS: &[u8] = b"\x02clips";
+/// The hand-overs the person made (`give`): which kist reads which item, kept until the person takes one back or the item goes.
+const HANDED: &[u8] = b"\x02handed";
 const PAGE_TAG: u8 = b'p';
 const BODY_TAG: u8 = b'b';
 
@@ -386,6 +388,11 @@ fn clips_schema() -> SectionSchema {
     SectionSchema::new("clips").field("clip", TypeConstraint::Any)
 }
 
+/// One hand-over: `to` the receiving kist's tag, `item` its id (`ht`) and when it was made (`e`), told apart by their types.
+fn handed_schema() -> SectionSchema {
+    SectionSchema::new("handed").field("to", TypeConstraint::Blake3Rolling).field("item", TypeConstraint::Any)
+}
+
 fn insert_sorted(v: &mut Vec<[u8; 32]>, x: [u8; 32]) -> bool {
     match v.binary_search(&x) {
         Ok(_) => false,
@@ -565,12 +572,16 @@ pub struct Items {
     generation: u64,
     /// The open clips' list (`CLIPS`), read at its first use.
     clips: Option<Vec<(Ht, i64)>>,
+    /// The offers waiting for the person's tap to settle, one a caller (its latest): the offering caller's tag, the item, when it was made. Never written.
+    offers: Vec<([u8; 32], Ht, i64)>,
+    /// The hand-overs kept (`HANDED`), read at the first call that needs them: the receiver's tag, the item, when it was made.
+    given: Option<Vec<([u8; 32], Ht, i64)>>,
 }
 
 impl Items {
     /// `secret` keys the handles: drawn fresh when the vault process starts, so a handle means nothing to another process and nothing after it.
     pub fn new(secret: [u8; 32]) -> Items {
-        Items { secret, root: None, pages: Vec::new(), handles: Vec::new(), generation: 0, clips: None }
+        Items { secret, root: None, pages: Vec::new(), handles: Vec::new(), generation: 0, clips: None, offers: Vec::new(), given: None }
     }
 
     /// Drop every card held in memory and every handle (the person locked: what is theirs goes, as the vault process drops its plaintext).
@@ -579,6 +590,8 @@ impl Items {
         self.pages.clear();
         self.handles.clear();
         self.clips = None;
+        self.offers.clear();
+        self.given = None;
     }
 
     /// The root's pages: (start, span) each, oldest first (a bench's view of the index).
@@ -614,17 +627,123 @@ impl Items {
         matches!(self.handles.binary_search_by(|x| x.token.cmp(token)), Ok(i) if self.handles[i].caller == caller.tag() && self.handles[i].handed)
     }
 
-    /// One item handed from the kist that holds it to another (STORE.md "Handing an item from one kist to another": the choice is the grant).
-    /// `from` gives a handle of its own to an item it may open; the answer is a handle for the caller whose tag is `to`, good for that item's card and body alone, whatever kinds that caller may open.
-    /// Who `to` is comes from the input path under the person's tap, never from `from`: the vault's server holds this behind that check.
-    /// It lasts as every handle does, until the person locks or the vault process ends.
-    pub fn hand<A: BlockDev, B: BlockDev, N: Nonces>(&mut self, store: &mut Store<A, B, N>, d: &Domain, from: &Caller, handle: &[u8; 32], to: [u8; 32]) -> Result<[u8; 32]> {
-        let c = self.card(store, d, from, handle)?;
-        // A handed item is not passed on: only what `from` may open by its own rights.
-        if !from.may_open(&c) {
+    /// A kist offers one item to be opened elsewhere (STORE.md "Handing an item from one kist to another"): its own handle to an item it may open by its own rights, so a handed item is never passed on.
+    /// The offer waits for the person's tap to settle it (`give`); a caller's next offer replaces its last. The card comes back, for its kind.
+    pub fn offer<A: BlockDev, B: BlockDev, N: Nonces>(&mut self, store: &mut Store<A, B, N>, d: &Domain, caller: &Caller, handle: &[u8; 32]) -> Result<Card> {
+        let c = self.card(store, d, caller, handle)?;
+        if !caller.may_open(&c) {
             return Err(Error::Refused);
         }
-        Ok(self.handle_of(to, &c.id, c.made, true))
+        let tag = caller.tag();
+        self.offers.retain(|o| o.0 != tag);
+        self.offers.push((tag, c.id, c.made));
+        Ok(c)
+    }
+
+    /// The offer waiting from the caller whose tag is `from`, for the person's side (the input path, under the gesture's ticket): its card, whose kind says which kists may take it.
+    pub fn offered<A: BlockDev, B: BlockDev, N: Nonces>(&mut self, store: &mut Store<A, B, N>, d: &Domain, person: &Caller, from: &[u8; 32]) -> Result<Card> {
+        if person.maker.is_some() {
+            return Err(Error::Refused);
+        }
+        let (_, id, made) = *self.offers.iter().find(|o| o.0 == *from).ok_or(Error::NotFound)?;
+        let (_, pi, ci) = self.locate(store, d, &id, Some(made))?.ok_or(Error::NotFound)?;
+        Ok(self.pages[pi].cards[ci].clone())
+    }
+
+    /// The person's tap settles an offer: the item `from` offered is handed to the kist whose tag is `to`, and the hand-over is kept (owner, 2026-12-26: "Remembered, yes").
+    /// Only the person's side says who receives; the offering kist never does. The offer is spent either way. The receiver finds it with `taken`.
+    pub fn give<A: BlockDev, B: BlockDev, N: Nonces>(&mut self, store: &mut Store<A, B, N>, d: &Domain, person: &Caller, from: &[u8; 32], to: [u8; 32], now: i64) -> Result<Card> {
+        if person.maker.is_some() {
+            return Err(Error::Refused);
+        }
+        let at = self.offers.iter().position(|o| o.0 == *from).ok_or(Error::NotFound)?;
+        let (_, id, made) = self.offers.remove(at);
+        let (_, pi, ci) = self.locate(store, d, &id, Some(made))?.ok_or(Error::NotFound)?;
+        let card = self.pages[pi].cards[ci].clone();
+        let mut list = self.given(store, d)?;
+        if !list.iter().any(|g| g.0 == to && g.1 == id) {
+            list.push((to, id, made));
+            self.given_write(store, d, list, now)?;
+        }
+        Ok(card)
+    }
+
+    /// The person takes a hand-over back: the kist whose tag is `to` no longer reads the item (`id` none: none of what it was handed). How many went.
+    pub fn take_back<A: BlockDev, B: BlockDev, N: Nonces>(&mut self, store: &mut Store<A, B, N>, d: &Domain, person: &Caller, to: &[u8; 32], id: Option<&Ht>, now: i64) -> Result<u64> {
+        if person.maker.is_some() {
+            return Err(Error::Refused);
+        }
+        let mut list = self.given(store, d)?;
+        let n = list.len();
+        list.retain(|g| !(g.0 == *to && id.is_none_or(|i| g.1 == *i)));
+        let went = (n - list.len()) as u64;
+        if went != 0 {
+            self.given_write(store, d, list, now)?;
+            self.handles.retain(|h| !(h.handed && h.caller == *to && id.is_none_or(|i| h.id == *i)));
+        }
+        Ok(went)
+    }
+
+    /// What the caller was handed, each with its handle: good for that item's card and body alone, whatever kinds the caller opens (owner, 2026-12-26: "Correct, read only.").
+    /// A hand-over whose item is gone is dropped from the kept list here.
+    pub fn taken<A: BlockDev, B: BlockDev, N: Nonces>(&mut self, store: &mut Store<A, B, N>, d: &Domain, caller: &Caller, now: i64) -> Result<Found> {
+        let tag = caller.tag();
+        let list = self.given(store, d)?;
+        let mut keep = Vec::with_capacity(list.len());
+        let mut items = Vec::new();
+        for g in &list {
+            if g.0 != tag {
+                keep.push(*g);
+                continue;
+            }
+            if let Some((_, pi, ci)) = self.locate(store, d, &g.1, Some(g.2))? {
+                let card = self.pages[pi].cards[ci].clone();
+                items.push((self.handle_of(tag, &g.1, g.2, true), card));
+                keep.push(*g);
+            }
+        }
+        if keep.len() != list.len() {
+            self.given_write(store, d, keep, now)?;
+        }
+        Ok(Found { total: items.len() as u64, generation: self.generation, items })
+    }
+
+    /// The kept hand-overs, read once.
+    fn given<A: BlockDev, B: BlockDev, N: Nonces>(&mut self, store: &mut Store<A, B, N>, d: &Domain) -> Result<Vec<([u8; 32], Ht, i64)>> {
+        if let Some(g) = &self.given {
+            return Ok(g.clone());
+        }
+        let mut out = Vec::new();
+        if let Some(doc) = store.get(d, HANDED)? {
+            for s in sections(&doc, "handed")? {
+                let p = SectionBuilder::parse(handed_schema(), s).map_err(fmt)?;
+                let to = p.get_fields("to").first().and_then(|f| f.values.first()).and_then(h32).ok_or(Error::Format)?;
+                let item = p.get_fields("item").first().map(|f| f.values.clone()).ok_or(Error::Format)?;
+                // The id and the time are told apart by their types, never by their place.
+                let id = item.iter().find_map(ht_of).ok_or(Error::Format)?;
+                let made = item.iter().find_map(eagle_of).ok_or(Error::Format)?;
+                out.push((to, id, made));
+            }
+        }
+        self.given = Some(out.clone());
+        Ok(out)
+    }
+
+    /// The kept hand-overs written whole (the value gone when none is left).
+    fn given_write<A: BlockDev, B: BlockDev, N: Nonces>(&mut self, store: &mut Store<A, B, N>, d: &Domain, list: Vec<([u8; 32], Ht, i64)>, now: i64) -> Result<()> {
+        if list.is_empty() {
+            store.delete_unlisted(d, HANDED)?;
+        } else {
+            let mut secs = Vec::with_capacity(list.len());
+            for (to, id, made) in &list {
+                let b = handed_schema().build().set("to", VsfType::hb(to.to_vec())).map_err(fmt)?.set_multi("item", alloc::vec![VsfType::from(*id), e6(*made)]).map_err(fmt)?;
+                secs.push(b.encode().map_err(fmt)?);
+            }
+            let doc = document(now, "handed", secs, None)?;
+            store.put_unlisted(d, HANDED, &doc)?;
+        }
+        self.given = Some(list);
+        Ok(())
     }
 
     /// The item a caller's handle names: only a handle given to that caller.

@@ -240,6 +240,62 @@ fn lumis_keeps_a_still_and_kuaha_finds_reads_and_removes_it() {
     assert!(bb.store.names(&bb.d).unwrap().is_empty());
 }
 
+/// The person's side of a hand-over, as the kernel makes it for the input path: a call with the person's stamp. Its value, and the card it answered when it was one.
+fn person_call(b: &Rc<RefCell<Bench>>, op: u8, tag: &[u8; 32], payload: &[u8]) -> (u64, Option<ferros_items::Card>) {
+    let mut k = Kist { b: b.clone(), stamp: Caller::person().stamp(false) };
+    let mut reply = vec![0u8; wire::CARD_DOC_MAX];
+    let v = k.call(&wire::call(op, tag, 0, reply.len() as u32, payload), &mut reply);
+    let card = reply.get(..v as usize).and_then(|d| wire::parse_card_doc(d).ok()).map(|x| x.1);
+    (v, card)
+}
+
+#[test]
+fn kuaha_offers_a_still_and_the_persons_tap_hands_it_to_a_viewer() {
+    let b = Bench::new(true);
+    let (mut l, mut k) = (hold(&b, &lumis()), hold(&b, &kuaha()));
+    // A viewer that asked for nothing: it opens no kind and makes none.
+    let viewer = Caller { maker: Some(Maker { developer: [6; 32], option: [6; 32], name: "Viewer".into() }), ..Default::default() };
+    let mut v = hold(&b, &viewer);
+    let still = bytes((1 << 20) + 99, 9);
+    l.keep(&Proposed { kind: kinds::PHOTO, title: Some("Flooded road".into()), ..Default::default() }, &still).unwrap();
+    let kh = k.find(&Find::default()).unwrap().items[0].0;
+    assert_eq!(v.taken().unwrap().total, 0);
+    // The viewer cannot settle an offer, nor see one.
+    assert_eq!(k.offer(&kh).unwrap().kind, kinds::PHOTO);
+    let mut vk = Kist { b: b.clone(), stamp: viewer.stamp(true) };
+    let mut reply = vec![0u8; wire::CARD_DOC_MAX];
+    assert_eq!(vk.call(&wire::call(wire::OP_GIVE, &kuaha().tag(), 0, reply.len() as u32, &viewer.tag()), &mut reply), ERR);
+    assert_eq!(vk.call(&wire::call(wire::OP_OFFERED, &kuaha().tag(), 0, reply.len() as u32, &[]), &mut reply), ERR);
+    assert_eq!(v.taken().unwrap().total, 0);
+    // The person's side reads the offer's kind, then hands it to the viewer.
+    assert_eq!(person_call(&b, wire::OP_OFFERED, &kuaha().tag(), &[]).1.unwrap().kind, kinds::PHOTO);
+    assert_eq!(person_call(&b, wire::OP_GIVE, &kuaha().tag(), &viewer.tag()).1.unwrap().title.as_deref(), Some("Flooded road"));
+    // A malformed receiver is refused; the spent offer is not there to give again.
+    assert_eq!(person_call(&b, wire::OP_GIVE, &kuaha().tag(), &[1, 2, 3]).0, ERR);
+    assert!(person_call(&b, wire::OP_GIVE, &kuaha().tag(), &viewer.tag()).1.is_none());
+    // The viewer reads it whole by ranges, and only reads.
+    let t = v.taken().unwrap();
+    assert_eq!(t.total, 1);
+    let vh = t.items[0].0;
+    assert_eq!(v.card(&vh).unwrap().size, still.len() as u64);
+    let mut out = vec![0u8; still.len()];
+    assert_eq!(v.read(&vh, 0, &mut out).unwrap(), (still.len(), still.len() as u64));
+    assert_eq!(out, still);
+    assert!(matches!(v.remove(&vh), Err(Error::Refused)));
+    assert!(matches!(v.offer(&vh), Err(Error::Refused)));
+    assert_eq!(v.find(&Find::default()).unwrap().total, 0);
+    // Locked and opened again, the viewer still has it.
+    b.borrow_mut().server.forget();
+    assert!(v.card(&vh).is_err());
+    let t = v.taken().unwrap();
+    assert_eq!(t.total, 1);
+    assert_eq!(v.read(&t.items[0].0, 0, &mut out).unwrap().0, still.len());
+    // Taken back by the person.
+    assert_eq!(person_call(&b, wire::OP_TAKE_BACK, &viewer.tag(), &[]).0, 1);
+    assert_eq!(v.taken().unwrap().total, 0);
+    assert!(v.card(&t.items[0].0).is_err());
+}
+
 #[test]
 fn a_clip_recorded_straight_to_its_extent() {
     let b = Bench::new(true);

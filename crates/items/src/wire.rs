@@ -42,6 +42,16 @@ pub const OP_WRITE_EXTENT: u8 = 15;
 
 /// What is on the device, read only (Kūaha's whole view): payload the kists to size, each [developer 32][option 32] (at most `USAGE_KISTS` a call; none sizes none) → a `usage` document: the hold's totals by kind, the clips area, and each stowed kist (from the person's list) with its own domain's size where it was named. Needs the `items` right and the person present; the kernel stamps each named kist's domain (process.rs `items_domains`).
 pub const OP_USAGE: u8 = 16;
+/// An item offered to be opened elsewhere (handle: the caller's own, to an item it may open by its own rights) → its card document. The offer names no receiver: the person's tap settles it (`OP_GIVE`), and a caller's next offer replaces its last. STORE.md's op 10.
+pub const OP_OFFER: u8 = 10;
+/// What the caller was handed → a `found` document, each card with the caller's handle: good for that item's card and body alone (`OP_CARD`, `OP_READ`), whatever kinds the caller opens.
+pub const OP_TAKEN: u8 = 17;
+/// The person's side only (the kernel's own call, for the input path): the offer waiting from the caller whose tag is in `handle` → its card document (the handle in it zeros), whose kind says which kists may take it.
+pub const OP_OFFERED: u8 = 18;
+/// The person's side only: the offer of the caller whose tag is in `handle` handed to the kist whose tag is the payload (32), and kept → the item's card document (the handle in it zeros). The offer is spent.
+pub const OP_GIVE: u8 = 19;
+/// The person's side only: the kist whose tag is in `handle` reads nothing it was handed any more → the value how many hand-overs went.
+pub const OP_TAKE_BACK: u8 = 20;
 /// The most kists one usage call sizes (the kernel derives each one's domain keys in the call).
 pub const USAGE_KISTS: usize = 1 << 6;
 

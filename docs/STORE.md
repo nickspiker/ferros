@@ -266,7 +266,7 @@ Decided (owner, 2026-12-26), for the hand-over from the find page to the kist th
 - **Remembered.** A hand-over is kept, so the receiver opens the item again at its next launch until the person takes it back ("Remembered, yes"; open question 3).
 - **One mechanism.** A kist that wants to hand something over keeps it in the hold first, as its own item ("It should be storing it in the ferros vault under its domain, then we can pass it a direct hash and it just works"): Photon's images on ferros are items Photon made, and an image opened in Photon is handed to Opsin as any item is. No kist serves bytes to another.
 
-Built so far: ferros_items `hand` (a handle of one caller's becomes a read-only handle for another's tag; host tested). Not built: the offer op, the map's part under the gesture's ticket, the kept list, the receiver's side.
+Built so far, in ferros_items and host tested over the whole call path (the stamp, the wire, the server, the kist's side): `offer` (op 10), the person's side's `offered`, `give` and `take back` (ops 18 to 20), the kept list (the items domain's `handed` value: the receiver's tag, the item and when it was made), and the receiver's `taken` (op 17). Not built: the kernel's call for the input path and its bell, the map's part under the gesture's ticket (the kists that open the kind, the chooser among several, the receiver started or brought forward), a kist calling `offer` (Kūaha's "open") and one calling `taken` (a receiver), and a page where the person takes a hand-over back.
 
 ---
 
@@ -375,8 +375,12 @@ Messages are op bytes as the vault's are, the find and the card as complete VSF 
 | 7 watch | a find document, held; answered when its answer changes | as find |
 | 8 remove | an item, or one version | it made it, or may change that kind |
 | 9 pick | the find page in its circle, filtered | the input path's ticket |
-| 10 offer | a handle offered to the clipboard or the keep sheet | the input path's ticket |
+| 10 offer | a handle offered, to be opened by another kist (built) or to the clipboard or the keep sheet (not built); it names no receiver | a handle to an item it may open by its own rights; the input path's ticket settles it |
 | 11 versions | the kept versions of an item | a handle |
+| 17 taken | what the caller was handed: a page of handles and cards, each good for that item's card and body alone | |
+| 18 offered | the offer waiting from one caller: its card, for its kind | the person's side (the kernel's own call, for the input path) |
+| 19 give | that offer handed to the kist named, and kept | the person's side |
+| 20 take back | a kist reads nothing it was handed any more | the person's side |
 
 A finish answers Ok only after the body, its card and their commit are written, flushed to the medium past the device's write cache, and read back equal on every copy the vault holds, two normally; the answer says how many (`copies`, HOLD-API.md "What Ok means"), so a kist never reads back what it kept to be sure.
 
