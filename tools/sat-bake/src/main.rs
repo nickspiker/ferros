@@ -205,8 +205,9 @@ fn read_bands(bird: &str, start: Option<&str>, numbers: &[u8], radiance: bool) -
 fn range(args: &[String]) {
     let bird = arg(args, "--bird").unwrap_or_else(|| die("--bird 18, 19 or h9"));
     let typed = arg(args, "--bands").unwrap_or_else(|| die("--bands N,N,..."));
-    let wanted: Vec<(&str, Vec<(f32, u8)>)> = typed.split(',').map(|b| (b, terms(b).unwrap_or_else(|| die(format!("--bands: {b} is not a band, A-B, or W*A+W*B"))))).collect();
-    let mut numbers: Vec<u8> = wanted.iter().flat_map(|(_, t)| t.iter().map(|&(_, b)| b)).collect();
+    // Each as `mix` reads a channel's value (`channel`), with ends that are not used here.
+    let wanted: Vec<(&str, Channel)> = typed.split(',').map(|b| (b, channel(&format!("{b}:0:1")))).collect();
+    let mut numbers: Vec<u8> = wanted.iter().flat_map(|(_, c)| c.terms.iter().map(|&(_, b)| b)).collect();
     numbers.sort();
     numbers.dedup();
     let scans = arg(args, "--scans").unwrap_or_else(|| die("--scans START,START,..."));
@@ -228,13 +229,22 @@ fn range(args: &[String]) {
         let bands = read_bands(&bird, Some(start), &numbers, radiance);
         // A band's place among those read: every band wanted is in `numbers`, which was made from them.
         let of = |b: u8| bands[numbers.iter().position(|&n| n == b).unwrap()].values();
-        for ((name, t), (count, out)) in wanted.iter().zip(counts.iter_mut().zip(&mut outside)) {
-            let of: Vec<(f32, &[f32])> = t.iter().map(|&(w, b)| (w, of(b))).collect();
+        let um = |b: u8| bands[numbers.iter().position(|&n| n == b).unwrap()].um as f32;
+        for ((name, ch), (count, out)) in wanted.iter().zip(counts.iter_mut().zip(&mut outside)) {
+            let of: Vec<(f32, &[f32])> = ch.terms.iter().map(|&(w, b)| (w, of(b))).collect();
+            // A ratio's wavelength term, as in `mix`.
+            let x = 14387.77 / um(ch.terms[0].1);
             if of.iter().any(|(_, v)| v.len() != of[0].1.len()) {
                 die(format!("{name}: its bands are not on one grid"));
             }
             for i in 0..of[0].1.len() {
-                let v: f32 = of.iter().map(|&(w, v)| w * v[i]).sum();
+                let mut v: f32 = of.iter().map(|&(w, v)| w * v[i]).sum();
+                if ch.over {
+                    v = ((x / of[1].1[i]).exp() - 1.) / ((x / of[0].1[i]).exp() - 1.);
+                    if ch.turned {
+                        v = 1. / v;
+                    }
+                }
                 let at = (v - LOW) * 100.;
                 // WHY the test: a value comes from a file, and one outside the table is counted apart, where an index made of it would be out of the table; no value at all is not a sample.
                 if at >= 0. && at < STEPS as f32 {
