@@ -2751,7 +2751,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lumis-ferros"
-version = "0.2.136"
+version = "0.2.137"
 dependencies = [
  "blake3",
  "chameleon",
@@ -2786,7 +2786,7 @@ dependencies = [
 
 [[package]]
 name = "lumis_core"
-version = "0.2.136"
+version = "0.2.137"
 dependencies = [
  "anyhow",
  "arc-swap",
