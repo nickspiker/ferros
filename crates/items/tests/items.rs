@@ -162,6 +162,41 @@ fn rights_are_the_stamps() {
 }
 
 #[test]
+fn an_item_handed_to_a_kist_opens_for_it_alone() {
+    let (mut s, d) = (store(1 << 13), domain());
+    let mut items = Items::new([1; 32]);
+    let (l, h) = (lumis(), kuaha());
+    let opsin = Caller { maker: Some(Maker { developer: [6; 32], option: [6; 32], name: "Opsin".into() }), ..Default::default() };
+    let other = Caller { maker: Some(Maker { developer: [8; 32], option: [8; 32], name: "Other".into() }), ..Default::default() };
+    keep(&mut items, &mut s, &d, &l, photo("first", 1), T0, b"abc");
+    keep(&mut items, &mut s, &d, &l, photo("second", 2), T0 + 1, b"defg");
+    let found = items.find(&mut s, &d, &h, &Find::default()).unwrap();
+    assert_eq!(found.total, 2);
+    let first = found.items.iter().find(|x| x.1.title.as_deref() == Some("first")).unwrap().0;
+    // Opsin opens no kind: it finds nothing, and Kūaha's handle is not its own.
+    assert_eq!(items.find(&mut s, &d, &opsin, &Find::default()).unwrap().total, 0);
+    assert!(matches!(items.card(&mut s, &d, &opsin, &first), Err(Error::Refused)));
+    // Handed, it reads that one item and its card.
+    let oh = items.hand(&mut s, &d, &h, &first, opsin.tag()).unwrap();
+    assert_ne!(oh, first);
+    assert_eq!(items.card(&mut s, &d, &opsin, &oh).unwrap().title.as_deref(), Some("first"));
+    let mut out = [0u8; 3];
+    assert_eq!(items.read(&mut s, &d, &opsin, &oh, 0, &mut out).unwrap(), Read::Bytes(3, 3));
+    assert_eq!(&out, b"abc");
+    // And nothing else: no find, no removal, no keeping it again, and no other kist uses its handle.
+    assert_eq!(items.find(&mut s, &d, &opsin, &Find::default()).unwrap().total, 0);
+    assert!(matches!(items.remove(&mut s, &d, &opsin, &oh, T0 + 2), Err(Error::Refused)));
+    assert!(matches!(items.keep_again(&mut s, &d, &opsin, &oh, T0 + 2), Err(Error::Refused)));
+    assert!(matches!(items.card(&mut s, &d, &other, &oh), Err(Error::Refused)));
+    // A kist hands only what it may open itself: Opsin cannot pass its handle on, and no handle is no hand-over.
+    assert!(matches!(items.hand(&mut s, &d, &opsin, &oh, other.tag()), Err(Error::Refused)));
+    assert!(matches!(items.hand(&mut s, &d, &other, &first, opsin.tag()), Err(Error::Refused)));
+    // Locked, every handle is gone.
+    items.forget();
+    assert!(matches!(items.card(&mut s, &d, &opsin, &oh), Err(Error::Refused)));
+}
+
+#[test]
 fn single_copy_bodies() {
     let (mut s, d) = (store(1 << 13), domain());
     let mut items = Items::new([1; 32]);

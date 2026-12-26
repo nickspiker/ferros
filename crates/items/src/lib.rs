@@ -546,12 +546,14 @@ pub enum Read {
 }
 
 /// A handle given to a caller: the token, for whom, and which item (with when it was made: the page it is on).
+/// `handed` marks one the person handed that caller (`hand`): it reads the item and its card whatever kinds the caller may open, and does nothing else.
 #[derive(Clone)]
 struct Handle {
     token: [u8; 32],
     caller: [u8; 32],
     id: Ht,
     made: i64,
+    handed: bool,
 }
 
 /// The hold of one person's items domain, as the vault process serves it: the root and the pages read so far, and the handles given out, all dropped when the person locks (`forget`).
@@ -591,15 +593,38 @@ impl Items {
     }
 
     fn handle_for(&mut self, caller: &Caller, id: &Ht, made: i64) -> [u8; 32] {
-        let tag = caller.tag();
+        self.handle_of(caller.tag(), id, made, false)
+    }
+
+    /// The token of one item for one caller's tag, kept; `handed` marks it as the person's hand-over and stays once set.
+    fn handle_of(&mut self, tag: [u8; 32], id: &Ht, made: i64, handed: bool) -> [u8; 32] {
         let mut h = blake3::Hasher::new_keyed(&self.secret);
         h.update(&tag);
         h.update(id.as_bytes());
         let token = *h.finalize().as_bytes();
-        if let Err(i) = self.handles.binary_search_by(|x| x.token.cmp(&token)) {
-            self.handles.insert(i, Handle { token, caller: tag, id: *id, made });
+        match self.handles.binary_search_by(|x| x.token.cmp(&token)) {
+            Ok(i) => self.handles[i].handed |= handed,
+            Err(i) => self.handles.insert(i, Handle { token, caller: tag, id: *id, made, handed }),
         }
         token
+    }
+
+    /// Whether a caller's handle is one the person handed it.
+    fn handed(&self, caller: &Caller, token: &[u8; 32]) -> bool {
+        matches!(self.handles.binary_search_by(|x| x.token.cmp(token)), Ok(i) if self.handles[i].caller == caller.tag() && self.handles[i].handed)
+    }
+
+    /// One item handed from the kist that holds it to another (STORE.md "Handing an item from one kist to another": the choice is the grant).
+    /// `from` gives a handle of its own to an item it may open; the answer is a handle for the caller whose tag is `to`, good for that item's card and body alone, whatever kinds that caller may open.
+    /// Who `to` is comes from the input path under the person's tap, never from `from`: the vault's server holds this behind that check.
+    /// It lasts as every handle does, until the person locks or the vault process ends.
+    pub fn hand<A: BlockDev, B: BlockDev, N: Nonces>(&mut self, store: &mut Store<A, B, N>, d: &Domain, from: &Caller, handle: &[u8; 32], to: [u8; 32]) -> Result<[u8; 32]> {
+        let c = self.card(store, d, from, handle)?;
+        // A handed item is not passed on: only what `from` may open by its own rights.
+        if !from.may_open(&c) {
+            return Err(Error::Refused);
+        }
+        Ok(self.handle_of(to, &c.id, c.made, true))
     }
 
     /// The item a caller's handle names: only a handle given to that caller.
@@ -1091,7 +1116,7 @@ impl Items {
         let (id, made) = self.resolve(caller, handle)?;
         let (_, pi, ci) = self.locate(store, d, &id, Some(made))?.ok_or(Error::NotFound)?;
         let c = self.pages[pi].cards[ci].clone();
-        if !caller.may_open(&c) {
+        if !caller.may_open(&c) && !self.handed(caller, handle) {
             return Err(Error::Refused);
         }
         Ok(c)
