@@ -651,3 +651,13 @@ In the service (`up`, link suspends on) the same file was sent whole at 69.55 s 
 So what is left of the first open problem is in the service's link suspends around the time the CP finds a network, not in the files; not measured further.
 Also seen: the driver hands the CP husky's Verizon carrier manifest by its hash, which komodo's vendor image does not hold (its remote-file open fails, "not found"); komodo's own names are in its manifests_symbolic_link_mapping, and which one Android sends with no profile is not read yet.
 The eUICC answers on komodo: GetEuiccInfo1 over stack 246 came back whole (100 bytes, status 90 00); stack 245 refuses the channel's open (CP error 11), as on the Pro.
+
+### The fall is this device's under stock Android too (2026-12-26, evening)
+
+Stock Android started from RAM on komodo (owner: "You can start Android fo sho"), its radio log and a bugreport kept under /mnt/Harbor/Android/komodo/captures-2026-12-26.
+Android's own service answers the same reads the same way: ap_plmn_mapping and lte_400907661 whole right after the CP is online, then the carrier file about 61 s later, whole, filter or not (TMO_161188316497830.binarypb, 44858 bytes, "Requested with payload size: 30", "Successfully sent44858 bytes").
+And the CP goes down there as well: STATE_CRASH_EXIT 245 ms after that file was sent (15:30:17.771 to 15:30:18.012), 33 times in the bugreport's radio log, a loop of about 80 s.
+The kernel's lines each time: `cp_active_handler: new_state = CRASH_EXIT` (PHONE_ACTIVE fell, no crash message from the CP), `cp2ap_cp_wrst level is low before warm reset`, then the S5910's warm reset sequence, after which the CP boots again; cbd's dump fails and a user build writes no crash reason.
+The capture of 2026-12-22, before any ferros modem work on this device, holds the same: the ATT file asked at 02:30:18.553, "CP status CRASH" at 02:30:18.856.
+So the fall about 70 s in is not ferros's link suspends or its answers: this device's CP resets itself a quarter second after it takes its carrier file, with no profile on the eUICC, under Android's own stack.
+Why is not known (the CP's reason needs its crash dump, which wants root or a debug build); what Android has that ferros lacks is the recovery, the warm reset and a fresh boot each time.
