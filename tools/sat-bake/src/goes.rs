@@ -17,6 +17,21 @@ pub(crate) fn agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(120))).build().into())
 }
 
+/// One request to a bucket, asked again when it fails: up to eight times, half a second apart.
+/// The bucket resets a connection now and then, more when a hundred are open at once ("Connection reset by peer", 2026-12-24 and 25, which lost a survey of 48 scans at its first), and four tries at once in a row were seen to fail together.
+/// WHY the wait, where this tree keeps no timers: the refusal is the far end's, nothing here rings when it relents, and the tool is a batch job on the host with no one waiting on a frame.
+pub(crate) fn again<T, E>(mut ask: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    let mut got = ask();
+    for _ in 1..1 << 3 {
+        if got.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1 << 9));
+        got = ask();
+    }
+    got
+}
+
 /// The object keys under a prefix (an hour's folder is well under the listing's page of 1000).
 fn list(bird: &str, prefix: &str) -> Result<Vec<String>, String> {
     keys(&bucket(bird), prefix)
@@ -24,7 +39,7 @@ fn list(bird: &str, prefix: &str) -> Result<Vec<String>, String> {
 
 /// The object keys under a prefix of a bucket, by the bucket's address.
 pub(crate) fn keys(bucket: &str, prefix: &str) -> Result<Vec<String>, String> {
-    let xml = agent().get(&format!("{bucket}/?list-type=2&prefix={prefix}")).call().map_err(|e| e.to_string())?.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    let xml = again(|| agent().get(&format!("{bucket}/?list-type=2&prefix={prefix}")).call().map_err(|e| e.to_string())?.body_mut().read_to_string().map_err(|e| e.to_string()))?;
     Ok(xml.split("<Key>").skip(1).filter_map(|s| s.split("</Key>").next()).map(str::to_string).collect())
 }
 
@@ -72,10 +87,13 @@ pub fn find_scan(bird: &str, start: Option<&str>, bands: &[u8]) -> Result<Scan, 
 /// An HDF5 file read lazily over HTTP: 1 MiB blocks, fetched as asked for and kept.
 fn open(bird: &str, key: &str) -> Result<Hdf5File, String> {
     let url = format!("{}/{key}", bucket(bird));
-    let len: u64 = agent().head(&url).call().map_err(|e| e.to_string())?.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok()).ok_or("no length")?;
+    let len: u64 = again(|| agent().head(&url).call().map_err(|e| e.to_string()))?.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok()).ok_or("no length")?;
     let remote = RangeRequestStorage::new(len, move |off, n| {
-        let mut r = agent().get(&url).header("Range", format!("bytes={}-{}", off, off + n as u64 - 1)).call().map_err(|e| std::io::Error::other(e.to_string()))?;
-        Ok(r.body_mut().with_config().limit(u64::MAX).read_to_vec().map_err(|e| std::io::Error::other(e.to_string()))?)
+        let got = again(|| -> std::io::Result<Vec<u8>> {
+            let mut r = agent().get(&url).header("Range", format!("bytes={}-{}", off, off + n as u64 - 1)).call().map_err(|e| std::io::Error::other(e.to_string()))?;
+            r.body_mut().with_config().limit(u64::MAX).read_to_vec().map_err(|e| std::io::Error::other(e.to_string()))
+        });
+        Ok(got?)
     });
     Hdf5File::from_storage(Arc::new(BlockCacheStorage::new(Arc::new(remote), 1 << 20, 1 << 10))).map_err(|e| e.to_string())
 }
@@ -168,6 +186,26 @@ impl Band {
             }
         }
         (sum / ((r1 - r0) * (c1 - c0)) as f64) as f32
+    }
+
+    /// The value at scan angles (x, y) between the four samples about them, each weighed by its nearness: None outside the window, or where any of the four holds none.
+    /// For a view drawn finer than the samples, which the nearest sample would draw as blocks.
+    pub fn between(&self, (ax, ay): (f64, f64)) -> Option<f32> {
+        let (r, c) = ((ay - self.y.0) / self.y.1 - self.r0 as f64, (ax - self.x.0) / self.x.1 - self.c0 as f64);
+        let (r0, c0) = (r.floor(), c.floor());
+        // WHY the bounds: as `at_angles`, the place comes from geometry and may lie outside the window read.
+        if r0 < 0. || c0 < 0. || r0 as i64 + 1 >= self.rows || c0 as i64 + 1 >= self.cols {
+            return None;
+        }
+        let (fr, fc) = ((r - r0) as f32, (c - c0) as f32);
+        let at = |dr: i64, dc: i64| self.refl[((r0 as i64 + dr) * self.cols + c0 as i64 + dc) as usize];
+        let v = (at(0, 0) * (1. - fc) + at(0, 1) * fc) * (1. - fr) + (at(1, 0) * (1. - fc) + at(1, 1) * fc) * fr;
+        v.is_finite().then_some(v)
+    }
+
+    /// Every sample of the window, row after row.
+    pub fn values(&self) -> &[f32] {
+        &self.refl
     }
 
     /// The mean of the samples that hold a value over rows [r0, r1) and columns [c0, c1) of the window, and the share of the rectangle they are.
@@ -275,7 +313,16 @@ impl Band {
         let unsigned = rad.attribute("_Unsigned").ok().and_then(|a| a.read_string().ok()).is_some_and(|s| s == "true");
         let (scale, offset, fill) = (attr(&rad, "scale_factor").unwrap_or(1.), attr(&rad, "add_offset").unwrap_or(0.), attr(&rad, "_FillValue"));
         // Radiance to reflectance factor: the file's own kappa0 (bands 1 to 6).
-        let kappa = scalar(&f, "kappa0").ok_or("no kappa0: not a reflective band")?;
+        // A thermal band's file holds the Planck coefficients in its place: its radiance (mW / (m^2 sr cm^-1)) becomes brightness temperature in kelvin, (fk2 / ln(fk1 / L + 1) - bc1) / bc2 (PUG volume 3, 7.1.3.6.1.3).
+        // Every file names both sets, and the set that is not the band's holds a fill value, which is not above nothing: fk1 above nothing says thermal, else kappa0 above nothing says reflective.
+        let kappa = scalar(&f, "kappa0").filter(|&k| k > 0.);
+        let planck = ["planck_fk1", "planck_fk2", "planck_bc1", "planck_bc2"].map(|n| scalar(&f, n).filter(|v| v.is_finite()));
+        let value: Box<dyn Fn(f64) -> f32 + Sync> = match (planck, kappa) {
+            // No radiance has no temperature: the logarithm has no value there.
+            ([Some(fk1), Some(fk2), Some(bc1), Some(bc2)], _) if fk1 > 0. => Box::new(move |rad| if rad > 0. { ((fk2 / (fk1 / rad + 1.).ln() - bc1) / bc2) as f32 } else { f32::NAN }),
+            (_, Some(k)) => Box::new(move |rad| (rad * k) as f32),
+            _ => return Err("neither kappa0 nor the Planck coefficients: not a band this reads".into()),
+        };
         band.refl = raw
             .iter()
             .zip(dqf.iter())
@@ -283,7 +330,7 @@ impl Band {
                 let v = if unsigned { q as u16 as f64 } else { q as f64 };
                 // DQF 0 good, 1 conditionally usable, 2 out of range: a saturated sample still holds the count the detector stopped at, a floor on the truth and better than a hole.
                 // 3 is no value and 4 the focal plane too warm to trust.
-                if Some(v) == fill || dq as u8 > 2 { f32::NAN } else { ((v * scale + offset) * kappa) as f32 }
+                if Some(v) == fill || dq as u8 > 2 { f32::NAN } else { value(v * scale + offset) }
             })
             .collect();
         (band.r0, band.c0, band.rows, band.cols) = (r0, c0, r1 - r0, c1 - c0);

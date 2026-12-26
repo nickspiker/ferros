@@ -1,7 +1,7 @@
 //! One Himawari AHI full-disk scan from NOAA's public bucket: Himawari Standard Data, a band cut into segments north to south, each a bzip2 file of header blocks and 16-bit counts (JMA, Himawari Standard Data User's Guide, version 1.3).
 //! A header block says its own number and length, and is found by that number, never by where it sits.
 
-use crate::goes::{Band, agent, keys};
+use crate::goes::{Band, again, agent, keys};
 use rayon::prelude::*;
 use std::io::Read;
 
@@ -103,16 +103,7 @@ struct Segment {
 }
 
 fn segment(bird: &str, key: &str) -> Result<Segment, String> {
-    // The bucket drops a connection now and then among the hundred a scan's bands open at once (seen 2026-12-24: "Connection reset by peer"): a file is asked for up to four times before the scan is given up.
-    let fetch = || -> Result<Vec<u8>, String> { agent().get(&format!("{}/{key}", bucket(bird))).call().map_err(|e| e.to_string())?.body_mut().with_config().limit(u64::MAX).read_to_vec().map_err(|e| e.to_string()) };
-    let mut packed = fetch();
-    for _ in 1..1 << 2 {
-        if packed.is_ok() {
-            break;
-        }
-        packed = fetch();
-    }
-    let packed = packed?;
+    let packed = again(|| -> Result<Vec<u8>, String> { agent().get(&format!("{}/{key}", bucket(bird))).call().map_err(|e| e.to_string())?.body_mut().with_config().limit(u64::MAX).read_to_vec().map_err(|e| e.to_string()) })?;
     let mut d = Vec::new();
     // The files are packed as many bzip2 streams end to end, 900 kB each.
     bzip2::read::MultiBzDecoder::new(&packed[..]).read_to_end(&mut d).map_err(|e| format!("bzip2: {e}"))?;

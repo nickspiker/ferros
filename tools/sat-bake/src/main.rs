@@ -39,7 +39,8 @@ fn main() {
         Some("list") => list(&args[1..]),
         Some("disc") => disc(&args[1..]),
         Some("mix") => mix(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake mix --bird h9 --px N --out DIR [--scan START] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: BAND:DARK:BRIGHT or BAND-BAND:DARK:BRIGHT)"),
+        Some("range") => range(&args[1..]),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,...\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: BAND:DARK:BRIGHT or BAND-BAND:DARK:BRIGHT)"),
     }
 }
 
@@ -182,6 +183,81 @@ fn disc(args: &[String]) {
     println!("{out}: {px} px a side");
 }
 
+/// The bands asked of one scan, each whole and in the order asked: a bird named `h9` is Himawari-9, a bare number a GOES.
+fn read_bands(bird: &str, start: Option<&str>, numbers: &[u8]) -> Vec<goes::Band> {
+    match bird.strip_prefix('h') {
+        Some(h) => {
+            let scan = himawari::find_scan(h, start, numbers).unwrap_or_else(|e| die(e));
+            println!("scan {} of Himawari-{h}, bands {numbers:?}", scan.start);
+            numbers.par_iter().zip(&scan.bands).map(|(&b, k)| himawari::read(h, b, k).unwrap_or_else(|e| die(format!("band {b}: {e}")))).collect()
+        }
+        None => {
+            let scan = goes::find_scan(bird, start, numbers).unwrap_or_else(|e| die(e));
+            println!("scan {} of GOES-{bird}, bands {numbers:?}", scan.start);
+            scan.keys.par_iter().map(|k| goes::Band::read(bird, k, None).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect()
+        }
+    }
+}
+
+/// How each band's values lie over many scans: the least and the most, and the values a ten-thousandth, a thousandth and a hundredth of the samples lie below and above, to set a view's ends where nothing clips (owner, 2026-12-25: "sample thru a year or what so we have good saturation but no clipping").
+/// `--bands` are band numbers with commas between, and `A-B` is band A less band B, sample by sample (two bands of one grid).
+/// `--scans` are scan starts with commas between; a scan that is not there is said and passed over.
+fn range(args: &[String]) {
+    let bird = arg(args, "--bird").unwrap_or_else(|| die("--bird 18, 19 or h9"));
+    let number = |b: &str| -> u8 { b.parse().unwrap_or_else(|_| die("--bands: numbers, or A-B")) };
+    let wanted: Vec<(u8, Option<u8>)> = arg(args, "--bands").unwrap_or_else(|| die("--bands N,N,...")).split(',').map(|b| b.split_once('-').map_or_else(|| (number(b), None), |(a, l)| (number(a), Some(number(l))))).collect();
+    let mut numbers: Vec<u8> = wanted.iter().flat_map(|&(a, l)| std::iter::once(a).chain(l)).collect();
+    numbers.sort();
+    numbers.dedup();
+    let scans = arg(args, "--scans").unwrap_or_else(|| die("--scans START,START,..."));
+    // A count for every hundredth of a unit from 100 below nothing to 400 above: kelvin for a thermal band, a difference of two either side of nothing, and a reflective band's factor well inside.
+    const LOW: f32 = -100.;
+    const STEPS: usize = 50_000;
+    let mut counts = vec![vec![0u64; STEPS]; wanted.len()];
+    for start in scans.split(',') {
+        let found = match bird.strip_prefix('h') {
+            Some(h) => himawari::find_scan(h, Some(start), &numbers).map(|_| ()),
+            None => goes::find_scan(&bird, Some(start), &numbers).map(|_| ()),
+        };
+        if let Err(e) = found {
+            println!("scan {start}: {e}");
+            continue;
+        }
+        let bands = read_bands(&bird, Some(start), &numbers);
+        // A band's place among those read: every band wanted is in `numbers`, which was made from them.
+        let of = |b: u8| bands[numbers.iter().position(|&n| n == b).unwrap()].values();
+        for (&(a, l), count) in wanted.iter().zip(&mut counts) {
+            let mut tally = |v: f32| {
+                let at = (v - LOW) * 100.;
+                // WHY the test: a value comes from a file, and one outside the table (or none) is not counted, where an index made of it would be out of the table.
+                if at >= 0. && at < STEPS as f32 {
+                    count[at as usize] += 1;
+                }
+            };
+            match l {
+                None => of(a).iter().for_each(|&v| tally(v)),
+                Some(l) => {
+                    let (va, vl) = (of(a), of(l));
+                    if va.len() != vl.len() {
+                        die(format!("bands {a} and {l} are not on one grid"));
+                    }
+                    va.iter().zip(vl).for_each(|(&x, &y)| tally(x - y));
+                }
+            }
+        }
+    }
+    for (&(a, l), count) in wanted.iter().zip(&counts) {
+        let total: u64 = count.iter().sum();
+        // The value the share `q` of the samples lies below.
+        let below = |q: f64| {
+            let (mut sum, want) = (0u64, (total as f64 * q) as u64);
+            count.iter().position(|&c| { sum += c; sum > want }).map_or(f64::NAN, |i| i as f64 / 100. + LOW as f64)
+        };
+        let name = l.map_or(format!("band {a}"), |l| format!("band {a} less band {l}"));
+        println!("{name}: {total} samples; least {:.2}, most {:.2}; a ten-thousandth below {:.2} and above {:.2}; a thousandth below {:.2} and above {:.2}; a hundredth below {:.2} and above {:.2}; middle {:.2}", below(0.), below(1. - 0.5 / total as f64), below(1e-4), below(1. - 1e-4), below(1e-3), below(1. - 1e-3), below(1e-2), below(1. - 1e-2), below(0.5));
+    }
+}
+
 /// One channel of a trial mix: a band's value, or one band's less another's, and the two values that are no light and full light.
 /// The value is the band's own (a reflectance factor, or kelvin for a thermal band), and the light is linear between the two: one subtraction and one division, the same for every pixel of every scan.
 struct Channel {
@@ -203,11 +279,10 @@ fn channel(spec: &str) -> Channel {
     Channel { band: band.parse().unwrap_or_else(|_| bad()), less, dark: dark.parse().unwrap_or_else(|_| bad()), bright: bright.parse().unwrap_or_else(|_| bad()) }
 }
 
-/// Trial pictures of one Himawari scan, to choose a view from: each named mix is three channels, red, green and blue, drawn as `disc` draws and written to DIR/NAME.vsf.
+/// Trial pictures of one scan, to choose a view from: each named mix is three channels, red, green and blue, written to DIR/NAME.vsf; the bird's whole frame as `disc` draws it, or with `--lat --lon --km` the ground about a place, north up, as the puck would show it.
 /// Every band any mix names is read once. A pixel is each band's mean over its block of samples (`Band::mean_held`), the channel's light from that, weighed by the share of the block that holds a value: space and the frame's corners are no light.
 fn mix(args: &[String]) {
     let bird = arg(args, "--bird").unwrap_or_else(|| die("--bird h9"));
-    let Some(h) = bird.strip_prefix('h') else { die("mix reads Himawari only so far: --bird h9") };
     let out = PathBuf::from(arg(args, "--out").unwrap_or_else(|| die("--out DIR")));
     let px = num(args, "--px").unwrap_or_else(|| die("--px N")) as usize;
     let mixes: Vec<(&str, Vec<Channel>)> = args
@@ -224,20 +299,37 @@ fn mix(args: &[String]) {
     let mut numbers: Vec<u8> = mixes.iter().flat_map(|(_, c)| c.iter().flat_map(|c| std::iter::once(c.band).chain(c.less))).collect();
     numbers.sort();
     numbers.dedup();
-    let scan = himawari::find_scan(h, arg(args, "--scan").as_deref(), &numbers).unwrap_or_else(|e| die(e));
-    println!("scan {} of Himawari-{h}, bands {numbers:?}", scan.start);
-    // Each band's mean and share, `px` rows of `px`, over the whole of its own grid.
-    let means: Vec<Vec<(f32, f32)>> = numbers
+    let bands = read_bands(&bird, arg(args, "--scan").as_deref(), &numbers);
+    // Around a place, as the puck draws: north up, `--km` a side, the place in the middle; else the bird's whole frame.
+    let about = num(args, "--lat").map(|lat| (lat, num(args, "--lon").unwrap_or_else(|| die("--lon with --lat")), num(args, "--km").unwrap_or_else(|| die("--km with --lat"))));
+    // Each band's value and the share of the pixel that holds one, `px` rows of `px`.
+    let means: Vec<Vec<(f32, f32)>> = bands
         .par_iter()
-        .zip(&scan.bands)
-        .map(|(&b, k)| {
-            let band = himawari::read(h, b, k).unwrap_or_else(|e| die(format!("band {b}: {e}")));
-            let (rows, cols) = band.shape();
-            let edge = |n: i64, k: usize| (n as f64 * k as f64 / px as f64).floor() as i64;
+        .map(|band| {
             let mut m = Vec::with_capacity(px * px);
-            for j in 0..px {
-                for i in 0..px {
-                    m.push(band.mean_held(edge(rows, j), edge(rows, j + 1), edge(cols, i), edge(cols, i + 1)));
+            match about {
+                Some((lat, lon, km)) => {
+                    // A pixel's place: so far east and north of the middle along the ground, by the sphere's great circles (a trial view; the puck's own is Mahere's cells).
+                    const EARTH_KM: f64 = 6371.;
+                    let (la, lo) = (lat.to_radians(), lon.to_radians());
+                    for j in 0..px {
+                        for i in 0..px {
+                            let (e, n) = (((i as f64 + 0.5) / px as f64 - 0.5) * km, (0.5 - (j as f64 + 0.5) / px as f64) * km);
+                            let (d, bearing) = (e.hypot(n) / EARTH_KM, e.atan2(n));
+                            let la2 = (la.sin() * d.cos() + la.cos() * d.sin() * bearing.cos()).asin();
+                            let lo2 = lo + (bearing.sin() * d.sin() * la.cos()).atan2(d.cos() - la.sin() * la2.sin());
+                            m.push(band.angles(la2.to_degrees(), lo2.to_degrees()).and_then(|a| band.between(a)).map_or((f32::NAN, 0.), |v| (v, 1.)));
+                        }
+                    }
+                }
+                None => {
+                    let (rows, cols) = band.shape();
+                    let edge = |n: i64, k: usize| (n as f64 * k as f64 / px as f64).floor() as i64;
+                    for j in 0..px {
+                        for i in 0..px {
+                            m.push(band.mean_held(edge(rows, j), edge(rows, j + 1), edge(cols, i), edge(cols, i + 1)));
+                        }
+                    }
                 }
             }
             m
@@ -265,7 +357,7 @@ fn mix(args: &[String]) {
         }
         let plane = Plane::encoded("display", "disc", px, px, Primaries::Vsf, Encoding::Gamma2Tanh, BitPackedTensor::pack(16, vec![3, px, px], &samples));
         let text = channels.iter().map(|c| format!("band {}{} from {} to {}", c.band, c.less.map(|l| format!(" less band {l}")).unwrap_or_default(), c.dark, c.bright)).collect::<Vec<_>>().join("; ");
-        let v = Visual { title: format!("Himawari-{h} trial mix {name}, scan {}", scan.start), text: format!("Red, green and blue: {text}."), planes: vec![plane], ..Default::default() };
+        let v = Visual { title: format!("bird {bird} trial mix {name}"), text: format!("Red, green and blue: {text}."), planes: vec![plane], ..Default::default() };
         let file = out.join(format!("{name}.vsf"));
         std::fs::write(&file, v.write().unwrap_or_else(|e| die(format!("visual: {e:?}")))).unwrap_or_else(|e| die(format!("{}: {e}", file.display())));
         println!("{}: {text}", file.display());
