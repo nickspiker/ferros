@@ -5,13 +5,14 @@
 //! - Lumis's two processes (the UI and the camera service sharing ashmem) as two threads sharing the integrator's memory;
 //! - its settings and saves: the kist's own vault domain (kete), never files.
 //!
-//! Its grant slots, as ferros lays out a kist that declares only the camera (ferros_kist `slots`): 1 display, 2 touch, 3 surface, 4 ira, 5 its vault domain, 6 entropy, 7 camera (an empty slot when the person said no), then the GPU's three and sound out, which it does not use.
+//! Its grant slots, as ferros lays out a kist that declares its four asked wants (ferros_kist `slots`, tools/lumis-kist.sh): 1 display, 2 touch, 3 surface, 4 ira, 5 its vault domain, 6 entropy, 7 camera, 8 the person's things, 9 Bluetooth, 10 the network (each an empty slot until the person says yes), then the GPU's three and sound out, which it does not use.
 
 // The camera endpoint's bytes and its list, shared with every holder (crates/camera); `camera::` throughout as before.
 use ferros_camera as camera;
 mod gpu;
 mod hold;
 mod mount;
+mod net;
 mod rights;
 /// A stacked CLIP: every completed exposure a frame of its exact sums (ferros_clip packed).
 mod stack;
@@ -1056,6 +1057,18 @@ impl ConfigStore for Vault {
     }
     fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
         self.0.write_device(&format!("config/{name}"), bytes).map_err(|e| format!("{e:?}"))
+    }
+}
+
+/// The kist's vault domain as chameleon's store (`chameleon::set_store`): the profiles bundle, each colour target's measurements, the last scan and the calibration settings, each a VSF document under `chameleon/` in kete's device scope (chameleon verifies the signed ones on every read).
+struct Colour(Arc<kete::FlatStorage>);
+
+impl chameleon::Store for Colour {
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
+        self.0.read_device(&format!("chameleon/{name}")).ok().flatten()
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.0.write_device(&format!("chameleon/{name}"), bytes).map_err(|e| format!("{e:?}"))
     }
 }
 
@@ -3495,9 +3508,13 @@ fn main() {
     mount::start();
     if let Some(v) = &vault {
         lumis_core::platform::set_config_store(Box::new(Vault(v.clone())));
+        // Chameleon's documents in the vault too: on ferros its default (files in a config directory) has nowhere to write (until 0.2.136 the calibration found no settings and stopped at once, the button blinking once).
+        chameleon::set_store(Box::new(Colour(v.clone())));
         // The keeper (`keep_saves`) keeps saves in it from its own thread.
         let _ = VAULT.set(v.clone());
     }
+    // Chameleon's fetch (net.rs): plain HTTP thru the ip server, the network asked for at the tap that needs it.
+    chameleon::set_fetch(Box::new(net::get));
     let cameras = list();
     ranger_open();
     // The display's white and peak for the camera screen, followed for Lumis's life (`display_watch`).

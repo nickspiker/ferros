@@ -30,7 +30,7 @@ pub fn start() {
             if WORD.load(Ordering::Acquire) == seen {
                 continue;
             }
-            println!("lumis: the rights' bell rang: the camera {}, your things {}, Bluetooth {}", given(crate::CAMERA), given(crate::hold::ITEMS), given(crate::mount::BT));
+            println!("lumis: the rights' bell rang: the camera {}, your things {}, Bluetooth {}, the network {}", given(crate::CAMERA), given(crate::hold::ITEMS), given(crate::mount::BT), given(crate::net::UDP));
             *RINGS.lock().unwrap() += 1;
             RUNG.notify_all();
             if let Some(ui) = UI.get() {

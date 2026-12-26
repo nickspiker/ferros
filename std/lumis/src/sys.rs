@@ -125,6 +125,8 @@ pub const BELL_RIGHTS: u64 = 21;
 pub const RIGHT_CAMERA: u64 = 9;
 /// The Bluetooth right's code in ferros_kist::RIGHTS (its slot is mount.rs `BT`, the third asked want).
 pub const RIGHT_BLUETOOTH: u64 = 14;
+/// The network right's code in ferros_kist::RIGHTS, `udp` (its slot is net.rs `UDP`, the fourth asked want).
+pub const RIGHT_UDP: u64 = 7;
 
 /// Ask the person for right `right` (its code in ferros_kist::RIGHTS; ferros_sys `claim::ask`, kernel op 8), at a tap of theirs: the question is put only when a finger landed on Lumis's window before it, and by the system, on Lumis's permission card. Some(true) asked, the end coming on the rights' bell (`bell`, `BELL_RIGHTS`); Some(false) the slot holds the right already; None not a want Lumis declares, or a kernel from before.
 pub fn ask(right: u64) -> Option<bool> {
