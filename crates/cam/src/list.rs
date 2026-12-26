@@ -74,7 +74,8 @@ pub fn section_of(c: &Cam, idt: &[u8], r: &Readout) -> Result<vsf::file_format::
     let sec = doc.section(doc.entry("characterization").ok_or(IdtError::Document)?).map_err(|_| IdtError::Document)?;
     let prof = vsf::spectral_image::profile_from_fields(&sec.fields).map_err(|_| IdtError::Profile)?;
     let abs = prof.entries.iter().find(|e| e.class == vsf::spectral_image::IdtClass::Absolute).ok_or(IdtError::Profile)?;
-    let sens = abs.scale.as_ref().ok_or(IdtError::Profile)?.sensitivity;
+    // The list carries the sensitivity as energy, J·m⁻² monochromatic at each channel's peak (vsf EntryScale::exposure_joules: the IDT counts photons since 2026-12-26), so the matrix times it is the same product it always was and no reader of the list changes.
+    let sens = abs.scale.as_ref().ok_or(IdtError::Profile)?.exposure_joules().ok_or(IdtError::Profile)?;
 
     let mut s = vsf::file_format::VsfSection::new("camera");
     let mut put = |name: &str, values: Vec<VsfType>| {

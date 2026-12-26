@@ -36,7 +36,8 @@ fn main() {
     let prof = vsf::spectral_image::profile_from_fields(&sec.fields).unwrap();
     println!("template channels {:?}", v.planes[0].channels.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
     let abs = prof.entries.iter().find(|e| e.class == IdtClass::Absolute).expect("no absolute entry");
-    let sens = abs.scale.as_ref().expect("absolute entry has no scale").sensitivity;
+    // Energy at each channel's peak, J·m⁻² (vsf EntryScale::exposure_joules): the IDT counts photons since 2026-12-26.
+    let sens = abs.scale.as_ref().expect("absolute entry has no scale").exposure_joules().expect("absolute entry not in quanta");
     println!("absolute matrix {:?}\nsensitivity {:?}", abs.matrix, sens);
     // The VSF visual.
     {
