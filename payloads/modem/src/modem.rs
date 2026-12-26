@@ -666,6 +666,20 @@ fn rom_boot(rep: &mut Vec<u8>) {
     // ap2cp_kerneltime (G#824): on a cold boot whatever the DRAM held (measured G#FF with flipped bits); zero. The handover block after it was assembled at boot (`read_board`); its cpsig comes from the disk now.
     wr(IPC + 0x824, 0);
     handover_cpsig(rep);
+    if ferros_sys::komodo() {
+        // The S5400's radio image carries the board table, so cbd's lookup finds a row there: revision and rf_config are that row's, taken from the kept choice (`rf_choice`). Without one the CP would boot with no RF configuration named: refused before the ROM is given anything.
+        match rf_choice() {
+            Ok(c) => {
+                wr(HANDOVER + 0x08, c.hwinfo);
+                wr(HANDOVER + 0x2C, c.rfid);
+                line(rep, alloc::format!("handover block: revision A#{} and rf_config A#{} from the kept RF choice, its table's hash the partition's\n", c.hwinfo, c.rfid));
+            }
+            Err(e) => {
+                wr(BOOT_STAGE, 0);
+                return line(rep, alloc::format!("RF configuration: {e}: stopping before the ROM boot\n"));
+            }
+        }
+    }
     // `init_legacy_link` (link_device_memory_legacy.c:228): magic and mem_access to 0, every ring's head and tail to 0, then the magic and mem_access = 1, both read back. On a cold boot the cursors are whatever the DRAM held (measured G#FFFF_FFFF), and the first frame has nowhere to go.
     wr(IPC, 0);
     wr(IPC + 0x4, 0);
@@ -684,6 +698,94 @@ fn rom_boot(rep: &mut Vec<u8>) {
     }
     line(rep, alloc::format!("{}; msi status G#{:X}, cp2ap_msg G#{:X}, err_report G#{:X}\n", if last == rom_done() { "CP ROM DONE" } else { "boot_stage did not reach its end" }, rd(DBI + 0x830), rd(IPC + 0x804), rd(MSI_PAGE + 0x8)));
     cp2ap(rep, "cp2ap");
+}
+
+/// The radio image's board table (cbd reads it at every boot; here it is only hashed).
+const HWCFG: &str = "/images/default/hardware_config.json";
+/// The radio image's directory of RF_CFG files.
+const RF_DIR: &str = "/images/default/";
+
+/// komodo's RF configuration choice (ferros_kept rfcfg.rs; owner, 2026-12-26): the host read the radio image's board table once (tools/modem-rfcfg) and the vault keeps the row's file name, rfid and hwinfo with the table's BLAKE3 under `modem.rfcfg`.
+/// The table on the partition is hashed here, never parsed; the choice is taken only when the hash is the kept one, so a radio image that changed is refused until the host reads its table again.
+fn rf_choice() -> Result<ferros_kept::rfcfg::Choice, alloc::string::String> {
+    let store = crate::store().ok_or_else(|| alloc::string::String::from("no `modem` store grant (spawn with `--store modem`)"))?;
+    let mut doc = alloc::vec![0u8; 1 << 12];
+    let n = ferros_sys::store_get(store, b"rfcfg", &mut doc).ok_or_else(|| alloc::string::String::from("no choice kept under `modem.rfcfg` (tools/modem-rfcfg makes it on the host)"))?;
+    // WHY the test: the buffer holds 4 KiB and the document is some 200 bytes; a longer value is not one, and its tail was not copied.
+    if n > doc.len() {
+        return Err(alloc::format!("`modem.rfcfg` holds A#{n} bytes, not a choice document"));
+    }
+    let c = ferros_kept::rfcfg::parse(&doc[..n]).ok_or_else(|| alloc::string::String::from("`modem.rfcfg` is not a choice document"))?;
+    let table = crate::partfs::read_f2fs(MODEM_PART, HWCFG)?;
+    let hash = blake3::hash(&table);
+    if *hash.as_bytes() != c.json {
+        let h = hash.as_bytes();
+        return Err(alloc::format!("the radio image's board table (A#{} bytes, BLAKE3 {:02x}{:02x}{:02x}{:02x}...) is not the one the kept choice was read from ({:02x}{:02x}{:02x}{:02x}...): the host reads the new table (tools/modem-rfcfg)", table.len(), h[0], h[1], h[2], h[3], c.json[0], c.json[1], c.json[2], c.json[3]));
+    }
+    Ok(c)
+}
+
+/// The chosen RF_CFG file's bytes as the CP takes them, `size` of them (the TOC's size for RF_CFG): the file as it is, or, where the radio image holds it gzipped (`.gz`, as komodo's does, and cbd opens either with zlib), its deflate stream opened and checked against the gzip trailer's CRC-32 and length.
+fn rf_file(c: &ferros_kept::rfcfg::Choice, size: usize) -> Result<Vec<u8>, alloc::string::String> {
+    let plain = alloc::format!("{RF_DIR}{}", c.file);
+    let v = match crate::partfs::read_f2fs(MODEM_PART, &plain) {
+        Ok(v) => v,
+        Err(_) => gunzip(&crate::partfs::read_f2fs(MODEM_PART, &alloc::format!("{plain}.gz"))?, size).map_err(|e| alloc::format!("{plain}.gz: {e}"))?,
+    };
+    if v.len() != size {
+        return Err(alloc::format!("{plain}: A#{} bytes, the TOC says A#{size}", v.len()));
+    }
+    Ok(v)
+}
+
+/// A gzip file's contents (RFC 1952: one member, deflate), at most `limit` bytes of them. A file from a partition: every field is checked, and anything else than a whole member with a good trailer is refused.
+fn gunzip(z: &[u8], limit: usize) -> Result<Vec<u8>, &'static str> {
+    // WHY the tests: the file is outside input; the header is 10 bytes, the trailer 8, and the optional fields are walked by their own lengths, each within the file.
+    if z.len() < 18 || z[0] != 0x1F || z[1] != 0x8B || z[2] != 8 {
+        return Err("not a gzip file");
+    }
+    let flags = z[3];
+    let mut at = 10usize;
+    let body_end = z.len() - 8;
+    // FEXTRA: a two-byte length, then that many bytes.
+    if flags & 4 != 0 {
+        if at + 2 > body_end {
+            return Err("gzip header cut short");
+        }
+        at += 2 + (z[at] as usize | (z[at + 1] as usize) << 8);
+    }
+    // FNAME, then FCOMMENT: each a NUL-ended string.
+    for bit in [8u8, 16] {
+        if flags & bit != 0 {
+            let Some(n) = z.get(at..body_end).and_then(|s| s.iter().position(|&b| b == 0)) else { return Err("gzip header cut short") };
+            at += n + 1;
+        }
+    }
+    // FHCRC: two bytes.
+    if flags & 2 != 0 {
+        at += 2;
+    }
+    if at > body_end {
+        return Err("gzip header cut short");
+    }
+    let out = miniz_oxide::inflate::decompress_to_vec_with_limit(&z[at..body_end], limit).map_err(|_| "its deflate stream does not open within the TOC's size")?;
+    let word = |k: usize| u32::from_le_bytes(z[body_end + k..body_end + k + 4].try_into().unwrap());
+    if word(4) as usize != out.len() {
+        return Err("its length is not the trailer's");
+    }
+    // CRC-32 (reflected G#EDB88320), a bit at a time: once a boot over 3 MiB.
+    let mut crc = !0u32;
+    for &b in &out {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            // The low bit spread to a mask, 0 or all ones: the negation is the algorithm, no overflow is guarded.
+            crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    if !crc != word(0) {
+        return Err("its CRC-32 is not the trailer's");
+    }
+    Ok(out)
 }
 
 /// What boot_stage reads when the CP's ROM has taken all it takes: every stage bit of the S5400's sixteen, of the S5300's fourteen (modem_ctrl.h `BOOT_STAGE_5400_DONE_MASK`, `BOOT_STAGE_5300_DONE_MASK`).
@@ -1269,6 +1371,24 @@ fn download(rep: &mut Vec<u8>, seq_out: &mut Option<u16>) {
             Err(e) => return line(rep, alloc::format!("{e}\n")),
         }
     }
+    // komodo: the sections after the image's own: the RF configuration (the kept choice's file, `rf_file`), then the NV, each under its place in the TOC, which is cbd's stage number for it (cbd.c's stage table is filled by the entry's position; its log of this device: "stage=10, name:REPLAY"). For REPLAY the TOC's own number is NV_PROT's (9 twice; cbd: "REPLAY index(9) is the same as NV_PROT, add stage count"), and under the number after the TOC's largest (A#11) the CP took the start and the data and never answered the end (2026-12-26).
+    let mut after: Vec<(&str, u32, Vec<u8>)> = Vec::new();
+    if ferros_sys::komodo() {
+        let place = |name: &str| toc.iter().position(|s| s.name() == name).map(|k| (k as u32, toc[k].size));
+        let (Some((rf_at, rf_size)), Some((norm, _)), Some((prot, _)), Some((replay, _))) = (place("RF_CFG"), place("NV_NORM"), place("NV_PROT"), place("REPLAY")) else {
+            return line(rep, alloc::format!("the TOC lacks one of RF_CFG, NV_NORM, NV_PROT, REPLAY\n"));
+        };
+        let rf = match rf_choice().and_then(|c| rf_file(&c, rf_size as usize)) {
+            Ok(v) => v,
+            Err(e) => return line(rep, alloc::format!("RF configuration: {e}: stopping before the download\n")),
+        };
+        line(rep, alloc::format!("RF_CFG: the kept choice's file, G#{:X} bytes, section A#{rf_at}\n", rf.len()));
+        after.push(("RF_CFG", rf_at, rf));
+        let mut files = nv.drain(..);
+        for (name, n) in [("NV_NORM", norm), ("NV_PROT", prot), ("REPLAY", replay)] {
+            after.push((name, n, files.next().unwrap().2));
+        }
+    }
     // MAIN, VSS and APM from the TOC, and the reader started on their bytes (`Feed`): it reads ahead thru the opening pause.
     let mut secs = Vec::new();
     if ferros_sys::komodo() {
@@ -1350,8 +1470,20 @@ fn download(rep: &mut Vec<u8>, seq_out: &mut Option<u16>) {
     drop(feed);
     line(rep, alloc::format!("read beside the frames: G#{:X} bytes in A#{} partition reads of up to G#{FEED_CHUNK:X}, A#{} ms of the reader's time\n", hi - (lo & !0xFFF), FEED_CALLS.load(core::sync::atomic::Ordering::Relaxed), FEED_TICKS.load(core::sync::atomic::Ordering::Relaxed) * 1000 / crate::hw::freq()));
     if ferros_sys::komodo() {
-        // Not yet: the S5400 takes an RF configuration (RF_CFG, TOC number 7, a file the image's hardware_config.json picks by the board's fields) before its NV, and the NV under other numbers (8, 9 and the replay region after). Unsent until that order is measured.
-        return line(rep, alloc::format!("the image's sections are loaded; RF_CFG and the NV are not sent on komodo yet: stopping\n"));
+        // The RF configuration and the NV, in the TOC's order; the NV's contents are never logged.
+        for (name, id, v) in &after {
+            let r = send_section(rep, &mut seq, *id, v.len() as u32, |off, out| {
+                out.copy_from_slice(&v[off as usize..off as usize + out.len()]);
+                Ok(())
+            });
+            if !step(rep, name, r) {
+                return;
+            }
+            line(rep, alloc::format!("{name}: section A#{id} taken\n"));
+        }
+        *seq_out = Some(seq);
+        line(rep, alloc::format!("the image's sections, RF_CFG and the three NV sections loaded in A#{} ms (TOC to the last NV answer)\n", since_us(t_dl) / 1000));
+        return line(rep, alloc::format!("cp2ap_msg G#{:X}, cp2ap_status G#{:X}, boot_stage G#{:X}\n", rd(IPC + 0x804), rd(IPC + 0x80C), rd(BOOT_STAGE)));
     }
     // The three NV sections in the captured order (NV_NORM 5, NV_PROT 6, REPLAY sent as section 7), straight from the f2fs files; their contents are never logged.
     for (path, id, v) in &nv {

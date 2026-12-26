@@ -1336,10 +1336,13 @@ dependencies = [
 name = "ferros-payload-modem"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "ferros_detail",
  "ferros_heap",
+ "ferros_kept",
  "ferros_sys",
  "ferros_tz",
+ "miniz_oxide",
 ]
 
 [[package]]

@@ -205,7 +205,8 @@ fn lines(grants: u64) -> (bool, Option<u64>, Option<u64>) {
     let mut cell = false;
     for slot in S_CELL..n {
         if ferros_sys::irq_wait(hw::cap(slot), 1) == ferros_sys::ERR {
-            cell |= slot == S_CELL;
+            // The `modem` store scope (a hand spawn's `--store modem`) is no line and no `cell` either.
+            cell |= slot == S_CELL && store() != Some(hw::cap(slot));
             continue;
         }
         // WHY the test: the kernel adds two lines; a third slot answering as a line is not one this driver knows.
@@ -249,6 +250,13 @@ extern "C" fn rmnet_thread(_: u64) -> ! {
             ferros_sys::reply(&tok, &r);
         }
     }
+}
+
+/// The `modem` store scope's grant, when the driver was spawned with one (`--store modem`, after the partitions): the first slot from `S_CELL` on that answers a store read as a store does (the value's length, or NOTHING), where any other grant answers ERR.
+/// init's list has no slot for it yet (its grants page is full), so under init there is none.
+pub fn store() -> Option<u64> {
+    let n = grant_count(hw::grants());
+    (S_CELL..n).map(hw::cap).find(|&c| ferros_sys::store_read_at(c, b"rfcfg", 0, &mut [0u8; 1]) != ferros_sys::ERR)
 }
 
 /// How many grants the process holds, the console's included (the grants page's u32 at G#200, kernel process.rs `TOKENS`).

@@ -1,0 +1,15 @@
+[package]
+name = "modem-rfcfg"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The modem's RF configuration choice as VSF (docs/oracle/MODEM-BOOT-RECON.md, komodo): reads a radio image's hardware_config.json on the host, finds the one row for a board, and writes the document the modem driver reads from `modem.rfcfg`."
+
+# Its own workspace, as the other host tools under tools/ have: its JSON reader stays out of the device workspace's lock.
+[workspace]
+
+[dependencies]
+vsf = { path = "../../../vsf" }
+blake3 = "1"
+# Google's radio image carries its board table as JSON; it is read here, on the host, and never on the device.
+serde_json = "1"

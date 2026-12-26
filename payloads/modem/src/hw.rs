@@ -34,6 +34,11 @@ pub fn init(grants: u64) {
     }
 }
 
+/// The grants page, as `init` was given it.
+pub fn grants() -> u64 {
+    unsafe { GRANTS }
+}
+
 pub fn cap(slot: u64) -> u64 {
     unsafe { GRANTS + 0x204 + 32 * slot }
 }

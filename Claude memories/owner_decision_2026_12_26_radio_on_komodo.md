@@ -21,3 +21,9 @@ Later the same day, his words:
 - Of komodo: "it appears that the charging isn't switched on in ferros either. Wireless charging negotiation, rates and all that need added at some point too." then "at least not on the komodo". A to-do, no priority given: wired charging on komodo first (its charger's words are still as the bootloader left them), wireless charging (negotiation, rates) after.
 
 State at the end of 2026-12-26 (fe750c6c, docs/oracle/MODEM-BOOT-RECON.md "komodo: the S5400"): on komodo the CP's ROM, its bootloader and the image's sections load under ferros; RF_CFG, the NV, START, the handshake, the interrupt lines and the eSIM client are next. Linux's S5400 driver source is at /mnt/Harbor/ferros-ref/radio-s5400, zumapro's pin tables at /mnt/Harbor/ferros-ref/soc-gs-caimito-pinctrl.
+
+## RF configuration: no JSON on the device (owner, 2026-12-26)
+
+He asked whether the radio image's `hardware_config.json` is converted once or fed to the hardware. The design I proposed and he approved ("I like. Proceed!"): the host reads the JSON once per radio image (tools/modem-rfcfg) and the device keeps a small VSF (`modem.rfcfg`: the RF_CFG file's name, rfid, hwinfo, the JSON's BLAKE3); the modem driver hashes the JSON on the partition, never parses it, and refuses with the reason when the hash differs.
+
+**How to apply:** after a radio image update on komodo, run tools/modem-rfcfg on the new image's table and `store put modem.rfcfg`. Built and run on komodo that day (docs/oracle/MODEM-BOOT-RECON.md, the komodo section). My addition, for him to know: the radio image ships the RF_CFG files gzipped, so the driver opens deflate with miniz_oxide (a decoder only).

@@ -32,6 +32,7 @@ pub mod gps;
 pub mod icon;
 pub mod map;
 pub mod picture;
+pub mod rfcfg;
 pub mod secret;
 pub mod sponsor;
 

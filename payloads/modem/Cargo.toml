@@ -15,3 +15,9 @@ ferros_tz = { path = "../../crates/tz" }
 ferros_detail = { path = "../../crates/detail" }
 # The kernel's free-list allocator: a driver that runs for the whole session allocates and frees per frame.
 ferros_heap = { path = "../../crates/heap", features = ["process"] }
+# The RF configuration choice kept in the vault (`modem.rfcfg`, ferros_kept rfcfg.rs): komodo's S5400.
+ferros_kept = { path = "../../crates/kept" }
+# The radio image's board table is hashed, never parsed, on the device; pure Rust, as ferros_kept takes it.
+blake3 = { version = "1", default-features = false, features = ["pure"] }
+# The radio image ships its RF_CFG files gzipped, and the CP takes them plain: the deflate stream is opened here.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }

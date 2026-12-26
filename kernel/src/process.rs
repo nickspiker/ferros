@@ -5280,6 +5280,8 @@ pub static STORES: &[StoreScope] = &[
     StoreScope { name: "aoc", prefix: "aoc." },
     // The GPU driver's (payloads/gpu): the CSF firmware (`gpu.fw`, mali_csffw-r52p0.bin from the device's own vendor image, Arm's: the vault and Harbor, never the repo).
     StoreScope { name: "gpu", prefix: "gpu." },
+    // The modem driver's (payloads/modem): komodo's RF configuration choice (`modem.rfcfg`, ferros_kept rfcfg.rs), read on the host from the radio image's board table (tools/modem-rfcfg).
+    StoreScope { name: "modem", prefix: "modem." },
     // The vault process's proof (payloads/vaulttest): scratch, nothing kept.
     StoreScope { name: "test", prefix: "test." },
     // Stowed kists' signed capsules (KISTS.md), the device's: each under its own content address (the blake3 of the capsule, a 32-byte address name), so two people on one device who stowed the same app share one copy. The kernel reads them to launch a kist; the stower writes them.
