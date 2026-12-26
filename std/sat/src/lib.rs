@@ -6,9 +6,11 @@
 //! - **The picture** (`Picture`): which of the pictures a scan is baked into is shown, a daylight one and two of the ground's and the air's own glow; a list is one picture's.
 //! - **The view** (`View`): a square of ground seen from straight above its middle, north up; `depth` picks the cells' depth for a square's pixels, `cells` names the cells it touches, `paint` gives each pixel the light of the texel under its centre.
 //! - **The fetch** (`gather`): the list, then each cell the view needs that the list names, by hash, each checked against its hash before it is decoded. How bytes are fetched is the caller's (a folder on the host, the ip server on the device).
+//! - **The day** (`Day`, `Days`, `gather_scan`): every scan a server holds of a face and a picture, each its start and its list's hash, and one scan of it gathered as `gather` gathers the newest.
+//! - **The frame** (`Map`, `Frame`): a scan of a view as its cells' own bytes, three a pixel, the texel under each pixel worked out once a view; what a day of scans is held as and drawn from.
 
 use mahere_coord::Coord;
-use mahere_tiles::{CellKey, ImgCell, TEX, TEX_BITS, tone, tri_at, tri_idx};
+use mahere_tiles::{CellKey, ImgCell, TEX, TEX_BITS, TRI, tone, tri_at, tri_idx};
 use vsf::VsfType;
 
 /// A bird: its number as NOAA names it, and the longitude below it, degrees east.
@@ -144,6 +146,76 @@ impl List {
     }
 }
 
+/// A scan's list's address under a server's `scans/`: the list's own hash in hex, so a day's document names each of its scans' lists and a server cannot swap one.
+pub fn scan_name(hash: &[u8; 32]) -> String {
+    cell_name(hash)
+}
+
+/// A face's day: every scan a server holds of one bird, face and picture, oldest first, each its start (Eagle time, the VSF value as held) and the BLAKE3 of that scan's list (`scans/`, `scan_name`).
+/// Its address under a server's `days/` is the list's own name (`list_name`).
+pub struct Day {
+    pub scans: Vec<(VsfType, [u8; 32])>,
+}
+
+impl Day {
+    /// The day from its document, checked to be the one asked for; None for anything else.
+    /// A scan is a start, then a hash, told by their types; an entry short of its hash refuses the whole.
+    pub fn parse(doc: &[u8], bird: usize, face: usize, picture: Picture) -> Option<Day> {
+        let fields = mahere_tiles::section_fields(doc, "sat_day")?;
+        let number = |n: &str| match fields.get(n)?.first()? {
+            VsfType::u(v, _) => Some(*v),
+            VsfType::u3(v) => Some(*v as usize),
+            VsfType::u4(v) => Some(*v as usize),
+            _ => None,
+        };
+        if number("bird")? != bird || number("face")? != face || number("picture")? != picture as usize {
+            return None;
+        }
+        let mut scans = Vec::new();
+        let mut values = fields.get("scans")?.iter();
+        while let Some(start) = values.next() {
+            if !matches!(start, VsfType::e(_)) {
+                return None;
+            }
+            let VsfType::hb(hash) = values.next()? else { return None };
+            scans.push((start.clone(), hash.as_slice().try_into().ok()?));
+        }
+        Some(Day { scans })
+    }
+}
+
+/// The days of one bird and picture as they are fetched, a face's once: what `gather_scan` finds a scan's lists in.
+pub struct Days {
+    bird: Bird,
+    picture: Picture,
+    faces: Vec<(usize, Option<Day>)>,
+}
+
+impl Days {
+    /// The days a view of `picture` is drawn from, none fetched yet; None where no bird sees the view's middle well.
+    pub fn of(view: &View, picture: Picture) -> Option<Days> {
+        Some(Days { bird: bird_for(view.lat, view.lon)?, picture, faces: Vec::new() })
+    }
+
+    /// A face's day, fetched the first time it is asked for; a face whose day could not be had stays without one.
+    pub fn face(&mut self, face: usize, get: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Option<&Day> {
+        let at = match self.faces.iter().position(|(f, _)| *f == face) {
+            Some(at) => at,
+            None => {
+                let day = get(&format!("days/{}", list_name(self.bird.number, face, self.picture))).and_then(|d| Day::parse(&d, self.bird.number, face, self.picture));
+                self.faces.push((face, day));
+                self.faces.len() - 1
+            }
+        };
+        self.faces[at].1.as_ref()
+    }
+
+    /// The scans of the day of the face the view's middle is on, oldest first.
+    pub fn starts(&mut self, view: &View, get: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Vec<VsfType> {
+        self.face(face_for(view.lat, view.lon), get).map_or(Vec::new(), |d| d.scans.iter().map(|(s, _)| s.clone()).collect())
+    }
+}
+
 /// A square of ground seen from straight above its middle, north up: the middle (degrees) and the square's side on the ground, km.
 #[derive(Clone, Copy)]
 pub struct View {
@@ -269,25 +341,122 @@ pub fn pixel(light: [f32; 3]) -> u64 {
 /// The upright square `from` (`m` a side, north up) drawn into `out` (`d` a side) filling it, turned by `turn` (cos, sin) about the middle, as a puck's square is: a point of the picture at (fx, fy) from the middle lands at (c fx - s fy, s fx + c fy).
 /// Each pixel is the mean of the four of `from` around its place, weighted by nearness, every lane alike (the pixels are premultiplied, so a lane's mean is the light's); a pixel whose place has no value is nothing (0), as a neighbour outside `from` is.
 pub fn turned(from: &[u64], m: usize, out: &mut [u64], d: usize, turn: (f32, f32)) {
+    turned_rows(|x, y| from[y * m + x], m, out, d, 0, d, turn);
+}
+
+/// `turned` for rows `y0` to `y1` of the square alone, written to `rows` (those rows and no others), the picture given as `at(x, y)`, its pixel at column x of row y, asked only inside its `m` a side.
+/// A square drawn in stripes on several threads calls this once a stripe (ferros_puck `Stripes`).
+pub fn turned_rows(at: impl Fn(usize, usize) -> u64, m: usize, rows: &mut [u64], d: usize, y0: usize, y1: usize, turn: (f32, f32)) {
     let (c, s) = turn;
     let scale = m as f32 / d as f32;
     let half = d as f32 * 0.5;
     // WHY the range test: a turned square's corners lie outside the upright one, and the pixels along its edge have neighbours outside it; those are nothing. Without it the index wraps into another row or past the slice.
-    let at = |x: i64, y: i64| -> u64 { if x >= 0 && y >= 0 && x < m as i64 && y < m as i64 { from[y as usize * m + x as usize] } else { 0 } };
-    for y in 0..d {
+    let at = |x: i64, y: i64| -> u64 { if x >= 0 && y >= 0 && x < m as i64 && y < m as i64 { at(x as usize, y as usize) } else { 0 } };
+    for y in y0..y1 {
         for x in 0..d {
             let (dx, dy) = (x as f32 + 0.5 - half, y as f32 + 0.5 - half);
             // Back from the square to the picture: the turn undone, then the picture's own pixels, its middle at m / 2.
             let (fx, fy) = ((c * dx + s * dy) * scale + m as f32 * 0.5 - 0.5, (c * dy - s * dx) * scale + m as f32 * 0.5 - 0.5);
-            let (x0, y0) = (fx.floor(), fy.floor());
+            let (x0, y0f) = (fx.floor(), fy.floor());
             // The nearness to the far pair, in 256ths: four weights that come to one whole (65536).
-            let (wx, wy) = (((fx - x0) * 256.) as u64, ((fy - y0) * 256.) as u64);
-            let (x0, y0) = (x0 as i64, y0 as i64);
-            let (p00, p10, p01, p11) = (at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1));
+            let (wx, wy) = (((fx - x0) * 256.) as u64, ((fy - y0f) * 256.) as u64);
+            let (x0, y0i) = (x0 as i64, y0f as i64);
+            let (p00, p10, p01, p11) = (at(x0, y0i), at(x0 + 1, y0i), at(x0, y0i + 1), at(x0 + 1, y0i + 1));
             let (w00, w10, w01, w11) = ((256 - wx) * (256 - wy), wx * (256 - wy), (256 - wx) * wy, wx * wy);
             let lane = |sh: u32| -> u64 { ((p00 >> sh & 0xFFFF) * w00 + (p10 >> sh & 0xFFFF) * w10 + (p01 >> sh & 0xFFFF) * w01 + (p11 >> sh & 0xFFFF) * w11 >> 16) << sh };
-            out[y * d + x] = lane(48) | lane(32) | lane(16) | lane(0);
+            rows[(y - y0) * d + x] = lane(48) | lane(32) | lane(16) | lane(0);
         }
+    }
+}
+
+/// Which texel of which cell lies under each pixel of a view's full square (`View::full`): worked out once for a view and a depth, since every scan of a day is cut into the same cells.
+/// `keys` are the cells the square touches, and `at` holds for each pixel, in rows, its cell's place in `keys` times `TRI` plus its texel in that cell.
+pub struct Map {
+    pub m: usize,
+    pub keys: Vec<CellKey>,
+    at: Vec<usize>,
+}
+
+/// One scan of a view as the cells' own bytes: `m` a side, three bytes a pixel in rows (red, green, blue, each a code of tone `tone`), all three 0 where the scan has no value.
+/// A third of a painted picture's bytes and exact, so a day of scans is held as these and each is turned into pixels as it is shown (`Frame::rows`).
+pub struct Frame {
+    pub m: usize,
+    pub tone: u8,
+    pub codes: Vec<u8>,
+}
+
+impl View {
+    /// The map of this view's full square at `depth`.
+    pub fn map(&self, depth: u8) -> Map {
+        let m = self.full(depth);
+        let scale = 1. / (1u64 << (30 - depth as u32 - TEX_BITS as u32)) as f64;
+        let mut keys: Vec<CellKey> = Vec::new();
+        let mut at = vec![0usize; m * m];
+        // The cell found for the pixel before: a row's neighbours are nearly always in one cell.
+        let mut last = 0;
+        for y in 0..m {
+            for x in 0..m {
+                let (lat, lon) = self.place(m, x, y);
+                let c = Coord::from_lat_lon(lat, lon);
+                let key = CellKey::containing(c, depth);
+                if keys.get(last) != Some(&key) {
+                    last = keys.iter().position(|k| *k == key).unwrap_or_else(|| {
+                        keys.push(key);
+                        keys.len() - 1
+                    });
+                }
+                let (iu, iv) = c.uv();
+                let (tx, ty, half) = tri_at(iu as f64 * scale, iv as f64 * scale);
+                at[y * m + x] = last * TRI + tri_idx(tx & (TEX - 1), ty & (TEX - 1), half);
+            }
+        }
+        Map { m, keys, at }
+    }
+}
+
+impl Map {
+    /// A scan's frame from its cells at the map's depth: each pixel the bytes of the texel under it, as `View::paint` picks them.
+    /// The frame's tone is the first cell's; a cell of another tone is left out, since a frame holds one (a bake writes one tone).
+    pub fn frame(&self, cells: &[(CellKey, ImgCell)]) -> Frame {
+        let tone = cells.first().map_or(tone::IMG_TAG, |(_, c)| c.tone);
+        // Each of the map's cells as the scan has it, or none.
+        let have: Vec<Option<&ImgCell>> = self.keys.iter().map(|k| cells.iter().find(|(key, c)| key == k && c.tone == tone).map(|(_, c)| c)).collect();
+        let mut codes = vec![0u8; 3 * self.m * self.m];
+        for (px, &at) in codes.chunks_exact_mut(3).zip(&self.at) {
+            let Some(cell) = have[at / TRI] else { continue };
+            let i = at % TRI;
+            // A band with no data at the texel (0) leaves the pixel without a value: the three are one colour.
+            if cell.red[i] != 0 && cell.green[i] != 0 && cell.blue[i] != 0 {
+                px.copy_from_slice(&[cell.red[i], cell.green[i], cell.blue[i]]);
+            }
+        }
+        Frame { m: self.m, tone, codes }
+    }
+}
+
+impl Frame {
+    /// Each byte's darkness under the frame's tone (the complement of its light's gamma 2 tanh code at 16 bits, as `pixel` stores it): the table `rows` reads.
+    pub fn darkness(&self) -> [u16; 256] {
+        let table = tone::table(self.tone);
+        core::array::from_fn(|b| 65535 - vsf::colour::convert::delinearize_gamma2tanh_u16_f32(table[b]))
+    }
+
+    /// Rows `y0` to `y1` of the frame drawn into a square `d` a side at `turn`, as `turned_rows` draws a picture; a pixel with no value is `plane`.
+    pub fn rows(&self, dark: &[u16; 256], plane: u64, rows: &mut [u64], d: usize, y0: usize, y1: usize, turn: (f32, f32)) {
+        let m = self.m;
+        turned_rows(
+            |x, y| {
+                let i = 3 * (y * m + x);
+                let (r, g, b) = (self.codes[i], self.codes[i + 1], self.codes[i + 2]);
+                if r == 0 { plane } else { 0xFFFF << 48 | (dark[r as usize] as u64) << 32 | (dark[g as usize] as u64) << 16 | dark[b as usize] as u64 }
+            },
+            m,
+            rows,
+            d,
+            y0,
+            y1,
+            turn,
+        );
     }
 }
 
@@ -358,6 +527,36 @@ mod tests {
         assert!((LIMB_RAD - (EARTH_KM / 42164.16f64).acos()).abs() < 1e-5);
     }
 
+    /// A frame from the map is the picture `paint` makes of the same cells, pixel for pixel, and a pixel no cell covers is the plane.
+    #[test]
+    fn frame_is_the_painted_picture() {
+        let view = View { lat: 27.5, lon: -113., km: 150. };
+        let depth = 5;
+        let map = view.map(depth);
+        assert_eq!(map.m, view.full(depth));
+        // Every cell but the last the map names, each texel its own bytes.
+        let cells: Vec<(CellKey, ImgCell)> = map.keys[..map.keys.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(n, k)| {
+                let mut c = ImgCell::new();
+                for i in 0..TRI {
+                    c.red[i] = (i * 7 + n) as u8;
+                    c.green[i] = (i * 13 + 5 * n) as u8;
+                    c.blue[i] = (i * 3 + 11 * n) as u8;
+                }
+                (*k, c)
+            })
+            .collect();
+        let frame = map.frame(&cells);
+        let plane = 0xFFFF_0123_4567_89AB;
+        let painted: Vec<u64> = view.paint(map.m, depth, &cells).into_iter().map(|l| l.map_or(plane, pixel)).collect();
+        let mut rows = vec![0u64; map.m * map.m];
+        frame.rows(&frame.darkness(), plane, &mut rows, map.m, 0, map.m, (1., 0.));
+        assert!(rows == painted);
+        assert!(painted.iter().any(|&p| p == plane) && painted.iter().any(|&p| p != plane));
+    }
+
     /// A tap goes round the three pictures, and a number that names none is none.
     #[test]
     fn pictures_go_round() {
@@ -403,12 +602,34 @@ pub struct Gathered {
 /// The depth is the view's own, held to the deepest the list has; a cell is decoded only when its bytes hash to what the list names, so a server can withhold a cell and never swap one.
 /// `unless`: the start of the scan the caller holds for this same view; a list of that scan ends the fetch there (`Refused::Same`), at the cost of the one list.
 /// `progress(done, of)`: how many of the cells the square needs have been asked for, said once the lists are read (0) and after each cell, had or not.
-pub fn gather(view: &View, picture: Picture, px: usize, unless: Option<&VsfType>, mut get: impl FnMut(&str) -> Option<Vec<u8>>, mut progress: impl FnMut(usize, usize)) -> Result<Gathered, Refused> {
+pub fn gather(view: &View, picture: Picture, px: usize, unless: Option<&VsfType>, mut get: impl FnMut(&str) -> Option<Vec<u8>>, progress: impl FnMut(usize, usize)) -> Result<Gathered, Refused> {
     let bird = bird_for(view.lat, view.lon).ok_or(Refused::OutOfCoverage)?;
+    gather_lists(view, bird, px, unless, |face, get| get(&format!("lists/{}", list_name(bird.number, face, picture))).and_then(|d| List::parse(&d, bird.number, face, picture)), &mut get, progress)
+}
+
+/// `gather` for one scan of a day, the one that began at `start`: each face's list is the one its day names for that start (`Days`), fetched by its hash and checked against it.
+pub fn gather_scan(view: &View, px: usize, start: &VsfType, days: &mut Days, mut get: impl FnMut(&str) -> Option<Vec<u8>>, progress: impl FnMut(usize, usize)) -> Result<Gathered, Refused> {
+    let (bird, picture) = (days.bird, days.picture);
+    gather_lists(
+        view,
+        bird,
+        px,
+        None,
+        |face, get| {
+            let hash = days.face(face, get)?.scans.iter().find(|(s, _)| s == start)?.1;
+            get(&format!("scans/{}", scan_name(&hash))).filter(|b| blake3::hash(b).as_bytes() == &hash).and_then(|d| List::parse(&d, bird.number, face, picture)).filter(|l| l.start == *start)
+        },
+        &mut get,
+        progress,
+    )
+}
+
+/// What `gather` and `gather_scan` share: `lists(face, get)` gives a face's list, however it is named and checked.
+fn gather_lists(view: &View, bird: Bird, px: usize, unless: Option<&VsfType>, mut lists: impl FnMut(usize, &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Option<List>, get: &mut dyn FnMut(&str) -> Option<Vec<u8>>, mut progress: impl FnMut(usize, usize)) -> Result<Gathered, Refused> {
     // The middle's face first: its list says how deep the scan goes, and so the view's depth; then the lists of the other faces the square touches at that depth.
-    let mut fetch = |face: usize| get(&format!("lists/{}", list_name(bird.number, face, picture))).and_then(|d| List::parse(&d, bird.number, face, picture));
+    let mut fetch = |face: usize, get: &mut dyn FnMut(&str) -> Option<Vec<u8>>| lists(face, get);
     let middle = face_for(view.lat, view.lon);
-    let mut list = fetch(middle).ok_or(Refused::NoList)?;
+    let mut list = fetch(middle, get).ok_or(Refused::NoList)?;
     if unless == Some(&list.start) {
         return Err(Refused::Same);
     }
@@ -417,7 +638,7 @@ pub fn gather(view: &View, picture: Picture, px: usize, unless: Option<&VsfType>
     for face in view.faces(px, depth) {
         if face != middle {
             // A neighbour's list that cannot be had leaves its part of the square empty; lists of one scan only, so no seam in time crosses the square.
-            if let Some(more) = fetch(face).filter(|m| m.start == list.start) {
+            if let Some(more) = fetch(face, get).filter(|m| m.start == list.start) {
                 list.cells.extend(more.cells);
             }
         }

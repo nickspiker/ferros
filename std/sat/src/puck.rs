@@ -9,14 +9,15 @@
 //! While a tap's picture is fetched the one on the glass stays up under the deck's loading pie (ferros_glow `pie`, `look`; owner, 2026-12-26: "no text, whatever makes sense for the pie load"): the share of its cells asked for is swept from the top in colour, the rest wears the not-loaded look. A newer scan of the picture shown is fetched with no pie.
 //! Until it has a picture it shows nothing, so its circle keeps the icon its capsule was signed with (owner, 2026-12-24: "icon if nothing has rendered on the puck yet, no text, no grey"): no source, no place yet and a source that does not answer are said on the console only.
 //! Words go on its face in two cases: no satellite sees the place (owner, 2026-12-19: an out-of-coverage message), and a picture already shown is for a place left behind while the source does not answer.
+//! While its circle is large it plays the day (owner, 2026-12-26: "a real 60fps loop"): a thread fetches the day's scans of the picture shown from the newest back (the library's `Days`, `gather_scan`), each held as a frame of its cells' bytes, and the circle shows what is held oldest to newest and round again, 60 scans a second, stepped by the frames the deck shows (`Reel`, `Play`; docs/PUCKS.md "The day's loop").
 
 use crate::net::Net;
 use ferros_puck::rt::{self, Link};
 use ferros_puck::{call, square, theme, Colour, Writer, LIST_MAX, ONE};
 use ferros_rt::tcp::Ip;
-use ferros_sat::{gather, pixel, source, turned, widest, Gathered, Picture, Refused};
+use ferros_sat::{gather, gather_scan, pixel, source, turned, widest, Days, Frame, Gathered, Picture, Refused};
 use vsf::{VsfSection, VsfType};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Its circle (`puck`), its place (`gps`), the network (`udp`): its wants in the order its capsule declares them (tools/sat-kist.sh).
 const S_PUCK: u64 = ferros_sys::kist::asked(0);
@@ -121,6 +122,86 @@ fn kept(domain: u64) -> Option<Picture> {
     }
 }
 
+/// The day's scans of one picture about one place, as frames (the library's `Frame`), oldest first: what the circle plays while it is large (owner, 2026-12-26: "we load 24h of images every 10 min so we can loop it at 60fps", and "let's see it on the Husky with a real 60fps loop").
+/// `of` is what the loop below wants loaded (the picture, the place, the depth its still was drawn at and the side the depth was picked for) and `job` counts each change of it; the loader works for the job it took and drops what it holds when the job has moved on.
+struct Reel {
+    job: u64,
+    of: Option<(Picture, (f64, f64), u8, usize)>,
+    /// Each frame with its scan's start, Eagle seconds, in that order.
+    frames: Vec<(f64, Arc<Frame>)>,
+}
+
+static REEL: Mutex<Reel> = Mutex::new(Reel { job: 0, of: None, frames: Vec::new() });
+/// Woken when `REEL.job` moves.
+static REEL_JOB: Condvar = Condvar::new();
+
+/// The scans a second the loop plays (the owner's, of the host's clip at 60: "I think that's the right fps too").
+const LOOP_HZ: u64 = 60;
+
+/// The loader's thread: for each job, the day's scans from the newest back, each gathered by its hash (the library's `gather_scan`), cut to a frame and put in the reel, the loop rung for each.
+/// A day the source does not hold leaves the reel empty, and the circle stays on its still.
+fn loader(base: &'static str) {
+    let mut done = 0;
+    loop {
+        let (job, picture, (lat, lon), depth, d) = {
+            let mut reel = REEL.lock().unwrap();
+            loop {
+                match reel.of {
+                    Some((picture, at, depth, d)) if reel.job != done => break (reel.job, picture, at, depth, d),
+                    _ => reel = REEL_JOB.wait(reel).unwrap(),
+                }
+            }
+        };
+        done = job;
+        let began = std::time::Instant::now();
+        let mut get = source(base);
+        let Some((view, mut days)) = widest(lat, lon).and_then(|v| Some((v, Days::of(&v, picture)?))) else { continue };
+        let starts = days.starts(&view, &mut get);
+        println!("sat: the day of the {picture:?} picture: A#{} scans named", starts.len());
+        // Which texel is under each pixel, the same for every scan: worked out at the first one.
+        let mut map = None;
+        let (mut held, mut failed, mut bytes) = (0usize, 0usize, 0usize);
+        for start in starts.iter().rev() {
+            if REEL.lock().unwrap().job != job {
+                break;
+            }
+            let got = gather_scan(&view, d, start, &mut days, |path| {
+                let b = get(path);
+                bytes += b.as_ref().map_or(0, Vec::len);
+                b
+            }, |_, _| {});
+            // A scan at another depth than the still's would not lie pixel on pixel with the others: left out.
+            let Some(g) = got.ok().filter(|g| g.depth == depth && g.failed == 0) else {
+                failed += 1;
+                continue;
+            };
+            let frame = Arc::new(map.get_or_insert_with(|| view.map(depth)).frame(&g.cells));
+            let at = vsf::EagleTime::new_from_vsf(start.clone()).to_seconds_f64();
+            let mut reel = REEL.lock().unwrap();
+            if reel.job != job {
+                break;
+            }
+            let i = reel.frames.partition_point(|(t, _)| *t < at);
+            reel.frames.insert(i, (at, frame));
+            drop(reel);
+            held += 1;
+            rt::ring();
+        }
+        println!("sat: the day of the {picture:?} picture: A#{held} frames held, A#{failed} scans left out, A#{bytes} bytes in A#{} ms{}", began.elapsed().as_millis(), if REEL.lock().unwrap().job != job { "; given up for another" } else { "" });
+    }
+}
+
+/// Where the loop stands: the view's count at the last frame drawn (it moves with every frame the deck shows), the counter's tick then, the least gap between two shown frames seen (the panel's period, in ticks), the panel frames gone by since the loop began, and what the console was last told (the scans held and the panel frames each is on for).
+struct Play {
+    count: u32,
+    tick: u64,
+    period: u64,
+    gone: u64,
+    told: (usize, u64),
+    /// The draws since the console was last told, and the microseconds they took in all.
+    draws: (u64, u64),
+}
+
 pub fn main() {
     std::panic::set_hook(Box::new(|info| {
         let at = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_default();
@@ -130,7 +211,8 @@ pub fn main() {
     // A std process's grants page is the arc's start: offset 0.
     let link = Link { grants: 0, slot: S_PUCK, square: ferros_sys::kist::SURFACE };
     let domain = ferros_sys::cap(0, ferros_sys::kist::DOMAIN);
-    rt::watch(link, false);
+    // Every frame the deck shows is heard: the loop's step. A still's circle hears them too and draws nothing for them.
+    rt::watch(link, true);
     // A right given while the puck runs fills its slot and rings this word; each ring is handed to the puck's own bell, so the place thread and the loop below look again.
     if ferros_sys::bell(ferros_sys::BELL_RIGHTS, &RIGHTS) {
         let handed = std::thread::Builder::new().name("sat-rights".into()).spawn(|| loop {
@@ -167,6 +249,15 @@ pub fn main() {
     let (mut drawn, mut dirty) = (None, true);
     // What the console was last told of the puck's state (on the glass, a place kept): said again only when it changes, and never where the place is.
     let mut told: Option<(bool, bool)> = None;
+    // The loop's place while it plays, None while the circle is on a still.
+    let mut play: Option<Play> = None;
+    if let Some(base) = SOURCE {
+        if std::thread::Builder::new().name("sat-day".into()).spawn(move || loader(base)).is_err() {
+            println!("sat: no thread for the day's scans: the circle stays on its still");
+        }
+    }
+    // A view but for its count, which moves with every shown frame and changes nothing drawn.
+    let still = |v: rt::View| rt::View { count: 0, ..v };
     loop {
         let seen = rt::bell();
         let v = rt::view();
@@ -284,7 +375,82 @@ pub fn main() {
         dirty |= before != (per.held.is_some(), per.says);
         // The view as it is now: a fetch takes seconds and the circle may have moved.
         let v = rt::view();
-        if dirty || drawn != Some(v) {
+        // The day wanted: this picture about this place at the depth its still was drawn at, once the circle is large. A change of any of them is another job, and the frames of the last go.
+        if let (true, Some(h)) = (v.large, &per.held) {
+            let of = Some((which, h.at, h.g.depth, v.d as usize));
+            let mut reel = REEL.lock().unwrap();
+            if reel.of.map(|(p, at, depth, _)| (p, at, depth)) != of.map(|(p, at, depth, _)| (p, at, depth)) {
+                reel.of = of;
+                reel.job += 1;
+                reel.frames = Vec::new();
+                REEL_JOB.notify_all();
+            }
+        }
+        // The loop plays while the circle is large and the reel holds two frames or more of what is wanted.
+        let frames: Vec<Arc<Frame>> = {
+            let reel = REEL.lock().unwrap();
+            let wanted = per.held.as_ref().is_some_and(|h| reel.of.map(|(p, at, depth, _)| (p, at, depth)) == Some((which, h.at, h.g.depth)));
+            if v.large && wanted && reel.frames.len() >= 2 { reel.frames.iter().map(|(_, f)| f.clone()).collect() } else { Vec::new() }
+        };
+        if frames.is_empty() {
+            if play.take().is_some() {
+                // Back to the still, and the deck's own rate.
+                rt::moving(false);
+                dirty = true;
+            }
+        } else {
+            let now = ferros_sys::now();
+            // Each new square at the next panel frame, as a picture in motion is shown (ferros_puck `call::MOVING`).
+            rt::moving(true);
+            let first = play.is_none();
+            let pl = play.get_or_insert(Play { count: v.count, tick: now, period: u64::MAX, gone: 0, told: (0, 0), draws: (0, 0) });
+            if first || v.count != pl.count {
+                if !first {
+                    let gap = now - pl.tick;
+                    if drawn != Some(still(v)) {
+                        // The view changed, and its telling moves the count too, close on a shown frame's: such a gap is no period. The period is measured again from here, and this step is one frame.
+                        pl.period = u64::MAX;
+                        pl.gone += 1;
+                    } else {
+                        // WHY the least: the gap between two shown frames is the panel's period or a whole number of them, so the least seen is the period itself.
+                        pl.period = pl.period.min(gap);
+                        // The panel frames gone by in the gap, to the nearest whole one (the gap is a whole number of periods give or take the wake's lateness).
+                        pl.gone += (gap + pl.period / 2) / pl.period;
+                    }
+                }
+                (pl.count, pl.tick) = (v.count, now);
+                // The panel frames a scan is on for: the scan's sixtieth of a second in periods, to the nearest whole one.
+                // WHY at least one: until two frames have been shown at one view the period is not known (the greatest value), the quotient is 0, and the division below would be by 0.
+                let each = ((ferros_sys::freq() / LOOP_HZ + pl.period / 2) / pl.period).max(1);
+                let frame = &frames[(pl.gone / each) as usize % frames.len()];
+                let dark = frame.darkness();
+                let theme = rt::theme();
+                let plane = square::solid(theme[theme::PLANE as usize] & 0xFF_FFFF);
+                let began = std::time::Instant::now();
+                let status = rt::show_with(link, &v, |px, n, turn| {
+                    let base = px.as_mut_ptr() as usize;
+                    rt::stripes(n, &|y0, y1| {
+                        // SAFETY: rows y0 to y1 of the n by n square, which `stripes` hands to one call only; no other stripe touches them, and `px` outlives `stripes`, which returns once every stripe has run.
+                        let rows = unsafe { core::slice::from_raw_parts_mut((base as *mut u64).add(y0 * n), (y1 - y0) * n) };
+                        frame.rows(&dark, plane, rows, n, y0, y1, turn);
+                    });
+                });
+                pl.draws = (pl.draws.0 + 1, pl.draws.1 + began.elapsed().as_micros() as u64);
+                if status.is_some() {
+                    glass = Some(which);
+                    drawn = Some(still(v));
+                    dirty = false;
+                    shown = true;
+                }
+                // Said when the scans held or the panel frames each is on for change, with what the draws since took.
+                if !first && pl.told != (frames.len(), each) {
+                    pl.told = (frames.len(), each);
+                    println!("sat: the loop: A#{} scans held, each on for A#{each} panel frames of A#{} us; A#{} draws since, A#{} us each", frames.len(), pl.period * 1_000_000 / ferros_sys::freq(), pl.draws.0, pl.draws.1 / pl.draws.0);
+                    pl.draws = (0, 0);
+                }
+            }
+        }
+        if frames.is_empty() && (dirty || drawn != Some(still(v))) {
             let status = match (&per.held, per.says) {
                 (Some(h), _) => {
                     glass = Some(which);
@@ -306,7 +472,7 @@ pub fn main() {
                 if status != 0 {
                     println!("sat: the display answered its square with status A#{status}");
                 }
-                drawn = Some(v);
+                drawn = Some(still(v));
                 dirty = false;
                 shown = true;
             }
