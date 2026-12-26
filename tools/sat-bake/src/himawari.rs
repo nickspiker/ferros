@@ -163,7 +163,8 @@ const G_NEEDED: u32 = 1 << 2 | 1 << 3 | 1 << 5 | 1 << 7;
 /// A band of a scan, whole: its segments fetched together, checked against one another and joined north to south, each count a reflectance factor (bands 1 to 6) or a brightness temperature in kelvin (7 to 16), and NaN where the file holds none.
 /// Space inside the scan holds a count like anywhere else, so in a reflective band the air above the limb is in the picture; only the frame's corners, outside the scan, hold none.
 /// A thermal band holds no value past the ellipsoid's limb: space's radiance is noise about nothing, and noise has no temperature.
-pub fn read(bird: &str, band: u8, keys: &[String]) -> Result<Band, String> {
+/// With `radiance` a thermal band's samples are the radiance itself, W / (m^2 sr um), in place of the temperature.
+pub fn read(bird: &str, band: u8, keys: &[String], radiance: bool) -> Result<Band, String> {
     let mut segs: Vec<Segment> = keys.par_iter().map(|k| segment(bird, k).map_err(|e| format!("{k}: {e}"))).collect::<Result<_, _>>()?;
     segs.sort_by_key(|s| s.first);
     let s0 = &segs[0];
@@ -191,6 +192,8 @@ pub fn read(bird: &str, band: u8, keys: &[String]) -> Result<Band, String> {
                     f32::NAN
                 } else if !thermal {
                     (rad * s.albedo) as f32
+                } else if radiance {
+                    rad as f32
                 } else if rad <= 0. {
                     // No radiance has no temperature (the logarithm below has no value there).
                     f32::NAN

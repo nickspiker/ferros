@@ -40,7 +40,7 @@ fn main() {
         Some("disc") => disc(&args[1..]),
         Some("mix") => mix(&args[1..]),
         Some("range") => range(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,...\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: BAND:DARK:BRIGHT or BAND-BAND:DARK:BRIGHT)"),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: BAND:DARK:BRIGHT or BAND-BAND:DARK:BRIGHT)"),
     }
 }
 
@@ -68,7 +68,7 @@ fn bake(args: &[String]) {
     let scan = goes::find_scan(&bird, arg(args, "--scan").as_deref(), &BANDS).unwrap_or_else(|e| die(e));
     println!("scan {} of GOES-{bird}, {} cells asked at depth {depth}", scan.start, keys.len());
     let t0 = std::time::Instant::now();
-    let bands: Vec<goes::Band> = scan.keys.iter().map(|k| goes::Band::read(&bird, k, Some(&keys)).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect();
+    let bands: Vec<goes::Band> = scan.keys.iter().map(|k| goes::Band::read(&bird, k, Some(&keys), false).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect();
     println!("three bands read in {} s", t0.elapsed().as_secs());
     if !bands.iter().all(|b| b.same_view(&bands[0])) {
         die("the scan's bands are not of one view: their files disagree on the ellipsoid, the height or the longitude");
@@ -110,13 +110,13 @@ fn disc(args: &[String]) {
         Some(h) => {
             let scan = himawari::find_scan(h, arg(args, "--scan").as_deref(), &AHI_BANDS).unwrap_or_else(|e| die(e));
             println!("scan {} of Himawari-{h}", scan.start);
-            let bands = AHI_BANDS.par_iter().zip(&scan.bands).map(|(&b, k)| himawari::read(h, b, k).unwrap_or_else(|e| die(format!("band {b}: {e}")))).collect();
+            let bands = AHI_BANDS.par_iter().zip(&scan.bands).map(|(&b, k)| himawari::read(h, b, k, false).unwrap_or_else(|e| die(format!("band {b}: {e}")))).collect();
             (format!("Himawari-{h}"), scan.start, AHI_BANDS, bands)
         }
         None => {
             let scan = goes::find_scan(&bird, arg(args, "--scan").as_deref(), &BANDS).unwrap_or_else(|e| die(e));
             println!("scan {} of GOES-{bird}", scan.start);
-            let bands = scan.keys.par_iter().map(|k| goes::Band::read(&bird, k, None).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect();
+            let bands = scan.keys.par_iter().map(|k| goes::Band::read(&bird, k, None, false).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect();
             (format!("GOES-{bird}"), scan.start, BANDS, bands)
         }
     };
@@ -184,17 +184,17 @@ fn disc(args: &[String]) {
 }
 
 /// The bands asked of one scan, each whole and in the order asked: a bird named `h9` is Himawari-9, a bare number a GOES.
-fn read_bands(bird: &str, start: Option<&str>, numbers: &[u8]) -> Vec<goes::Band> {
+fn read_bands(bird: &str, start: Option<&str>, numbers: &[u8], radiance: bool) -> Vec<goes::Band> {
     match bird.strip_prefix('h') {
         Some(h) => {
             let scan = himawari::find_scan(h, start, numbers).unwrap_or_else(|e| die(e));
             println!("scan {} of Himawari-{h}, bands {numbers:?}", scan.start);
-            numbers.par_iter().zip(&scan.bands).map(|(&b, k)| himawari::read(h, b, k).unwrap_or_else(|e| die(format!("band {b}: {e}")))).collect()
+            numbers.par_iter().zip(&scan.bands).map(|(&b, k)| himawari::read(h, b, k, radiance).unwrap_or_else(|e| die(format!("band {b}: {e}")))).collect()
         }
         None => {
             let scan = goes::find_scan(bird, start, numbers).unwrap_or_else(|e| die(e));
             println!("scan {} of GOES-{bird}, bands {numbers:?}", scan.start);
-            scan.keys.par_iter().map(|k| goes::Band::read(bird, k, None).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect()
+            scan.keys.par_iter().map(|k| goes::Band::read(bird, k, None, radiance).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect()
         }
     }
 }
@@ -204,16 +204,18 @@ fn read_bands(bird: &str, start: Option<&str>, numbers: &[u8]) -> Vec<goes::Band
 /// `--scans` are scan starts with commas between; a scan that is not there is said and passed over.
 fn range(args: &[String]) {
     let bird = arg(args, "--bird").unwrap_or_else(|| die("--bird 18, 19 or h9"));
-    let number = |b: &str| -> u8 { b.parse().unwrap_or_else(|_| die("--bands: numbers, or A-B")) };
-    let wanted: Vec<(u8, Option<u8>)> = arg(args, "--bands").unwrap_or_else(|| die("--bands N,N,...")).split(',').map(|b| b.split_once('-').map_or_else(|| (number(b), None), |(a, l)| (number(a), Some(number(l))))).collect();
-    let mut numbers: Vec<u8> = wanted.iter().flat_map(|&(a, l)| std::iter::once(a).chain(l)).collect();
+    let typed = arg(args, "--bands").unwrap_or_else(|| die("--bands N,N,..."));
+    let wanted: Vec<(&str, Vec<(f32, u8)>)> = typed.split(',').map(|b| (b, terms(b).unwrap_or_else(|| die(format!("--bands: {b} is not a band, A-B, or W*A+W*B"))))).collect();
+    let mut numbers: Vec<u8> = wanted.iter().flat_map(|(_, t)| t.iter().map(|&(_, b)| b)).collect();
     numbers.sort();
     numbers.dedup();
     let scans = arg(args, "--scans").unwrap_or_else(|| die("--scans START,START,..."));
+    let radiance = args.iter().any(|a| a == "--radiance");
     // A count for every hundredth of a unit from 100 below nothing to 400 above: kelvin for a thermal band, a difference of two either side of nothing, and a reflective band's factor well inside.
     const LOW: f32 = -100.;
     const STEPS: usize = 50_000;
     let mut counts = vec![vec![0u64; STEPS]; wanted.len()];
+    let mut outside = vec![0u64; wanted.len()];
     for start in scans.split(',') {
         let found = match bird.strip_prefix('h') {
             Some(h) => himawari::find_scan(h, Some(start), &numbers).map(|_| ()),
@@ -223,60 +225,63 @@ fn range(args: &[String]) {
             println!("scan {start}: {e}");
             continue;
         }
-        let bands = read_bands(&bird, Some(start), &numbers);
+        let bands = read_bands(&bird, Some(start), &numbers, radiance);
         // A band's place among those read: every band wanted is in `numbers`, which was made from them.
         let of = |b: u8| bands[numbers.iter().position(|&n| n == b).unwrap()].values();
-        for (&(a, l), count) in wanted.iter().zip(&mut counts) {
-            let mut tally = |v: f32| {
+        for ((name, t), (count, out)) in wanted.iter().zip(counts.iter_mut().zip(&mut outside)) {
+            let of: Vec<(f32, &[f32])> = t.iter().map(|&(w, b)| (w, of(b))).collect();
+            if of.iter().any(|(_, v)| v.len() != of[0].1.len()) {
+                die(format!("{name}: its bands are not on one grid"));
+            }
+            for i in 0..of[0].1.len() {
+                let v: f32 = of.iter().map(|&(w, v)| w * v[i]).sum();
                 let at = (v - LOW) * 100.;
-                // WHY the test: a value comes from a file, and one outside the table (or none) is not counted, where an index made of it would be out of the table.
+                // WHY the test: a value comes from a file, and one outside the table is counted apart, where an index made of it would be out of the table; no value at all is not a sample.
                 if at >= 0. && at < STEPS as f32 {
                     count[at as usize] += 1;
-                }
-            };
-            match l {
-                None => of(a).iter().for_each(|&v| tally(v)),
-                Some(l) => {
-                    let (va, vl) = (of(a), of(l));
-                    if va.len() != vl.len() {
-                        die(format!("bands {a} and {l} are not on one grid"));
-                    }
-                    va.iter().zip(vl).for_each(|(&x, &y)| tally(x - y));
+                } else if v.is_finite() {
+                    *out += 1;
                 }
             }
         }
     }
-    for (&(a, l), count) in wanted.iter().zip(&counts) {
+    for ((name, _), (count, out)) in wanted.iter().zip(counts.iter().zip(&outside)) {
         let total: u64 = count.iter().sum();
         // The value the share `q` of the samples lies below.
         let below = |q: f64| {
             let (mut sum, want) = (0u64, (total as f64 * q) as u64);
             count.iter().position(|&c| { sum += c; sum > want }).map_or(f64::NAN, |i| i as f64 / 100. + LOW as f64)
         };
-        let name = l.map_or(format!("band {a}"), |l| format!("band {a} less band {l}"));
-        println!("{name}: {total} samples; least {:.2}, most {:.2}; a ten-thousandth below {:.2} and above {:.2}; a thousandth below {:.2} and above {:.2}; a hundredth below {:.2} and above {:.2}; middle {:.2}", below(0.), below(1. - 0.5 / total as f64), below(1e-4), below(1. - 1e-4), below(1e-3), below(1. - 1e-3), below(1e-2), below(1. - 1e-2), below(0.5));
+        println!("{name}: {total} samples, {out} outside the table; least {:.2}, most {:.2}; a ten-thousandth below {:.2} and above {:.2}; a thousandth below {:.2} and above {:.2}; a hundredth below {:.2} and above {:.2}; middle {:.2}", below(0.), below(1. - 0.5 / total as f64), below(1e-4), below(1. - 1e-4), below(1e-3), below(1. - 1e-3), below(1e-2), below(1. - 1e-2), below(0.5));
     }
 }
 
-/// One channel of a trial mix: a band's value, or one band's less another's, and the two values that are no light and full light.
-/// The value is the band's own (a reflectance factor, or kelvin for a thermal band), and the light is linear between the two: one subtraction and one division, the same for every pixel of every scan.
+/// The bands a value is made of and the weight of each: `13` is band 13, `15-13` band 15 less band 13, and `-1*13+2*10` each band times its weight, added.
+/// The value is linear in the bands' own values (a reflectance factor, or kelvin for a thermal band): channel mixing and nothing else.
+fn terms(spec: &str) -> Option<Vec<(f32, u8)>> {
+    if spec.contains('*') || spec.contains('+') {
+        return spec.split('+').map(|t| t.split_once('*').map_or_else(|| Some((1., t.parse().ok()?)), |(w, b)| Some((w.parse().ok()?, b.parse().ok()?)))).collect();
+    }
+    match spec.split_once('-') {
+        Some((a, b)) => Some(vec![(1., a.parse().ok()?), (-1., b.parse().ok()?)]),
+        None => Some(vec![(1., spec.parse().ok()?)]),
+    }
+}
+
+/// One channel of a trial mix: a value made of bands (`terms`) and the two values that are no light and full light.
+/// The light is linear between the two: one subtraction and one division, the same for every pixel of every scan.
 struct Channel {
-    band: u8,
-    less: Option<u8>,
+    terms: Vec<(f32, u8)>,
     dark: f32,
     bright: f32,
 }
 
 /// A channel as typed: `13:320:180` is band 13 with 320 as no light and 180 as full light; `15-13:-4:2` is band 15 less band 13.
 fn channel(spec: &str) -> Channel {
-    let bad = || -> ! { die(format!("{spec}: a channel is BAND:DARK:BRIGHT or BAND-BAND:DARK:BRIGHT")) };
+    let bad = || -> ! { die(format!("{spec}: a channel is VALUE:DARK:BRIGHT, the value a band, A-B, or W*A+W*B")) };
     let parts: Vec<&str> = spec.split(':').collect();
-    let [bands, dark, bright] = parts[..] else { bad() };
-    let (band, less) = match bands.split_once('-') {
-        Some((a, b)) => (a, Some(b.parse().unwrap_or_else(|_| bad()))),
-        None => (bands, None),
-    };
-    Channel { band: band.parse().unwrap_or_else(|_| bad()), less, dark: dark.parse().unwrap_or_else(|_| bad()), bright: bright.parse().unwrap_or_else(|_| bad()) }
+    let [value, dark, bright] = parts[..] else { bad() };
+    Channel { terms: terms(value).unwrap_or_else(|| bad()), dark: dark.parse().unwrap_or_else(|_| bad()), bright: bright.parse().unwrap_or_else(|_| bad()) }
 }
 
 /// Trial pictures of one scan, to choose a view from: each named mix is three channels, red, green and blue, written to DIR/NAME.vsf; the bird's whole frame as `disc` draws it, or with `--lat --lon --km` the ground about a place, north up, as the puck would show it.
@@ -296,10 +301,12 @@ fn mix(args: &[String]) {
             (name, c)
         })
         .collect();
-    let mut numbers: Vec<u8> = mixes.iter().flat_map(|(_, c)| c.iter().flat_map(|c| std::iter::once(c.band).chain(c.less))).collect();
+    let mut numbers: Vec<u8> = mixes.iter().flat_map(|(_, c)| c.iter().flat_map(|c| c.terms.iter().map(|&(_, b)| b))).collect();
     numbers.sort();
     numbers.dedup();
-    let bands = read_bands(&bird, arg(args, "--scan").as_deref(), &numbers);
+    let bands = read_bands(&bird, arg(args, "--scan").as_deref(), &numbers, args.iter().any(|a| a == "--radiance"));
+    // What a channel's share between its two ends is: light itself, or with `--code` the gamma 2 code, so the light is its square (owner, 2026-12-19, of a band picture: a recipe value is a gamma 2 code).
+    let code = args.iter().any(|a| a == "--code");
     // Around a place, as the puck draws: north up, `--km` a side, the place in the middle; else the bird's whole frame.
     let about = num(args, "--lat").map(|lat| (lat, num(args, "--lon").unwrap_or_else(|| die("--lon with --lat")), num(args, "--km").unwrap_or_else(|| die("--km with --lat"))));
     // Each band's value and the share of the pixel that holds one, `px` rows of `px`.
@@ -343,20 +350,19 @@ fn mix(args: &[String]) {
     for (name, channels) in &mixes {
         let mut samples = vec![0u16; 3 * px * px];
         for (c, ch) in channels.iter().enumerate() {
-            let (a, b) = (of(ch.band), ch.less.map(of));
+            let of: Vec<(f32, &Vec<(f32, f32)>)> = ch.terms.iter().map(|&(w, b)| (w, of(b))).collect();
             for i in 0..px * px {
-                let (mut v, mut share) = a[i];
-                if let Some(b) = b {
-                    v -= b[i].0;
-                    share *= b[i].1;
-                }
+                // The value of the weighted bands, and the share of the pixel every one of them holds a value in.
+                let (v, share) = of.iter().fold((0f32, 1f32), |(v, share), &(w, m)| (v + w * m[i].0, share * m[i].1));
                 // Where nothing is held the mean has no value and the share is nothing: no light, said outright, since nothing times no value is no value.
-                let light = if share > 0. { (v - ch.dark) / (ch.bright - ch.dark) * share } else { 0. };
+                let part = (v - ch.dark) / (ch.bright - ch.dark);
+                // A code's light is its square; a share below nothing stays below nothing (its square would not).
+                let light = if share > 0. { if code { part * part.abs() * share } else { part * share } } else { 0. };
                 samples[c * px * px + i] = vsf::colour::convert::delinearize_gamma2tanh_u16_f32(light);
             }
         }
         let plane = Plane::encoded("display", "disc", px, px, Primaries::Vsf, Encoding::Gamma2Tanh, BitPackedTensor::pack(16, vec![3, px, px], &samples));
-        let text = channels.iter().map(|c| format!("band {}{} from {} to {}", c.band, c.less.map(|l| format!(" less band {l}")).unwrap_or_default(), c.dark, c.bright)).collect::<Vec<_>>().join("; ");
+        let text = channels.iter().map(|c| format!("{} from {} to {}", c.terms.iter().map(|(w, b)| format!("{w} of band {b}")).collect::<Vec<_>>().join(" and "), c.dark, c.bright)).collect::<Vec<_>>().join("; ");
         let v = Visual { title: format!("bird {bird} trial mix {name}"), text: format!("Red, green and blue: {text}."), planes: vec![plane], ..Default::default() };
         let file = out.join(format!("{name}.vsf"));
         std::fs::write(&file, v.write().unwrap_or_else(|e| die(format!("visual: {e:?}")))).unwrap_or_else(|e| die(format!("{}: {e}", file.display())));

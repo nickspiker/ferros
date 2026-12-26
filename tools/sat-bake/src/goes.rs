@@ -264,7 +264,8 @@ impl Band {
     }
 
     /// The band's file opened and the window under `keys` read; with no keys, the whole of it.
-    pub fn read(bird: &str, key: &str, keys: Option<&[CellKey]>) -> Result<Band, String> {
+    /// A thermal band's samples are brightness temperature in kelvin, or with `radiance` the radiance itself, W / (m^2 sr um).
+    pub fn read(bird: &str, key: &str, keys: Option<&[CellKey]>, radiance: bool) -> Result<Band, String> {
         let f = open(bird, key)?;
         let rad = f.dataset("Rad").map_err(e("Rad"))?;
         let proj = f.dataset("goes_imager_projection").map_err(e("projection"))?;
@@ -319,6 +320,11 @@ impl Band {
         let planck = ["planck_fk1", "planck_fk2", "planck_bc1", "planck_bc2"].map(|n| scalar(&f, n).filter(|v| v.is_finite()));
         let value: Box<dyn Fn(f64) -> f32 + Sync> = match (planck, kappa) {
             // No radiance has no temperature: the logarithm has no value there.
+            ([Some(fk1), ..], _) if fk1 > 0. && radiance => {
+                // The file's radiance is a wavenumber's (mW / (m^2 sr cm^-1)); a um at the band's wavelength l um holds 10^4 / l^2 wavenumbers, and a mW is a thousandth: 10 / l^2 makes it W / (m^2 sr um), the unit Himawari's files hold.
+                let l = scalar(&f, "band_wavelength").ok_or("no band_wavelength")?;
+                Box::new(move |rad| (rad * 10. / (l * l)) as f32)
+            }
             ([Some(fk1), Some(fk2), Some(bc1), Some(bc2)], _) if fk1 > 0. => Box::new(move |rad| if rad > 0. { ((fk2 / (fk1 / rad + 1.).ln() - bc1) / bc2) as f32 } else { f32::NAN }),
             (_, Some(k)) => Box::new(move |rad| (rad * k) as f32),
             _ => return Err("neither kappa0 nor the Planck coefficients: not a band this reads".into()),
