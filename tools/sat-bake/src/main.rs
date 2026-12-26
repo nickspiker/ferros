@@ -40,7 +40,7 @@ fn main() {
         Some("disc") => disc(&args[1..]),
         Some("mix") => mix(&args[1..]),
         Some("range") => range(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: VALUE:DARK:BRIGHT, the value a band, A-B, W*A+W*B, A/B, or ~A/B)"),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON --km SPAN --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: VALUE:DARK:BRIGHT, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART)"),
     }
 }
 
@@ -207,7 +207,7 @@ fn range(args: &[String]) {
     let typed = arg(args, "--bands").unwrap_or_else(|| die("--bands N,N,..."));
     // Each as `mix` reads a channel's value (`channel`), with ends that are not used here.
     let wanted: Vec<(&str, Channel)> = typed.split(',').map(|b| (b, channel(&format!("{b}:0:1")))).collect();
-    let mut numbers: Vec<u8> = wanted.iter().flat_map(|(_, c)| c.terms.iter().map(|&(_, b)| b)).collect();
+    let mut numbers: Vec<u8> = wanted.iter().flat_map(|(_, c)| c.terms.iter().flat_map(Term::bands)).collect();
     numbers.sort();
     numbers.dedup();
     let scans = arg(args, "--scans").unwrap_or_else(|| die("--scans START,START,..."));
@@ -231,20 +231,12 @@ fn range(args: &[String]) {
         let of = |b: u8| bands[numbers.iter().position(|&n| n == b).unwrap()].values();
         let um = |b: u8| bands[numbers.iter().position(|&n| n == b).unwrap()].um as f32;
         for ((name, ch), (count, out)) in wanted.iter().zip(counts.iter_mut().zip(&mut outside)) {
-            let of: Vec<(f32, &[f32])> = ch.terms.iter().map(|&(w, b)| (w, of(b))).collect();
-            // A ratio's wavelength term, as in `mix`.
-            let x = 14387.77 / um(ch.terms[0].1);
-            if of.iter().any(|(_, v)| v.len() != of[0].1.len()) {
+            let len = of(ch.terms[0].band).len();
+            if ch.terms.iter().flat_map(Term::bands).any(|b| of(b).len() != len) {
                 die(format!("{name}: its bands are not on one grid"));
             }
-            for i in 0..of[0].1.len() {
-                let mut v: f32 = of.iter().map(|&(w, v)| w * v[i]).sum();
-                if ch.over {
-                    v = ((x / of[1].1[i]).exp() - 1.) / ((x / of[0].1[i]).exp() - 1.);
-                    if ch.turned {
-                        v = 1. / v;
-                    }
-                }
+            for i in 0..len {
+                let v = value(&ch.terms, |b| of(b)[i], um);
                 let at = (v - LOW) * 100.;
                 // WHY the test: a value comes from a file, and one outside the table is counted apart, where an index made of it would be out of the table; no value at all is not a sample.
                 if at >= 0. && at < STEPS as f32 {
@@ -266,43 +258,86 @@ fn range(args: &[String]) {
     }
 }
 
-/// The bands a value is made of and the weight of each: `13` is band 13, `15-13` band 15 less band 13, and `-1*13+2*10` each band times its weight, added.
-/// The value is linear in the bands' own values (a reflectance factor, or kelvin for a thermal band): channel mixing and nothing else.
-fn terms(spec: &str) -> Option<Vec<(f32, u8)>> {
-    if spec.contains('*') || spec.contains('+') {
-        return spec.split('+').map(|t| t.split_once('*').map_or_else(|| Some((1., t.parse().ok()?)), |(w, b)| Some((w.parse().ok()?, b.parse().ok()?)))).collect();
+/// One part of a channel's value and its weight: a band's own value (a reflectance factor, or kelvin for a thermal band), or with `over` a ratio of radiances.
+/// The ratio is the band's radiance over a black body's at that band's wavelength and the other band's temperature, a pure number; turned (the flag), the black body's over the band's.
+#[derive(Clone, Copy)]
+struct Term {
+    weight: f32,
+    band: u8,
+    over: Option<(u8, bool)>,
+}
+
+impl Term {
+    /// The bands the term reads.
+    fn bands(&self) -> impl Iterator<Item = u8> {
+        std::iter::once(self.band).chain(self.over.map(|(b, _)| b))
     }
-    match spec.split_once('-') {
-        Some((a, b)) => Some(vec![(1., a.parse().ok()?), (-1., b.parse().ok()?)]),
-        None => Some(vec![(1., spec.parse().ok()?)]),
+    fn said(&self) -> String {
+        match self.over {
+            None => format!("{} of band {}", self.weight, self.band),
+            Some((b, false)) => format!("{} of band {}'s radiance over a black body's at band {b}'s temperature", self.weight, self.band),
+            Some((b, true)) => format!("{} of a black body's radiance at band {b}'s temperature over band {}'s", self.weight, self.band),
+        }
     }
 }
 
-/// One channel of a trial mix: a value made of bands (`terms`) and the two values that are no light and full light.
+/// A value as typed: `13` is band 13, `15-13` band 15 less band 13, `8/13` a ratio and `~8/13` that ratio turned over, and `-1*13+2*8/13` each part times its weight, added.
+/// Channel mixing and nothing else.
+fn terms(spec: &str) -> Option<Vec<Term>> {
+    if !spec.contains(['*', '+', '/']) {
+        if let Some((a, b)) = spec.split_once('-') {
+            return Some(vec![Term { weight: 1., band: a.parse().ok()?, over: None }, Term { weight: -1., band: b.parse().ok()?, over: None }]);
+        }
+    }
+    spec.split('+')
+        .map(|t| {
+            let (weight, part) = match t.split_once('*') {
+                Some((w, p)) => (w.parse().ok()?, p),
+                None => (1., t),
+            };
+            let (turned, part) = part.strip_prefix('~').map_or((false, part), |p| (true, p));
+            Some(match part.split_once('/') {
+                Some((a, b)) => Term { weight, band: a.parse().ok()?, over: Some((b.parse().ok()?, turned)) },
+                None => Term { weight, band: part.parse().ok()?, over: None },
+            })
+        })
+        .collect()
+}
+
+/// The value of weighted parts, from a band's value (`of`) and its central wavelength in um (`um`).
+fn value(terms: &[Term], of: impl Fn(u8) -> f32, um: impl Fn(u8) -> f32) -> f32 {
+    terms
+        .iter()
+        .map(|t| {
+            t.weight
+                * match t.over {
+                    None => of(t.band),
+                    Some((b, turned)) => {
+                        // Planck's law at one wavelength for both temperatures: the radiances' ratio is (e^(x / Tb) - 1) / (e^(x / Ta) - 1) with x = h c / (k wavelength), 14387.77 um K over the wavelength.
+                        // The band's width is left out (each bird's file corrects for it by its own numbers): a trial view.
+                        let x = 14387.77 / um(t.band);
+                        let v = ((x / of(b)).exp() - 1.) / ((x / of(t.band)).exp() - 1.);
+                        if turned { 1. / v } else { v }
+                    }
+                }
+        })
+        .sum()
+}
+
+/// One channel of a trial mix: a value (`terms`) and the two values that are no light and full light.
 /// The light is linear between the two: one subtraction and one division, the same for every pixel of every scan.
 struct Channel {
-    /// With `over`, the value is not the weighted sum: it is the first band's radiance over a black body's at that band's wavelength and the second band's temperature.
-    over: bool,
-    /// The ratio turned over: the black body's glow over the radiance seen.
-    turned: bool,
-    terms: Vec<(f32, u8)>,
+    terms: Vec<Term>,
     dark: f32,
     bright: f32,
 }
 
 /// A channel as typed: `13:320:180` is band 13 with 320 as no light and 180 as full light; `15-13:-4:2` is band 15 less band 13.
 fn channel(spec: &str) -> Channel {
-    let bad = || -> ! { die(format!("{spec}: a channel is VALUE:DARK:BRIGHT, the value a band, A-B, or W*A+W*B")) };
+    let bad = || -> ! { die(format!("{spec}: a channel is VALUE:DARK:BRIGHT, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART")) };
     let parts: Vec<&str> = spec.split(':').collect();
     let [value, dark, bright] = parts[..] else { bad() };
-    // `8/13`: how much of the glow a black body at band 13's temperature would give at band 8's wavelength the bird sees in band 8, a pure number.
-    // `~8/13` is that ratio turned over: the black body's glow over the radiance seen.
-    let (turned, value) = value.strip_prefix('~').map_or((false, value), |v| (true, v));
-    if let Some((a, b)) = value.split_once('/') {
-        let band = |t: &str| t.parse().unwrap_or_else(|_| bad());
-        return Channel { over: true, turned, terms: vec![(1., band(a)), (1., band(b))], dark: dark.parse().unwrap_or_else(|_| bad()), bright: bright.parse().unwrap_or_else(|_| bad()) };
-    }
-    Channel { over: false, turned: false, terms: terms(value).unwrap_or_else(|| bad()), dark: dark.parse().unwrap_or_else(|_| bad()), bright: bright.parse().unwrap_or_else(|_| bad()) }
+    Channel { terms: terms(value).unwrap_or_else(|| bad()), dark: dark.parse().unwrap_or_else(|_| bad()), bright: bright.parse().unwrap_or_else(|_| bad()) }
 }
 
 /// Trial pictures of one scan, to choose a view from: each named mix is three channels, red, green and blue, written to DIR/NAME.vsf; the bird's whole frame as `disc` draws it, or with `--lat --lon --km` the ground about a place, north up, as the puck would show it.
@@ -322,7 +357,7 @@ fn mix(args: &[String]) {
             (name, c)
         })
         .collect();
-    let mut numbers: Vec<u8> = mixes.iter().flat_map(|(_, c)| c.iter().flat_map(|c| c.terms.iter().map(|&(_, b)| b))).collect();
+    let mut numbers: Vec<u8> = mixes.iter().flat_map(|(_, c)| c.iter().flat_map(|c| c.terms.iter().flat_map(Term::bands))).collect();
     numbers.sort();
     numbers.dedup();
     let bands = read_bands(&bird, arg(args, "--scan").as_deref(), &numbers, args.iter().any(|a| a == "--radiance"));
@@ -372,19 +407,11 @@ fn mix(args: &[String]) {
     for (name, channels) in &mixes {
         let mut samples = vec![0u16; 3 * px * px];
         for (c, ch) in channels.iter().enumerate() {
-            let of: Vec<(f32, &Vec<(f32, f32)>)> = ch.terms.iter().map(|&(w, b)| (w, of(b))).collect();
+            let read: Vec<u8> = ch.terms.iter().flat_map(Term::bands).collect();
             for i in 0..px * px {
-                // The value of the weighted bands, and the share of the pixel every one of them holds a value in.
-                let (mut v, share) = of.iter().fold((0f32, 1f32), |(v, share), &(w, m)| (v + w * m[i].0, share * m[i].1));
-                if ch.over {
-                    // Planck's law at one wavelength for both temperatures: the radiances' ratio is (e^(x / Tb) - 1) / (e^(x / Ta) - 1) with x = h c / (k wavelength), 14387.77 um K over the wavelength.
-                    // The band's width is left out (each bird's file corrects for it by its own numbers): a trial view.
-                    let x = 14387.77 / um(ch.terms[0].1);
-                    v = ((x / of[1].1[i].0).exp() - 1.) / ((x / of[0].1[i].0).exp() - 1.);
-                    if ch.turned {
-                        v = 1. / v;
-                    }
-                }
+                // The channel's value, and the share of the pixel every band it reads holds a value in.
+                let v = value(&ch.terms, |b| of(b)[i].0, um);
+                let share: f32 = read.iter().map(|&b| of(b)[i].1).product();
                 // Where nothing is held the mean has no value and the share is nothing: no light, said outright, since nothing times no value is no value.
                 let part = (v - ch.dark) / (ch.bright - ch.dark);
                 // A code's light is its square; a share below nothing stays below nothing (its square would not).
@@ -393,7 +420,7 @@ fn mix(args: &[String]) {
             }
         }
         let plane = Plane::encoded("display", "disc", px, px, Primaries::Vsf, Encoding::Gamma2Tanh, BitPackedTensor::pack(16, vec![3, px, px], &samples));
-        let text = channels.iter().map(|c| format!("{}{} from {} to {}", if c.turned { "a black body's radiance at the second's temperature over the first's: " } else if c.over { "the first's radiance over a black body's at the second's temperature: " } else { "" }, c.terms.iter().map(|(w, b)| format!("{w} of band {b}")).collect::<Vec<_>>().join(" and "), c.dark, c.bright)).collect::<Vec<_>>().join("; ");
+        let text = channels.iter().map(|c| format!("{} from {} to {}", c.terms.iter().map(Term::said).collect::<Vec<_>>().join(" and "), c.dark, c.bright)).collect::<Vec<_>>().join("; ");
         let v = Visual { title: format!("bird {bird} trial mix {name}"), text: format!("Red, green and blue: {text}."), planes: vec![plane], ..Default::default() };
         let file = out.join(format!("{name}.vsf"));
         std::fs::write(&file, v.write().unwrap_or_else(|e| die(format!("visual: {e:?}")))).unwrap_or_else(|e| die(format!("{}: {e}", file.display())));
