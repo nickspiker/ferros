@@ -148,8 +148,9 @@ fn roomy(slot: &mut (usize, usize), words: usize, spare: bool) -> bool {
     false
 }
 
-/// A base buffer's side, pixels: what a circle with no buffer of its own art is sampled from for the frames until its own is drawn, so small (128 KiB a buffer) and made once an icon.
-const BASE: u32 = 1 << 7;
+/// A base buffer's side, pixels: what a circle with no buffer of its own art is sampled from until its own is drawn, made once an icon.
+/// The icon's own side (ferros_kept::icon `SIDE`, 512 KiB a buffer), so a circle on its base shows all the art has (owner, 2026-12-13: "the first is the original 256x256"; 2026-12-26, of icons seen blocky: "before that happens the 256x256 icon gets sampled directly"). Until 2026-12-26 half that.
+const BASE: u32 = 1 << 8;
 /// The circle in a base buffer: centred, its radius three pixels inside the half side, so its art two pixels past its edge (`paint`) lies inside the buffer.
 const BASE_AT: (i64, i64, i64) = ((BASE as i64) << 7, (BASE as i64) << 7, ((BASE as i64 >> 1) - 3) << 8);
 /// The base buffers: for icon slot k its icon at 2k and its not-loaded look at 2k + 1, then the slate's grey, and last the ferros mark.
@@ -646,6 +647,7 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
     } else if owed && STATE[i].load(Ordering::SeqCst) == IDLE {
         // The circles' thread draws the new one into the circle's other room, and the arrow stays where it is until that is done.
         let other = b.cur ^ 1;
+        let art = slot;
         let mut slot = b.rooms[other];
         let mut side = d;
         let mut fits = roomy(&mut slot, words_of(side), true);
@@ -656,6 +658,18 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
             while b.on != NO_BASE && side > BASE && !fits {
                 side >>= 1;
                 fits = roomy(&mut slot, words_of(side), true);
+            }
+            // An icon left on a buffer of its own smaller than the icon itself (drawn while the circle lay small, and no room now for its size) goes back to its base, the art at its own side, and gives its room back (komodo, 2026-12-26: four circles refused at every rest and sampled up from what they had; owner: "if we have an icon only, it should stay 256x256").
+            // Nothing points at the room given back: this scene's entry is written below from the base, and every deck job is waited for.
+            if !fits && b.on == NO_BASE && b.d < BASE && b.d < d {
+                if let (What::Icon(_), Some((k, off))) = (what, base_for(what, art)) {
+                    if k != SLATE_BASE {
+                        give(b.rooms[b.cur]);
+                        b.rooms[b.cur] = (0, 0);
+                        *b = Buf { off, d: BASE, at: BASE_AT, want: (i64::MIN, 0, 0), c: 1 << 14, s: 0, key, valid: true, on: k as u16, rooms: b.rooms, cur: b.cur };
+                        drawn = true;
+                    }
+                }
             }
         }
         b.rooms[other] = slot;
