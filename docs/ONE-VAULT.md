@@ -633,12 +633,25 @@ The plow rotates everything. A sealed clip's run is no longer passed over: when 
 3. The reap's move of a sealed extent, by pieces, with the fence's wait.
 4. Tests, each with the power cut at every write and a rollback to every covered generation: open, grow, a back write, the meet, seal, a whole move, a move in pieces, a move resumed.
 
-Then ferros: the vault process's clips on these calls, the old area, its table and the kernel's `clips` window gone, the kernel's grant by tract position; then the one-copy split write (section 2 of this document).
+Then ferros: the vault process's clips on these calls, the old area, its table and the kernel's `clips` window gone, the kernel's grant by tract position on both halves.
 
-### 4. Not in this design
+### 4. One copy, block by block (the owner, 2026-12-27)
+
+Asked whether the one-copy write goes in from the start or after a mirrored first cut: "interleve maybe so the first vault carries even numbered blocks and second carries odd number? Whatever you think". It goes in from the start, his way, and it replaces section 2's split by halves of the clip:
+- A clip's block 2k is at position k of half 0 and its block 2k + 1 at position k of half 1. A clip of n blocks takes ceil(n / 2) positions.
+- Why this and not the first half of the clip on one ring and the rest on the other: a clip grows, and its middle is not known until its seal. Block by block, both halves fill at the same rate, a claim is the same positions on both, and the leaf needs no split point: its schema says the runs are one copy, interleaved.
+- A write of blocks becomes two runs, one a half; a read the same. A clip never has a mirrored form, so there is nothing to migrate.
+- The clip's move (section 2 above) reads each half's blocks from that half and writes them to the same half at the plow, read back and compared.
+- A lost half loses every clip whole (by halves it would have kept each clip's first half): the price of one copy, stated.
+
+Also settled that day:
+- The claim's step starts at one erase block and doubles whenever more than half of it was used by the time its commit landed ("acceptable").
+- A clip moved in pieces may end in several runs ("runs, yes").
+- The put reserve stays out of the recording space ("Agreed").
+
+### 5. Not in this design
 
 - Raw NAND: the back steps down an erase block at a time and fills each forward, and a clip's run is erased before it is written. Not built for extents.
-- The one-copy split write, as section 2 has it.
 
 ## Open, the owner's
 
