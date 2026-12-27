@@ -22,13 +22,13 @@ pub struct Block {
 
 /// The block's document from its cell, its scans oldest first and their stream (`encode`).
 #[cfg(feature = "encode")]
-pub fn build(bird: usize, picture: crate::Picture, key: CellKey, scans: &[(VsfType, &ImgCell)], quantizer: usize) -> Result<Vec<u8>, String> {
+pub fn build(bird: usize, picture: crate::Picture, key: CellKey, scans: &[(VsfType, &ImgCell)], quantizer: usize, speed: u8) -> Result<Vec<u8>, String> {
     let tone = scans.first().ok_or("a block of no scans")?.1.tone;
     if scans.iter().any(|(_, c)| c.tone != tone) {
         return Err("a block's scans are of more than one tone".into());
     }
     let cells: Vec<&ImgCell> = scans.iter().map(|(_, c)| *c).collect();
-    let stream = encode(&cells, quantizer)?;
+    let stream = encode(&cells, quantizer, speed)?;
     // Which texels hold a value, a scan: all three channels, as the paint asks.
     let held = |c: &ImgCell| -> Vec<u8> { (0..TRI).map(|i| (c.red[i] != 0 && c.green[i] != 0 && c.blue[i] != 0) as u8).collect() };
     let masks: Vec<Vec<u8>> = cells.iter().map(|c| held(c)).collect();
@@ -51,6 +51,12 @@ pub fn build(bird: usize, picture: crate::Picture, key: CellKey, scans: &[(VsfTy
         s.add_field_multi("mask", masks.iter().map(|m| VsfType::p(vsf::types::BitPackedTensor::pack(1, vec![TRI], m))).collect());
     }
     vsf::VsfBuilder::new().add_section_direct(s).build().map_err(|e| format!("block: {e:?}"))
+}
+
+/// The starts of the scans a block's document holds, oldest first, with nothing decoded: for a baker to see what an earlier run made.
+pub fn starts(doc: &[u8]) -> Option<Vec<VsfType>> {
+    let starts = mahere_tiles::section_fields(doc, "sat_block")?.get("starts")?.clone();
+    starts.iter().all(|s| matches!(s, VsfType::e(_))).then_some(starts)
 }
 
 /// The block from its document, checked to be the one asked for (its bird, its picture and its cell); None for anything else, a stream that does not decode to as many pictures as it names scans included.
@@ -114,7 +120,7 @@ pub fn parse(doc: &[u8], bird: usize, picture: crate::Picture, key: CellKey) -> 
 
 /// The cells of one block, oldest first, as one stream: one key frame and the rest coded against their neighbours, the planes green, blue, red (AV1's identity matrix).
 #[cfg(feature = "encode")]
-pub fn encode(cells: &[&ImgCell], quantizer: usize) -> Result<Vec<u8>, String> {
+pub fn encode(cells: &[&ImgCell], quantizer: usize, speed: u8) -> Result<Vec<u8>, String> {
     use rav1e::prelude::*;
     let cfg = EncoderConfig {
         width: WIDE,
@@ -130,7 +136,7 @@ pub fn encode(cells: &[&ImgCell], quantizer: usize) -> Result<Vec<u8>, String> {
         // The encoder may code the pictures out of their order and against later ones; the decoder hands them back in order. Measured on the trial day, 2026-12-26: a block a third smaller than with each picture coded against earlier ones only.
         low_latency: false,
         time_base: Rational::new(1, 1),
-        speed_settings: SpeedSettings::from_preset(SPEED),
+        speed_settings: SpeedSettings::from_preset(speed),
         quantizer,
         min_quantizer: 0,
         ..Default::default()
@@ -156,9 +162,10 @@ pub fn encode(cells: &[&ImgCell], quantizer: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// rav1e's speed preset for a block: 6 of its 0 (slowest) to 10.
+/// rav1e's speed preset for a block unless the baker names another: 10, the fastest of its 0 to 10.
+/// Measured on six hours of a view's cells, two pictures, 544 blocks (2026-12-27): 6 took 1187 thread-seconds for 25.49 MB, 8 took 917 for 25.42 MB, 9 took 720 for 25.61 MB and 10 took 411 for 26.57 MB, so a third of the work for a twenty-fourth more bytes.
 #[cfg(feature = "encode")]
-const SPEED: u8 = 6;
+pub const SPEED: u8 = 10;
 
 /// A block's stream back to its pictures, each its three planes (green, blue, red) of `TRI` bytes; None unless it holds exactly `scans` pictures, every one 8 bits, 4:4:4, `WIDE` by `TALL`.
 pub fn decode(stream: &[u8], scans: usize) -> Option<Vec<[Vec<u8>; 3]>> {
@@ -280,7 +287,7 @@ mod tests {
         let cells: Vec<ImgCell> = (0..4).map(scan).collect();
         let starts: Vec<VsfType> = (0..4).map(|n| VsfType::e(vsf::EagleTime::from_seconds_f64(1.8e9 + 600. * n as f64).et_type().clone())).collect();
         let scans: Vec<(VsfType, &ImgCell)> = starts.iter().cloned().zip(&cells).collect();
-        let doc = build(18, crate::Picture::Emitted, key, &scans, 60).unwrap();
+        let doc = build(18, crate::Picture::Emitted, key, &scans, 60, SPEED).unwrap();
         assert!(parse(&doc, 19, crate::Picture::Emitted, key).is_none());
         assert!(parse(&doc, 18, crate::Picture::Emitted, CellKey { depth: 2, prefix: 6 }).is_none());
         let block = parse(&doc, 18, crate::Picture::Emitted, key).unwrap();
@@ -296,7 +303,7 @@ mod tests {
             assert!(worst < 24, "a texel came back {worst} codes off");
         }
         // The four scans in one stream weigh less than four times the first alone.
-        let one = build(18, crate::Picture::Emitted, key, &scans[..1], 60).unwrap();
+        let one = build(18, crate::Picture::Emitted, key, &scans[..1], 60, SPEED).unwrap();
         assert!(doc.len() < 4 * one.len());
     }
 }

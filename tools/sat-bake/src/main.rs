@@ -10,8 +10,7 @@
 mod goes;
 mod himawari;
 
-use mahere_coord::uv_to_lat_lon;
-use mahere_tiles::{Cell, CellKey, ImgCell, Loss, TEX, cells_covering, decode_cell, img_pyramid, tone, tri_children, tri_idx, tri_off, write_cell};
+use mahere_tiles::{Cell, CellKey, ImgCell, Loss, TEX, cells_covering, decode_cell, img_pyramid, tone, tri_idx, tri_off, write_cell};
 use rayon::prelude::*;
 use std::path::PathBuf;
 use vsf::VsfType;
@@ -42,7 +41,7 @@ fn main() {
         Some("disc") => disc(&args[1..]),
         Some("mix") => mix(&args[1..]),
         Some("range") => range(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--picture daylight|emitted|crossover] [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --about LAT LON | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake blocks --bakes DIR --out DIR [--quantizer Q]\n  sat-bake day --served DIR --lat LAT --lon LON --picture 0|1|2 --px N --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON [--km SPAN] [--picture 0|1|2] --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: VALUE:DARK:BRIGHT, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART)"),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--picture daylight|emitted|crossover] [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --about LAT LON | --all) [--scan START] [--keep DIR]\n  sat-bake list --cells DIR --out DIR\n  sat-bake blocks --bakes DIR --out DIR [--quantizer Q] [--speed S]\n  sat-bake day --served DIR --lat LAT --lon LON --picture 0|1|2 --px N --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON [--km SPAN] [--picture 0|1|2] --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: VALUE:DARK:BRIGHT, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART)"),
     }
 }
 
@@ -64,12 +63,17 @@ const CROSSOVER: [&str; 3] = ["15/13:1.03:0.70:1.5755", "11/13:0.82:1.26:1.2235"
 fn bake(args: &[String]) {
     let bird = arg(args, "--bird").unwrap_or_else(|| die("--bird 18 or 19"));
     let out = PathBuf::from(arg(args, "--out").unwrap_or_else(|| die("--out DIR")));
-    // Depth 5: texels of about 860 m, under the bands' 1 km at the point below the bird, so nothing the scan holds is thrown away there.
-    let depth = num(args, "--depth").map_or(5, |d| d as u8);
+    // Depth 4: texels of about 1.7 km, under the 2 km every picture is held to (owner, 2026-12-27: "2km ceiling, I don't see any reason to increase it."), so nothing a 2 km sample holds is thrown away at the point below the bird.
+    let depth = num(args, "--depth").map_or(4, |d| d as u8);
     let min_depth = num(args, "--min-depth").map_or(0, |d| d as u8);
     // The reflectance factor stored as paper white (the tone's byte 223): 1, a flat white diffuser under an overhead sun.
     // Mahere's ground imagery puts white at 0.3; cloud tops reach 1 and would all share the top byte there.
     let white = num(args, "--white").unwrap_or(1.) as f32;
+    // The whole disc reads every block of every band's file, and a kept file is a whole one: either way a file comes in one request.
+    let keep = arg(args, "--keep").map(PathBuf::from);
+    if keep.is_some() || args.iter().any(|a| a == "--all") {
+        goes::whole(keep);
+    }
     let keys: Vec<CellKey> = if args.iter().any(|a| a == "--all") {
         (0..10u8).flat_map(|d| (0..1u64 << depth).flat_map(move |cu| (0..1u64 << depth).map(move |cv| CellKey::from_grid(d, depth, cu, cv)))).collect()
     } else if let Some(i) = args.iter().position(|a| a == "--about") {
@@ -104,7 +108,7 @@ fn bake(args: &[String]) {
     println!("scan {} of GOES-{bird}, the {picture:?} picture, {} cells asked at depth {depth}", scan.start, keys.len());
     let t0 = std::time::Instant::now();
     let bands: Vec<goes::Band> = scan.keys.par_iter().map(|k| goes::Band::read(&bird, k, Some(&keys), false).unwrap_or_else(|e| die(format!("{k}: {e}")))).collect();
-    println!("{} bands read in {} s", bands.len(), t0.elapsed().as_secs());
+    println!("{} bands read in {} ms", bands.len(), t0.elapsed().as_millis());
     if !bands.iter().all(|b| b.same_view(&bands[0])) {
         die("the scan's bands are not of one view: their files disagree on the ellipsoid, the height or the longitude");
     }
@@ -112,32 +116,44 @@ fn bake(args: &[String]) {
     let ratio = |c: &Channel| c.terms.iter().any(|t| t.over.is_some());
     let wide: Vec<Option<goes::Band>> = numbers.par_iter().zip(&bands).map(|(&n, band)| channels.iter().any(|c| ratio(c) && c.terms.iter().flat_map(Term::bands).any(|b| b == n)).then(|| band.widened(WIDE))).collect();
     let t1 = std::time::Instant::now();
-    // A sample's three lights where the bird sees it at scan angles `a`, each None where its bands hold no value there.
-    let lights = |a: (f64, f64)| -> [Option<f32>; 3] {
-        if channels.is_empty() {
-            return [0, 1, 2].map(|b| bands[b].at_angles(a).map(|r| r / white));
+    // The picture's three lights worked out once a sample of the scan, on the 2 km grid, each no value where its bands hold none; a cell's texel then reads them at one place (`bake_cell`).
+    // Before this a texel took sixteen places, and at each the bird's angles and every channel's sums and exponentials: 712 to 738 s a picture of the whole disc at depth 5 on ten threads (2026-12-27).
+    let lights: [goes::Band; 3] = if channels.is_empty() {
+        // Daylight's bands are 1 km: each brought to the 2 km grid first.
+        let half: Vec<goes::Band> = bands.par_iter().map(goes::Band::halved).collect();
+        [0, 1, 2].map(|b| half[b].with(half[b].values().par_iter().map(|r| r / white).collect()))
+    } else {
+        if !bands.iter().all(|b| b.shape() == bands[0].shape() && b.steps() == bands[0].steps()) {
+            die("the picture's bands are not on one grid");
         }
-        // A band's value there, no value at all where it holds none: the sum of the parts is then no value either, and the channel has none.
-        let of = |b: u8| bands[numbers.iter().position(|&n| n == b).unwrap()].at_angles(a).unwrap_or(f32::NAN);
-        // The same from the widened bands: every band a ratio names has one (`wide`).
-        let of_wide = |b: u8| wide[numbers.iter().position(|&n| n == b).unwrap()].as_ref().unwrap().at_angles(a).unwrap_or(f32::NAN);
-        let um = |b: u8| bands[numbers.iter().position(|&n| n == b).unwrap()].um as f32;
+        let at = |b: u8| numbers.iter().position(|&n| n == b).unwrap();
         [0, 1, 2].map(|c| {
             let ch = &channels[c];
-            let v = if ratio(ch) { value(&ch.terms, of_wide, um) } else { value(&ch.terms, of, um) };
-            let light = (v - ch.dark) / (ch.bright - ch.dark) * ch.gain;
-            light.is_finite().then_some(light)
+            let ratio = ratio(ch);
+            let light: Vec<f32> = (0..bands[0].values().len())
+                .into_par_iter()
+                .map(|i| {
+                    // A band's value at the sample, no value where it holds none: the sum of the parts is then no value either, and the channel has none.
+                    // A ratio reads the widened bands: every band a ratio names has one (`wide`).
+                    let of = |b: u8| if ratio { wide[at(b)].as_ref().unwrap().values()[i] } else { bands[at(b)].values()[i] };
+                    (value(&ch.terms, of, |b| bands[at(b)].um as f32) - ch.dark) / (ch.bright - ch.dark) * ch.gain
+                })
+                .collect();
+            bands[0].with(light)
         })
     };
-    let base: Vec<(CellKey, ImgCell)> = keys.par_iter().map(|&key| (key, bake_cell(key, &bands[0], &lights))).filter(|(_, c)| !c.is_empty()).collect();
-    println!("{} cells hold the disc, baked in {} s", base.len(), t1.elapsed().as_secs());
+    println!("the lights of {} samples in {} ms", lights[0].values().len(), t1.elapsed().as_millis());
+    let t1 = std::time::Instant::now();
+    let base: Vec<(CellKey, ImgCell)> = keys.par_iter().map(|&key| (key, bake_cell(key, &lights))).filter(|(_, c)| !c.is_empty()).collect();
+    println!("{} cells hold the disc, baked in {} ms", base.len(), t1.elapsed().as_millis());
+    let t15 = std::time::Instant::now();
     let above = img_pyramid(&base, min_depth);
     let t2 = std::time::Instant::now();
     // Each cell is a file of its own: written on every thread.
     base.par_iter().chain(above.par_iter()).for_each(|(key, img)| {
         write_cell(&out, *key, &Cell { img: Some(img.clone()), ..Default::default() }, &Loss::LOSSLESS).unwrap_or_else(|e| die(e));
     });
-    println!("written in {} s", t2.elapsed().as_secs());
+    println!("the levels above in {} ms, written in {} ms", t2.duration_since(t15).as_millis(), t2.elapsed().as_millis());
     // What was baked, beside the cells: the bird and the scan's start, for the lists.
     let mut s = vsf::VsfSection::new("sat_scan");
     s.add_field("bird", VsfType::u(bird.parse().unwrap_or_else(|_| die("--bird: a number")), false));
@@ -582,13 +598,18 @@ fn list(args: &[String]) {
     println!("{cells} cells, {bytes} bytes in all; {lists} faces' lists, the longest {most} bytes; under {}", out.display());
 }
 
-/// A day of bakes as what a device plays (ferros_sat `block`, `Spans`): `--bakes` holds one folder a scan and picture, each as `bake` wrote it; under `out`, `blocks/` holds each cell's scans of each span of two hours as one block (an AV1 stream, the scans coded against each other), named by the BLAKE3 of its document, and `spans/` one document a face and picture naming every span's blocks, oldest first.
-/// A span is two hours of Eagle time counted from its epoch, so every bake of the same scans cuts them alike; the day is the spans within 24 hours of the newest scan's.
-/// The span still filling is written as it stands (its scans so far, whole): scans added to it one at a time, each coded against the last, are not built.
+/// Bakes as what a device plays (ferros_sat `block`, `Spans`): `--bakes` holds one folder a scan and picture, each as `bake` wrote it; under `out`, `blocks/` holds the blocks, each named by the BLAKE3 of its document, and `spans/` one document a face and picture naming every entry's blocks, oldest first.
+/// A span is two hours of Eagle time counted from its epoch, so every bake of the same scans cuts them alike. A span that is over is one entry: each cell's scans as one block (an AV1 stream, the scans coded against each other). The span still filling is one entry a scan, each cell's block that scan alone, so a device plays it scan by scan with the reader it has.
+/// Run again after every scan, it makes only what is new: the newest scan's blocks, and once a span is over its one block a cell in place of its scans'. What an earlier run made is read back from `out` and kept, so only the bakes of the filling span and the one just over need be at hand.
+/// Blocks no entry names any more (a span's scans once it is over, a span past the day) are left where they are: nothing here deletes.
 fn blocks(args: &[String]) {
     let dir = PathBuf::from(arg(args, "--bakes").unwrap_or_else(|| die("--bakes DIR")));
     let out = PathBuf::from(arg(args, "--out").unwrap_or_else(|| die("--out DIR")));
     let quantizer = num(args, "--quantizer").map_or(QUANTIZER, |q| q as usize);
+    let speed = num(args, "--speed").map_or(ferros_sat::block::SPEED, |s| s as u8);
+    // The workers' stacks: rav1e's encode is deep, and a worker that takes another cell's work while it waits stands one encode on another.
+    // With the default 2 MiB a whole disc's blocks overflowed the stack (2026-12-27), where a view's 68 cells had not; with 64 MiB the same 23,936 blocks were made.
+    rayon::ThreadPoolBuilder::new().stack_size(1 << 26).build_global().unwrap_or_else(|e| die(format!("the workers: {e}")));
     for d in ["blocks", "spans"] {
         std::fs::create_dir_all(out.join(d)).unwrap_or_else(|e| die(format!("{d}: {e}")));
     }
@@ -612,39 +633,81 @@ fn blocks(args: &[String]) {
     // One bird and picture at a time: its bakes are one run of the sorted list.
     for group in bakes.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
         let (bird, picture) = (group[0].0, ferros_sat::Picture::from_number(group[0].1).unwrap_or_else(|| die("scan.vsf: no such picture")));
-        let newest = secs(&group.last().unwrap().2);
-        // The day's spans, each the bakes whose starts fall in the same two hours.
-        let day: Vec<_> = group.iter().filter(|b| newest - secs(&b.2) < DAY_S).collect();
-        let spans: Vec<&[&(usize, usize, VsfType, PathBuf)]> = day.chunk_by(|a, b| (secs(&a.2) / SPAN_S).floor() == (secs(&b.2) / SPAN_S).floor()).collect();
-        // Each span's blocks, a cell's on every thread: (the span's start, each cell with its block's hash).
-        let made: Vec<(VsfType, Vec<(CellKey, [u8; 32])>)> = spans
+        // What the last run left: every entry the faces' documents name, its start and its cells (a cell on two faces is in both documents and kept once), and the scans its blocks hold, read from one of them.
+        let mut before: Vec<(VsfType, Vec<(CellKey, [u8; 32])>, Vec<VsfType>)> = Vec::new();
+        for f in 0..mahere_coord::FACE_COUNT {
+            let Some(old) = std::fs::read(out.join("spans").join(ferros_sat::list_name(bird, f, picture))).ok().and_then(|d| ferros_sat::Spans::parse(&d, bird, f, picture)) else { continue };
+            for span in old.spans {
+                match before.iter_mut().find(|(s, _, _)| *s == span.start) {
+                    Some((_, cells, _)) => {
+                        for c in span.cells {
+                            if !cells.iter().any(|(k, _)| *k == c.0) {
+                                cells.push(c);
+                            }
+                        }
+                    }
+                    None => before.push((span.start, span.cells, Vec::new())),
+                }
+            }
+        }
+        for (_, cells, scans) in &mut before {
+            *scans = cells.first().and_then(|(_, hash)| std::fs::read(out.join("blocks").join(ferros_sat::block_name(hash))).ok()).and_then(|d| ferros_sat::block::starts(&d)).unwrap_or_default();
+        }
+        // An entry whose block is gone or names no scan is as if it had never been made.
+        before.retain(|(_, _, scans)| !scans.is_empty());
+        let span_of = |s: &VsfType| (secs(s) / SPAN_S).floor();
+        let newest = before.iter().flat_map(|(_, _, scans)| scans.iter()).chain(group.iter().map(|b| &b.2)).map(secs).fold(f64::MIN, f64::max);
+        // The bakes at hand by span, each kept while its last scan is within the day: the day's oldest span is whole, so a day is 24 to 26 hours.
+        let spans: Vec<&[(usize, usize, VsfType, PathBuf)]> = group.chunk_by(|a, b| span_of(&a.2) == span_of(&b.2)).filter(|span| newest - secs(&span.last().unwrap().2) < DAY_S).collect();
+        // What is wanted of the bakes: the span still filling (the newest scan's) as one block a scan, each a picture on its own and never coded again, so a new scan costs one picture a cell; every earlier span as one block of all its scans, coded against each other.
+        // rav1e gives no picture out until a stream is ended, so a stream cannot be left open between scans; a span's scans coded in order again at every scan was measured at six and a half times the work (2026-12-27).
+        let units: Vec<&[(usize, usize, VsfType, PathBuf)]> = spans.iter().flat_map(|span| if span_of(&span[0].2) == (newest / SPAN_S).floor() { span.chunks(1).collect::<Vec<_>>() } else { vec![*span] }).collect();
+        let (mut built, mut kept) = (0usize, 0usize);
+        let mut made: Vec<(VsfType, Vec<(CellKey, [u8; 32])>)> = units
             .iter()
-            .map(|span| {
-                // The cells any scan of the span holds.
-                let mut keys: Vec<CellKey> = span.iter().flat_map(|b| std::fs::read_dir(&b.3).into_iter().flatten().filter_map(|e| CellKey::from_name(&e.ok()?.file_name().into_string().ok()?))).collect();
+            .map(|unit| {
+                // Blocks the last run made that hold every scan the bakes have of this unit are not made again: a closed span's are final, and a filling span's scan is one block for good.
+                // A filling span's block must hold that scan alone: one that held more would be a closed span's, and there is none while it fills.
+                let open = unit.len() == 1 && span_of(&unit[0].2) == (newest / SPAN_S).floor();
+                if let Some((start, cells, _)) = before.iter().find(|(_, _, scans)| unit.iter().all(|b| scans.contains(&b.2)) && (!open || scans.len() == 1)) {
+                    kept += 1;
+                    return (start.clone(), cells.clone());
+                }
+                built += 1;
+                // The cells any scan of the unit holds.
+                let mut keys: Vec<CellKey> = unit.iter().flat_map(|b| std::fs::read_dir(&b.3).into_iter().flatten().filter_map(|e| CellKey::from_name(&e.ok()?.file_name().into_string().ok()?))).collect();
                 keys.sort_by_key(|k| (k.depth, k.prefix));
                 keys.dedup();
                 let cells: Vec<(CellKey, [u8; 32], usize)> = keys
                     .par_iter()
                     .filter_map(|key| {
-                        // The cell as each scan of the span has it; a scan without it is not in the cell's block.
-                        let scans: Vec<(VsfType, ImgCell)> = span.iter().filter_map(|b| Some((b.2.clone(), std::fs::read(b.3.join(key.path())).ok().and_then(|d| decode_cell(&d).ok()).and_then(|c| c.img)?))).collect();
+                        // The cell as each scan of the unit has it; a scan without it is not in the cell's block.
+                        let scans: Vec<(VsfType, ImgCell)> = unit.iter().filter_map(|b| Some((b.2.clone(), std::fs::read(b.3.join(key.path())).ok().and_then(|d| decode_cell(&d).ok()).and_then(|c| c.img)?))).collect();
                         if scans.is_empty() {
                             return None;
                         }
                         let borrowed: Vec<(VsfType, &ImgCell)> = scans.iter().map(|(s, c)| (s.clone(), c)).collect();
-                        let doc = ferros_sat::block::build(bird, picture, *key, &borrowed, quantizer).unwrap_or_else(|e| die(e));
+                        let doc = ferros_sat::block::build(bird, picture, *key, &borrowed, quantizer, speed).unwrap_or_else(|e| die(e));
                         let hash = *blake3::hash(&doc).as_bytes();
-                        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-                        std::fs::write(out.join("blocks").join(format!("{hex}.vsf")), &doc).unwrap_or_else(|e| die(format!("{hex}: {e}")));
+                        std::fs::write(out.join("blocks").join(ferros_sat::block_name(&hash)), &doc).unwrap_or_else(|e| die(format!("a block: {e}")));
                         Some((*key, hash, doc.len()))
                     })
                     .collect();
                 written += cells.len();
                 bytes += cells.iter().map(|c| c.2).sum::<usize>();
-                (span[0].2.clone(), cells.into_iter().map(|(k, h, _)| (k, h)).collect())
+                (unit[0].2.clone(), cells.into_iter().map(|(k, h, _)| (k, h)).collect())
             })
             .collect();
+        // What the last run made of spans no bake is at hand for (a baker keeps only the newest spans' bakes) stays as it is while its last scan is within the day; so does a filling span's scan whose bake is gone.
+        // A span that is over and has bakes at hand is its one block now, and its scans' own blocks are named no more.
+        let carried: Vec<_> = before
+            .iter()
+            .filter(|(start, _, scans)| newest - scans.iter().map(secs).fold(f64::MIN, f64::max) < DAY_S && !made.iter().any(|(s, _)| s == start) && !spans.iter().any(|span| span_of(&span[0].2) == span_of(start) && (scans.len() > 1 || span_of(start) != (newest / SPAN_S).floor())))
+            .map(|(start, cells, _)| (start.clone(), cells.clone()))
+            .collect();
+        let carry = carried.len();
+        made.extend(carried);
+        made.sort_by(|a, b| secs(&a.0).total_cmp(&secs(&b.0)));
         // A face's document: every span, each its start and then the cells of it that touch the face (as `list` sorts a cell onto its faces).
         for f in 0..mahere_coord::FACE_COUNT {
             let m = mahere_coord::face_map(f);
@@ -673,7 +736,7 @@ fn blocks(args: &[String]) {
             std::fs::write(out.join("spans").join(ferros_sat::list_name(bird, f, picture)), &doc).unwrap_or_else(|e| die(format!("spans: {e}")));
             docs += 1;
         }
-        println!("GOES-{bird}, the {picture:?} picture: {} scans in {} spans", day.len(), made.len());
+        println!("GOES-{bird}, the {picture:?} picture: {} entries, {built} made, {kept} kept as they were, {carry} carried with no bake at hand", made.len());
     }
     println!("{written} blocks, {bytes} bytes in all; {docs} faces' spans; under {}", out.display());
 }
@@ -737,37 +800,58 @@ fn day(args: &[String]) {
     println!("{held} frames held, {left} spans left out; {asked} fetches, {bytes} bytes, fetched and decoded in {took} ms; {} bytes a frame held", map.as_ref().map_or(0, |(_, m)| 3 * m.m * m.m));
 }
 
-/// One cell: every texel the mean of sixteen samples of each band's reflectance at the centroids of its grandchild triangles, as Mahere's own imagery bake (`bake_img_filtered`), each sample the scan's nearest; a band with no sample there stays no data (0).
-fn bake_cell(key: CellKey, bird: &goes::Band, lights: &(dyn Fn((f64, f64)) -> [Option<f32>; 3] + Sync)) -> ImgCell {
+/// One of a diamond's two faces as a plane: the point of the face at diamond (u, v) is `o + u du + v dv`, and its direction from the Earth's centre is the place's (Mahere's `uv_to_lat_lon` before its normalise and its two inverse functions, which a bake of a hundred million texels has no use for).
+/// Made from Mahere's own `face_map`: each of the face's three vertices has its (u, v) by the map's projective form, and (u, v) is affine on the face's plane, so three points fix the plane's point for any (u, v).
+struct Face {
+    o: [f64; 3],
+    du: [f64; 3],
+    dv: [f64; 3],
+}
+
+impl Face {
+    fn of(diamond: u8, upper: bool) -> Face {
+        let m = mahere_coord::face_map(2 * diamond as usize + upper as usize);
+        assert!(m.diamond == diamond && m.upper == upper, "Mahere numbers a diamond's lower face 2 d and its upper 2 d + 1");
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let uv = m.verts.map(|p| (dot(m.gu, p) / dot(m.n, p), dot(m.gv, p) / dot(m.n, p)));
+        // Vertex 1 less vertex 0 is a.0 du + a.1 dv, vertex 2 less vertex 0 is b.0 du + b.1 dv: two equations a coordinate, solved by their determinant (the face's area in (u, v), a half, never nothing).
+        let (a, b) = ((uv[1].0 - uv[0].0, uv[1].1 - uv[0].1), (uv[2].0 - uv[0].0, uv[2].1 - uv[0].1));
+        let det = a.0 * b.1 - a.1 * b.0;
+        let (e1, e2): ([f64; 3], [f64; 3]) = (std::array::from_fn(|k| m.verts[1][k] - m.verts[0][k]), std::array::from_fn(|k| m.verts[2][k] - m.verts[0][k]));
+        let du: [f64; 3] = std::array::from_fn(|k| (b.1 * e1[k] - a.1 * e2[k]) / det);
+        let dv: [f64; 3] = std::array::from_fn(|k| (a.0 * e2[k] - b.0 * e1[k]) / det);
+        Face { o: std::array::from_fn(|k| m.verts[0][k] - uv[0].0 * du[k] - uv[0].1 * dv[k]), du, dv }
+    }
+
+    /// The place at diamond (u, v) as a unit vector.
+    fn place(&self, u: f64, v: f64) -> [f64; 3] {
+        let p: [f64; 3] = std::array::from_fn(|k| self.o[k] + u * self.du[k] + v * self.dv[k]);
+        let m = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        [p[0] / m, p[1] / m, p[2] / m]
+    }
+}
+
+/// One cell: every texel the picture's three lights at its triangle's centroid, each between the four samples of the scan about it (`Band::held`); a light with no sample there stays no data (0).
+/// One place a texel is enough: a depth 4 texel is 1.7 km and a sample 2 km or more, so every sample is read by a texel and none is passed over.
+/// The three lights are of one grid and window (`bake` makes them so): the place among the samples is found once.
+fn bake_cell(key: CellKey, lights: &[goes::Band; 3]) -> ImgCell {
     let (u0, v0, size) = key.uv_rect();
-    let d = key.diamond();
+    let faces = [Face::of(key.diamond(), false), Face::of(key.diamond(), true)];
+    let sight = lights[0].sight();
     let step = size / TEX as f64;
     let mut cell = ImgCell::new();
     for ty in 0..TEX {
         for tx in 0..TEX {
             for half in 0..2 {
-                let (mut acc, mut hits) = ([0f32; 3], [0u32; 3]);
-                for (cx, cy, ch) in tri_children(0, 0, half) {
-                    for (gx, gy, gh) in tri_children(cx, cy, ch) {
-                        let off = tri_off(gh);
-                        let u = u0 + (tx as f64 + (gx as f64 + off) * 0.25) * step;
-                        let v = v0 + (ty as f64 + (gy as f64 + off) * 0.25) * step;
-                        let (lat, lon) = uv_to_lat_lon(d, u, v);
-                        // Where the bird sees the place, once for every band (`bake` checked they share the view).
-                        let Some(angles) = bird.angles(lat, lon) else { continue };
-                        for (b, light) in lights(angles).into_iter().enumerate() {
-                            if let Some(l) = light {
-                                acc[b] += l;
-                                hits[b] += 1;
-                            }
-                        }
-                    }
-                }
+                let off = tri_off(half);
+                let (u, v) = (u0 + (tx as f64 + off) * step, v0 + (ty as f64 + off) * step);
+                // The diamond's upper face past its diagonal, as Mahere divides it.
+                let Some(place) = sight.angles(faces[(u + v > 1.) as usize].place(u, v)).and_then(|a| lights[0].place(a)) else { continue };
                 let i = tri_idx(tx, ty, half);
                 let planes = [&mut cell.red, &mut cell.green, &mut cell.blue];
                 for (b, plane) in planes.into_iter().enumerate() {
-                    if hits[b] > 0 {
-                        plane[i] = tone::roll(tone::IMG_TAG, acc[b] / hits[b] as f32);
+                    if let Some(l) = lights[b].held(place) {
+                        plane[i] = tone::roll(tone::IMG_TAG, l);
                     }
                 }
             }
@@ -844,4 +928,28 @@ fn view(args: &[String]) {
         }
     }
     println!("{out}: {px} px a side at depth {depth}, {held} cells, {lit} of {} pixels lit", px * px);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mahere_coord::uv_to_lat_lon;
+
+    /// A face's plane gives Mahere's own place for every diamond, both faces and the diagonal between them.
+    #[test]
+    fn face_is_mahere_s() {
+        for d in 0..10u8 {
+            let faces = [Face::of(d, false), Face::of(d, true)];
+            for j in 0..=1 << 4 {
+                for i in 0..=1 << 4 {
+                    let (u, v) = (i as f64 / (1 << 4) as f64, j as f64 / (1 << 4) as f64);
+                    let (lat, lon) = uv_to_lat_lon(d, u, v);
+                    let ((sa, ca), (so, co)) = (lat.to_radians().sin_cos(), lon.to_radians().sin_cos());
+                    let p = faces[(u + v > 1.) as usize].place(u, v);
+                    let far = (p[0] - ca * co).abs().max((p[1] - ca * so).abs()).max((p[2] - sa).abs());
+                    assert!(far < 1e-12, "diamond {d} at ({u}, {v}): {far}");
+                }
+            }
+        }
+    }
 }

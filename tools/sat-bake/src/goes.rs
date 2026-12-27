@@ -4,6 +4,7 @@
 use hdf5_reader::storage::{BlockCacheStorage, RangeRequestStorage};
 use hdf5_reader::{Dataset, Hdf5File, SliceInfo, SliceInfoElem};
 use mahere_tiles::CellKey;
+use rayon::prelude::*;
 use std::sync::Arc;
 
 /// The dual-stack endpoint of the bird's bucket.
@@ -84,9 +85,32 @@ pub fn find_scan(bird: &str, start: Option<&str>, bands: &[u8]) -> Result<Scan, 
     Err("no scan with every band in the folders looked at".into())
 }
 
-/// An HDF5 file read lazily over HTTP: 1 MiB blocks, fetched as asked for and kept.
+/// Set once when band files are to be fetched whole, each in one request, and the folder they are kept in if one is named.
+static WHOLE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// From here on a band's file is fetched whole in one request, and with a folder kept there under its own name and read from there the next time.
+/// For a bake of the whole disc, which reads every block of the file anyway: one request in place of a request a block (four bands took 12 to 26 s by blocks from the owner's line, 2026-12-27).
+/// The folder is for trials on a metered line: a scan fetched once is baked as often as wanted.
+pub fn whole(keep: Option<std::path::PathBuf>) {
+    WHOLE.set(keep).unwrap_or_else(|_| panic!("the whole-file fetch is set once"));
+}
+
+/// An HDF5 file from the bird's bucket: whole in memory when `whole` was called, else read lazily over HTTP in 1 MiB blocks, fetched as asked for and kept.
 fn open(bird: &str, key: &str) -> Result<Hdf5File, String> {
     let url = format!("{}/{key}", bucket(bird));
+    if let Some(keep) = WHOLE.get() {
+        let kept = keep.as_ref().map(|dir| dir.join(key.rsplit('/').next().unwrap()));
+        if let Some(bytes) = kept.as_ref().and_then(|p| std::fs::read(p).ok()) {
+            return Hdf5File::from_vec(bytes).map_err(|e| e.to_string());
+        }
+        let bytes = again(|| -> Result<Vec<u8>, String> { agent().get(&url).call().map_err(|e| e.to_string())?.body_mut().with_config().limit(u64::MAX).read_to_vec().map_err(|e| e.to_string()) })?;
+        if let Some(p) = kept {
+            // Written beside its place and renamed: a bake stopped midway leaves no half file under the name.
+            let part = p.with_extension("part");
+            std::fs::write(&part, &bytes).and_then(|_| std::fs::rename(&part, &p)).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        return Hdf5File::from_vec(bytes).map_err(|e| e.to_string());
+    }
     let len: u64 = again(|| agent().head(&url).call().map_err(|e| e.to_string()))?.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok()).ok_or("no length")?;
     let remote = RangeRequestStorage::new(len, move |off, n| {
         let got = again(|| -> std::io::Result<Vec<u8>> {
@@ -115,6 +139,36 @@ fn e(s: &'static str) -> impl Fn(hdf5_reader::error::Error) -> String {
     move |err| format!("{s}: {err}")
 }
 
+/// Where a bird looks from and the ellipsoid it looks at: what `Band::angles` needs, with the sine and cosine of the longitude below the bird worked out once.
+pub struct Sight {
+    /// The ellipsoid's lesser axis over its greater, squared.
+    ratio: f64,
+    b: f64,
+    h: f64,
+    sin0: f64,
+    cos0: f64,
+    cgms: bool,
+}
+
+impl Sight {
+    /// The scan angles (x, y; radians) at which the bird sees a place: None where it does not see it.
+    /// The place is a unit vector: its z the sine of the geodetic latitude, its x and y the cosine of the latitude times the longitude's cosine and sine (what Mahere's grid hands out before it takes the two inverse functions).
+    /// The PUG's own steps (4.2.8.2) with the angles left out: the geocentric latitude's tangent is `ratio` times the geodetic's, so with c the vector's reach in the equator's plane, its cosine and sine are c / m and ratio z / m, m = sqrt(c^2 + ratio^2 z^2); the longitude's turn to the bird's is one rotation of (x, y).
+    /// m is above nothing for any unit vector (c and z are not both nothing), so nothing here divides by nothing.
+    pub fn angles(&self, [x, y, z]: [f64; 3]) -> Option<(f64, f64)> {
+        let c2 = x * x + y * y;
+        let m = (c2 + self.ratio * self.ratio * z * z).sqrt();
+        let rc = self.b / (1. - (1. - self.ratio) * c2 / (m * m)).sqrt() / m;
+        let (sx, sy, sz) = (self.h - rc * (x * self.cos0 + y * self.sin0), -rc * (y * self.cos0 - x * self.sin0), rc * self.ratio * z);
+        // Behind the limb: the PUG's own test.
+        if self.h * (self.h - sx) < sy * sy + sz * sz / self.ratio {
+            return None;
+        }
+        let s = (sx * sx + sy * sy + sz * sz).sqrt();
+        Some(if self.cgms { ((-sy / sx).atan(), (sz / s).asin()) } else { ((-sy / s).asin(), (sz / sx).atan()) })
+    }
+}
+
 /// One band of a scan over the rows and columns the asked cells reach: reflectance factor a sample, NaN where the file holds none.
 pub struct Band {
     /// The ellipsoid's axes (m), the bird's distance from the Earth's centre (m), the longitude below it (radians).
@@ -141,19 +195,16 @@ pub struct Band {
 
 impl Band {
     /// The scan angles (x, y; radians) at which the bird sees a place, geodetic degrees (PUG 4.2.8.2): None where it does not see it.
-    /// They are the bird's, not the band's: every band of one scan has the same ellipsoid, height and longitude, so a bake works them out once a place and asks each band with them (`at_angles`).
+    /// They are the bird's, not the band's: every band of one scan has the same ellipsoid, height and longitude, so a bake works them out once a place and asks each band with them (`place`).
     pub fn angles(&self, lat: f64, lon: f64) -> Option<(f64, f64)> {
-        let (la, lo) = (lat.to_radians(), lon.to_radians() - self.lon0);
-        let ratio = (self.b * self.b) / (self.a * self.a);
-        let lc = (ratio * la.tan()).atan();
-        let rc = self.b / (1. - (1. - ratio) * lc.cos() * lc.cos()).sqrt();
-        let (sx, sy, sz) = (self.h - rc * lc.cos() * lo.cos(), -rc * lc.cos() * lo.sin(), rc * lc.sin());
-        // Behind the limb: the PUG's own test.
-        if self.h * (self.h - sx) < sy * sy + sz * sz / ratio {
-            return None;
-        }
-        let s = (sx * sx + sy * sy + sz * sz).sqrt();
-        Some(if self.cgms { ((-sy / sx).atan(), (sz / s).asin()) } else { ((-sy / s).asin(), (sz / sx).atan()) })
+        let ((sa, ca), (so, co)) = (lat.to_radians().sin_cos(), lon.to_radians().sin_cos());
+        self.sight().angles([ca * co, ca * so, sa])
+    }
+
+    /// The bird's view of the ellipsoid, for many places in a row (`Sight::angles`).
+    pub fn sight(&self) -> Sight {
+        let (sin0, cos0) = self.lon0.sin_cos();
+        Sight { ratio: (self.b * self.b) / (self.a * self.a), b: self.b, h: self.h, sin0, cos0, cgms: self.cgms }
     }
 
     /// Whether `other` is seen from the same place over the same ellipsoid: its scan angles are then this band's.
@@ -161,46 +212,97 @@ impl Band {
         (self.a, self.b, self.h, self.lon0, self.cgms) == (other.a, other.b, other.h, other.lon0, other.cgms)
     }
 
-    /// The reflectance factor of the sample nearest scan angles (x, y): None outside the window, or where the file holds no value.
-    pub fn at_angles(&self, (ax, ay): (f64, f64)) -> Option<f32> {
-        let (r, c) = ((ay - self.y.0) / self.y.1, (ax - self.x.0) / self.x.1);
-        // The nearest sample's index: the floor of the place plus a half.
-        let (r, c) = ((r + 0.5).floor() as i64 - self.r0, (c + 0.5).floor() as i64 - self.c0);
-        // WHY the bounds: a place the bird sees can lie outside the window read (the window is the asked cells' reach, cut to the file's shape), and the index comes from geometry, not from a loop over the window.
-        if r < 0 || c < 0 || r >= self.rows || c >= self.cols {
-            return None;
-        }
-        let v = self.refl[(r * self.cols + c) as usize];
-        v.is_finite().then_some(v)
-    }
-
     /// A thermal band (its samples brightness temperatures, K) with every sample the temperature of the mean radiance of the samples within `half` of it each way, at the band's own wavelength (Planck's law at one wavelength: a sample's radiance goes as 1 / (e^(x / T) - 1), x = 14387.77 um K over the wavelength).
     /// For a ratio of two bands, taken after the mean (owner, 2026-12-26: "divide after average"): two bands of one scan lie a few hundredths of a sample apart and are not equally sharp, and at a coast the ratio of single samples draws that as a dark line on one side and a bright one on the other.
     /// A sample with no value stays none; a neighbour with none is left out of its mean.
     pub fn widened(&self, half: i64) -> Band {
         let x = 14387.77 / self.um as f32;
+        // Each sample's radiance once (no value stays none), then each row's means on its own thread: an exponential a sample in place of one a neighbour.
+        let rad: Vec<f64> = self.refl.par_iter().map(|&t| 1. / ((x / t).exp() as f64 - 1.)).collect();
         let mut refl = vec![f32::NAN; self.refl.len()];
-        for r in 0..self.rows {
+        refl.par_chunks_mut(self.cols as usize).enumerate().for_each(|(r, row)| {
+            let r = r as i64;
             for c in 0..self.cols {
-                if !self.refl[(r * self.cols + c) as usize].is_finite() {
+                if !rad[(r * self.cols + c) as usize].is_finite() {
                     continue;
                 }
                 let (mut sum, mut held) = (0f64, 0u32);
                 // WHY the two bounds a way: a sample at the window's edge has no neighbour past it, and the index would be before the slice or in another row.
                 for rr in (r - half).max(0)..=(r + half).min(self.rows - 1) {
                     for cc in (c - half).max(0)..=(c + half).min(self.cols - 1) {
-                        let t = self.refl[(rr * self.cols + cc) as usize];
-                        if t.is_finite() {
-                            sum += 1. / ((x / t).exp() as f64 - 1.);
+                        let l = rad[(rr * self.cols + cc) as usize];
+                        if l.is_finite() {
+                            sum += l;
                             held += 1;
                         }
                     }
                 }
                 // The sample itself holds a value, so the mean is of one at least.
-                refl[(r * self.cols + c) as usize] = x / ((held as f64 / sum) as f32 + 1.).ln();
+                row[c as usize] = x / ((held as f64 / sum) as f32 + 1.).ln();
+            }
+        });
+        Band { a: self.a, b: self.b, h: self.h, lon0: self.lon0, cgms: self.cgms, x: self.x, y: self.y, r0: self.r0, c0: self.c0, rows: self.rows, cols: self.cols, refl, um: self.um }
+    }
+
+    /// The same grid and window holding other values, one a sample: a picture's channel worked out once a sample of the scan, for `place` and `held` to read.
+    pub fn with(&self, refl: Vec<f32>) -> Band {
+        assert_eq!(refl.len(), self.refl.len());
+        Band { a: self.a, b: self.b, h: self.h, lon0: self.lon0, cgms: self.cgms, x: self.x, y: self.y, r0: self.r0, c0: self.c0, rows: self.rows, cols: self.cols, refl, um: self.um }
+    }
+
+    /// The band at half the samples each way: each sample the mean of the four it covers that hold a value, none where none does.
+    /// For the 1 km bands, brought to the 2 km grid every thermal band lies on (owner, 2026-12-27: "2km ceiling, I don't see any reason to increase it."): a reflectance factor is linear in light, so the mean of four is the light of the larger sample.
+    /// Sample j of the half grid covers samples 2j and 2j + 1 of the file's, so its angle is the file's offset plus half a step, plus j double steps: ABI's 2 km fixed grid exactly (its first angle is the 1 km grid's plus 14 urad, half of 28).
+    /// The window starts at the first even row and column and ends at the last whole pair, so every index below lies in the window read.
+    pub fn halved(&self) -> Band {
+        let (r0, c0) = ((self.r0 + 1) / 2, (self.c0 + 1) / 2);
+        let (rows, cols) = ((self.r0 + self.rows) / 2 - r0, (self.c0 + self.cols) / 2 - c0);
+        let mut refl = vec![f32::NAN; (rows * cols) as usize];
+        refl.par_chunks_mut(cols as usize).enumerate().for_each(|(j, row)| {
+            let r = 2 * (r0 + j as i64) - self.r0;
+            for (i, out) in row.iter_mut().enumerate() {
+                let c = 2 * (c0 + i as i64) - self.c0;
+                let (mut sum, mut held) = (0f32, 0u32);
+                for (dr, dc) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                    let v = self.refl[((r + dr) * self.cols + c + dc) as usize];
+                    if v.is_finite() {
+                        sum += v;
+                        held += 1;
+                    }
+                }
+                // No sample held: 0 / 0, no value.
+                *out = sum / held as f32;
+            }
+        });
+        Band { a: self.a, b: self.b, h: self.h, lon0: self.lon0, cgms: self.cgms, x: (self.x.0 + self.x.1 / 2., self.x.1 * 2.), y: (self.y.0 + self.y.1 / 2., self.y.1 * 2.), r0, c0, rows, cols, refl, um: self.um }
+    }
+
+    /// Where scan angles (x, y) fall among the window's samples: the index of the sample above and left of them, and how far toward the next row and the next column they lie (0 to 1).
+    /// None where the four samples about them are not all in the window.
+    /// Every band of one grid and window shares the answer, so a bake asks once a place and reads each channel with it (`held`).
+    pub fn place(&self, (ax, ay): (f64, f64)) -> Option<(usize, f32, f32)> {
+        let (r, c) = ((ay - self.y.0) / self.y.1 - self.r0 as f64, (ax - self.x.0) / self.x.1 - self.c0 as f64);
+        let (r0, c0) = (r.floor(), c.floor());
+        // WHY the bounds: a place the bird sees can lie outside the window read (the window is the asked cells' reach, cut to the file's shape), and the index comes from geometry, not from a loop over the window.
+        if r0 < 0. || c0 < 0. || r0 as i64 + 1 >= self.rows || c0 as i64 + 1 >= self.cols {
+            return None;
+        }
+        Some(((r0 as i64 * self.cols + c0 as i64) as usize, (r - r0) as f32, (c - c0) as f32))
+    }
+
+    /// The value at a `place` between the four samples about it, each weighed by its nearness, a sample with no value left out and the rest's weights made whole again: None where none of the four holds a value.
+    /// At the limb and at a hole the picture then reaches as far as its samples do, where `between` gives up a sample early.
+    pub fn held(&self, (i, fr, fc): (usize, f32, f32)) -> Option<f32> {
+        let cols = self.cols as usize;
+        let (mut sum, mut weight) = (0f32, 0f32);
+        for (k, w) in [(i, (1. - fr) * (1. - fc)), (i + 1, (1. - fr) * fc), (i + cols, fr * (1. - fc)), (i + cols + 1, fr * fc)] {
+            let v = self.refl[k];
+            if v.is_finite() {
+                sum += v * w;
+                weight += w;
             }
         }
-        Band { a: self.a, b: self.b, h: self.h, lon0: self.lon0, cgms: self.cgms, x: self.x, y: self.y, r0: self.r0, c0: self.c0, rows: self.rows, cols: self.cols, refl, um: self.um }
+        (weight > 0.).then(|| sum / weight)
     }
 
     /// The mean reflectance factor over rows [r0, r1) and columns [c0, c1) of the window, a sample with no value counted as no light.
@@ -224,7 +326,7 @@ impl Band {
     pub fn between(&self, (ax, ay): (f64, f64)) -> Option<f32> {
         let (r, c) = ((ay - self.y.0) / self.y.1 - self.r0 as f64, (ax - self.x.0) / self.x.1 - self.c0 as f64);
         let (r0, c0) = (r.floor(), c.floor());
-        // WHY the bounds: as `at_angles`, the place comes from geometry and may lie outside the window read.
+        // WHY the bounds: a place the bird sees can lie outside the window read (the window is the asked cells' reach, cut to the file's shape), and the index comes from geometry, not from a loop over the window.
         if r0 < 0. || c0 < 0. || r0 as i64 + 1 >= self.rows || c0 as i64 + 1 >= self.cols {
             return None;
         }
@@ -373,5 +475,41 @@ impl Band {
             .collect();
         (band.r0, band.c0, band.rows, band.cols) = (r0, c0, r1 - r0, c1 - c0);
         Ok(band)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Sight::angles` against the PUG's steps written out with their angles (4.2.8.2), over the hemisphere under GOES-18, both mirror orders.
+    #[test]
+    fn sight_is_the_pug_s() {
+        for cgms in [false, true] {
+            let band = Band { a: 6378137., b: 6356752.31414, h: 42164160., lon0: (-137f64).to_radians(), cgms, x: (0., 1.), y: (0., 1.), r0: 0, c0: 0, rows: 0, cols: 0, refl: Vec::new(), um: 1. };
+            let mut seen = 0;
+            for lat in (-88..=88).step_by(4) {
+                for lon in (-220..=-50).step_by(5) {
+                    let (la, lo) = ((lat as f64).to_radians(), (lon as f64).to_radians() - band.lon0);
+                    let ratio = (band.b * band.b) / (band.a * band.a);
+                    let lc = (ratio * la.tan()).atan();
+                    let rc = band.b / (1. - (1. - ratio) * lc.cos() * lc.cos()).sqrt();
+                    let (sx, sy, sz) = (band.h - rc * lc.cos() * lo.cos(), -rc * lc.cos() * lo.sin(), rc * lc.sin());
+                    let s = (sx * sx + sy * sy + sz * sz).sqrt();
+                    let want = (band.h * (band.h - sx) >= sy * sy + sz * sz / ratio).then(|| if cgms { ((-sy / sx).atan(), (sz / s).asin()) } else { ((-sy / s).asin(), (sz / sx).atan()) });
+                    let got = band.angles(lat as f64, lon as f64);
+                    match (want, got) {
+                        (Some(w), Some(g)) => {
+                            // A scan sample is 56 urad: a billionth of that is far under anything a picture holds.
+                            assert!((w.0 - g.0).abs() < 1e-13 && (w.1 - g.1).abs() < 1e-13, "{lat} {lon}: {w:?} {g:?}");
+                            seen += 1;
+                        }
+                        (None, None) => {}
+                        _ => panic!("{lat} {lon}: one sees the place and the other does not"),
+                    }
+                }
+            }
+            assert!(seen > 1 << 8);
+        }
     }
 }
