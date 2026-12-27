@@ -362,7 +362,7 @@ pub mod gauge {
         pub temp_cc: i32,
         /// Microvolts, 78.125 µV per LSB.
         pub vcell_uv: u32,
-        /// Microamps, 312.5 µA per LSB with the 5 mΩ sense; positive = charging.
+        /// Microamps, 312.5 µA per LSB with the 5 mΩ sense and 781.25 with komodo's 2 mΩ (`sense_div`); positive = charging.
         pub current_ua: i32,
         pub avg_current_ua: i32,
         pub avg_vcell_uv: u32,
@@ -370,7 +370,14 @@ pub mod gauge {
         pub raw: [u16; 6],
     }
 
-    /// RepCap (mAh at the 5 mΩ sense: 5 µVh / R a count).
+    /// What a current count's 3125 µA is divided by: 10 with the 5 mΩ sense resistor (1.5625 µV / R a count), 4 with komodo's 2 mΩ.
+    /// Measured on komodo under Android, 2026-12-26: Current G#1FA with current_now 395312 µA and AvgCurrent G#71 with current_avg 88281 µA, both 781.25 µA a count; FullCapNom G#6CF with a full charge of 4357500 µAh, 2.5 mAh a count.
+    /// Until this, every komodo current ferros showed was 2.5 times too small.
+    pub fn sense_div() -> i32 {
+        if crate::board::komodo() { 4 } else { 10 }
+    }
+
+    /// RepCap (5 µVh / R a count: 1 mAh at the 5 mΩ sense, 2.5 mAh at komodo's 2 mΩ, `sense_div`).
     pub const REP_CAP: u8 = 0x05;
     /// QH, the coulomb counter's high word (the same unit as RepCap; it counts down while discharging and wraps).
     pub const QH: u8 = 0x4D;
@@ -385,7 +392,7 @@ pub mod gauge {
     pub fn sample() -> Result<Sample, u32> {
         let r = |r| super::read_word(bus(), TARGET, reg(r));
         let uv = |raw: u16| ((raw as u64) * 78125 / 1000) as u32;
-        let ua = |raw: u16| (raw as i16 as i32) * 3125 / 10;
+        let ua = |raw: u16| (raw as i16 as i32) * 3125 / sense_div();
         // The same six reads in the same order as before the raw words were kept (2026-12-08).
         let raw = [r(REP_SOC)?, r(TEMP)?, r(VCELL)?, r(CURRENT)?, r(AVG_CURRENT)?, r(AVG_VCELL)?];
         Ok(Sample { soc: (raw[0] >> 8) as u8, temp_cc: (raw[1] as i16 as i32) * 100 / 256, vcell_uv: uv(raw[2]), current_ua: ua(raw[3]), avg_current_ua: ua(raw[4]), avg_vcell_uv: uv(raw[5]), raw })

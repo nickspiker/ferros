@@ -326,3 +326,12 @@ Elapsed: about two to three days, mostly overnight runs.
 4. **Heat.** Android: TEMP-DEFEND exists but runs dry on husky; the C-rate table and the charger's JEITA do the work.
 5. **The charger's watchdog.** Android: off. Turning it on means a dead ferros puts the charger back to safe defaults within 80 s, at the price of a ping every 80 s.
 6. **The capture:** which tiers (root on the Pro's slot a or not), which device and whose consent, and the runs above.
+
+### komodo: the gauge's sense resistor is 2 mΩ (2026-12-26, night)
+Every komodo current above this line was read at husky's 312.5 µA a count and is 2.5 times too small.
+Android on komodo gives the scale: Current G#1FA with current_now 395312 µA, AvgCurrent G#71 with current_avg 88281 µA, both 781.25 µA a count; FullCapNom G#6CF with a full charge of 4357500 µAh, 2.5 mAh a count.
+The kernel now scales by the board (`gauge::sense_div`), so the Battery puck and the power window read true on komodo.
+Corrected, the evening's readings on the motherboard port are: the home screen idle about +80 mA, the panel on with about twenty apps open about -120 to -270 mA.
+The port holds the charger at its input floor (4.6 V, AICL active) under ferros and under Android alike, and Android took 501 mA there and charged the cell at +395 mA with its panel idle.
+So the source gives about 2.2 W and ferros with its panel on takes more than that: the shortfall is ferros's own draw, not the charger's setting.
+Two live trials, neither kept: the input floor at 4.5 V (CHG_CNFG_12 G#60) gained about 25 to 70 counts-as-then-read mA at the cell; CHG_CNFG_13 G#33 -> G#30 (as Android has it) set bit 1 of CHG_INT_OK and changed no current.

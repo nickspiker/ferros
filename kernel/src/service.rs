@@ -2498,13 +2498,15 @@ fn power_poll() {
         } else {
             r += "no gauge samples\n";
         }
-        // Over the whole window, from the settle: the gauge's integrals (RepSOC in 1/256 %, RepCap and QH in mAh at the 5 mΩ sense) and the wakes, each per hour or per second.
+        // Over the whole window, from the settle: the gauge's integrals (RepSOC in 1/256 %, RepCap and QH in mAh by the board's sense resistor) and the wakes, each per hour or per second.
         if let Some((t0, c0, k0)) = w.start {
             let secs_x16 = (now.wrapping_sub(t0) * 16 / cntfrq()).max(1);
             if let (Some((soc0, cap0, qh0)), Ok((soc1, cap1, qh1))) = (c0, crate::hsi2c::gauge::charge()) {
                 let dsoc = soc0 as i64 - soc1 as i64;
                 let dqh = qh0.wrapping_sub(qh1) as i16 as i64;
-                r += &alloc::format!("gauge over A#{} s: RepSOC G#{soc0:04X} -> G#{soc1:04X} ({dsoc} of 1/256 %, A#{} thousandths of a percent an hour), RepCap A#{cap0} -> A#{cap1} mAh, QH G#{qh0:04X} -> G#{qh1:04X} (A#{dqh} mAh, A#{} mA average)\n", secs_x16 / 16, dsoc * 1000 * 16 * 3600 / 256 / secs_x16 as i64, dqh * 16 * 3600 / secs_x16 as i64);
+                // Counts to mAh by the board's sense resistor (`gauge::sense_div`).
+                let div = crate::hsi2c::gauge::sense_div() as i64;
+                r += &alloc::format!("gauge over A#{} s: RepSOC G#{soc0:04X} -> G#{soc1:04X} ({dsoc} of 1/256 %, A#{} thousandths of a percent an hour), RepCap A#{} -> A#{} mAh, QH G#{qh0:04X} -> G#{qh1:04X} (A#{} mAh, A#{} mA average)\n", secs_x16 / 16, dsoc * 1000 * 16 * 3600 / 256 / secs_x16 as i64, cap0 as i64 * 10 / div, cap1 as i64 * 10 / div, dqh * 10 / div, dqh * 10 * 16 * 3600 / div / secs_x16 as i64);
             }
             let k1 = wakes_now();
             let per_s = |k: usize| (k1[k].wrapping_sub(k0[k])) * 16 / secs_x16;
