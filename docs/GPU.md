@@ -483,6 +483,11 @@ A second jumped session the same day (b222) against a cold start (b223):
 - The ten state words are not steady before the embedded part is on (top domain only: values from 0 to 7), and after the whole power-on they repeat the first session's pattern.
 - `diag pd words nocl1a`, run for the first time: of the 134 words of Linux's `nocl1a_save`, two differ after the power-on on the jumped session: BUS_COMPONENT_DRCG_EN (G#2642_0104) G#3F where a cold start has 0, and NOCL1A_HCHGEN_CLKMUX_CMUREF (G#2640_0840) 1 where a cold start has 0.
 - So Android leaves the bus block the GPU's four links end in with its components' dynamic clock gating on, where ABL leaves it off, and ferros's power-on writes the GPU's own side of that (G#1EE2_0104, 0) as ABL has it: the two ends of the links disagree. Whether that is the bus error is the next measure, by hand on a jumped session: both words written to their cold values (`ferros-bridge poke`), then `diag pd on g3d`.
+A third session the same day, a jump that found the GPU on (b225, the deny answered 1, the service up): the working case after Android.
+- There both ends of the links have the gating on: the GPU's own BUS_COMPONENT_DRCG_EN (G#1EE2_0104) reads G#8000_1FFF and the bus block's G#3F. On a cold start both read 0. On the failing sessions ferros's power-on has written the GPU's to 0 (`G3D_RESTORE`, ABL's value) under a bus block still at G#3F: the one mixed case of the three is the one that fails.
+- The ten state words read G#4 there as on a cold start (all but SSMT_G3D1), so G#0 in them goes with the failure, not with Android.
+- A correction to the first comparison: its list took every saved word at the CMU's base, so the two system words of `g3d_save` (G#1EE2_0104, G#1EE2_0108) were not in it; they are read by hand here.
+- The test, on a jump that finds the GPU down: `diag pd on g3d-top`, the GPU's word written to Android's value (`ferros-bridge poke`), then `diag pd on g3d`; if that fails, the other way round, the bus block's two words to their cold values.
 The lists are under /mnt/Harbor/Android/husky/captures-2026-12-26.
 
 ## GPU-cached buffers (2026-12-03)
