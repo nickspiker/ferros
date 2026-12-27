@@ -290,12 +290,13 @@ In this slice both ends are attested, so the log and the restart keep "a person 
 |---|---|---|
 | offers | fleet | the identities of every row this device has |
 | log | fleet | the `device_log` document (FLASHER.md "The device's own log"): console and every ledger entry the kernel's room for it holds, personal entries left out |
-| console | ferros | the same document with no ledger entries |
-| facts | ferros | a `device_facts` document: the kernel's commit, the board, the slot, the program set, time up, whether a person is present, and what else the identity service can see; a fact it cannot see is absent, never guessed |
+| console | fleet | the same document with no ledger entries |
+| facts | fleet | a `device_facts` document: the kernel's commit, the board, the slot, the program set, time up, whether a person is present, and what else the identity service can see; a fact it cannot see is absent, never guessed |
 | sources | ferros | a `device_sources` document (ferros_sources; docs/KOHI.md section 8): each entropy source the kernel reads with its family, its readings, what kohi's measure says of its last window and the credit it would have earned; measurement only, nothing of it feeds a key |
-| screen | ferros | the screen as one VSF visual, taken fresh at the ask ("The screen" below) |
+| screen | fleet | the screen as one VSF visual, taken fresh at the ask ("The screen" below) |
 | restart | fleet | done, then the device restarts |
-fgtw's own list has offers, log and restart; console, screen, facts and sources are rows under ferros's own domain until fgtw's list has them.
+fgtw's own list has offers, log, restart and, since fgtw 68644df (2026-12-27), console, screen and facts, which ferros answered first under its own domain; ferros takes all six from that list by name.
+`sources` stays under ferros's own domain: fgtw's line of that name reads "the sources the device's system was built from", which is not this measurement, and one identity must not mean two things.
 
 **The bridge.**
 - `ferros-bridge session join [--key PATH]`: once a computer. Makes the device key if there is none, asks for the handle, posts the bind request, prints the words for a fleet device's "Not in range?".

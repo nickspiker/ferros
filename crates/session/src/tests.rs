@@ -254,7 +254,7 @@ fn a_device_not_in_the_chain_is_refused() {
     assert_eq!(carry(&mut op, &mut far, alloc::vec![hello]), Got::Refused(Why::NotMember));
     assert_eq!(far.end.sessions(), 0);
     // Nothing it asks after that is a request.
-    assert!(op.ask(&verbs::FACTS, None).is_none());
+    assert!(op.ask(&verbs::named("facts").unwrap().0, None).is_none());
     assert!(far.did.is_empty());
 }
 
@@ -364,7 +364,7 @@ fn a_request_with_a_wrong_count_names_nothing() {
     assert_eq!(far.take(0, &first.request).len(), 1);
     assert_eq!(far.did, [What::Restart]);
     // Asked again at zero while the far device waits at one: nothing, whatever the verb.
-    let again = raw.ask(&verbs::FACTS, None).unwrap();
+    let again = raw.ask(&verbs::named("facts").unwrap().0, None).unwrap();
     assert_eq!(again.count, 0);
     let miss = far.take(0, &again.request);
     assert_eq!(raw.answered(&miss[0]), Some((Verdict::Nothing, [0; 32])));
@@ -382,7 +382,7 @@ fn after_the_origins_lock_nothing_is_asked() {
     // The lock: the session's keys are overwritten with it.
     op.lock();
     assert!(!op.ready());
-    assert!(op.ask(&verbs::FACTS, None).is_none());
+    assert!(op.ask(&verbs::named("facts").unwrap().0, None).is_none());
     assert!(op.ask(bridge::verb("restart").unwrap(), None).is_none());
     // A welcome or an answer that arrives late is read as nothing.
     let (_, hello) = OperatorEnd::open(&a, &fleet_key, &chain, &pk(&far.key), WHOLE).unwrap();
@@ -504,7 +504,7 @@ fn an_answer_altered_on_the_wire_is_not_an_answer() {
 fn a_blob_altered_on_the_wire_breaks_the_session_and_is_never_handed_over() {
     let (a, fleet_key, chain, mut far, _) = two_attested(WHOLE);
     let mut op = opened(&a, &fleet_key, &chain, &mut far, WHOLE);
-    let docs = op.ask(&verbs::FACTS, None).unwrap();
+    let docs = op.ask(&verbs::named("facts").unwrap().0, None).unwrap();
     let mut replies = far.take(0, &docs[0]);
     assert_eq!(replies.len(), 2, "one piece, then the answer");
     // The sealed bytes with one bit changed, carried in a well-formed piece.
@@ -519,7 +519,7 @@ fn a_blob_altered_on_the_wire_breaks_the_session_and_is_never_handed_over() {
     assert_eq!(op.on_message(&replies[0]), Got::Waiting);
     assert!(matches!(op.on_message(&replies[1]), Got::Broken(_)));
     // Broken is closed: nothing more is asked on it.
-    assert!(op.ask(&verbs::FACTS, None).is_none());
+    assert!(op.ask(&verbs::named("facts").unwrap().0, None).is_none());
 }
 
 #[test]
@@ -595,7 +595,7 @@ fn a_hello_is_good_at_the_device_it_names_only() {
 fn a_new_hello_from_a_peer_replaces_its_session_and_a_job_of_the_old_one_answers_nothing() {
     let (a, fleet_key, chain, mut far, _) = two_attested(WHOLE);
     let mut op = opened(&a, &fleet_key, &chain, &mut far, WHOLE);
-    let docs = op.ask(&verbs::FACTS, None).unwrap();
+    let docs = op.ask(&verbs::named("facts").unwrap().0, None).unwrap();
     // The far device takes the request and is still at work on it.
     let fleet_epoch = far.epoch.clone().unwrap();
     let fleet = Fleet { signer: &far.key, chain: &far.chain, epoch: &fleet_epoch };
@@ -617,7 +617,7 @@ fn every_verb_of_the_table_has_its_own_identity() {
         }
     }
     // ferros's lines are ferros's: the same name in the fleet's list would be another verb.
-    assert_ne!(verbs::CONSOLE.id(), bridge::Verb { domain: bridge::DOMAIN, ..verbs::CONSOLE }.id());
+    assert_ne!(verbs::SOURCES.id(), bridge::Verb { domain: bridge::DOMAIN, ..verbs::SOURCES }.id());
     assert_eq!(table.len(), 7);
 }
 
