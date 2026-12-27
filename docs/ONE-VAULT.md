@@ -580,6 +580,66 @@ Built in manifestus and host-tested there; **ferros does not use either yet** (t
   4. **Not built:** the one-copy split write, the split field, the per-ring read (section 2); raw NAND for extents (a run is not erased before it is written); a move of a standing extent.
 - **For the kernel's grant** (`extent_give(first, blocks)`): a tract extent's `first` is a tract position, so its device blocks are `tract_base() + first` on each copy.
 
+## Clips in the tract: the two-ended write and the clip's move (design, 2026-12-27; not built)
+
+The owner's decisions of 2026-12-27, in his words:
+- "Hardcoding a section for clips is not a good idea."
+- "We do need the plow to rotate everything otherwise we'll end up with a fragmentation nightmare."
+- "if we have a 100GB clip and 110GB free we'll need to rotate it in place so it will have a moving gap until it's all shifted."
+- "and it has to be killswitch ready."
+- "I think the plow reaching an active clip could be stopped until it's done."
+- Of the two-ended write: "that was an idea I just had too". Of a second clip opened while one records: "Refuse with a clear line."
+
+What started it: husky, 2026-12-27. The old clips area's table said 48 GiB, the kernel's window onto it had been 12 GiB since 2026-12-10, the hold offered 47.9 GiB, and a four hour recording stopped at 71 minutes with nothing said.
+
+This section replaces the as-built behaviour of "The engine's lazy migrating open and extents in the tract" where the two differ (the reap stepping over an extent, one run a leaf, the whole run reserved up front).
+
+### 0. The two ends
+
+The clean stretch of the tract runs from the plow forward to the fence limit (the last FENCE_K generations still name blocks past it).
+- **The front** is the plow. While a clip is open it belongs to the clip, which grows forward from it as one run.
+- **The back** is the fence limit. While a clip is open every other append (values, leaves, the index, a commit's own blocks) is placed there, each one below the last, its own blocks in rising order.
+- **How the engine sees a back write:** the reap cursor steps back by the write's blocks and the write lands in the room that reopens. The clean stretch is still exactly plow to reap at every instant, so the lap guard and the clean invariant hold unchanged, and a vault opened after a cut derives the same edge from what is live (`derive_reap`).
+- **The fence:** a generation written during a recording records the lowered reap, so the fence limit follows the back down. Nothing below the old fence limit is named by any restorable generation, so a write from either end is safe under a rollback to any of them.
+- **The meet:** the two ends meet only when the vault is full. A back write that would pass the clip's claim is refused (`TractFull`). A clip's claim that would pass the back, or enter the put reserve (the sixteenth kept so a full vault can still remove), is refused, and the recording ends and is sealed with what it has, saying so.
+- **No reap while a clip is open.** The first thing it would meet is the values just written at the back. The clean stretch only shrinks during a recording.
+- **One open clip.** A second open is refused: "a clip is already being recorded".
+
+### 1. A clip's life
+
+- **Open:** the clip takes the plow (on an erase block's edge), claims its first step, and its leaf is committed: the name, the owner, the run, open. The run is held from that moment.
+- **Grow:** the leaf names blocks before bytes land in them, so a cut never leaves written bytes outside a committed leaf. The recorder asks for the next step before it needs it (a call, not a poll), the claim grows by a step in one commit, and the kernel's grant grows with it. The recorder writes straight to the flash inside the claim; the vault is not in the path of the bytes.
+- **Seal:** after the cache flush, the leaf is committed with the length and the BLAKE3. The plow moves to the clip's end. The unused part of the last step becomes a tombstoned run that waits for the fence, as a removed clip's does. Appends go back to the plow and the reap runs again.
+- **Found open after a cut:** as today's recoverer does: the frame chain is walked, the last frames' samples checked, the closing generation written, the clip sealed there.
+- **The recording space the hold reports:** the clean stretch under the fence, less the put reserve. It is read at the moment it is asked for and both ends lower it.
+
+### 2. The reap meets a sealed clip
+
+The plow rotates everything. A sealed clip's run is no longer passed over: when the reap reaches it, the clip moves. (A spine residence stays held as before. An open clip stops the reap, section 0.)
+
+- **A piece** is as many of the clip's next blocks as the clean stretch takes at that moment (less the room a commit and the reap's own window need). A clip smaller than the room moves in one piece.
+- **One piece, in order:** read the piece from the clip's old place; append it at the plow as a held run; read it back and compare; commit the leaf, which now names the piece's new run. In cursor terms the reap retires the piece's blocks and the plow appends them, so the clean stretch is the same size after as before: the gap has moved on by one piece.
+- **The fence for the room a piece left:** it is not written over until every generation the fence covers names the piece's new place. The engine slides the fence with heartbeat commits (as a commit already may), so a piece costs its copy and about FENCE_K small commits. A rollback to any covered generation finds every byte where that generation's leaf says.
+- **The leaf names a list of runs,** in the clip's own order. Between two pieces other appends land at the plow as usual, so a clip moved in pieces can end in as many runs as it had pieces. A later move into room larger than the clip joins them again.
+- **The BLAKE3** is checked as the pieces are read. If a cut interrupted the move, the whole clip is read once more at its end and checked then.
+- **A cut at any write:** the leaf of the head generation names, for every block of the clip, a place that holds it. A piece appended but not committed is clean space again at the next open. The move goes on from the leaf.
+- **Reads during a move** go by the committed leaf's runs.
+
+### 3. What changes in manifestus
+
+0. Appends placed at the back while a clip is open, and every use of the reap cursor audited for the step back (the spine entry's checks, the fence, the open's derivation, the grow).
+1. `manifestus.raw`: a list of runs; open, sealed; no reader kept for the one-run form (nothing on a device holds one).
+2. Open, grow by a step, seal; the second open's refusal; the meet's refusals.
+3. The reap's move of a sealed extent, by pieces, with the fence's wait.
+4. Tests, each with the power cut at every write and a rollback to every covered generation: open, grow, a back write, the meet, seal, a whole move, a move in pieces, a move resumed.
+
+Then ferros: the vault process's clips on these calls, the old area, its table and the kernel's `clips` window gone, the kernel's grant by tract position; then the one-copy split write (section 2 of this document).
+
+### 4. Not in this design
+
+- Raw NAND: the back steps down an erase block at a time and fills each forward, and a clip's run is erased before it is written. Not built for extents.
+- The one-copy split write, as section 2 has it.
+
 ## Open, the owner's
 
 What the decisions above do not settle and the specs do not say. Nothing below is in the specs as fact.
