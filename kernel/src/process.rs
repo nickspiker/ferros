@@ -2736,6 +2736,8 @@ pub static IRQS: &[IrqLine] = &[
     IrqLine { name: "decon0-frame-start", intid: IRQ_DECON0_FRAME_START },
     // The GPS chip's HOST_REQ ("I have data"): gpa5-3, EINT53 in the far-alive bank, its own line (zuma.h IRQ_ALIVE_EINT53 = SPI 63), level high.
     IrqLine { name: "gps-host-req", intid: 32 + 63 },
+    // The same line on komodo: its KEPLER's GNSS to AP line gpa5-4, EINT 54 of the far alive bank (gpa5 from EINT 50, as `modem-wakeup-komodo` below), SPI 64, level high. Asked for by its own name there (a hand spawn's `--irq gps-host-req-komodo`); the `gps` grants list still names the other.
+    IrqLine { name: "gps-host-req-komodo", intid: 32 + 64 },
     // The USB controller (DWC3): zuma IRQ_USB32DRD_GIC_0_HSI0, SPI 402, level high.
     IrqLine { name: "usb-dwc3", intid: 32 + 402 },
     // The GPU (zuma.h IRQ_G3D_IRQ*_G3D, zuma-gpu.dtsi, level high): its GPU-control line (resets, power transitions, cache flushes), its job line (the CSF firmware's global and group interfaces), its MMU line (page faults), SPI 346-348.

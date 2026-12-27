@@ -661,6 +661,27 @@ const PDMA: usize = 0x1C39_0000;
 // Only s0: reading s1's per-context registers hung the core during a camera open (2026-10-19), most likely an idle port with its clock gated; Linux reads a SYSMMU only while its master runs.
 const ISPFE_SYSMMUS: [usize; 1] = [0x1C11_0000];
 static mut PDMA_DUMPS: u32 = 0;
+static GNSS_TRAPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// FERROS_HV_SPI_PIO: 0 before the tree patch ran, else one more than the properties it renamed.
+static SPI_PIO_DONE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// FERROS_HV_GNSS_DUMP (komodo, 2026-12-27): the first 2 KiB of the CP's GNSS_FW region (cp_rmem + G#80_0000 = G#EAC0_0000) into the log, as 8-byte words in memory order, each printed as the number it reads as.
+/// gnssd copies kepler.bin there and then its chip configuration over the start, so once the core runs the region begins with the configuration gnssd built for this board, which nothing else on the device holds.
+/// Called on trapped accesses to the GNSS SPI port (the oracle's page for such a build), since the port is first touched only after the core is loaded and started.
+unsafe fn gnss_dump() {
+    let n = GNSS_TRAPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // Eight dumps, at the first trap and at each power of two from G#40 on: the ring loses bytes when other cores write to it (docs/oracle: capture integrity), so a row is taken only where dumps agree.
+    if n != 0 && !(n.is_power_of_two() && (0x40..=0x1000).contains(&n)) {
+        return;
+    }
+    const GNSS_FW: usize = 0xEAC0_0000;
+    for row in 0..(1usize << 6) {
+        let at = GNSS_FW + row * 32;
+        let (mut h, mut a, mut b, mut c, mut d) = ([0u8; 16], [0u8; 16], [0u8; 16], [0u8; 16], [0u8; 16]);
+        let w = |k: usize| read_volatile((at + k * 8) as *const u64);
+        pstore::log(&[b"\nferros hv: GNSS_FW ", pstore::hex((row * 32) as u64, &mut h), b": ", pstore::hex(w(0), &mut a), b" ", pstore::hex(w(1), &mut b), b" ", pstore::hex(w(2), &mut c), b" ", pstore::hex(w(3), &mut d), b"\n"]);
+    }
+}
 
 /// Physical addresses the walk may read: husky's DRAM (G#8000_0000 upward, below G#C_0000_0000). A table or target outside it is refused: a read into a hole or a register block can hang the core (the first version of this dump did, reading context registers that do not exist).
 fn in_dram(pa: u64) -> bool {
@@ -970,6 +991,11 @@ fn oracle_log(pa: u64, write: bool, bytes: u8, val: u64) {
         if n >= ORACLE_CAP {
             return;
         }
+        // The tree patch's result said again with the oracle's first line: the gate's own lines are long gone from the ring by the time it is read.
+        if cfg!(hv_spi_pio) && n == 0 {
+            let mut hk = [0u8; 16];
+            pstore::log(&[b"\nferros hv: GNSS SPI dma-mode properties renamed, plus one: ", pstore::hex(SPI_PIO_DONE.load(core::sync::atomic::Ordering::Relaxed) as u64, &mut hk), b"\n"]);
+        }
         let rep = read_volatile(&raw const ORACLE_REP);
         if rep > 0 {
             let mut hr = [0u8; 16];
@@ -1271,6 +1297,13 @@ extern "C" fn hv_primary(dtb: u64) -> ! {
                     let k = fdt::rename_compatible(DTB_COPY as usize, b"google,gs_perf_mon", b"ferros,gs_perf_mon") + fdt::rename_node(DTB_COPY as usize, b"gs_perf_mon", b"ferros_perf");
                     pstore::log(&[if k == 2 { b"ferros hv: hvcore -- gs_perf_mon kept from probing (core 3 is the hv's)\n" as &[u8] } else { b"ferros hv: hvcore -- gs_perf_mon compatible not found\n" }]);
                 }
+            }
+            // FERROS_HV_SPI_PIO (komodo, 2026-12-27): Linux's GNSS port (spi_21) kept off its DMA engine (spi-s3c64xx.c reads `dma-mode`; without it every transfer goes thru the FIFO in 64-byte pieces), so the oracle's trap of the port's page sees every byte sent, not only the packets of 64 bytes and under.
+            // That node's property alone, given a name the tree already holds and the driver does not read (`no-map`; komodo's tree has no `model`): with the name changed for every port, Linux fell on a null pointer A#6.8 s into its boot.
+            if cfg!(hv_spi_pio) {
+                let k = fdt::retarget_prop(DTB_COPY as usize, b"spi@111E0000", b"dma-mode", b"no-map");
+                SPI_PIO_DONE.store(k + 1, core::sync::atomic::Ordering::Relaxed);
+                pstore::log(&[if k == 1 { b"\nferros hv: the GNSS SPI port on its FIFO (dma-mode renamed in its node)\n" as &[u8] } else { b"\nferros hv: the GNSS SPI port's dma-mode not found\n" }]);
             }
             // Linux's pmsg ring kept out of the ONCE page, which is read-only to Linux (`stage2_protect`).
             let mut h = [0u8; 16];
@@ -1621,6 +1654,9 @@ fn trap(frame: &mut [u64; 32]) {
                 // Mid-stream only (the descriptor index reaching G#100), one dump per session: the start dump read an empty ring and the stop dump raced the HAL unmapping its lists, and together they spent the dump budget on the first camera of a session that switches lenses (2026-10-22).
                 if cfg!(hv_pdma_dump) && wnr == 1 && pa == PDMA as u64 + 0x10 && logval == 0x100 && unsafe { read_volatile(&raw const ORACLE_ARMED) } {
                     unsafe { pdma_dump() };
+                }
+                if cfg!(hv_gnss_dump) && pa >> 12 == 0x111E0 && unsafe { read_volatile(&raw const ORACLE_ARMED) } {
+                    unsafe { gnss_dump() };
                 }
                 unsafe {
                     let elr: u64;
@@ -2231,6 +2267,54 @@ mod fdt {
                         }
                     }
                     p = (val + len + 3) & !3;
+                }
+                END => break,
+                _ => {}
+            }
+        }
+        done
+    }
+
+    /// In every node named exactly `node`, the property named `from` is given the name `to` (a name the tree already holds), in place: its name offset alone changes, so nothing moves and no other node's property of that name is touched. Returns the properties renamed.
+    pub fn retarget_prop(dtb: usize, node: &[u8], from: &[u8], to: &[u8]) -> u32 {
+        if rd32(dtb) != MAGIC {
+            return 0;
+        }
+        let (strings, size) = (dtb + rd32(dtb + 12) as usize, rd32(dtb + 32) as usize);
+        let (Some(from_off), Some(to_off)) = (find_string(strings, size, from), find_string(strings, size, to)) else {
+            return 0;
+        };
+        let mut p = dtb + rd32(dtb + 8) as usize;
+        let end = p + rd32(dtb + 36) as usize;
+        // Depth of the walk, and the depth of the node being patched while inside one (0: outside).
+        let (mut depth, mut inside, mut done) = (0u32, 0u32, 0u32);
+        while p < end {
+            let tok = rd32(p);
+            p += 4;
+            match tok {
+                BEGIN_NODE => {
+                    depth += 1;
+                    if inside == 0 && name_eq(p, node) {
+                        inside = depth;
+                    }
+                    while rd8(p) != 0 {
+                        p += 1;
+                    }
+                    p = (p + 1 + 3) & !3;
+                }
+                END_NODE => {
+                    if inside == depth {
+                        inside = 0;
+                    }
+                    depth -= 1;
+                }
+                PROP => {
+                    let len = rd32(p) as usize;
+                    if inside == depth && rd32(p + 4) == from_off {
+                        wr32(p + 4, to_off);
+                        done += 1;
+                    }
+                    p = (p + 8 + len + 3) & !3;
                 }
                 END => break,
                 _ => {}

@@ -39,7 +39,7 @@ fn set_dat(p: (usize, u32), high: bool) {
 /// The GPS driver's power switch (process.rs `POWERS`, `SYS_POWER`): on = the lines' modes (MCU_REQ and nSTANDBY outputs, low; MCU_RESP and HOST_REQ inputs), the three rails on at their programmed voltages, the SPI port's clocks and USI mode; the driver then raises nSTANDBY itself. Off = MCU_REQ and nSTANDBY low, the rails off.
 /// On the 8a the same switch is the KEPLER's (`kepler_power`), whose driver (payloads/gnss_kepler) takes the same grants.
 pub fn power(on: bool) -> bool {
-    if crate::board::akita() {
+    if crate::board::akita() || crate::board::komodo() {
         return kepler_power(on);
     }
     set_dat(MCU_REQ, false);
@@ -65,14 +65,14 @@ pub fn power(on: bool) -> bool {
 /// No rails and no reset here: the core is powered, reset and given its firmware by the CP (gnssd's `pcie_power_on`, `pcie_release_reset`, `pcie_load_firmware` over the modem's `gnss_boot` channel); the 8a's device tree gives it neither husky's gph3 lines nor the sub-PMIC's GNSS LDOs, so neither is touched.
 /// On = the lines' modes and the port's clocks, USI mode and setup, then its clock halved: 3.07 MHz on the wire, under the DT's `spi-max-frequency` of 3.125 MHz. Off = AP to GNSS low.
 fn kepler_power(on: bool) -> bool {
-    const AP2GNSS: (usize, u32) = MCU_REQ;
-    const GNSS2AP: (usize, u32) = HOST_REQ;
-    set_dat(AP2GNSS, false);
+    // komodo's lines (its tree's `gnss_spi_int` gpp2-3 and `gnss_spi_irq` gpa5-4; pinctrl-gs.c zumapro: gpp2 at PERIC0 + G#40, gpa5 at the far alive block's start).
+    let (ap2gnss, gnss2ap) = if crate::board::komodo() { ((0x1084_0040, 3), (GPA5, 4)) } else { (MCU_REQ, HOST_REQ) };
+    set_dat(ap2gnss, false);
     if on {
-        set_con(AP2GNSS, 1);
-        set_pud(AP2GNSS, 0);
-        set_con(GNSS2AP, 0);
-        set_pud(GNSS2AP, 1);
+        set_con(ap2gnss, 1);
+        set_pud(ap2gnss, 0);
+        set_con(gnss2ap, 0);
+        set_pud(gnss2ap, 1);
         crate::spi::GPS.up();
         crate::spi::GPS.halved();
     }

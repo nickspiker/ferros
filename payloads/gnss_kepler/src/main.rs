@@ -65,10 +65,18 @@ const WORDS: usize = 1 << 4;
 /// A read: 1024 bytes (gnss_spi.h `DEFAULT_SPI_RX_SIZE`).
 const READ: usize = 1 << 10;
 
-/// The lines: AP to GNSS in PERIC0's gpp4 data word, GNSS to AP in FAR_ALIVE's gpa5 data word, both pin 3.
-const AP2GNSS_DAT: u64 = 0x84;
+/// The lines on the 8a: AP to GNSS in PERIC0's gpp4 data word, GNSS to AP in FAR_ALIVE's gpa5 data word, both pin 3.
+/// On komodo (its tree's `gnss_spi_int` and `gnss_spi_irq`): AP to GNSS is gpp2-3, whose data word is at G#44 (pinctrl-gs.c zumapro: gpp2 at G#40), and GNSS to AP is gpa5-4.
 const GNSS2AP_DAT: u64 = 0x04;
-const PIN: u32 = 1 << 3;
+const AP_PIN: u32 = 1 << 3;
+/// AP to GNSS's data word in PERIC0, by board.
+fn ap2gnss_dat() -> u64 {
+    if ferros_sys::komodo() { 0x44 } else { 0x84 }
+}
+/// GNSS to AP's pin number in gpa5, by board.
+fn gnss_pin() -> u32 {
+    if ferros_sys::komodo() { 4 } else { 3 }
+}
 /// FAR_ALIVE's external-interrupt registers for gpa5 (payloads/gps): control (a nibble a pin, 1 = high level), mask, pending; the pin's function at +0 and its pull at +8.
 const EINT_CON: u64 = 0x700;
 const EINT_MASK: u64 = 0x900;
@@ -132,11 +140,11 @@ impl Chip {
         mmio_write(self.spi, off, v);
     }
     fn ap2gnss(&self, high: bool) {
-        let v = mmio_read(self.peric0, AP2GNSS_DAT) as u32;
-        mmio_write(self.peric0, AP2GNSS_DAT, if high { v | PIN } else { v & !PIN });
+        let v = mmio_read(self.peric0, ap2gnss_dat()) as u32;
+        mmio_write(self.peric0, ap2gnss_dat(), if high { v | AP_PIN } else { v & !AP_PIN });
     }
     fn gnss2ap(&self) -> bool {
-        mmio_read(self.far, GNSS2AP_DAT) as u32 & PIN != 0
+        mmio_read(self.far, GNSS2AP_DAT) as u32 & 1 << gnss_pin() != 0
     }
 
     /// One transfer of `rx.len() / 4` words (at most `WORDS`): `tx`'s words out when given (what comes back in the same clocks is the chip's and kept), else a read alone. False when the words never came.
@@ -656,8 +664,9 @@ fn core_boot(g: u64) -> Result<(), &'static str> {
     let fw = core_load(g, FW_KEY, 0)?;
     let cfg = core_load(g, CFG_KEY, 4)?;
     let (r2, n2) = core_cmd(g, &[0x09, 0x0E, 0x20, 0, 0x02, 0, 0x01, 0, 0, 0x60, 0, 0, 0, 0]).ok_or("no answer to the start BLC")?;
-    say!(g, "gps: kepler: reset held and released (boot count now A#{}), kepler.bin (A#{} B) and its configuration (A#{} B) loaded, the start BLC answered status G#{:02X} ({} bytes)\n", count(&r, n), fw, cfg, r2[2], n2);
-    if n2 < 3 || r2[0] != 9 || r2[2] != 0 {
+    say!(g, "gps: kepler: reset held and released (boot count now A#{}), kepler.bin (A#{} B) and its configuration (A#{} B) loaded, the start BLC answered status G#{:02X} ({} bytes: {:02X?})\n", count(&r, n), fw, cfg, r2[2], n2, &r2[..7]);
+    // komodo's CP answers the start BLC with status 1 and the core then runs (2026-12-27: `09 05 01 00 00 00 00`, CHPP up 1.6 s later, on every start tried); the 8a's answers 0.
+    if n2 < 3 || r2[0] != 9 || !(r2[2] == 0 || ferros_sys::komodo() && r2[2] == 1) {
         return Err("the CP refused the start BLC");
     }
     Ok(())
@@ -898,11 +907,12 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut io = Io { chip: Chip { spi: cap(g, S_SPI), far: cap(g, S_FAR), peric0: cap(g, S_PERIC0), lvl_bytes: 0, lvl_words: 0, stuck: 0, no_ready: 0, busy: 0, sent_at: 0 }, sc: Scan::new(), dg: Gram::new(), zeros: 0, ones: 0, other: 0, seen: [0; 16] };
     // GNSS to AP as a level-high external interrupt: function EINT (G#F), pull-down (the DT's), control nibble 1, pending cleared, unmasked.
     let far = cap(g, S_FAR);
-    mmio_write(far, 0x00, (mmio_read(far, 0x00) as u32 & !(0xF << 12)) | 0xF << 12);
-    mmio_write(far, 0x08, (mmio_read(far, 0x08) as u32 & !(0xF << 12)) | 1 << 12);
-    mmio_write(far, EINT_CON, (mmio_read(far, EINT_CON) as u32 & !(0xF << 12)) | 1 << 12);
-    mmio_write(far, EINT_PEND, PIN);
-    mmio_write(far, EINT_MASK, mmio_read(far, EINT_MASK) as u32 & !PIN);
+    let pin = gnss_pin();
+    mmio_write(far, 0x00, (mmio_read(far, 0x00) as u32 & !(0xF << (pin * 4))) | 0xF << (pin * 4));
+    mmio_write(far, 0x08, (mmio_read(far, 0x08) as u32 & !(0xF << (pin * 4))) | 1 << (pin * 4));
+    mmio_write(far, EINT_CON, (mmio_read(far, EINT_CON) as u32 & !(0xF << (pin * 4))) | 1 << (pin * 4));
+    mmio_write(far, EINT_PEND, 1 << pin);
+    mmio_write(far, EINT_MASK, mmio_read(far, EINT_MASK) as u32 & !(1 << pin));
     say!(g, "gps: kepler: powered (the port at 3.07 MHz, 32-bit words); GNSS to AP reads {}{}\n", if io.chip.gnss2ap() { "high (the chip has bytes)" } else { "low" }, if link_only { "; the link alone (input bit 4)" } else { "" });
     // Input bit 5: one 16-word read with no handshake first, the port alone (a chip that is not ready leaves its output idle): whether the transfer runs and how the receive level counts, then on as asked.
     if input0 & 0x20 != 0 {
@@ -1228,7 +1238,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             fired = ferros_sys::irq_wait_world(cap(g, S_IRQ), if !polled { 1 } else { due }) == 0;
             irqs += fired as u32;
         }
-        mmio_write(far, EINT_PEND, PIN);
+        mmio_write(far, EINT_PEND, 1 << gnss_pin());
         ferros_sys::irq_ack(cap(g, S_IRQ));
         polled = true;
     }

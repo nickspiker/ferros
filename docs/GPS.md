@@ -567,3 +567,37 @@ On the 8a: the whole boot in 90 to 700 ms (the first after the CP's own boot ans
 - The aids: G#01D7 (the place) is the trace's; the driver should build it from the rough place and the last fix (its layout not decoded yet), and G#08AD should be the chip's own state kept by ferros (the chip sends it, gnssd stores it). The sensors' stream G#3348 is not sent. These are the likely gap to Android's 8 s.
 - Kernel and init: the modem's `modem-gnss` window and the gps grants' `rmnet` need init's list (its page is full) and a flashed kernel; the vault's `gps` capsule on the 8a is still the Pro's driver, so the claim keeper starts that; until then the 8a's GPS runs hand-spawned.
 - SATS (op 2) sends ferros's system numbers where gpstest expects the BCM's.
+
+## komodo's KEPLER: the core booted and the link opened by ferros (2026-12-27)
+
+komodo's GNSS is the same arrangement as the 8a's on the S5400: its tree names the core K042 (the 8a's is K041) with a different RF chip, and the CP powers, resets and loads it over `gnss_boot` just the same.
+The lines differ: AP to GNSS is gpp2-3 (PERIC0 + G#40), GNSS to AP is gpa5-4 (the far alive bank, EINT 54, SPI 64: the interrupt line `gps-host-req-komodo`); spi_21 and the GNSS_FW region (cp_rmem + G#80_0000, 4 MiB) are the 8a's.
+
+**The images.** kepler.bin (A#1075256 bytes) comes out of the factory image's vendor partition with debugfs, no device needed; its pointers put its load base at G#6000_0000 as the 8a's (counted against its own string table: A#1099 words point at a string's start with that base).
+The chip configuration is not the 8a's (other Chip_Configuration values in gps.cfg, A#956 bytes where the 8a's is A#912), and only gnssd builds it.
+It was read with no root and nothing flashed: gnssd copies kepler.bin into GNSS_FW and then the configuration over its start, so an hv build (`FERROS_HV_GNSS_DUMP`, the GNSS port's page as the oracle's) logs the region's first 2 KiB eight times once the port is first used.
+All A#64 rows came back eight times and agreeing, the first word is the size, and past it the bytes are kepler.bin's own.
+Both are in komodo's vault as `gps.kepler` and `gps.kepler.cfg`, and under /mnt/Harbor/Android/komodo/gnss-2026-12-27 with the captures.
+
+**Under ferros**, the modem hand-spawned with `--dma modem-gnss` last and gnss_kepler with `--irq gps-host-req-komodo`:
+
+| Step | komodo |
+|---|---|
+| boot count, first BLC | answered, the BLC with status G#01 as on a cold 8a |
+| reset held and released, kepler.bin, the configuration | all taken |
+| the start BLC | answered `09 05 01 00 00 00 00`: status 1, where the 8a's says 0, and the core runs all the same; the driver takes 1 on komodo |
+| CHPP | up A#580 ms after the start: reset, discovery (BETP), the chip's clock, the service opened |
+| the chip's first records | G#FF4F (A#91 bytes: its firmware's build stamp, 2025-11-21, then A#64 bytes) and G#0446 (A#31 bytes) |
+| the session (G#12DE, G#04D4 G#0F) | sent and acknowledged; the chip then sends nothing more: no fix record, no satellites |
+
+A first try read A#112 packets with no interrupt and never got past the chip's link reset: the driver set pin 3's function and pull where komodo's line is pin 4.
+
+**What Android's gnssd sends on komodo**, from the same hv with the port's registers logged (Linux sends packets of 64 bytes and under thru the FIFO, larger ones by DMA, which the trap does not see):
+- at its start the same two records as on the 8a: G#00E4 (a zero and A#51 ones) and G#08AD (A#334 bytes, a state word then zeros), then one more record of about A#16 bytes not seen (a 76-byte transfer), then G#12DE with no location asked of it at all;
+- then, with nothing asking for location, a packet of A#304 bytes about every 0.7 s (not seen; the tree's gps.cfg turns on sensor and context aiding the 8a's lacks), G#02D8 (`49 01 02`) and G#0398 (one changing byte) every A#40 packets or so;
+- with Maps asking (its location button tapped, the provider's request HIGH_ACCURACY at 1 s), no small record that the 8a's session had: what starts navigation on K042 is in a packet over 64 bytes.
+
+So the next step is the AP's larger packets: the hv reading the DMA engine's source address when Linux starts a transfer on the port, and dumping the bytes from there.
+Keeping the port off DMA (`FERROS_HV_SPI_PIO`: `dma-mode` given another name in that node alone; renamed for every port, Linux falls on a null pointer A#6.8 s in) shows the larger packets whole, but the chip stops answering after the first one sent in 64-byte pieces, so it only shows gnssd's first two records.
+Android's CP on komodo falls about every 90 s on this device (gnssd: "SIT reported CP STATE_CRASH_EXIT"), and gnssd loads the core again each time, which is why every capture begins with a link reset.
+
