@@ -396,7 +396,7 @@ fn start_clip(cam: &camera::Camera, facts: (u64, u64, u64), pacing: ferros_clip:
                 let room = got.load(Ordering::Relaxed) * ferros_clip::BLOCK as u64;
                 let direct = receipt.lock().unwrap().direct;
                 // What codes it: the GPU when Lumis holds its grants (a kist's GPU slots, a spawn's --use gpu --dma layers; 60 a second held on the Pro, 2026-11-20), else the CPU's workers and why. Where it goes: straight to the flash (the clip's own extent capability) or thru the vault.
-                println!("lumis: camera {}: RAW video: recording {name} into the hold at {} a second ({} MiB of room, {}, orientation {orientation}); coded by {}", cam.name, pacing.fps, room >> 20, if direct { "straight to the flash" } else { "thru the vault" }, rec.gpu_note());
+                sys::keep(&format!("lumis: camera {}: RAW video: recording {name} into the hold at {} a second ({} MiB of room, {}, orientation {orientation}); coded by {}", cam.name, pacing.fps, room >> 20, if direct { "straight to the flash" } else { "thru the vault" }, rec.gpu_note()));
                 let now = std::time::Instant::now();
                 return Ok(Clip { rec, cam: cam.name.clone(), fps: pacing.fps, name, receipt, began: now, room, preview: now, dropped: 0, last_count: head.count, dropped_at: None, last_code_us: 0, period_us: pacing.sensor_ns / 1000, first_ns: None, space_before: space_used });
             }
@@ -454,7 +454,7 @@ fn start_stack(cam: &camera::Camera, facts: (u64, u64), head: camera::FrameHeade
         let (sink, receipt) = ferros_clip::items::raw_video(hold::ITEMS, None, at, attrs);
         match ferros_clip::packed::PackedRecorder::start(&clip_cam, &mode, Box::new(sink)) {
             Ok(rec) => {
-                println!("lumis: camera {}: a stacked clip: recording {name} into the hold, a frame each {} ns", cam.name, period_ns);
+                sys::keep(&format!("lumis: camera {}: a stacked clip: recording {name} into the hold, a frame each {} ns", cam.name, period_ns));
                 return stack::Stack::new(rec, name, cam.name.clone(), receipt, head.width * head.height);
             }
             Err(e) if blocks > CLIP_BLOCKS_LEAST => {
@@ -466,11 +466,16 @@ fn start_stack(cam: &camera::Camera, facts: (u64, u64), head: camera::FrameHeade
     }
 }
 
-/// A stacked clip ended: every exposure handed over written, the clip closed and sealed, its counts into the header (when the caller has it), said on the console with why it ended.
+/// A stacked clip ended: every exposure handed over written, the clip closed and sealed, its counts into the header (when the caller has it), said on the console and kept in the flash log with why it ended, and under RECORD as the RAW video clip's end is.
+/// Kept in the flash log, as the clips' starts are (the owner, 2026-12-27, husky: a four-hour timelapse stopped at 71 minutes, its writes refused past the kernel's clips window, and nothing kept said so; the clip was left unsealed and RECORD went back to idle without a word).
 fn end_stack(s: stack::Stack, header: Option<&mut [u64]>, why: &str) {
     let (name, cam, passed, skipped, ms) = (s.name.clone(), s.cam.clone(), s.passed_over, s.skipped_total, s.began.elapsed().as_millis());
     let e = s.end();
-    println!("lumis: camera {cam}: the stacked clip {name} ended ({why}): {} frames, {} bytes in {ms} ms, {passed} passed over, {skipped} of the camera's frames not taken while it recorded{}", e.frames, e.bytes, e.error.map(|e| format!("; {e}")).unwrap_or_default());
+    sys::keep(&format!("lumis: camera {cam}: the stacked clip {name} ended ({why}): {} frames, {} bytes in {ms} ms, {passed} passed over, {skipped} of the camera's frames not taken while it recorded{}", e.frames, e.bytes, e.error.as_ref().map(|e| format!("; {e}")).unwrap_or_default()));
+    lumis_core::platform::set_video_note(Some(match &e.error {
+        None => format!("{name} kept, {} frames", e.frames),
+        Some(err) => format!("{name} ended: {err}"),
+    }));
     if let Some(h) = header {
         h[FLAGS_IDX] &= !lumis_core::shared_memory::RECORDING_BIT;
         h[lumis_core::shared_memory::VIDEO_FRAMES_IDX] = e.frames;
@@ -516,7 +521,8 @@ fn end_clip(clip: Clip, header: Option<&mut [u64]>, why: &str) {
         Some(c) => println!("lumis: camera {cam}: RAW video: {} is item {} in the hold, {} bytes", clip.name, c.id.as_bytes()[..8].iter().map(|b| format!("{b:02x}")).collect::<String>(), c.size),
         None => println!("lumis: camera {cam}: RAW video: {} not sealed into the hold (the vault closes it at its last whole frame)", clip.name),
     }
-    println!(
+    // Kept in the flash log as well (`sys::keep`): why a clip ended is read afterwards, when the console has long moved on.
+    sys::keep(&format!(
         "lumis: camera {cam}: RAW video: {} ended ({why}): {} frames in {ms} ms, {} dropped, {} paced; {} bytes (coded {} of {}), sealed {hex}; the coding {} us a frame at most, {} on average{}",
         clip.name,
         s.frames,
@@ -529,7 +535,7 @@ fn end_clip(clip: Clip, header: Option<&mut [u64]>, why: &str) {
         // WHY the max: a clip can end with no frame (STOP before its first, its first ones dropped), and the average of none is said as 0.
         s.code_us_sum / s.frames.max(1),
         info.error.map(|e| format!("; {e}")).unwrap_or_default()
-    );
+    ));
     if !gpu.is_empty() {
         println!("lumis: camera {cam}: RAW video: {}{gpu}", clip.name);
     }
