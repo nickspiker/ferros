@@ -204,7 +204,7 @@ const LOCK_SENTENCE: &str = "Locking makes the device start only ferros signed w
 /// The done screen's line after the lock alone.
 const LOCKED: &str = "The bootloader is locked. The device starts only ferros, signed with the ferros key.";
 /// The erase, said on the welcome above "Install ferros", whose press is the consent (the owner, 2026-12-05 night).
-const ERASE_WARNING: &str = "Installing erases the device: every app, photo and file on it goes. Copy off anything you want to keep, then press Install.";
+const ERASE_WARNING: &str = "This turns your phone into a device. Installing erases it: every app, photo and file on it goes, and so does calling and texting, 911 and every other emergency number included. ferros places no calls. Copy off anything you want to keep, then press Install.";
 
 /// The box as it stands, read by the panic hook as well as the window: true while it is ticked, and then the whole run is sent at its end.
 static CONSENT: AtomicBool = AtomicBool::new(false);
