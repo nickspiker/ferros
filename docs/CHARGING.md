@@ -335,3 +335,23 @@ Corrected, the evening's readings on the motherboard port are: the home screen i
 The port holds the charger at its input floor (4.6 V, AICL active) under ferros and under Android alike, and Android took 501 mA there and charged the cell at +395 mA with its panel idle.
 So the source gives about 2.2 W and ferros with its panel on takes more than that: the shortfall is ferros's own draw, not the charger's setting.
 Two live trials, neither kept: the input floor at 4.5 V (CHG_CNFG_12 G#60) gained about 25 to 70 counts-as-then-read mA at the cell; CHG_CNFG_13 G#33 -> G#30 (as Android has it) set bit 1 of CHG_INT_OK and changed no current.
+
+### komodo on the dev box's Type-C port: the source's curve (2026-12-26, night)
+The port says 3 A (TCPC CC_STATUS G#13: CC1 at SNK.Power3.0, ferros the sink) and offers no PD contract (Android on it read usb type C, BC1.2 SDP, and held itself to 500 mA).
+The input limit stepped with NO_AUTOIBUS set, six seconds a step, the panel dim:
+
+| CHGIN_ILIM | VBUS at the TCPC | CHG_INT_OK | Cell |
+|---|---|---|---|
+| 100 mA | 4950 mV | G#D8 | -477 mA |
+| 200 mA | 4875 mV | G#D8 | -422 mA |
+| 300 mA | 4800 mV | G#D8 | -243 mA |
+| 500 mA | 4625 mV | G#DC | -12 mA |
+| 700 mA | 4600 mV | G#5C (AICL) | -30 mA |
+| 1 A | 4625 mV | G#5C | -18 mA |
+| 1.5 A | 4600 mV | G#5C | 0 mA |
+| 3 A | 4600 mV | G#5C | -57 mA |
+
+So the path from that port has about 0.8 Ω in it (5.03 V open, 0.75 to 0.85 V lost an amp), and the charger's 4.6 V input floor is reached at half an amp: about 2.2 W, whatever limit is asked.
+The floor at 4.5 V (CHG_CNFG_12 VCHGIN_REG 0, its lowest) takes about a third more from such a source; Android leaves it at 4.6 V.
+The earlier trial that lowered the limit to "100 mA" and saw VBUS stay at 4625 mV wrote the code without NO_AUTOIBUS, so the chip put its own limit back: that reading meant nothing.
+Cell currents with the panel on, 48 readings each: off +254 mA, on and very dim about +20 mA, white at about half brightness -804 mA.
