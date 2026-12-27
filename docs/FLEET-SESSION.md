@@ -71,8 +71,19 @@ The session sits above the carrier: the same signed frames over Photon Transport
 |---|---|---|
 | 0 | USB | PT on the cable, built (the bridge, the installer's door); the session's carrier since 2026-12-08 (`ferros.fleet.session`) |
 | 1 | LAN | PT on UDP A#4383, fgtw frames and beacons on A#4384, built between ferros devices while attested; the session's carrier since 2026-12-08 |
-| 2 | WAN, direct | not on ferros |
-| 3 | WAN, relayed thru fgtw.org | not on ferros |
+| 2 | WiFi direct, device to device with no network between | not on ferros; decided 2026-12-27, below |
+| 3 | WAN, direct | not on ferros |
+| 4 | WAN, relayed thru fgtw.org | not on ferros |
+| 5 | BLE | not on ferros; decided 2026-12-27, below |
+
+**The nearby radios (decided 2026-12-27; not built, a design owed).**
+The owner asked for WiFi direct or BLE as carriers when the device checks out, and of where they sit in the order: "I like your idea better. direct would be if we did not have a LAN connect."
+- WiFi direct is tried when the LAN does not answer, ahead of the WAN paths: two devices with no network between them, or a network that keeps its clients from seeing each other.
+  A LAN already up costs nothing, a direct link takes seconds to bring up and may cost the device its network while it lasts, and its gain over a shared access point is about double at best.
+- BLE finds a sibling nearby and carries a session only when nothing else answers. A large verb (a stow, an update, the screen) is refused on it with the reason said, never sent slowly.
+- The session's proof is the same on every carrier, so these add no question of trust. What they add is a beacon a sibling finds the device by, which names nobody, as the LAN's beacons.
+- Not specced: moving a session to a better carrier while it runs ("the first that answers kept" stands), and ranking by a measured rate.
+- Not known: whether husky's and komodo's WiFi chips hold a direct link and the LAN at once, what ferros's WiFi driver needs for it, and what a Mac offers an app for either radio (Photon's side).
 
 What FGTW gives: `fgtw::traverse` (sans-io: candidates ordered global IPv6 first, LAN, then IPv4 by hole punch) and `fgtw::pipe` (a relay socket per device at fgtw.org, bound by the device key's answer to a challenge).
 Photon uses both; ferros uses neither (fgtw GRAPH.md: "a device outside the fold has no WAN path yet").
