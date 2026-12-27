@@ -1,23 +1,9 @@
 //! THE LIST a ferros device offers (fgtw BRIDGE.md law 4: every verb is a line of the fleet's list or of one list an app registers under its own domain).
-//! The fleet's lines are taken from `fgtw::bridge::VERBS` by name: offers, log, restart, and since fgtw 68644df console, screen and facts, which ferros answered first under its own domain.
-//! ferros's own lines are under the domain `ferros`: `sources` alone, which measures entropy sources and so is not the line of that name in fgtw's list ("the sources the device's system was built from").
+//! Every line is the fleet's, taken from `fgtw::bridge::VERBS` by name: ferros answered console, screen, facts and sources first under a domain of its own, and fgtw's list has had them since 68644df (`sources` as the entropy measurement since 8a1e1b8).
 //! A verb's identity is the hash of its line, so none of these can come to mean something else.
 
 use alloc::vec::Vec;
-use fgtw::bridge::{Answers, Takes, Verb};
-
-/// ferros's own list's domain.
-pub const DOMAIN: &str = "ferros";
-
-const fn ferros(name: &'static str, takes: Takes, answers: Answers) -> Verb {
-    Verb { domain: DOMAIN, name, takes, answers, default_on: true }
-}
-
-/// What each entropy source the device reads is worth, as measured: a `device_sources` document (ferros_sources; docs/KOHI.md "The measurement verb"). Measurement only: nothing it reports feeds a key.
-pub const SOURCES: Verb = ferros("sources", Takes::Nothing, Answers::Blob);
-
-/// ferros's own lines.
-pub const VERBS: [Verb; 1] = [SOURCES];
+use fgtw::bridge::Verb;
 
 /// What a request for a row of the table asks the device to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,9 +23,7 @@ pub enum What {
 /// One place: the far device answers from it, and `offers` says it.
 pub fn table() -> Vec<(Verb, What)> {
     let fleet = |name: &str, what: What| fgtw::bridge::verb(name).map(|v| (*v, what));
-    let mut t: Vec<(Verb, What)> = [fleet("offers", What::Offers), fleet("log", What::Log), fleet("restart", What::Restart), fleet("console", What::Console), fleet("screen", What::Screen), fleet("facts", What::Facts)].into_iter().flatten().collect();
-    t.push((SOURCES, What::Sources));
-    t
+    [fleet("offers", What::Offers), fleet("log", What::Log), fleet("restart", What::Restart), fleet("console", What::Console), fleet("screen", What::Screen), fleet("facts", What::Facts), fleet("sources", What::Sources)].into_iter().flatten().collect()
 }
 
 /// A verb of the table by the name a person types, with what it does.

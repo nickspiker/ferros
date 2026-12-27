@@ -266,10 +266,10 @@ fn the_sources_are_answered_to_no_caller_the_session_refused() {
     let stranger = key(9);
     let (mut op, hello) = OperatorEnd::open(&stranger, &fleet_key, &chain, &pk(&far.key), WHOLE).unwrap();
     assert_eq!(carry(&mut op, &mut far, alloc::vec![hello]), Got::Refused(Why::NotMember));
-    assert!(op.ask(&verbs::SOURCES, None).is_none());
+    assert!(op.ask(&verbs::named("sources").unwrap().0, None).is_none());
     // A request for the sources sent with no session open at all: answered "no session", and the device does nothing.
     let mut member = opened(&a, &fleet_key, &chain, &mut far, WHOLE);
-    let docs = member.ask(&verbs::SOURCES, None).unwrap();
+    let docs = member.ask(&verbs::named("sources").unwrap().0, None).unwrap();
     // The same request arriving from a carrier peer that opened nothing (peer 7; the member's session is peer 0's).
     let back: Vec<Vec<u8>> = docs.iter().flat_map(|d| far.take(7, d)).collect();
     assert_eq!(back.len(), 1);
@@ -278,7 +278,7 @@ fn the_sources_are_answered_to_no_caller_the_session_refused() {
     let mut empty = Far::new(key(2), &chain, None, WHOLE);
     let (mut op, hello) = OperatorEnd::open(&a, &fleet_key, &chain, &pk(&empty.key), WHOLE).unwrap();
     assert_eq!(carry(&mut op, &mut empty, alloc::vec![hello]), Got::Refused(Why::NobodyHere));
-    assert!(op.ask(&verbs::SOURCES, None).is_none());
+    assert!(op.ask(&verbs::named("sources").unwrap().0, None).is_none());
     assert!(far.did.is_empty() && empty.did.is_empty());
 }
 
@@ -616,8 +616,8 @@ fn every_verb_of_the_table_has_its_own_identity() {
             assert_ne!(a.id(), b.id(), "{} and {}", a.name, b.name);
         }
     }
-    // ferros's lines are ferros's: the same name in the fleet's list would be another verb.
-    assert_ne!(verbs::SOURCES.id(), bridge::Verb { domain: bridge::DOMAIN, ..verbs::SOURCES }.id());
+    // Every row is a line of the fleet's list.
+    assert!(table.iter().all(|(v, _)| bridge::verb(v.name).map(|f| f.id()) == Some(v.id())));
     assert_eq!(table.len(), 7);
 }
 
