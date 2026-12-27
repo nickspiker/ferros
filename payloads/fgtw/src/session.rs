@@ -37,6 +37,20 @@ pub(crate) enum Peer {
 /// A carrier's size, never a limit on a blob.
 const PIECE: usize = 1 << 16;
 
+/// The most bytes of a capsule one part hands the kernel (ferros_sys `session::stow_part`): 1 MiB, copied once into the kernel's heap and put into the vault from there.
+/// A part's size, never a limit on a capsule.
+const STOW_PART: usize = 1 << 20;
+
+/// A kist a session asked this device to stow, on its way to the kernel part by part (`session_stow_pump`).
+struct Stowing {
+    job: Job<Peer>,
+    /// The capsule's BLAKE3, its address in `capsules.`.
+    capsule: [u8; 32],
+    bytes: Vec<u8>,
+    /// The bytes handed to the kernel so far.
+    at: usize,
+}
+
 /// The ledger entries the `log` verb asks the kernel for: every one it holds, which the kernel answers within the room its device log has (install.rs `LOG_ROOM`).
 const LOG_ENTRIES: u64 = u32::MAX as u64;
 
@@ -74,13 +88,15 @@ pub(crate) struct Sessions {
     cable_queue: VecDeque<Vec<u8>>,
     /// A restart asked over the cable: told to the kernel once the cable's queue here is empty, so the answer is in the kernel's hands first.
     restart_cable: bool,
+    /// The kist being stowed for a session: one at a time, as the kernel offers one at a time.
+    stowing: Option<Stowing>,
     /// The session bell's count as `session_pass` last saw it: device remote control is asked for again only when the kernel has rung since (it rings as the switch goes off), never each pass.
     bell_seen: u64,
 }
 
 impl Sessions {
     pub(crate) fn new(me: [u8; 32]) -> Self {
-        Self { end: HostEnd::new(PIECE, me), epoch: None, waiting: None, restart_after: None, gate: false, net_queue: VecDeque::new(), net_wait: None, cable_queue: VecDeque::new(), restart_cable: false, bell_seen: 0 }
+        Self { end: HostEnd::new(PIECE, me), epoch: None, waiting: None, restart_after: None, gate: false, net_queue: VecDeque::new(), net_wait: None, cable_queue: VecDeque::new(), restart_cable: false, stowing: None, bell_seen: 0 }
     }
 }
 
@@ -121,6 +137,8 @@ impl Client {
         let n = self.sessions.end.sessions();
         self.sessions.end.lock();
         self.sessions.waiting = None;
+        // A stow under way is answered to nobody: what the kernel already holds it ends itself (its gate is the same switch and the same person).
+        self.sessions.stowing = None;
         self.sessions.restart_after = None;
         // What was queued was sealed to sessions that are gone: nothing of it is sent.
         self.sessions.net_queue.clear();
@@ -172,7 +190,7 @@ impl Client {
                 self.session_out(&peer, docs);
             }
             Step::Do(job) => self.session_do(job),
-            Step::Dropped => {}
+            Step::Held | Step::Dropped => {}
         }
     }
 
@@ -276,8 +294,22 @@ impl Client {
     }
 
     /// A request that named a row of the table.
-    fn session_do(&mut self, job: Job<Peer>) {
+    fn session_do(&mut self, mut job: Job<Peer>) {
         match job.what {
+            What::Stow => {
+                // A kist's capsule, opened from the request's blob: handed to the kernel part by part, which puts it into `capsules.` and offers it to the stower as this session's (docs/FLEET-SESSION.md "The stow verb"). The stower makes every check an offer gets and stows it with no tap, or refuses it.
+                let capsule = job.argument.take().unwrap_or_default();
+                if self.sessions.stowing.is_some() || !self.sessions.gate || capsule.is_empty() {
+                    self.session_said(&job, b"asked to stow a kist: failed (another stow is under way, the kernel has no gate, or the capsule is empty)");
+                    let docs = self.sessions.end.answer(&job, false);
+                    self.session_out(job.peer(), docs);
+                    return;
+                }
+                self.session_kept(&job, b"a kist to stow taken");
+                let hash = *blake3::hash(&capsule).as_bytes();
+                self.sessions.stowing = Some(Stowing { job, capsule: hash, bytes: capsule, at: 0 });
+                self.session_stow_part();
+            }
             What::Log | What::Console => {
                 let entries = if job.what == What::Log { LOG_ENTRIES } else { 0 };
                 // One at a time: the kernel builds one document and holds it until it is read.
@@ -345,6 +377,70 @@ impl Client {
         }
     }
 
+    /// The next part of the kist being stowed, handed to the kernel; a refusal ends the stow as failed. Whether a part was taken.
+    fn session_stow_part(&mut self) -> bool {
+        let Some(w) = self.sessions.stowing.as_mut() else { return false };
+        let end = if w.bytes.len() - w.at > STOW_PART { w.at + STOW_PART } else { w.bytes.len() };
+        // A part as the cable's offer carries one: [capsule 32][offset u64 LE][more u8][bytes].
+        let mut part = Vec::with_capacity(41 + end - w.at);
+        part.extend_from_slice(&w.capsule);
+        part.extend_from_slice(&(w.at as u64).to_le_bytes());
+        part.push((end != w.bytes.len()) as u8);
+        part.extend_from_slice(&w.bytes[w.at..end]);
+        match ferros_sys::session::stow_part(&part, &w.job.operator) {
+            ferros_sys::session::Part::Taken => {
+                w.at = end;
+                true
+            }
+            // The last part is not kept yet: again at the kernel's bell.
+            ferros_sys::session::Part::Busy => false,
+            ferros_sys::session::Part::Refused => {
+                self.session_stow_end(false, b"asked to stow a kist: failed (the kernel refused a part: nobody present, another kist offered and not ended, or a kernel from before)");
+                false
+            }
+        }
+    }
+
+    /// The stow's end: the session answered done or failed, the capsule's bytes let go.
+    fn session_stow_end(&mut self, done: bool, words: &[u8]) {
+        let Some(w) = self.sessions.stowing.take() else { return };
+        self.session_said(&w.job, words);
+        let docs = self.sessions.end.answer(&w.job, done);
+        self.session_out(w.job.peer(), docs);
+    }
+
+    /// The kernel rang with a stow under way: where it stands (ferros_sys `session::stow_state`), and what follows. Whether anything was done.
+    fn session_stow_pump(&mut self) -> bool {
+        use ferros_sys::session::stow;
+        let Some(w) = self.sessions.stowing.as_ref() else { return false };
+        let (at, len) = (w.at, w.bytes.len());
+        match ferros_sys::session::stow_state(&w.capsule) {
+            // The part is on its way into the vault, or the stower is at its checks: the bell rings again.
+            Some((stow::CARRYING | stow::OFFERED, ..)) => false,
+            // The last part handed over is kept: the next one.
+            Some((stow::NEXT, ..)) if at < len => self.session_stow_part(),
+            // Nothing handed over yet (the kernel was busy with an earlier stow's part when this one came) and the kernel holds no stow of this capsule: the first part now.
+            None if at == 0 => self.session_stow_part(),
+            Some((stow::STOWED, ..)) => {
+                self.session_stow_end(true, b"asked to stow a kist: stowed, with no tap");
+                true
+            }
+            Some((stow::ENDED, _, why, _)) => {
+                self.log.put(b"fgtw: session: the stower ended the offer without stowing it, its reason A#");
+                self.log.dec(why as u64);
+                self.log.put(b" (ferros_kist offer::why; the stower's own line has the words)");
+                self.log.line();
+                self.session_stow_end(false, b"asked to stow a kist: failed (the stower refused it, or the person left)");
+                true
+            }
+            // Not kept by the vault, not offered, or a stow the kernel no longer holds.
+            _ => {
+                self.session_stow_end(false, b"asked to stow a kist: failed (the kernel did not keep or offer the capsule; its console says why)");
+                true
+            }
+        }
+    }
+
     /// Photon Transport's word on a frame (`Event::Sent`): the next queued document goes; a restart's answer delivered or given up on is the restart.
     pub(crate) fn session_sent(&mut self, hash: &[u8; 32], ok: bool) {
         if let Some((to, _)) = self.sessions.net_wait.filter(|(_, h)| h == hash) {
@@ -393,12 +489,17 @@ impl Client {
         }
         // The kernel rang since the last pass: device remote control may have gone off (it rings as it does), and then every session ends now. A doorbell, never a poll.
         let rung = BELL.load(Ordering::Acquire);
-        if rung != self.sessions.bell_seen {
+        let rang = rung != self.sessions.bell_seen;
+        if rang {
             self.sessions.bell_seen = rung;
             self.session_control();
         }
         // What waits for the cable's reader: the next document once the kernel has room for it.
         let mut busy = self.session_cable_pump();
+        // A stow under way follows the kernel's bell: the next part, or its end.
+        if rang {
+            busy |= self.session_stow_pump();
+        }
         // The cable: each document as the kernel holds it, the buffer grown to the length the kernel says when one does not fit.
         let mut buf = alloc::vec![0u8; 1 << 12];
         while let Some(n) = ferros_sys::session::cable_take(&mut buf) {

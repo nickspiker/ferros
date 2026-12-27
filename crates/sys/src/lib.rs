@@ -2293,6 +2293,45 @@ pub mod session {
     pub fn ask_sources() -> bool {
         svc(nr::SESSION, 7, 0, 0, 0, 0) == 0
     }
+
+    /// A stow's stages as the kernel keeps them for the session (`stow_state`'s low byte).
+    pub mod stow {
+        /// A part is with the kernel, on its way into `capsules.`.
+        pub const CARRYING: u64 = 1;
+        /// The last part handed over is kept: the next may come.
+        pub const NEXT: u64 = 2;
+        /// Carried in whole and offered to the stower, which has not ended it yet: the offer's state, why and flags are in the word's next three bytes (ferros_kist::offer).
+        pub const OFFERED: u64 = 3;
+        /// Not kept, or not offered (the console says which): the verb failed.
+        pub const FAILED: u64 = 4;
+        /// The stower stowed it: the verb is done.
+        pub const STOWED: u64 = 5;
+        /// The offer ended any other way (refused by a check, or gone with the person): the verb failed, the stower's reason in the word's third byte (ferros_kist::offer::why).
+        pub const ENDED: u64 = 6;
+    }
+    /// What `stow_part` came to.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Part {
+        Taken,
+        /// The last part is not kept yet: again when the session's bell rings.
+        Busy,
+        /// Nobody present, device remote control off, another kist offered and not ended, a part out of order, or a kernel from before.
+        Refused,
+    }
+    /// A part of a kist a verified session asked this device to stow (docs/FLEET-SESSION.md "The stow verb"): `part` is [the capsule's BLAKE3 32][offset u64 LE][more u8: 0 for the last][bytes], the form the cable's offer carries one in, and `operator` the asker's device key.
+    /// The kernel puts it into the device's `capsules.` and rings `BELL_SESSION` when it is kept; after the last part it offers the capsule to the stower as the session's (`stow_state` then follows the offer). One part at a time, in order from offset 0.
+    pub fn stow_part(part: &[u8], operator: &[u8; 32]) -> Part {
+        match svc(nr::SESSION, 8, off(part.as_ptr()), part.len() as u64, off(operator.as_ptr()), 0) {
+            0 => Part::Taken,
+            1 => Part::Busy,
+            _ => Part::Refused,
+        }
+    }
+    /// Where the session's stow of `capsule` stands: (the stage, `stow::*`; the offer's state, why and flags once it is OFFERED). None when the kernel holds no stow of that capsule.
+    pub fn stow_state(capsule: &[u8; 32]) -> Option<(u64, u8, u8, u8)> {
+        let r = svc(nr::SESSION, 9, off(capsule.as_ptr()), 0, 0, 0);
+        (r != ERR && r != NOTHING).then_some((r & 0xFF, (r >> 8) as u8, (r >> 16) as u8, (r >> 24) as u8))
+    }
 }
 
 /// The display's word for the app window in front (`BELL_FRONT`): its surface slot in bits 0-7, its generation in 8-15, bit 16 set; 0 with none.
@@ -3326,6 +3365,10 @@ pub mod offer {
         Admitted { key: [u8; 32], name: [u8; NAME_MAX], name_len: usize },
         /// A computer signed it that the person has forgotten since: the stower refuses it.
         Forgotten,
+        /// A verified fleet session asked for it (docs/FLEET-SESSION.md "The stow verb"), and device remote control is still on with the person present: the asker's device key. Its offer is stowed with no tap or refused, never put to the person here.
+        Session { key: [u8; 32] },
+        /// A fleet session asked for it, and device remote control has gone off or the person has left since: the stower refuses it.
+        SessionOver,
     }
 
     impl Signer {
@@ -3352,6 +3395,8 @@ pub mod offer {
                 Signer::Admitted { key: b[..32].try_into().unwrap(), name, name_len }
             }
             1 => Signer::Forgotten,
+            2 => Signer::Session { key: b[..32].try_into().unwrap() },
+            3 => Signer::SessionOver,
             _ => Signer::Unsigned,
         }
     }

@@ -17,13 +17,15 @@ pub enum What {
     Facts,
     Sources,
     Restart,
+    /// A kist's capsule, the request's blob: offered to this device's stower, which checks it as any capsule and stows it with no tap (the session is the person's consent).
+    Stow,
 }
 
 /// THE TABLE: every verb a ferros device offers a verified session, each with what it does.
 /// One place: the far device answers from it, and `offers` says it.
 pub fn table() -> Vec<(Verb, What)> {
     let fleet = |name: &str, what: What| fgtw::bridge::verb(name).map(|v| (*v, what));
-    [fleet("offers", What::Offers), fleet("log", What::Log), fleet("restart", What::Restart), fleet("console", What::Console), fleet("screen", What::Screen), fleet("facts", What::Facts), fleet("sources", What::Sources)].into_iter().flatten().collect()
+    [fleet("offers", What::Offers), fleet("log", What::Log), fleet("restart", What::Restart), fleet("console", What::Console), fleet("screen", What::Screen), fleet("facts", What::Facts), fleet("sources", What::Sources), fleet("stow", What::Stow)].into_iter().flatten().collect()
 }
 
 /// A verb of the table by the name a person types, with what it does.

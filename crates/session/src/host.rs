@@ -9,7 +9,7 @@
 //! The embedding reads the device's setting and says it before each document it hands over; off drops every session at once, as the lock does.
 
 use crate::verbs::{self, What};
-use crate::wire::{self, Kind, Way, Why};
+use crate::wire::{self, Incoming, Kind, Way, Why};
 use alloc::vec::Vec;
 use fgtw::bridge::{self, Hit, Verb, Verdict};
 use fgtw::fleet::MembershipBlob;
@@ -30,6 +30,25 @@ struct Open<P> {
     /// The asker's device key, proved by the hello.
     operator: [u8; 32],
     host: bridge::Host,
+    /// A request taken whose verb takes a blob, waiting on that blob: one at a time, as the origin asks.
+    pending: Option<(Hit, What)>,
+    /// The argument's pieces as they come, before or after the request that names it (fgtw BRIDGE.md 5a: either order).
+    /// It holds only bytes that arrived, so a peer costs this end what it sent and no more; the seal refuses whatever is not the origin's blob.
+    arg: Option<Incoming>,
+}
+
+impl<P: Clone> Open<P> {
+    /// The request waiting on its argument, done if the argument is whole: the job with the argument opened, or the failure's answer when the bytes are not the blob the request named.
+    fn argued(&mut self) -> Option<Step<P>> {
+        let (hit, what) = self.pending?;
+        let sealed = self.arg.as_ref().filter(|a| a.count() == hit.count)?.whole()?;
+        self.pending = None;
+        self.arg = None;
+        Some(match self.host.open_argument(&hit, &sealed) {
+            Some(argument) => Step::Do(Job { peer: self.peer.clone(), serial: self.serial, hit, what, operator: self.operator, argument: Some(argument) }),
+            None => Step::Send(alloc::vec![self.host.answer(&hit, Verdict::Failed, &[0u8; 32])]),
+        })
+    }
 }
 
 /// A request that named a row of the table: the embedding does it and answers ([`HostEnd::answer_blob`], [`HostEnd::answer`]).
@@ -40,6 +59,8 @@ pub struct Job<P> {
     pub what: What,
     /// The asker's device key.
     pub operator: [u8; 32],
+    /// The blob the request carried, opened, for a verb that takes one.
+    pub argument: Option<Vec<u8>>,
 }
 
 impl<P> Job<P> {
@@ -55,6 +76,8 @@ pub enum Step<P> {
     Send(Vec<Vec<u8>>),
     /// A thing to do, then to answer.
     Do(Job<P>),
+    /// Taken, and nothing to send or do yet: a request waiting on its argument, or a piece of an argument not whole yet.
+    Held,
     /// Not a document this end takes: dropped, nothing changed.
     Dropped,
 }
@@ -118,7 +141,7 @@ impl<P: PartialEq + Clone> HostEnd<P> {
                 match bridge::welcome(fleet.signer, fleet.chain, fleet.epoch, bytes) {
                     Ok((host, operator, welcome)) => {
                         self.open.retain(|o| o.peer != *from);
-                        self.open.push(Open { peer: from.clone(), serial: self.next_serial, operator, host });
+                        self.open.push(Open { peer: from.clone(), serial: self.next_serial, operator, host, pending: None, arg: None });
                         self.next_serial += 1;
                         Step::Send(alloc::vec![welcome])
                     }
@@ -137,9 +160,33 @@ impl<P: PartialEq + Clone> HostEnd<P> {
                 if what == What::Offers {
                     return Step::Send(blob_answer(&o.host, &hit, Some(&bridge::offers(&self.rows)), self.piece));
                 }
-                Step::Do(Job { peer: from.clone(), serial: o.serial, hit, what, operator: o.operator })
+                if hit.argument.is_some() {
+                    // A verb that takes a blob: done once the blob the request names is whole here. Pieces that came for another count are not this request's.
+                    o.pending = Some((hit, what));
+                    if o.arg.as_ref().is_some_and(|a| a.count() != hit.count) {
+                        o.arg = None;
+                    }
+                    return o.argued().unwrap_or(Step::Held);
+                }
+                Step::Do(Job { peer: from.clone(), serial: o.serial, hit, what, operator: o.operator, argument: None })
             }
-            // No verb of this slice takes an argument, so no piece is expected from an origin; the rest are the origin's to read, not this end's.
+            // A piece of an argument, from a peer with a session open: kept until its request names it.
+            Some(Kind::Blob) => {
+                let Some(o) = self.open.iter_mut().find(|o| o.peer == *from) else { return Step::Dropped };
+                let Some((count, Way::Argument)) = wire::piece_names(bytes) else { return Step::Dropped };
+                // A request waits on the blob of its own count alone; with none waiting, the pieces of the newest count heard are the ones kept.
+                if o.pending.is_some_and(|(hit, _)| hit.count != count) {
+                    return Step::Dropped;
+                }
+                if o.arg.as_ref().is_none_or(|a| a.count() != count) {
+                    o.arg = Some(Incoming::new(count, Way::Argument));
+                }
+                if !o.arg.as_mut().is_some_and(|a| a.take(bytes)) {
+                    return Step::Dropped;
+                }
+                o.argued().unwrap_or(Step::Held)
+            }
+            // The rest are the origin's to read, not this end's.
             _ => Step::Dropped,
         }
     }

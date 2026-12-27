@@ -122,10 +122,26 @@ pub struct Incoming {
     held: Vec<(u64, Vec<u8>)>,
 }
 
+/// The request's count and the way of a piece, for an end that hears pieces before the request that names their blob. None for anything that is not a piece.
+pub fn piece_names(bytes: &[u8]) -> Option<(u64, Way)> {
+    let p = piece(bytes)?;
+    let way = match p.way {
+        0 => Way::Argument,
+        1 => Way::Answer,
+        _ => return None,
+    };
+    Some((p.count, way))
+}
+
 impl Incoming {
     /// A blob expected for the request at `count`, going `way`.
     pub fn new(count: u64, way: Way) -> Self {
         Self { count, way, total: None, held: Vec::new() }
+    }
+
+    /// The count of the request this blob belongs to.
+    pub fn count(&self) -> u64 {
+        self.count
     }
 
     /// Take one document off the carrier. False when it is no piece of this blob (another count, the other way, another length than the first piece said, a place already held): it is dropped and nothing changes.

@@ -282,6 +282,8 @@ pub mod offer {
     pub const AUTO: u8 = 1 << 1;
     /// Flags bit 2, beside STOWED or REFUSED: the offer was signed by a computer the person admitted (`crate::host`; owner, 2026-12-09: "get that tap to stow thing gone so you can do it without me"), so it was stowed without the tap or refused, never put to the person.
     pub const HOST: u8 = 1 << 2;
+    /// Flags bit 3, beside STOWED or REFUSED: the offer came by a verified fleet session (docs/FLEET-SESSION.md "The stow verb"; the owner, 2026-12-08: "for stows and things, that shouldn't need a tap on the glass"), so it was stowed without the tap or refused, never put to the person on this device.
+    pub const SESSION: u8 = 1 << 3;
     /// The part of a capsule one command carries (the bridge's `store` part form took the same): under the kernel's 6 MiB receive region with room for the command's head.
     pub const PART: usize = 1 << 22;
     /// The longest the kernel holds a host's read of an offer's state before it answers with the state unchanged, in seconds: the USB driver gives up on a kernel reply after 16 (payloads/usb `give_up`), so a hold must end well inside it, and the host asks again at once (a held call with a lease, never a timer of the host's).
@@ -323,6 +325,8 @@ pub mod offer {
         pub const OLDER: u8 = 23;
         /// A signed offer whose computer is no longer admitted: the person turned it off while the offer was checked.
         pub const NOT_ADMITTED: u8 = 24;
+        /// A fleet session's offer whose session is over: device remote control went off, or the person left, while the offer was checked.
+        pub const SESSION_OVER: u8 = 25;
     }
 
     /// A reason in a person's words (English: the host tool's, and the map's Kists page until it speaks ferros_lang).
@@ -352,6 +356,7 @@ pub mod offer {
             why::NEEDS_PERSON => "a signed offer only updates a kist already stowed, and this kist is not on the device: send it unsigned once (ferros send --unsigned) and say Stow on the device",
             why::OLDER => "it is an older version than the one stowed, which a signed offer does not replace",
             why::NOT_ADMITTED => "the computer that signed the offer is no longer admitted on this device",
+            why::SESSION_OVER => "device remote control went off on this device, or its person left, before the kist was stowed",
             _ => "something went wrong",
         }
     }

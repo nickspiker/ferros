@@ -5,7 +5,7 @@ Sections 0 to 6 are the design as proposed on 2026-12-07, kept; where the owner'
 The screen followed the same day ("The screen").
 The `sources` verb followed the same day too (docs/KOHI.md section 8: what each entropy source the kernel reads is worth, as measured; it measures and feeds nothing).
 Device remote control, the switch that is off on a new device, followed the same day on ferros's answering side ("Device remote control, the switch").
-Not built: the anchor, the locked mode, the WAN, updates and stows and settings as session ops, the person's sealed things, and any closing of what a bare cable does today.
+Not built: the anchor, the locked mode, the WAN, updates and settings as session ops (a stow is one since 2026-12-27, "The stow verb"), the person's sealed things, and any closing of what a bare cable does today.
 It is the first slice of PORTAL.md ("a request signed by a device ... the portal replays the chain"), with one rule added: the asker must be attested now.
 Its precedent is AUTH.md "Locate (plan)": a locked device keeps the fleet's public keys from its bind and acts on a request only when it carries the fleet's signature.
 
@@ -306,6 +306,7 @@ In this slice both ends are attested, so the log and the restart keep "a person 
 | sources | fleet | a `device_sources` document (ferros_sources; docs/KOHI.md section 8): each entropy source the kernel reads with its family, its readings, what kohi's measure says of its last window and the credit it would have earned; measurement only, nothing of it feeds a key |
 | screen | fleet | the screen as one VSF visual, taken fresh at the ask ("The screen" below) |
 | restart | fleet | done, then the device restarts |
+| stow | fleet | takes a kist's capsule as the request's blob; done once the device's stower has stowed it, failed when it refused ("The stow verb" below) |
 Every row is a line of fgtw's own list, taken by name: offers, log and restart from the start, console, screen and facts since fgtw 68644df (2026-12-27), and sources since 8a1e1b8, where its line came to read as the entropy measurement ferros answers. ferros answered those four first under a domain of its own, which is gone.
 
 **The bridge.**
@@ -374,6 +375,43 @@ The kernel turns it off itself, with no approve since no person is asking, when 
 **Tested on the host** (crates/session, three tests added to the first slice's): with the switch off no session opens, attested or not, the origin is told why, and "which device is this?" is still answered; turned on, a fresh hello opens a session and it is answered; turned off with a session open and a job under way, the session is gone, the job answers nothing, a request and a fresh hello are refused with the reason, and on again the old session stays gone. ahau_core's tests hold the two new kinds (their words, a number refused, applied by the kernel).
 **Not tested anywhere:** the kernel's op 32, the two approves' applying, its bell at off, the reset at a bind, the document's field thru a boot, the identity service's asking, the Fleet page's row, the attest screen's words.
 **To look at on a device:** a device after this build says "device remote control is off on that device" to `ferros-bridge session facts`; the Fleet page's row ticked after its approve, and `session facts` then answers; off approved, the next `session facts` is refused, the flash log saying "device remote control: off" (the approve's own lock has already ended every session by then); on thru a restart; off after an unbind and a new bind.
+
+## The stow verb (built 2026-12-27; host tested; not run on a device)
+
+The owner, 2026-12-08: "for stows and things, that shouldn't need a tap on the glass"; 2026-12-27, to stow and update as session verbs being built next, so a kist can be stowed on one of his devices from another over the cable or the LAN: "Sounds great! Go for it!"
+
+`stow` is a line of fgtw's list that takes a blob: the kist's capsule, sealed under the session's blob key and carried in pieces (fgtw BRIDGE.md 5a).
+It is the first verb with an argument, so the far device's end now takes pieces from an origin: before or after the request that names their blob, in any order, held only as bytes that arrived, and handed over once the seal opens (ferros_session `host`).
+
+**What the far device does with it.** Nothing new is trusted: the capsule goes the way a capsule offered over the cable goes.
+- The identity service hashes the opened capsule and hands it to the kernel a part at a time (SYS_SESSION op 8, 1 MiB a part, the form the cable's offer carries one in), with the asker's device key.
+- The kernel puts each part into the device's `capsules.` and, after the last, offers the capsule to the stower as the session's (process.rs `offer_put_session`).
+- The stower makes every check an offer gets (its hash and length, its declaration, every egg against the bundle the person's list pins, the kernel's code check and seal, a native kist's warrant on a production build), then stows it with no tap and with no measure more.
+  An admitted computer's signed offer is held to "an update, not older"; a session is not, because the person asked for it, attested on their other device, with device remote control turned on here.
+- The stower asks the kernel whose offer it is at each point it acts (SYS_OFFER op 3). The kernel answers "the session's" only while the person is present and device remote control is on; after either has ended the stower refuses it (`why::SESSION_OVER`).
+- The session is answered done when the stower says stowed, failed when it refused or the offer ended any other way. The stower's reason is on the device's console; only done or failed crosses.
+- Never silent on the device: a kept flash-log line names the device that asked and the capsule, and a status note goes on the kist's circle ("stowed with no tap, sent from your device ..."), as a signed offer's does.
+
+**One at a time.** The kernel holds one offer, so a stow asked while another kist is offered and not ended (the cable's, or a tap still waited for) is answered failed.
+
+**The carriers.** A capsule is many documents from the origin, so both carriers now move them one behind the other.
+- The cable: a host's Write that comes while the document before is not taken is held by the kernel for its lease and taken when the identity service has taken that one, or answered STILL and written again. It was refused at once before.
+- The network: the bridge sends each document when Photon Transport says the one before was taken, as the far device already sends its own.
+
+**From a computer.** `ferros-bridge session stow CAPSULE [--at ADDRESS]`.
+
+**Beside "Stow is a fact" below.** That design has a stow write the person's list and every device fetch the capsule itself; it is not built and still waits on the owner's review. This verb is the smaller thing: one capsule pushed to one device. The stower puts it in the person's list as it does any kist it stows.
+
+**What must go on a device together.** The kernel, the identity service (`fgtw`) and the stower (`kists`).
+- A new identity service on a kernel from before is refused its first part and answers the stow failed.
+- A stower from before reads the session's offer as one nobody signed: it waits on the person's tap (or stows it in developer mode).
+
+**Not built:** `update` as a session verb; `unstow`; a stow to a device with nobody attested on it.
+**Open:** a piece is taken from any sender at the session's address before its seal is checked, so a sender forging that address on the same network can make the identity service hold bytes until the request's seal refuses them. The transport's own budget for a transfer is the only bound today.
+
+**Tested on the host** (crates/session, three tests): a capsule in many pieces arrives whole in either order and is answered done only after the last piece; a refusal by the stower is the verb's failure and the session goes on; a stow asked with no capsule is no request; a capsule altered on the wire is answered failed and never handed over; a piece from a peer with no session or going the answer's way is dropped; a lock drops a stow waiting on its capsule.
+**Not tested anywhere:** the kernel's ops 8 and 9 and its carry step, the session's offer and the stower's handling of it, the identity service's part pump, the cable's held Write, the bridge's one-at-a-time send.
+**To look at on a device:** `ferros-bridge session stow some.capsule` over the cable and with `--at` over the LAN: the kist on the Deck with its note, the flash log's lines ("carried in by a verified session", "stowed with no tap, asked by a verified fleet session"); the same with device remote control turned off halfway, which must fail; a capsule with a bad signature, which must fail with the stower's reason on the console.
 
 ## Beside the session: a computer admitted to stow with no tap (built 2026-12-09; host tested; not run on a device)
 

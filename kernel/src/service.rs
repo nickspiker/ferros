@@ -426,6 +426,49 @@ fn offer_part(params: &[u8]) -> Result<VaultJob, alloc::vec::Vec<u8>> {
     vault_job_call(&job, params).map(|()| job)
 }
 
+/// A fleet session's stow (session.rs op 8; docs/FLEET-SESSION.md "The stow verb"), one step a pass of the service loop: the part the identity service handed over goes into the vault process's `capsules.` as a part of the cable's offer does (`offer_part`, `vault_job_step`), and after the last part the capsule is offered to the stower as the session's (process.rs `offer_put_session`).
+/// `put` is the part on its way: the vault job and the part's bytes. `busy`: a store job or a kist job of the loop's holds the kernel's channel to the vault process, and the part waits for it.
+#[cfg(not(ferros_demo))]
+fn session_stow(put: &mut Option<(VaultJob, alloc::vec::Vec<u8>)>, store: &mut Option<ShimStore>, busy: bool) {
+    if let Some((job, params)) = put.as_mut() {
+        let Some(resp) = vault_job_step(job, params, store) else { return };
+        let (_, params) = put.take().unwrap();
+        // The part's head, checked when it was taken (process.rs SYS_SESSION op 8): [capsule 32][offset u64 LE][more u8][bytes].
+        let capsule: [u8; 32] = params[..32].try_into().unwrap();
+        let end = u64::from_le_bytes(params[32..40].try_into().unwrap()) + (params.len() - 41) as u64;
+        if resp.first() != Some(&0) {
+            crate::flashlog::line(&alloc::format!("fleet session: a part of the kist to stow was not kept by the vault process (status {:?}): the stow failed", resp.first()));
+            crate::session::stow_kept(&capsule, None, None);
+            return;
+        }
+        if params[40] != 0 {
+            crate::session::stow_kept(&capsule, Some(end), None);
+            return;
+        }
+        // Carried in whole: offered, as the cable's Exec offers one, to a stower that is running.
+        let offered = match crate::session::stow_operator(&capsule) {
+            _ if !crate::process::running(b"kists") => Err("the stower is not running"),
+            Some(operator) => crate::process::offer_put_session(capsule, end, operator),
+            None => Err("another stow replaced it"),
+        };
+        match offered {
+            Ok(()) => crate::flashlog::line(&alloc::format!("fleet session: a kist of A#{end} bytes carried in whole and offered to the stower: it is stowed with no tap or refused, never put to the person")),
+            Err(why) => crate::flashlog::line(&alloc::format!("fleet session: a kist of A#{end} bytes carried in whole and not offered: {why}")),
+        }
+        crate::session::stow_kept(&capsule, Some(end), Some(offered.is_ok()));
+        return;
+    }
+    if busy || !crate::session::stow_due() {
+        return;
+    }
+    let Some(params) = crate::session::stow_take() else { return };
+    match offer_part(&params) {
+        Ok(job) => *put = Some((job, params)),
+        // `offer_part` kept the reason's line (the vault process is not serving, or the kernel's channel to it is busy).
+        Err(_) => crate::session::stow_kept(&params[..32].try_into().unwrap(), None, None),
+    }
+}
+
 /// A demo's kist on its way in (`demo_kists`): the vault job under way and the part it writes, and while that is the kist's decoded icon, the capsule still to carry in after it.
 #[cfg(ferros_demo)]
 struct DemoPut {
@@ -3492,6 +3535,9 @@ pub fn run(mut b: Boot) -> ! {
     // A demo's kist being carried into the vault process (`demo_kists`).
     #[cfg(ferros_demo)]
     let mut demo_put: Option<DemoPut> = None;
+    // A fleet session's kist being carried into the vault process (`session_stow`).
+    #[cfg(not(ferros_demo))]
+    let mut session_put: Option<(VaultJob, alloc::vec::Vec<u8>)> = None;
     let t_boot = cntpct();
     // The jumped session's 60 s note, written once (below, in the loop).
     #[cfg(not(any(ferros_production, ferros_demo)))]
@@ -3544,6 +3590,8 @@ pub fn run(mut b: Boot) -> ! {
     let mut offer_hold: Option<([u8; 32], u8, u64)> = None;
     // A host's read of the fleet session's next document for the cable (`ferros.fleet.session` Read), held until the identity service has one or the lease ends: when it ends.
     let mut session_hold: Option<u64> = None;
+    // A host's write of a session document that came while the one before was not taken yet: the document, held until the identity service has taken that one or the lease ends (`session_write_waits`).
+    let mut session_write_hold: Option<(alloc::vec::Vec<u8>, u64)> = None;
     // When the part being kept came (the console's line for each part says how long the vault took: the USB driver gives up on a reply at 16 s).
     let mut offer_part_at = 0u64;
     // A drop of the released person's domain sent to the vault process, its answer awaited (`RELEASE_DROPS`).
@@ -3885,8 +3933,7 @@ pub fn run(mut b: Boot) -> ! {
         }
         // A signed offer stowed with no tap (docs/KISTS.md "A signed offer"; process.rs SYS_OFFER op 2): a status note on the kist's own circle, so a stow nobody tapped is never invisible on the Deck. From the system on the kist's behalf (its source the capsule just stowed), a glow and never a sound. The stower's tell woke this loop (`sev`), never a timer; one atomic read a pass until then.
         if crate::process::host_note_due() {
-            for (capsule, name) in crate::process::host_notes_take() {
-                let words = alloc::format!("updated with no tap, sent by the computer {name}");
+            for (capsule, words) in crate::process::host_notes_take() {
                 let r = crate::process::note_post_system(capsule, ferros_kist::note::STATUS, false, &words);
                 if r == crate::process::ERR || r == crate::process::NOTHING {
                     crate::flashlog::line(&alloc::format!("kist offer: the note \"{words}\" was not kept (G#{r:X}); the flash log's line stands"));
@@ -4166,12 +4213,32 @@ pub fn run(mut b: Boot) -> ! {
             },
             None => false,
         };
-        let vault_waits = (job_busy && !job_detached) || held_read.is_some() || offer_hold_waits || session_hold_waits;
+        // A host's write of the session's next document, held the same way while the document before waits for the identity service: taken once that one is, or answered STILL at its lease's end, and the host writes it again. A capsule's pieces come one behind the other (docs/FLEET-SESSION.md "The stow verb"), and each is in the kernel's heap only until the identity service takes it.
+        let session_write_waits = match session_write_hold.take() {
+            Some((doc, until)) => {
+                if crate::process::with_lock(|| crate::session::state().from_cable.is_empty()) {
+                    crate::session::from_cable(&doc);
+                    queue_pt_response(&mut pt_out_data, &[0]);
+                    false
+                } else if cntpct() >= until {
+                    queue_pt_response(&mut pt_out_data, &held_status(ferros_cable::command::held::STILL, "the last document is not taken yet: write again"));
+                    false
+                } else {
+                    session_write_hold = Some((doc, until));
+                    true
+                }
+            }
+            None => false,
+        };
+        let vault_waits = (job_busy && !job_detached) || held_read.is_some() || offer_hold_waits || session_hold_waits || session_write_waits;
         // A kist launch init asked for (KISTS.md): started once the kernel's channel is free (no bridge store command or offered part, no release under way), then a read a pass until the capsule is in its arc (`kist_step`).
         let bridge_holds_channel = vault_job.is_some();
         // A demo's own put of a kist holds the channel as a bridge's does (`demo_kists`).
         #[cfg(ferros_demo)]
         let bridge_holds_channel = bridge_holds_channel || demo_put.is_some();
+        // So does a fleet session's part on its way in (`session_stow`).
+        #[cfg(not(ferros_demo))]
+        let bridge_holds_channel = bridge_holds_channel || session_put.is_some();
         if kist_job.is_none() && !bridge_holds_channel && !RELEASE_RESET.load(core::sync::atomic::Ordering::Acquire) {
             // A launch first (a person waiting at a circle), then a stow (the stower waits on its word).
             let why = crate::process::kist_take().map(KistWhy::Launch).or_else(|| crate::process::stow_take().map(KistWhy::Stow));
@@ -4351,6 +4418,9 @@ pub fn run(mut b: Boot) -> ! {
         // The fleet session's gate (session.rs): a device log the identity service asked for built, a restart it asked taken.
         #[cfg(not(shim_handoff))]
         crate::session::step();
+        // A kist a verified session asked this device to stow (`session_stow`): its part put once the kernel's channel to the vault process is free.
+        #[cfg(not(ferros_demo))]
+        session_stow(&mut session_put, &mut store, vault_job.is_some() || kist_job.is_some());
         // The heap's second region, 2 s in (main.rs heap2_join: its line invalidation kept off the boot path).
         #[cfg(not(shim_handoff))]
         if now.wrapping_sub(t_boot) > 2 * cntfrq() {
@@ -4652,7 +4722,8 @@ pub fn run(mut b: Boot) -> ! {
                         if !alive {
                             queue_pt_response(&mut pt_out_data, &held_status(1, "no identity service runs on this device: nobody has attested on it"));
                         } else if waiting {
-                            queue_pt_response(&mut pt_out_data, &held_status(2, "the last document is not taken yet"));
+                            // Held, never refused at once (`session_write_waits`): the host's next piece waits here for the one before to be taken.
+                            session_write_hold = Some((cmd.params.to_vec(), cntpct() + lease));
                         } else {
                             crate::session::from_cable(cmd.params);
                             queue_pt_response(&mut pt_out_data, &[0]);

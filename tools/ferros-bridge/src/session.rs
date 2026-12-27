@@ -12,6 +12,8 @@
 //!   session <verb> [--at ADDRESS[:PORT]] [OUT]
 //!                                        attest, open a session over the first carrier that answers (the cable, then the network), ask, write the answer, end
 //!   verbs: offers, log, console, facts, sources, screen, restart (ferros_session `verbs::table`)
+//!   session stow CAPSULE [--at ADDRESS[:PORT]]
+//!                                        the same, the kist's capsule carried as the request's blob: the device's stower checks it as any capsule and stows it with no tap (docs/FLEET-SESSION.md "The stow verb")
 //!
 //! The device key: one VSF document (ferros_kist::secret, as the developer key's), at `--key PATH`, else $FERROS_BRIDGE_KEY, else a default under the owner's keys directory, never in a repository and never printed.
 //! The handle is read from the terminal at each start: never an argument, never the environment, never written anywhere.
@@ -225,7 +227,44 @@ fn typed() -> Result<Typed, String> {
 /// A carrier of the session's documents: whole documents each way, in order, and nothing else.
 enum Carrier {
     Cable(crate::usb::UsbLink),
-    Net { socket: std::net::UdpSocket, pt: Box<Pt>, to: Addr, peer: std::net::SocketAddr, start: std::time::Instant },
+    /// `inbox`: the far device's documents that came while one of ours was still on its way (`send` waits for each to be taken), oldest first, for `recv`.
+    Net { socket: std::net::UdpSocket, pt: Box<Pt>, to: Addr, peer: std::net::SocketAddr, start: std::time::Instant, inbox: std::collections::VecDeque<Vec<u8>> },
+}
+
+/// One turn of the network carrier: what the socket holds read into Photon Transport, its resends sent, the far device's documents put in `inbox`. The word on the document `sent` names (its BLAKE3), if Photon Transport gave one this turn.
+/// The socket's read deadline is Photon Transport's tick: its resends are due on its own measured deadlines.
+fn net_turn(socket: &std::net::UdpSocket, pt: &mut Pt, to: Addr, peer: std::net::SocketAddr, start: std::time::Instant, inbox: &mut std::collections::VecDeque<Vec<u8>>, sent: Option<&[u8; 32]>) -> Result<Option<bool>, String> {
+    let mut buf = vec![0u8; 1 << 11];
+    let now = start.elapsed().as_micros() as u64;
+    let time = vsf::eagle_time_oscillations();
+    let mut out = match socket.recv_from(&mut buf) {
+        Ok((n, from)) if from == peer => pt.receive(to, &buf[..n], now, time),
+        Ok(_) => Vec::new(),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Vec::new(),
+        Err(e) => return Err(e.to_string()),
+    };
+    out.extend(pt.tick(now, time));
+    for (_, d) in out {
+        socket.send_to(&d, peer).map_err(|e| e.to_string())?;
+    }
+    let mut word = None;
+    for e in pt.take_events() {
+        match e {
+            Event::Frame { bytes, signer, .. } => {
+                // A frame in one datagram is acknowledged here, as every reliable frame is; a transfer's DONE already said so.
+                if signer.is_none() {
+                    socket.send_to(&pt::packet_ack(time, &bytes), peer).map_err(|e| e.to_string())?;
+                }
+                if wire::kind(&bytes).is_some() {
+                    inbox.push_back(bytes);
+                }
+            }
+            Event::Sent { hash, ok, .. } if Some(&hash) == sent => word = Some(ok),
+            Event::Sent { ok: false, .. } => return Err("no answer from that address: Photon Transport gave up on a document".into()),
+            _ => {}
+        }
+    }
+    Ok(word)
 }
 
 fn addr_of(a: std::net::SocketAddr) -> Addr {
@@ -249,19 +288,29 @@ impl Carrier {
 
     async fn send(&mut self, doc: Vec<u8>) -> Result<(), String> {
         match self {
-            Carrier::Cable(link) => {
+            Carrier::Cable(link) => loop {
                 let r = ferros_link::pt::call(link, &ferros_link::pt::command(ferros_cable::command::caps::SESSION, ferros_cable::Op::Write, &doc)).await?;
                 match r.split_first() {
-                    Some((0, _)) => Ok(()),
-                    Some((_, words)) => Err(format!("the device on the cable: {}", String::from_utf8_lossy(words).trim_end())),
-                    None => Err("the device on the cable gave an empty answer".into()),
+                    Some((0, _)) => return Ok(()),
+                    // The device held the write for its lease while its identity service had not taken the document before (a capsule's pieces come one behind the other): written again, held again. Never a poll here: each wait is one held command.
+                    Some((&ferros_cable::command::held::STILL, _)) => continue,
+                    Some((_, words)) => return Err(format!("the device on the cable: {}", String::from_utf8_lossy(words).trim_end())),
+                    None => return Err("the device on the cable gave an empty answer".into()),
                 }
-            }
-            Carrier::Net { socket, pt, to, peer, start } => {
+            },
+            // One document at a time, each taken before the next goes: Photon Transport names a peer's transfers in flight by one of 26 letters, and a capsule is more pieces than that (the far device sends its own the same way, payloads/fgtw session.rs).
+            Carrier::Net { socket, pt, to, peer, start, inbox } => {
+                let hash = *blake3::hash(&doc).as_bytes();
                 for (_, d) in pt.send(*to, doc, start.elapsed().as_micros() as u64, vsf::eagle_time_oscillations()) {
                     socket.send_to(&d, *peer).map_err(|e| e.to_string())?;
                 }
-                Ok(())
+                loop {
+                    match net_turn(socket, pt, *to, *peer, *start, inbox, Some(&hash))? {
+                        Some(true) => return Ok(()),
+                        Some(false) => return Err("no answer from that address: Photon Transport gave up on a document".into()),
+                        None => {}
+                    }
+                }
             }
         }
     }
@@ -279,39 +328,12 @@ impl Carrier {
                     None => return Err("the device on the cable gave an empty answer".into()),
                 }
             },
-            Carrier::Net { socket, pt, to, peer, start } => {
-                let mut buf = vec![0u8; 1 << 11];
-                loop {
-                    let now = start.elapsed().as_micros() as u64;
-                    let time = vsf::eagle_time_oscillations();
-                    // The socket's read deadline is Photon Transport's tick: its resends are due on its own measured deadlines.
-                    let mut out = match socket.recv_from(&mut buf) {
-                        Ok((n, from)) if from == *peer => pt.receive(*to, &buf[..n], now, time),
-                        Ok(_) => Vec::new(),
-                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Vec::new(),
-                        Err(e) => return Err(e.to_string()),
-                    };
-                    out.extend(pt.tick(now, time));
-                    for (_, d) in out {
-                        socket.send_to(&d, *peer).map_err(|e| e.to_string())?;
-                    }
-                    for e in pt.take_events() {
-                        match e {
-                            Event::Frame { bytes, signer, .. } => {
-                                // A frame in one datagram is acknowledged here, as every reliable frame is; a transfer's DONE already said so.
-                                if signer.is_none() {
-                                    socket.send_to(&pt::packet_ack(time, &bytes), *peer).map_err(|e| e.to_string())?;
-                                }
-                                if wire::kind(&bytes).is_some() {
-                                    return Ok(bytes);
-                                }
-                            }
-                            Event::Sent { ok: false, .. } => return Err("no answer from that address: Photon Transport gave up on a document".into()),
-                            _ => {}
-                        }
-                    }
+            Carrier::Net { socket, pt, to, peer, start, inbox } => loop {
+                if let Some(doc) = inbox.pop_front() {
+                    return Ok(doc);
                 }
-            }
+                net_turn(socket, pt, *to, *peer, *start, inbox, None)?;
+            },
         }
     }
 }
@@ -323,7 +345,7 @@ fn net(peer: std::net::SocketAddr) -> Result<Carrier, String> {
     // WHY 2^6 ms: the tick Photon Transport's resend deadlines are looked at on; a network deadline, never a poll of the device.
     socket.set_read_timeout(Some(std::time::Duration::from_millis(1 << 6))).map_err(|e| e.to_string())?;
     let key = ed25519_dalek::SigningKey::from_bytes(&fgtw::random32());
-    Ok(Carrier::Net { socket, pt: Box::new(Pt::new(key)), to: addr_of(peer), peer, start: std::time::Instant::now() })
+    Ok(Carrier::Net { socket, pt: Box::new(Pt::new(key)), to: addr_of(peer), peer, start: std::time::Instant::now(), inbox: std::collections::VecDeque::new() })
 }
 
 /// The first beacon of this fleet from a device that is not this one (the fleet's devices say where they are on the beacon port while attested): its address and its device key.
@@ -510,7 +532,13 @@ async fn run(name: &str, at: Option<std::net::SocketAddr>, out: Option<&str>) ->
         Got::Broken(why) => return Err(why.to_string()),
         other => return Err(format!("the session did not open: {other:?}")),
     }
-    let docs = op.ask(&verb, None).ok_or("the request could not be made")?;
+    // A verb that takes a blob (stow: a kist's capsule) reads it from the file named; the others take nothing.
+    let argument = match (verb.takes, out) {
+        (fgtw::bridge::Takes::Blob, Some(path)) => Some(std::fs::read(path).map_err(|e| format!("{path}: {e}"))?),
+        (fgtw::bridge::Takes::Blob, None) => return Err(format!("`{name}` takes a file: ferros-bridge session {name} FILE")),
+        _ => None,
+    };
+    let docs = op.ask(&verb, argument.as_deref()).ok_or("the request could not be made")?;
     let got = exchange(&mut carrier, &mut op, docs).await?;
     // The session ends here, whatever came: its keys are overwritten before the answer is shown.
     op.lock();
@@ -525,6 +553,7 @@ async fn run(name: &str, at: Option<std::net::SocketAddr>, out: Option<&str>) ->
     };
     match (what, blob) {
         (What::Restart, _) => println!("The device is restarting."),
+        (What::Stow, _) => println!("Stowed on the device, with no tap there."),
         (What::Offers, Some(ids)) => {
             let table = verbs::table();
             for id in ids.chunks_exact(32) {

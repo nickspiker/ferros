@@ -122,7 +122,7 @@ fn finished(stage: u8) -> bool {
 }
 
 /// Why a job failed (the page words each): ferros_kist::offer::why, shared with the map and `ferros send`.
-use ferros_kist::offer::why::{BROKEN as WHY_BROKEN, CHECKER as WHY_CHECKER, EGGS as WHY_EGGS, ENTRY as WHY_ENTRY, MISSING as WHY_MISSING, NATIVE as WHY_NATIVE, NATIVE_HERE as WHY_NATIVE_HERE, NETWORK as WHY_NETWORK, NOT_CLEARED as WHY_NOT_CLEARED, NOBODY as WHY_NOBODY, NOT_ADMITTED as WHY_NOT_ADMITTED, NOT_ITS_KEYS as WHY_NOT_ITS_KEYS, NOT_KIST as WHY_NOT_KIST, NOT_LISTED as WHY_NOT_LISTED, NOT_NAMED as WHY_NOT_NAMED, NO_BUNDLE as WHY_NO_BUNDLE, OTHER_KEY as WHY_OTHER_KEY, ROOM as WHY_ROOM, SEAL as WHY_SEAL, SIZE as WHY_SIZE, VAULT as WHY_VAULT};
+use ferros_kist::offer::why::{BROKEN as WHY_BROKEN, CHECKER as WHY_CHECKER, EGGS as WHY_EGGS, ENTRY as WHY_ENTRY, MISSING as WHY_MISSING, NATIVE as WHY_NATIVE, NATIVE_HERE as WHY_NATIVE_HERE, NETWORK as WHY_NETWORK, NOT_CLEARED as WHY_NOT_CLEARED, NOBODY as WHY_NOBODY, NOT_ADMITTED as WHY_NOT_ADMITTED, SESSION_OVER as WHY_SESSION_OVER, NOT_ITS_KEYS as WHY_NOT_ITS_KEYS, NOT_KIST as WHY_NOT_KIST, NOT_LISTED as WHY_NOT_LISTED, NOT_NAMED as WHY_NOT_NAMED, NO_BUNDLE as WHY_NO_BUNDLE, OTHER_KEY as WHY_OTHER_KEY, ROOM as WHY_ROOM, SEAL as WHY_SEAL, SIZE as WHY_SIZE, VAULT as WHY_VAULT};
 
 /// The most jobs the page lists (finished ones give way first): one reply holds them, and the map holds sixteen circles.
 const JOBS_MAX: usize = 1 << 4;
@@ -1814,10 +1814,16 @@ fn offer(grants: u64, i: usize, job: &Job) {
         Ok((state, flags)) => (state, 0, flags),
         Err(why) => {
             // A signed offer refused: kept in the flash log with the kist's name where it was read (the kernel keeps its own line with the computer and the reason). Asked before the offer is told ended, while the kernel still answers for it.
-            if !matches!(ferros_sys::offer::signer(stow, &job.capsule), ferros_sys::offer::Signer::Unsigned) {
+            // A fleet session's offer refused is kept the same way (docs/FLEET-SESSION.md "The stow verb").
+            let whose = match ferros_sys::offer::signer(stow, &job.capsule) {
+                ferros_sys::offer::Signer::Unsigned => None,
+                ferros_sys::offer::Signer::Session { .. } | ferros_sys::offer::Signer::SessionOver => Some("a fleet session's offer"),
+                _ => Some("a signed offer"),
+            };
+            if let Some(whose) = whose {
                 let name = with(|s| s.jobs.iter().find(|j| j.kind == KIND_OFFER && j.capsule == job.capsule).map(|j| j.name.clone()).unwrap_or_default());
                 let c = &job.capsule;
-                let l = alloc::format!("kist offer: a signed offer refused, nothing put to the person: {} (capsule G#{:02X}{:02X}{:02X}{:02X}): {}\n", if name.is_empty() { "a capsule not read as a kist" } else { name.as_str() }, c[0], c[1], c[2], c[3], ferros_kist::offer::words(why));
+                let l = alloc::format!("kist offer: {whose} refused, nothing put to the person: {} (capsule G#{:02X}{:02X}{:02X}{:02X}): {}\n", if name.is_empty() { "a capsule not read as a kist" } else { name.as_str() }, c[0], c[1], c[2], c[3], ferros_kist::offer::words(why));
                 ferros_sys::console_flash(grants, l.as_bytes());
             }
             drop_offered(grants, &job.capsule);
@@ -1903,21 +1909,24 @@ fn offer_check(grants: u64, i: usize, job: &Job) -> Result<(u8, u8), u8> {
     let warrant = if !DEV && ferros_kist::native::kind(&taken.first) == ferros_kist::native::Kind::Native { warrant_by_hash(grants, &job.capsule) } else { None };
     let native = kernel_check(grants, i, &job.capsule, job.total, true, warrant.as_deref())?;
     // Every check has passed. An offer signed by a computer the person admitted (docs/KISTS.md "A signed offer"; the kernel verified the signature, and answers from its live list now) is held to two measures more before it is stowed with no tap: an update of a kist already in the person's list under this developer key and option, and not an older version (`ferros_kist::host::rule_for`, against the list `admit` just read). It never asks the person: one that fails either is refused with its reason, and so is one whose computer the person forgot meanwhile.
-    let signed = match ferros_sys::offer::signer(cap(grants, S_STOW), &job.capsule) {
-        ferros_sys::offer::Signer::Unsigned => false,
+    // An offer a verified fleet session asked for (docs/FLEET-SESSION.md "The stow verb"; the owner, 2026-12-08: "for stows and things, that shouldn't need a tap on the glass") is stowed with no tap once every check has passed, with no measure more: the person asked for it, attested on their other device, and turned device remote control on here. The kernel answers for the session at this call: one that is over refuses.
+    let (signed, session) = match ferros_sys::offer::signer(cap(grants, S_STOW), &job.capsule) {
+        ferros_sys::offer::Signer::Unsigned => (false, false),
         ferros_sys::offer::Signer::Forgotten => return Err(WHY_NOT_ADMITTED),
+        ferros_sys::offer::Signer::SessionOver => return Err(WHY_SESSION_OVER),
+        ferros_sys::offer::Signer::Session { .. } => (false, true),
         ferros_sys::offer::Signer::Admitted { .. } => {
             ferros_kist::host::rule_for(&list, &developer, &option, &version)?;
-            true
+            (true, false)
         }
     };
     // In developer mode (docs/KISTS.md "Stowing", auto-stow), and for a signed offer that passed its measures, the stower says Stow itself, on the path the person's tap takes (`answer`): the job queued again with its answer, never on the glass, and the host told nothing new until it is stowed.
-    let auto = developer_mode() || signed;
+    let auto = developer_mode() || signed || session;
     let mut l = Vec::new();
     l.extend_from_slice(b"kists: ");
     l.extend_from_slice(decl.name.as_bytes());
     l.extend_from_slice(if native { b" offered: native code, taken unchecked (a development build); ".as_slice() } else { b" offered: checked and sealed; " });
-    l.extend_from_slice(if signed { b"stowing it without the tap (signed by an admitted computer: an update, not older)\n".as_slice() } else if auto { b"stowing it without the tap (developer mode)\n" } else { b"waiting on the person\n" });
+    l.extend_from_slice(if signed { b"stowing it without the tap (signed by an admitted computer: an update, not older)\n".as_slice() } else if session { b"stowing it without the tap (asked by a verified fleet session)\n" } else if auto { b"stowing it without the tap (developer mode)\n" } else { b"waiting on the person\n" });
     say(&l);
     with(|s| {
         if let Some(j) = s.jobs.iter_mut().find(|j| j.kind == KIND_OFFER && j.capsule == job.capsule) {
@@ -1959,9 +1968,13 @@ fn offer_answer(grants: u64, i: usize, job: &Job, stow: bool) -> Result<(u8, u8)
     match signer {
         ferros_sys::offer::Signer::Unsigned => {}
         ferros_sys::offer::Signer::Forgotten => return Err(WHY_NOT_ADMITTED),
+        // A fleet session's offer: the kernel asked again right before the list is written, so a session that ended since the check refuses here.
+        ferros_sys::offer::Signer::SessionOver => return Err(WHY_SESSION_OVER),
+        ferros_sys::offer::Signer::Session { .. } => {}
         ferros_sys::offer::Signer::Admitted { .. } => ferros_kist::host::rule_for(&list, &job.developer, &job.option, &o.version)?,
     }
     let signed = matches!(signer, ferros_sys::offer::Signer::Admitted { .. });
+    let session = matches!(signer, ferros_sys::offer::Signer::Session { .. });
     let at = ferros_detail::eagle_now();
     pin(i, &mut list, &job.developer, &o.admitted, at)?;
     let old = list.by_identity(&job.developer, &job.option).map(|k| k.capsule);
@@ -1997,6 +2010,16 @@ fn offer_answer(grants: u64, i: usize, job: &Job, stow: bool) -> Result<(u8, u8)
         let c = &job.capsule;
         l.push_str(&alloc::format!(", capsule G#{:02X}{:02X}{:02X}{:02X}\n", c[0], c[1], c[2], c[3]));
         ferros_sys::console_flash(grants, l.as_bytes());
+    } else if session {
+        // A fleet session's Stow: kept in the flash log with what went in (the kernel keeps its own line with the device that asked).
+        let mut l = String::new();
+        l.push_str("kist offer: stowed with no tap, asked by a verified fleet session: ");
+        l.push_str(&job.name);
+        l.push_str(", version A#");
+        let _ = ferros_kist::write_version(&mut l, ferros_kist::tatau::Fmt::new(ferros_kist::tatau::Base::Arabic, ferros_kist::tatau::Style::Words), &o.version.0);
+        let c = &job.capsule;
+        l.push_str(&alloc::format!(", capsule G#{:02X}{:02X}{:02X}{:02X}\n", c[0], c[1], c[2], c[3]));
+        ferros_sys::console_flash(grants, l.as_bytes());
     } else if job.auto {
         // Developer mode's Stow: on the console and in the flash log (it survives a reset), with what was stowed, so a run without a tap still says what went in.
         let mut l = String::new();
@@ -2013,8 +2036,8 @@ fn offer_answer(grants: u64, i: usize, job: &Job, stow: bool) -> Result<(u8, u8)
         l.extend_from_slice(b", the person said Stow\n");
         say(&l);
     }
-    // `AUTO` is developer mode's alone; a signed offer's flag (`offer::HOST`) is the kernel's to set, which verified the signature.
-    Ok((ferros_kist::offer::STOWED, o.native as u8 | if job.auto && !signed { ferros_kist::offer::AUTO } else { 0 }))
+    // `AUTO` is developer mode's alone; a signed offer's flag (`offer::HOST`) and a fleet session's (`offer::SESSION`) are the kernel's to set, which knows where the offer came from.
+    Ok((ferros_kist::offer::STOWED, o.native as u8 | if job.auto && !signed && !session { ferros_kist::offer::AUTO } else { 0 }))
 }
 
 /// An offered capsule's bytes dropped (refused or cancelled), unless the person's list names it already (the same capsule offered again: their kist stays).

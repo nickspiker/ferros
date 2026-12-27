@@ -112,6 +112,8 @@ struct Far {
     screen: bool,
     /// The screen it answers with, when a test gives it one (else a stand-in document).
     shown: Option<Vec<u8>>,
+    /// The capsules a stow handed over, opened.
+    stowed: Vec<Vec<u8>>,
 }
 
 impl Far {
@@ -119,7 +121,7 @@ impl Far {
         let mut end = HostEnd::new(piece, key.public.to_bytes());
         // Device remote control on, as its person turned it on behind an approve: a far device of these tests answers sessions unless a test turns it off.
         end.control(true);
-        Self { end, key, chain: chain.clone(), epoch: fleet_key.map(|k| pq::epoch_bundle(&k).public()), did: Vec::new(), screen: true, shown: None }
+        Self { end, key, chain: chain.clone(), epoch: fleet_key.map(|k| pq::epoch_bundle(&k).public()), did: Vec::new(), screen: true, shown: None, stowed: Vec::new() }
     }
 
     /// One document from carrier peer `from`: what goes back.
@@ -127,7 +129,7 @@ impl Far {
         let fleet = self.epoch.as_ref().map(|epoch| Fleet { signer: &self.key, chain: &self.chain, epoch });
         match self.end.on_message(&from, doc, fleet.as_ref()) {
             Step::Send(out) => out,
-            Step::Dropped => Vec::new(),
+            Step::Dropped | Step::Held => Vec::new(),
             Step::Do(job) => {
                 self.did.push(job.what);
                 match job.what {
@@ -137,6 +139,13 @@ impl Far {
                     What::Facts => self.end.answer_blob(&job, Some(&facts::document(&the_facts(), Some(fgtw::now_oscillations())).unwrap())),
                     What::Sources => self.end.answer_blob(&job, Some(&ferros_sources::document(&the_sources(), Some(fgtw::now_oscillations())).unwrap())),
                     What::Restart => self.end.answer(&job, true),
+                    What::Stow => {
+                        // A stower that refuses an empty capsule, so a test sees a failure too.
+                        let capsule = job.argument.clone().expect("a stow carries its capsule");
+                        let done = !capsule.is_empty();
+                        self.stowed.push(capsule);
+                        self.end.answer(&job, done)
+                    }
                     What::Offers => unreachable!("the session answers offers itself"),
                 }
             }
@@ -618,7 +627,7 @@ fn every_verb_of_the_table_has_its_own_identity() {
     }
     // Every row is a line of the fleet's list.
     assert!(table.iter().all(|(v, _)| bridge::verb(v.name).map(|f| f.id()) == Some(v.id())));
-    assert_eq!(table.len(), 7);
+    assert_eq!(table.len(), 8);
 }
 
 /// A network of two homes for the wide-area test: each device behind its own address-translating router, which lets a datagram in only from an address its device has sent to (a punched hole).
@@ -808,4 +817,95 @@ fn a_session_rides_an_attest_held_by_another_process_and_holds_none_of_its_keys(
         assert!(OperatorEnd::riding(half, &answer, &host, WHOLE).is_err());
     }
     assert_eq!(bridge::unsigned_why(&hello), None);
+}
+
+/// A capsule's stand-in: bytes that are no VSF, long enough to travel in many pieces.
+fn a_capsule(len: usize) -> Vec<u8> {
+    (0..len).map(|k| (k * 7 + k / 251) as u8).collect()
+}
+
+#[test]
+fn a_stow_carries_its_capsule_whole_and_is_answered_once_the_far_device_has_it() {
+    let piece = 1 << 8;
+    let (a, fleet_key, chain, mut far, _) = two_attested(piece);
+    let mut op = opened(&a, &fleet_key, &chain, &mut far, piece);
+    let capsule = a_capsule(5 << 8);
+    let (stow, _) = verbs::named("stow").unwrap();
+    // The origin sends the pieces, then the request: nothing comes back until the request names the blob.
+    let docs = op.ask(&stow, Some(&capsule)).unwrap();
+    assert!(docs.len() > 5, "the capsule travels in pieces");
+    let (request, pieces) = docs.split_last().unwrap();
+    for p in pieces {
+        assert!(far.take(0, p).is_empty());
+    }
+    assert!(far.stowed.is_empty());
+    let replies = far.take(0, request);
+    assert_eq!(far.stowed, [capsule.clone()]);
+    assert_eq!(op.on_message(&replies[0]), Got::Answer { verdict: Verdict::Done, value: [0; 32], blob: None });
+
+    // The other order, as a carrier may deliver it: the request first, the pieces after, the last one first.
+    let docs = op.ask(&stow, Some(&capsule)).unwrap();
+    let (request, pieces) = docs.split_last().unwrap();
+    assert!(far.take(0, request).is_empty());
+    let mut last = Vec::new();
+    for p in pieces.iter().rev() {
+        assert_eq!(far.stowed.len(), 1, "nothing is handed over before the last piece");
+        last = far.take(0, p);
+    }
+    assert_eq!(far.stowed.len(), 2);
+    assert_eq!(far.stowed[1], capsule);
+    assert_eq!(op.on_message(&last[0]), Got::Answer { verdict: Verdict::Done, value: [0; 32], blob: None });
+
+    // The stower's refusal is the verb's failure, and the session goes on.
+    let docs = op.ask(&stow, Some(&[])).unwrap();
+    assert_eq!(carry(&mut op, &mut far, docs), Got::Answer { verdict: Verdict::Failed, value: [0; 32], blob: None });
+    assert_eq!(facts::read(&blob_of(ask(&mut op, &mut far, "facts"))).unwrap(), the_facts());
+}
+
+#[test]
+fn a_stow_asked_with_no_capsule_is_no_request_and_one_altered_on_the_wire_is_never_handed_over() {
+    let (a, fleet_key, chain, mut far, _) = two_attested(WHOLE);
+    let mut op = opened(&a, &fleet_key, &chain, &mut far, WHOLE);
+    let (stow, _) = verbs::named("stow").unwrap();
+    // A verb that takes a blob is asked with one or not at all.
+    assert!(op.ask(&stow, None).is_none());
+
+    // The sealed argument with one bit changed, carried in a well-formed piece: the far device answers failed and stows nothing.
+    let capsule = a_capsule(1 << 9);
+    let docs = op.ask(&stow, Some(&capsule)).unwrap();
+    assert_eq!(docs.len(), 2);
+    let s = {
+        let (h, end) = vsf::file_format::VsfHeader::decode(&docs[0]).unwrap();
+        h.primary_section(&docs[0], end).unwrap()
+    };
+    let Some(vsf::VsfType::v(b'e', sealed)) = s.get_field("b").and_then(|f| f.values.first()) else { panic!("a piece carries its bytes") };
+    let mut bent = sealed.clone();
+    bent[0] ^= 1;
+    let count = wire::piece_names(&docs[0]).unwrap().0;
+    assert!(far.take(0, &wire::pieces(count, Way::Argument, &bent, WHOLE).remove(0)).is_empty());
+    let replies = far.take(0, &docs[1]);
+    assert!(far.stowed.is_empty());
+    assert_eq!(op.on_message(&replies[0]), Got::Answer { verdict: Verdict::Failed, value: [0; 32], blob: None });
+
+    // A piece from a peer with no session is dropped, and so is one going the answer's way.
+    assert!(far.take(9, &docs[0]).is_empty());
+    assert!(far.take(0, &wire::pieces(count + 1, Way::Answer, &bent, WHOLE).remove(0)).is_empty());
+    assert_eq!(facts::read(&blob_of(ask(&mut op, &mut far, "facts"))).unwrap(), the_facts());
+}
+
+#[test]
+fn the_far_devices_lock_drops_a_stow_waiting_on_its_capsule() {
+    let piece = 1 << 8;
+    let (a, fleet_key, chain, mut far, _) = two_attested(piece);
+    let mut op = opened(&a, &fleet_key, &chain, &mut far, piece);
+    let (stow, _) = verbs::named("stow").unwrap();
+    let docs = op.ask(&stow, Some(&a_capsule(3 << 8))).unwrap();
+    let (request, pieces) = docs.split_last().unwrap();
+    assert!(far.take(0, request).is_empty());
+    assert!(far.take(0, &pieces[0]).is_empty());
+    far.end.lock();
+    for p in &pieces[1..] {
+        assert!(far.take(0, p).is_empty());
+    }
+    assert!(far.stowed.is_empty());
 }

@@ -8723,7 +8723,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
                     match offer.as_mut().filter(|o| o.capsule[..] == b[..32] && !ferros_kist::offer::finished(o.state)) {
                         Some(o) => {
                             // A signed offer (`Offer::host`) says so in its flags whatever the stower wrote there: the kernel verified the signature, so the host's read hears it from the kernel. An offer not signed keeps the stower's flags as they are.
-                            let flags = b[34] | if o.host.is_some() { ferros_kist::offer::HOST } else { 0 };
+                            let flags = b[34] | if o.host.is_some() { ferros_kist::offer::HOST } else { 0 } | if o.session.is_some() { ferros_kist::offer::SESSION } else { 0 };
                             if (o.state, o.why, o.flags) != (b[32], b[33], flags) {
                                 crate::flashlog::line(&alloc::format!("kist offer: the stower says {} (why A#{}, flags A#{})", ferros_kist::offer::state_name(b[32]), b[33], flags));
                                 // A signed offer's end is never silent (docs/KISTS.md "A signed offer"): stowed, a note for the Deck, posted by the service loop with the lock let go; refused, a kept line with the computer and the reason. The stower's own kept line names the kist and its version.
@@ -8732,12 +8732,24 @@ fn el0_trap(f: &mut Frame) -> u64 {
                                     let c = o.capsule;
                                     if b[32] == ferros_kist::offer::STOWED {
                                         crate::flashlog::line(&alloc::format!("kist offer: stowed with no tap, signed by the admitted computer {name} ({}): capsule G#{:02X}{:02X}{:02X}{:02X}", ferros_kist::native::key_words(&key), c[0], c[1], c[2], c[3]));
-                                        unsafe { (*(&raw mut HOST_NOTES)).push((c, name)) };
+                                        unsafe { (*(&raw mut HOST_NOTES)).push((c, alloc::format!("updated with no tap, sent by the computer {name}"))) };
                                         HOST_NOTE_DUE.store(true, core::sync::atomic::Ordering::Release);
                                     } else {
                                         crate::flashlog::line(&alloc::format!("kist offer: the signed offer from the admitted computer {name} ({}) ended {}: {} (capsule G#{:02X}{:02X}{:02X}{:02X}); nothing was put to the person", ferros_kist::native::key_words(&key), ferros_kist::offer::state_name(b[32]), ferros_kist::offer::words(b[33]), c[0], c[1], c[2], c[3]));
                                     }
                                 }
+                            }
+                            // A fleet session's offer (`Offer::session`): its end is never silent either, a kept line with the device that asked and, stowed, a note for the Deck; and the identity service's bell at every change, so the session's answer follows the stower.
+                            if let Some(key) = o.session.filter(|_| (o.state, o.why) != (b[32], b[33])) {
+                                let c = o.capsule;
+                                if b[32] == ferros_kist::offer::STOWED {
+                                    crate::flashlog::line(&alloc::format!("kist offer: stowed with no tap, asked by a verified fleet session from the person's device {}: capsule G#{:02X}{:02X}{:02X}{:02X}", ferros_kist::native::key_words(&key), c[0], c[1], c[2], c[3]));
+                                    unsafe { (*(&raw mut HOST_NOTES)).push((c, alloc::format!("stowed with no tap, sent from your device {}", ferros_kist::native::key_words(&key)))) };
+                                    HOST_NOTE_DUE.store(true, core::sync::atomic::Ordering::Release);
+                                } else if ferros_kist::offer::finished(b[32]) {
+                                    crate::flashlog::line(&alloc::format!("kist offer: the fleet session's offer from the person's device {} ended {}: {} (capsule G#{:02X}{:02X}{:02X}{:02X}); nothing was put to the person", ferros_kist::native::key_words(&key), ferros_kist::offer::state_name(b[32]), ferros_kist::offer::words(b[33]), c[0], c[1], c[2], c[3]));
+                                }
+                                crate::session::ring();
                             }
                             o.state = b[32];
                             o.why = b[33];
@@ -8753,7 +8765,19 @@ fn el0_trap(f: &mut Frame) -> u64 {
                 // WHY the length: the buffer is the caller's; it holds the capsule's address coming in and the record going out, written whole.
                 3 if stow(f.x[1]) && f.x[3] >= HOST_RECORD as u64 => {
                     let b = p.read(f.x[2], 32);
-                    match offer.as_ref().filter(|o| o.capsule[..] == b[..] && !ferros_kist::offer::finished(o.state)).and_then(|o| o.host) {
+                    let live = offer.as_ref().filter(|o| o.capsule[..] == b[..] && !ferros_kist::offer::finished(o.state));
+                    // A fleet session's offer: 2 with the asker's device key written first in the buffer while the session's gate stands, 3 once it has closed (the stower refuses it).
+                    if let Some(key) = live.and_then(|o| o.session) {
+                        if session_allowed() {
+                            let mut out = [0u8; HOST_RECORD];
+                            out[..32].copy_from_slice(&key);
+                            p.write(f.x[2], &out);
+                            2
+                        } else {
+                            3
+                        }
+                    } else {
+                    match live.and_then(|o| o.host) {
                         Some(key) => match hosts().iter().find(|h| h.key == key) {
                             Some(h) => {
                                 // The name is at most `NAME_MAX` bytes: only `admit_check` and the settings reader put one in the list, and both hold it to `name_ok`.
@@ -8767,6 +8791,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
                             None => 1,
                         },
                         None => NOTHING,
+                    }
                     }
                 }
                 _ => ERR,
@@ -9186,6 +9211,8 @@ fn el0_trap(f: &mut Frame) -> u64 {
                             let n = m.len() as u64;
                             p.write(f.x[1], m);
                             s.from_cable.pop_front();
+                            // A host's next document may be held for this one to be taken (service.rs `session_write_waits`): the service loop looks now, not at its next event.
+                            crate::machine::wake();
                             n
                         }
                         Some(m) => m.len() as u64,
@@ -9207,6 +9234,47 @@ fn el0_trap(f: &mut Frame) -> u64 {
                             0
                         } else {
                             ERR
+                        }
+                    }
+                    // A part of a kist a verified session asked this device to stow (session.rs has the form): one at a time, [1] while the last is on its way into the vault, as op 6 holds the cable to one.
+                    // WHY the length: the part is the caller's; its head is 41 bytes and a part carries at least one byte after it. PROOF: `stow_part` indexes the head.
+                    8 if present && f.x[2] > 41 => {
+                        if s.stow_carrying() {
+                            1
+                        } else if unsafe { (*(&raw const OFFER)).as_ref() }.is_some_and(|o| !ferros_kist::offer::finished(o.state)) {
+                            // Another kist is offered and not ended (the cable's, or this session's last): nothing of a new one is taken meanwhile, as the cable's offer is held.
+                            ERR
+                        } else {
+                            let operator: [u8; 32] = p.read(f.x[3], 32).try_into().unwrap();
+                            match p.message(f.x[1], f.x[2] as usize) {
+                                Some(part) => {
+                                    if s.stow_part(part, operator) {
+                                        0
+                                    } else {
+                                        ERR
+                                    }
+                                }
+                                None => ERR,
+                            }
+                        }
+                    }
+                    // Where the stow of the capsule at x1 stands: its stage, and once offered the offer's state, why and flags as the stower last told them (gone when another offer replaced it).
+                    9 => {
+                        let c = p.read(f.x[1], 32);
+                        match s.stow.as_ref().filter(|w| w.capsule[..] == c[..]) {
+                            Some(w) if w.stage == crate::session::stow::OFFERED => {
+                                let o = unsafe { (*(&raw const OFFER)).as_ref() }.filter(|o| o.capsule[..] == c[..] && o.session.is_some());
+                                let (state, why, flags) = o.map_or((ferros_kist::offer::GONE, 0, 0), |o| (o.state, o.why, o.flags));
+                                // The offer's end said as a stage of the stow, so the identity service needs none of the stower's numbers: stowed, or ended any other way.
+                                let stage = match state {
+                                    ferros_kist::offer::STOWED => crate::session::stow::STOWED,
+                                    s if ferros_kist::offer::finished(s) => crate::session::stow::ENDED,
+                                    _ => w.stage,
+                                };
+                                stage as u64 | (state as u64) << 8 | (why as u64) << 16 | (flags as u64) << 24
+                            }
+                            Some(w) => w.stage as u64,
+                            None => NOTHING,
                         }
                     }
                     _ => ERR,
@@ -12199,6 +12267,9 @@ pub struct Offer {
     /// The admitted computer that signed it (settings.rs `HOSTS`, ferros_kist::host; docs/KISTS.md "A signed offer"), its key: set only after `host_offer_signer` verified the signed document for this capsule, this length and the device's challenge. None for an offer not signed, which waits on the person's tap as before.
     /// The stower asks for it (SYS_OFFER op 3), answered only while that key is still in the live list.
     pub host: Option<[u8; 32]>,
+    /// The device a verified fleet session asked from (session.rs op 8; docs/FLEET-SESSION.md "The stow verb"), its key as the identity service proved it: None for an offer off the cable.
+    /// The stower asks for it (SYS_OFFER op 3), answered only while device remote control is on and the person present.
+    pub session: Option<[u8; 32]>,
 }
 static mut OFFER: Option<Offer> = None;
 
@@ -12213,7 +12284,29 @@ pub fn offer_put(capsule: [u8; 32], len: u64, host: Option<[u8; 32]>) -> Result<
         if host.is_some_and(|key| !hosts().iter().any(|h| h.key == key)) {
             return Err("the computer that signed the offer is no longer admitted");
         }
-        *o = Some(Offer { capsule, len, state: ferros_kist::offer::OFFERED, why: 0, flags: 0, host });
+        *o = Some(Offer { capsule, len, state: ferros_kist::offer::OFFERED, why: 0, flags: 0, host, session: None });
+        bell_count(BELL_OFFERS);
+        Ok(())
+    })
+}
+
+/// Whether a fleet session may act on this device now: its person present and device remote control on (settings.rs `REMOTE_CONTROL`), the gate SYS_SESSION's ops hold.
+fn session_allowed() -> bool {
+    crate::kvault::PERSON.load(core::sync::atomic::Ordering::Acquire) && crate::settings::REMOTE_CONTROL.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// `offer_put` for a capsule a verified fleet session carried in (session.rs op 8): offered as the session's, which the stower stows with no tap or refuses. `operator` is the asker's device key.
+/// Err while another offer has not ended, or when the session's gate has closed since its last part (the person left, device remote control went off).
+pub fn offer_put_session(capsule: [u8; 32], len: u64, operator: [u8; 32]) -> Result<(), &'static str> {
+    with_lock(|| {
+        let o = unsafe { &mut *(&raw mut OFFER) };
+        if o.as_ref().is_some_and(|o| !ferros_kist::offer::finished(o.state)) {
+            return Err("another kist is offered and waiting on the person");
+        }
+        if !session_allowed() {
+            return Err("device remote control went off, or the person left");
+        }
+        *o = Some(Offer { capsule, len, state: ferros_kist::offer::OFFERED, why: 0, flags: 0, host: None, session: Some(operator) });
         bell_count(BELL_OFFERS);
         Ok(())
     })
@@ -12321,7 +12414,7 @@ pub fn host_note_due() -> bool {
     HOST_NOTE_DUE.load(core::sync::atomic::Ordering::Acquire)
 }
 
-/// The notes waiting, taken: each a capsule stowed with no tap and the name of the computer that signed its offer. Takes the kernel lock.
+/// The notes waiting, taken: each a capsule stowed with no tap and the note's words, which say who sent it (an admitted computer, or the person's device over a fleet session). Takes the kernel lock.
 pub fn host_notes_take() -> Vec<([u8; 32], alloc::string::String)> {
     with_lock(|| {
         HOST_NOTE_DUE.store(false, core::sync::atomic::Ordering::Release);
