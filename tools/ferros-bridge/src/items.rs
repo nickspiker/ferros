@@ -134,6 +134,41 @@ fn usage() -> ! {
     std::process::exit(1)
 }
 
+/// Whether the file at `path` is the body `c` describes.
+/// A value's body: its length and its BLAKE3 are the card's, hashed as it is read (a body can be larger than this computer's memory).
+/// A single-copy clip's body (`c.extent`): the card's hash is of the clip's closing generation alone, as the recorder's seal and the vault's recoverer both record it (crates/clip `seal_clip`, payloads/vault `recover_clip`), so the clip is opened as a closed one, every frame checked against its own hash in the chain, and the bytes from the frames' end to the file's end hashed against the card.
+fn kept_whole(path: &std::path::Path, c: &ferros_items::Card) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    if file.metadata().map_or(true, |m| m.len() != c.size) {
+        return false;
+    }
+    let from = if c.extent.is_some() {
+        let Ok(r) = vsf::visual::clip::Reader::open(std::fs::File::open(path).unwrap()) else { return false };
+        if r.recovered() || (0..r.frames().len()).any(|k| r.frame(k).is_err()) {
+            return false;
+        }
+        r.end()
+    } else {
+        0
+    };
+    if std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(from)).is_err() {
+        return false;
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+            }
+            Err(_) => return false,
+        }
+    }
+    *hasher.finalize().as_bytes() == c.body
+}
+
 pub async fn cmd_items(args: &[String]) {
     let Some(what) = args.first().map(|s| s.as_str()) else { usage() };
     if what == "kinds" {
@@ -279,7 +314,7 @@ pub async fn cmd_items(args: &[String]) {
                     matched += 1;
                     let name = format!("{:016X}-{}.vsf", c.made, hex(&c.id.as_bytes()[..8]));
                     let path = dir.join(&name);
-                    if std::fs::read(&path).is_ok_and(|b| *blake3::hash(&b).as_bytes() == c.body) {
+                    if kept_whole(&path, c) {
                         there += 1;
                         continue;
                     }
@@ -289,7 +324,6 @@ pub async fn cmd_items(args: &[String]) {
                         eprintln!("{}: {e}", part.display());
                         std::process::exit(1)
                     });
-                    let mut hasher = blake3::Hasher::new();
                     let mut at = 0u64;
                     while at < c.size {
                         // WHY: the last read asks only for what is left of the body.
@@ -299,12 +333,11 @@ pub async fn cmd_items(args: &[String]) {
                             break;
                         }
                         std::io::Write::write_all(&mut file, &buf[..n]).unwrap();
-                        hasher.update(&buf[..n]);
                         at += n as u64;
                     }
                     drop(file);
-                    if at != c.size || *hasher.finalize().as_bytes() != c.body {
-                        eprintln!("{name}: A#{at} of A#{} bytes came, or their BLAKE3 is not the card's; left as {}", c.size, part.display());
+                    if at != c.size || !kept_whole(&part, c) {
+                        eprintln!("{name}: A#{at} of A#{} bytes came, or they are not what the card says; left as {}", c.size, part.display());
                         bad += 1;
                         continue;
                     }
