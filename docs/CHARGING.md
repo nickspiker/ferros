@@ -355,3 +355,20 @@ So the path from that port has about 0.8 Ω in it (5.03 V open, 0.75 to 0.85 V l
 The floor at 4.5 V (CHG_CNFG_12 VCHGIN_REG 0, its lowest) takes about a third more from such a source; Android leaves it at 4.6 V.
 The earlier trial that lowered the limit to "100 mA" and saw VBUS stay at 4625 mV wrote the code without NO_AUTOIBUS, so the chip put its own limit back: that reading meant nothing.
 Cell currents with the panel on, 48 readings each: off +254 mA, on and very dim about +20 mA, white at about half brightness -804 mA.
+
+### The same port thru a ten foot cable (2026-12-26, night)
+The 0.8 Ω above was the cable: forty feet of it (owner: "I swapped out the forty foot cord for a ten footer").
+The same steps on the ten foot cable, the input floor at 4.5 V (set live earlier):
+
+| CHGIN_ILIM | VBUS at the TCPC | CHG_INT_OK | Cell |
+|---|---|---|---|
+| 100 mA | 5000 mV | G#D8 | -493 mA |
+| 200 mA | 4975 mV | G#D8 | -318 mA |
+| 300 mA | 4950 mV | G#D8 | -212 mA |
+| 500 mA | 4900 mV | G#D8 | +36 mA |
+| 700 mA | 4850 mV | G#D8 | +259 mA |
+| 1 A | 4750 mV | G#D8 | +615 mA |
+| 1.5 A | 4625 mV | G#D8 | +1074 mA |
+| 3 A | 4575 mV | G#5C (AICL) | +1314 mA |
+
+About 0.25 Ω in the path now, and the cell charges at 1.3 A with the panel on.
