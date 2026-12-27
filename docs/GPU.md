@@ -465,6 +465,19 @@ The verbs (each refused while a GPU service runs; `diag kill gpu` first):
 - `diag pd cycle gpu`: the crowbar with no service after it; `diag pd words g3d`: the words of Linux's `g3d_save` as they read.
 The boot powers a GPU found down on (`Power::On`) since 2026-12-15.
 
+### 2026-12-26: Linux's saved words, a jumped session against a cold one
+
+The Pro, b217, a session jumped to from Android at 14:46 (owner: "any guesses why Husky GPU bringup got stuck on the last Android jump"): both GPU domains off, no GPU service, the display's notice on the glass, as the boot leaves it by design.
+`diag pd on g3d` by hand there repeated 2026-12-15 exactly: the power-on ran whole, the S2MPU denied and fenced (G#1 both), the service loaded its firmware and "the MCU never raised its global interface" with MMU_IRQ_RAWSTAT G#10000 and nothing latched in the fence.
+Then all 119 distinct words of Linux's `g3d_save` (flexpmu_cal_local_zuma.h: PLLs, the user muxes, muxes, dividers, the gates, every Q-channel control and its DBG_NFO state word) were read there, and again on a cold start thru the bootloader with the GPU service running (b220); both lists are kept under /mnt/Harbor/Android/husky/captures-2026-12-26.
+Every control word reads the same in both: the muxes, the dividers, the gates and all the QCH_CON words (G#2), so the guess that ferros leaves some saved control word unwritten is wrong.
+The PLLs differ only in what their state says (CON1, CON3).
+What differs is ten of the Q-channel state words, G#0 on the jumped session where the cold one reads G#4: GPU, LH_ACEL_SI_D3, PPMU_D3, PPCFW_G3D1, SYSMMU_S0, its PMMU3, and all four SSMT_G3D blocks.
+So after the power-on in a jumped session the stream mapping tables and the SysMMU in front of the GPU's memory links are not in the state a cold start leaves them in, with their controls identical: what they have lost is their own registers, which pd_g3d's power-down clears and which Android's drivers write again at each power-on, and ferros's power-on does not.
+That fits the bus error with nothing latched in the S2MPU, but it is a reading of ten state words whose two values are not decoded; not shown.
+A restart thru the hv's kept seed does not clear the broken state (b218: the S2MPU's deny answered G#E2, no GPU service), so a cold reference needs the bootloader.
+Next, on a jumped session: read the four SSMTs' and the SysMMU's own registers after the power-on against a cold start's, and write back what differs.
+
 ## GPU-cached buffers (2026-12-03)
 
 The owner, 2026-12-03: "build it: ferros needs it, Lumis needs it, Photon will like it when we get to beaming"; and the shape of it: "a stack that the GPU flattens into phases; the CPU can touch them and swap them out but shouldn't actually be in the hot path".
