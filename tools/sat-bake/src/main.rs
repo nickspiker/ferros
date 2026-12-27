@@ -38,10 +38,11 @@ fn main() {
         Some("view") => view(&args[1..]),
         Some("list") => list(&args[1..]),
         Some("day") => day(&args[1..]),
+        Some("blocks") => blocks(&args[1..]),
         Some("disc") => disc(&args[1..]),
         Some("mix") => mix(&args[1..]),
         Some("range") => range(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--picture daylight|emitted|crossover] [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --about LAT LON | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR [--day]\n  sat-bake day --served DIR --lat LAT --lon LON --picture 0|1|2 --px N --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON [--km SPAN] [--picture 0|1|2] --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: VALUE:DARK:BRIGHT, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART)"),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--picture daylight|emitted|crossover] [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --about LAT LON | --all) [--scan START]\n  sat-bake list --cells DIR --out DIR\n  sat-bake blocks --bakes DIR --out DIR [--quantizer Q]\n  sat-bake day --served DIR --lat LAT --lon LON --picture 0|1|2 --px N --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON [--km SPAN] [--picture 0|1|2] --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: VALUE:DARK:BRIGHT, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART)"),
     }
 }
 
@@ -507,8 +508,11 @@ fn mix(args: &[String]) {
 const ICON: usize = 1 << 8;
 /// The bake's own record in its folder.
 const SCAN_FILE: &str = "scan.vsf";
-/// A day, seconds.
+/// A day, and a span of it (owner, 2026-12-26: "a two hour keyframe"), seconds.
 const DAY_S: f64 = 86400.;
+const SPAN_S: f64 = 7200.;
+/// rav1e's quantizer for a block unless `--quantizer` names one (0 the finest, 255 the coarsest): the middle of the three tried on 2026-12-26, where a crop of the crossover picture was hard to tell from the cells.
+const QUANTIZER: usize = 80;
 
 /// A scan's start as NOAA's keys spell it (the year, the day of the year, the hour, minute and second, and tenths; UTC) as Eagle time.
 fn scan_time(start: &str) -> Option<vsf::EagleTime> {
@@ -527,16 +531,7 @@ fn list(args: &[String]) {
     let fields = mahere_tiles::section_fields(&scan, "sat_scan").unwrap_or_else(|| die("scan.vsf holds no sat_scan"));
     let one = |n: &str| fields.get(n).and_then(|v| v.first()).cloned().unwrap_or_else(|| die(format!("scan.vsf: no {n}")));
     let (bird, start, picture) = (one("bird"), one("start"), one("picture"));
-    // `--day`: each face's list is also kept under its hash and named in the face's day (ferros_sat `Day`), for a device that plays the day's scans.
-    let day = args.iter().any(|a| a == "--day");
-    let number = |v: &VsfType| match v {
-        VsfType::u(n, _) => *n,
-        VsfType::u3(n) => *n as usize,
-        VsfType::u4(n) => *n as usize,
-        _ => die("scan.vsf: a bird or a picture that is no number"),
-    };
-    let held = ferros_sat::Picture::from_number(number(&picture)).unwrap_or_else(|| die("scan.vsf: no such picture"));
-    for d in ["cells", "lists", "scans", "days"] {
+    for d in ["cells", "lists"] {
         std::fs::create_dir_all(out.join(d)).unwrap_or_else(|e| die(format!("{d}: {e}")));
     }
     let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap_or_else(|e| die(format!("{}: {e}", dir.display()))).filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
@@ -580,33 +575,6 @@ fn list(args: &[String]) {
         address.extend(face.flatten());
         address.extend(picture.flatten());
         let name = format!("{}.vsf", mahere_tiles::base64url(&address));
-        if day {
-            // The scan's list under its own hash, and the face's day naming it: the list of the newest scan below is then one of many.
-            let hash = blake3::hash(&doc);
-            let hex: String = hash.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-            std::fs::write(out.join("scans").join(format!("{hex}.vsf")), &doc).unwrap_or_else(|e| die(format!("scan's list: {e}")));
-            let at = out.join("days").join(&name);
-            let mut scans: Vec<(VsfType, Vec<u8>)> = std::fs::read(&at).ok().and_then(|d| ferros_sat::Day::parse(&d, number(&bird), f, held)).map_or(Vec::new(), |d| d.scans.into_iter().map(|(s, h)| (s, h.to_vec())).collect());
-            let secs = |s: &VsfType| vsf::EagleTime::new_from_vsf(s.clone()).to_seconds_f64();
-            scans.retain(|(s, _)| *s != start);
-            scans.push((start.clone(), hash.as_bytes().to_vec()));
-            scans.sort_by(|a, b| secs(&a.0).total_cmp(&secs(&b.0)));
-            // A day is the scans of the 24 hours up to its newest: older ones leave it.
-            let newest = scans.last().map_or(0., |(s, _)| secs(s));
-            scans.retain(|(s, _)| newest - secs(s) < DAY_S);
-            let mut s = vsf::VsfSection::new("sat_day");
-            s.add_field("bird", bird.clone());
-            s.add_field("face", face.clone());
-            s.add_field("picture", picture.clone());
-            s.add_field_multi("scans", scans.into_iter().flat_map(|(s, h)| [s, VsfType::hb(h)]).collect());
-            let doc = VsfBuilder::new().add_section_direct(s).build().unwrap_or_else(|e| die(format!("day: {e:?}")));
-            std::fs::write(&at, &doc).unwrap_or_else(|e| die(format!("day: {e}")));
-            // The newest list stays the day's newest scan's: a list of an older scan baked later does not take its place.
-            if newest > secs(&start) {
-                lists += 1;
-                continue;
-            }
-        }
         std::fs::write(out.join("lists").join(name), &doc).unwrap_or_else(|e| die(format!("list: {e}")));
         lists += 1;
         most = most.max(doc.len());
@@ -614,7 +582,103 @@ fn list(args: &[String]) {
     println!("{cells} cells, {bytes} bytes in all; {lists} faces' lists, the longest {most} bytes; under {}", out.display());
 }
 
-/// A served day as a device plays it (the puck's loader, on the host): every scan the day names, from the newest back, gathered by its hash and cut to a frame by the view's map (ferros_sat `gather_scan`, `Map::frame`), each written under `--out` as `view` writes, named by its place in the day from 0, the oldest.
+/// A day of bakes as what a device plays (ferros_sat `block`, `Spans`): `--bakes` holds one folder a scan and picture, each as `bake` wrote it; under `out`, `blocks/` holds each cell's scans of each span of two hours as one block (an AV1 stream, the scans coded against each other), named by the BLAKE3 of its document, and `spans/` one document a face and picture naming every span's blocks, oldest first.
+/// A span is two hours of Eagle time counted from its epoch, so every bake of the same scans cuts them alike; the day is the spans within 24 hours of the newest scan's.
+/// The span still filling is written as it stands (its scans so far, whole): scans added to it one at a time, each coded against the last, are not built.
+fn blocks(args: &[String]) {
+    let dir = PathBuf::from(arg(args, "--bakes").unwrap_or_else(|| die("--bakes DIR")));
+    let out = PathBuf::from(arg(args, "--out").unwrap_or_else(|| die("--out DIR")));
+    let quantizer = num(args, "--quantizer").map_or(QUANTIZER, |q| q as usize);
+    for d in ["blocks", "spans"] {
+        std::fs::create_dir_all(out.join(d)).unwrap_or_else(|e| die(format!("{d}: {e}")));
+    }
+    let number = |v: &VsfType| match v {
+        VsfType::u(n, _) => *n,
+        VsfType::u3(n) => *n as usize,
+        VsfType::u4(n) => *n as usize,
+        _ => die("scan.vsf: a bird or a picture that is no number"),
+    };
+    let secs = |s: &VsfType| vsf::EagleTime::new_from_vsf(s.clone()).to_seconds_f64();
+    // Every bake: its bird, its picture, its start and its folder.
+    let mut bakes: Vec<(usize, usize, VsfType, PathBuf)> = Vec::new();
+    for e in std::fs::read_dir(&dir).unwrap_or_else(|e| die(format!("{}: {e}", dir.display()))).filter_map(|e| e.ok()) {
+        let Ok(scan) = std::fs::read(e.path().join(SCAN_FILE)) else { continue };
+        let fields = mahere_tiles::section_fields(&scan, "sat_scan").unwrap_or_else(|| die(format!("{}: scan.vsf holds no sat_scan", e.path().display())));
+        let one = |n: &str| fields.get(n).and_then(|v| v.first()).cloned().unwrap_or_else(|| die(format!("scan.vsf: no {n}")));
+        bakes.push((number(&one("bird")), number(&one("picture")), one("start"), e.path()));
+    }
+    bakes.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(secs(&a.2).total_cmp(&secs(&b.2))));
+    let (mut written, mut bytes, mut docs) = (0usize, 0usize, 0usize);
+    // One bird and picture at a time: its bakes are one run of the sorted list.
+    for group in bakes.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        let (bird, picture) = (group[0].0, ferros_sat::Picture::from_number(group[0].1).unwrap_or_else(|| die("scan.vsf: no such picture")));
+        let newest = secs(&group.last().unwrap().2);
+        // The day's spans, each the bakes whose starts fall in the same two hours.
+        let day: Vec<_> = group.iter().filter(|b| newest - secs(&b.2) < DAY_S).collect();
+        let spans: Vec<&[&(usize, usize, VsfType, PathBuf)]> = day.chunk_by(|a, b| (secs(&a.2) / SPAN_S).floor() == (secs(&b.2) / SPAN_S).floor()).collect();
+        // Each span's blocks, a cell's on every thread: (the span's start, each cell with its block's hash).
+        let made: Vec<(VsfType, Vec<(CellKey, [u8; 32])>)> = spans
+            .iter()
+            .map(|span| {
+                // The cells any scan of the span holds.
+                let mut keys: Vec<CellKey> = span.iter().flat_map(|b| std::fs::read_dir(&b.3).into_iter().flatten().filter_map(|e| CellKey::from_name(&e.ok()?.file_name().into_string().ok()?))).collect();
+                keys.sort_by_key(|k| (k.depth, k.prefix));
+                keys.dedup();
+                let cells: Vec<(CellKey, [u8; 32], usize)> = keys
+                    .par_iter()
+                    .filter_map(|key| {
+                        // The cell as each scan of the span has it; a scan without it is not in the cell's block.
+                        let scans: Vec<(VsfType, ImgCell)> = span.iter().filter_map(|b| Some((b.2.clone(), std::fs::read(b.3.join(key.path())).ok().and_then(|d| decode_cell(&d).ok()).and_then(|c| c.img)?))).collect();
+                        if scans.is_empty() {
+                            return None;
+                        }
+                        let borrowed: Vec<(VsfType, &ImgCell)> = scans.iter().map(|(s, c)| (s.clone(), c)).collect();
+                        let doc = ferros_sat::block::build(bird, picture, *key, &borrowed, quantizer).unwrap_or_else(|e| die(e));
+                        let hash = *blake3::hash(&doc).as_bytes();
+                        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+                        std::fs::write(out.join("blocks").join(format!("{hex}.vsf")), &doc).unwrap_or_else(|e| die(format!("{hex}: {e}")));
+                        Some((*key, hash, doc.len()))
+                    })
+                    .collect();
+                written += cells.len();
+                bytes += cells.iter().map(|c| c.2).sum::<usize>();
+                (span[0].2.clone(), cells.into_iter().map(|(k, h, _)| (k, h)).collect())
+            })
+            .collect();
+        // A face's document: every span, each its start and then the cells of it that touch the face (as `list` sorts a cell onto its faces).
+        for f in 0..mahere_coord::FACE_COUNT {
+            let m = mahere_coord::face_map(f);
+            let mut values: Vec<VsfType> = Vec::new();
+            let mut any = false;
+            for (start, cells) in &made {
+                values.push(start.clone());
+                for (key, hash) in cells {
+                    let (n, (cu, cv)) = (1u64 << key.depth, key.grid());
+                    let (lower, upper) = (cu + cv < n, cu + cv + 2 > n);
+                    if m.diamond == key.diamond() && if m.upper { upper } else { lower } {
+                        values.extend([VsfType::u(key.depth as usize, false), VsfType::wm(vsf::types::WorldCell::from_raw(key.raw())), VsfType::hb(hash.to_vec())]);
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                continue;
+            }
+            let mut s = vsf::VsfSection::new("sat_spans");
+            s.add_field("bird", VsfType::u(bird, false));
+            s.add_field("face", VsfType::u(f, false));
+            s.add_field("picture", VsfType::u(picture as usize, false));
+            s.add_field_multi("spans", values);
+            let doc = VsfBuilder::new().add_section_direct(s).build().unwrap_or_else(|e| die(format!("spans: {e:?}")));
+            std::fs::write(out.join("spans").join(ferros_sat::list_name(bird, f, picture)), &doc).unwrap_or_else(|e| die(format!("spans: {e}")));
+            docs += 1;
+        }
+        println!("GOES-{bird}, the {picture:?} picture: {} scans in {} spans", day.len(), made.len());
+    }
+    println!("{written} blocks, {bytes} bytes in all; {docs} faces' spans; under {}", out.display());
+}
+
+/// A served day as a device plays it (the puck's loader, on the host): every span the day names, from the newest back, its blocks gathered by their hashes and decoded, each scan cut to a frame by the view's map (ferros_sat `gather_span`, `Map::frame`) and written under `--out` as `view` writes, named by its place in the day from 0, the oldest.
 fn day(args: &[String]) {
     let need = |n: &str| num(args, n).unwrap_or_else(|| die(format!("{n} is needed")));
     let root = PathBuf::from(arg(args, "--served").unwrap_or_else(|| die("--served DIR")));
@@ -623,7 +687,7 @@ fn day(args: &[String]) {
     let px = need("--px") as usize;
     let picture = ferros_sat::Picture::from_number(need("--picture") as usize).unwrap_or_else(|| die("--picture: 0 daylight, 1 emitted, 2 crossover"));
     let view = ferros_sat::widest(need("--lat"), need("--lon")).unwrap_or_else(|| die("no bird sees the place well"));
-    let mut days = ferros_sat::Days::of(&view, picture).unwrap_or_else(|| die("no bird sees the place well"));
+    let mut blocks = ferros_sat::Blocks::of(&view, picture).unwrap_or_else(|| die("no bird sees the place well"));
     let (mut asked, mut bytes) = (0usize, 0usize);
     let mut get = |path: &str| {
         let b = std::fs::read(root.join(path)).ok();
@@ -631,18 +695,24 @@ fn day(args: &[String]) {
         bytes += b.as_ref().map_or(0, Vec::len);
         b
     };
-    let starts = days.starts(&view, &mut get);
-    println!("{} scans named", starts.len());
+    let starts = blocks.starts(&view, &mut get);
+    println!("{} spans named", starts.len());
     let t0 = std::time::Instant::now();
     let mut map: Option<(u8, ferros_sat::Map)> = None;
-    let (mut held, mut left) = (0usize, 0usize);
-    for (i, start) in starts.iter().enumerate().rev() {
-        let Some(g) = ferros_sat::gather_scan(&view, px, start, &mut days, &mut get, |_, _| {}).ok().filter(|g| g.failed == 0 && map.as_ref().is_none_or(|(d, _)| *d == g.depth)) else {
+    // Each span's frames, newest span first as the device fetches them; then written oldest first.
+    let mut frames: Vec<Vec<ferros_sat::Frame>> = Vec::new();
+    let mut left = 0usize;
+    for start in starts.iter().rev() {
+        let Some(g) = ferros_sat::gather_span(&view, px, start, &mut blocks, &mut get, |_, _| {}).ok().filter(|g| g.failed == 0 && map.as_ref().is_none_or(|(d, _)| *d == g.depth)) else {
             left += 1;
             continue;
         };
         let (_, map) = map.get_or_insert_with(|| (g.depth, view.map(g.depth)));
-        let frame = map.frame(&g.cells);
+        frames.push(g.scans.iter().map(|(_, cells)| map.frame(cells)).collect());
+    }
+    let took = t0.elapsed().as_millis();
+    let mut held = 0usize;
+    for frame in frames.iter().rev().flatten() {
         let dark = frame.darkness();
         let m = frame.m;
         // The frame's codes as the puck's pixels hold them: each channel's darkness turned back to its gamma 2 tanh code.
@@ -659,12 +729,12 @@ fn day(args: &[String]) {
         let plane = Plane::encoded("display", "view", m, m, Primaries::Vsf, Encoding::Gamma2Tanh, BitPackedTensor::pack(16, vec![3, m, m], &samples));
         let v = Visual { title: format!("satellite {picture:?} picture"), text: "A day's scan seen from straight above, north up.".into(), planes: vec![plane], ..Default::default() };
         let file = v.write().unwrap_or_else(|e| die(format!("visual: {e:?}")));
-        // The name counts in base 36, three places: a day holds 144 scans, and a longer one would only sort out of order.
-        let name: String = [i / 1296 % 36, i / 36 % 36, i % 36].iter().map(|&d| char::from_digit(d as u32, 36).unwrap()).collect();
+        // The name counts in base 36, three places: a day holds under 160 scans, and a longer one would only sort out of order.
+        let name: String = [held / 1296 % 36, held / 36 % 36, held % 36].iter().map(|&d| char::from_digit(d as u32, 36).unwrap()).collect();
         std::fs::write(out.join(format!("{name}.vsf")), &file).unwrap_or_else(|e| die(format!("{name}: {e}")));
         held += 1;
     }
-    println!("{held} frames held, {left} scans left out; {asked} fetches, {bytes} bytes in {} ms; {} bytes a frame held", t0.elapsed().as_millis(), map.as_ref().map_or(0, |(_, m)| 3 * m.m * m.m));
+    println!("{held} frames held, {left} spans left out; {asked} fetches, {bytes} bytes, fetched and decoded in {took} ms; {} bytes a frame held", map.as_ref().map_or(0, |(_, m)| 3 * m.m * m.m));
 }
 
 /// One cell: every texel the mean of sixteen samples of each band's reflectance at the centroids of its grandchild triangles, as Mahere's own imagery bake (`bake_img_filtered`), each sample the scan's nearest; a band with no sample there stays no data (0).

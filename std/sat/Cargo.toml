@@ -1,6 +1,6 @@
 [package]
 name = "ferros-sat"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -38,6 +38,17 @@ mahere-engine = { path = "../../../mahere/crates/mahere-engine" }
 vsf = { version = "0.11", features = ["text"] }
 # A fetched cell is checked against the hash its list names.
 blake3 = "1"
+# A block's stream is read with rav1d (the house's AV1 decoder, as vsf's own planes are), 8 bits only.
+rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8"] }
+# ... and written with rav1e, on the host alone (feature `encode`: tools/sat-bake).
+rav1e = { version = "0.7", default-features = false, features = ["asm", "threading"], optional = true }
+
+[features]
+encode = ["dep:rav1e"]
+
+[patch.crates-io]
+# rav1d spells its types through libc, whose ferros arm lives in this fork (as the icon decoder's and Photon's builds take it).
+libc = { path = "../../forks/libc" }
 
 [profile.release]
 panic = "abort"

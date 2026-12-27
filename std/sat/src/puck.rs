@@ -9,13 +9,13 @@
 //! While a tap's picture is fetched the one on the glass stays up under the deck's loading pie (ferros_glow `pie`, `look`; owner, 2026-12-26: "no text, whatever makes sense for the pie load"): the share of its cells asked for is swept from the top in colour, the rest wears the not-loaded look. A newer scan of the picture shown is fetched with no pie.
 //! Until it has a picture it shows nothing, so its circle keeps the icon its capsule was signed with (owner, 2026-12-24: "icon if nothing has rendered on the puck yet, no text, no grey"): no source, no place yet and a source that does not answer are said on the console only.
 //! Words go on its face in two cases: no satellite sees the place (owner, 2026-12-19: an out-of-coverage message), and a picture already shown is for a place left behind while the source does not answer.
-//! While its circle is large it plays the day (owner, 2026-12-26: "a real 60fps loop"): a thread fetches the day's scans of the picture shown from the newest back (the library's `Days`, `gather_scan`), each held as a frame of its cells' bytes, and the circle shows what is held oldest to newest and round again, 60 scans a second, stepped by the frames the deck shows (`Reel`, `Play`; docs/PUCKS.md "The day's loop").
+//! While its circle is large it plays the day (owner, 2026-12-26: "a real 60fps loop"): a thread fetches the day of the picture shown from its newest span back (the library's `Blocks`, `gather_span`: each cell's two hours one AV1 block), each scan held as a frame of its cells' bytes, and the circle shows what is held oldest to newest and round again, 60 scans a second, stepped by the frames the deck shows (`Reel`, `Play`; docs/PUCKS.md "The day's loop").
 
 use crate::net::Net;
 use ferros_puck::rt::{self, Link};
 use ferros_puck::{call, square, theme, Colour, Writer, LIST_MAX, ONE};
 use ferros_rt::tcp::Ip;
-use ferros_sat::{gather, gather_scan, pixel, source, turned, widest, Days, Frame, Gathered, Picture, Refused};
+use ferros_sat::{gather, gather_span, pixel, source, turned, widest, Blocks, Frame, Gathered, Picture, Refused};
 use vsf::{VsfSection, VsfType};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -138,7 +138,7 @@ static REEL_JOB: Condvar = Condvar::new();
 /// The scans a second the loop plays (the owner's, of the host's clip at 60: "I think that's the right fps too").
 const LOOP_HZ: u64 = 60;
 
-/// The loader's thread: for each job, the day's scans from the newest back, each gathered by its hash (the library's `gather_scan`), cut to a frame and put in the reel, the loop rung for each.
+/// The loader's thread: for each job, the day's spans from the newest back, each span's blocks fetched by their hashes and decoded (the library's `gather_span`), its scans cut to frames and put in the reel, the loop rung for each span.
 /// A day the source does not hold leaves the reel empty, and the circle stays on its still.
 fn loader(base: &'static str) {
     let mut done = 0;
@@ -155,39 +155,43 @@ fn loader(base: &'static str) {
         done = job;
         let began = std::time::Instant::now();
         let mut get = source(base);
-        let Some((view, mut days)) = widest(lat, lon).and_then(|v| Some((v, Days::of(&v, picture)?))) else { continue };
-        let starts = days.starts(&view, &mut get);
-        println!("sat: the day of the {picture:?} picture: A#{} scans named", starts.len());
+        let Some((view, mut blocks)) = widest(lat, lon).and_then(|v| Some((v, Blocks::of(&v, picture)?))) else { continue };
+        let starts = blocks.starts(&view, &mut get);
+        println!("sat: the day of the {picture:?} picture: A#{} spans named", starts.len());
         // Which texel is under each pixel, the same for every scan: worked out at the first one.
         let mut map = None;
-        let (mut held, mut failed, mut bytes) = (0usize, 0usize, 0usize);
+        let (mut held, mut failed, mut bytes, mut cut_ms) = (0usize, 0usize, 0usize, 0u128);
         for start in starts.iter().rev() {
             if REEL.lock().unwrap().job != job {
                 break;
             }
-            let got = gather_scan(&view, d, start, &mut days, |path| {
+            let got = gather_span(&view, d, start, &mut blocks, |path| {
                 let b = get(path);
                 bytes += b.as_ref().map_or(0, Vec::len);
                 b
             }, |_, _| {});
-            // A scan at another depth than the still's would not lie pixel on pixel with the others: left out.
+            // A span at another depth than the still's would not lie pixel on pixel with the others, and one short of a block would show a hole: left out.
             let Some(g) = got.ok().filter(|g| g.depth == depth && g.failed == 0) else {
                 failed += 1;
                 continue;
             };
-            let frame = Arc::new(map.get_or_insert_with(|| view.map(depth)).frame(&g.cells));
-            let at = vsf::EagleTime::new_from_vsf(start.clone()).to_seconds_f64();
+            let cut = std::time::Instant::now();
+            let map = map.get_or_insert_with(|| view.map(depth));
+            let frames: Vec<(f64, Arc<Frame>)> = g.scans.iter().map(|(start, cells)| (vsf::EagleTime::new_from_vsf(start.clone()).to_seconds_f64(), Arc::new(map.frame(cells)))).collect();
+            cut_ms += cut.elapsed().as_millis();
             let mut reel = REEL.lock().unwrap();
             if reel.job != job {
                 break;
             }
-            let i = reel.frames.partition_point(|(t, _)| *t < at);
-            reel.frames.insert(i, (at, frame));
+            held += frames.len();
+            for (at, frame) in frames {
+                let i = reel.frames.partition_point(|(t, _)| *t < at);
+                reel.frames.insert(i, (at, frame));
+            }
             drop(reel);
-            held += 1;
             rt::ring();
         }
-        println!("sat: the day of the {picture:?} picture: A#{held} frames held, A#{failed} scans left out, A#{bytes} bytes in A#{} ms{}", began.elapsed().as_millis(), if REEL.lock().unwrap().job != job { "; given up for another" } else { "" });
+        println!("sat: the day of the {picture:?} picture: A#{held} frames held, A#{failed} spans left out, A#{bytes} bytes, in A#{} ms, A#{cut_ms} of them the map and the frames' cut{}", began.elapsed().as_millis(), if REEL.lock().unwrap().job != job { "; given up for another" } else { "" });
     }
 }
 

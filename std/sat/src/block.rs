@@ -1,0 +1,302 @@
+//! A cell's block: every scan of one cell in one span of the day as one AV1 stream, the scans coded against each other (owner, 2026-12-26: "a two hour keyframe ... encode/decode what we need with the video compress"; a trial).
+//!
+//! - **The document** (`build`, `parse`): a VSF section `sat_block` naming the bird, the picture, the cell (its depth and world cell) and the tone, each scan's start (Eagle time) in the order of the stream's frames, the stream under VSF's code for AV1 (`v`, code `a`), and which texels hold a value.
+//! - **The stream**: one picture a scan and one key frame, the block's first; the others are coded against their neighbours in whatever order the encoder picks, and come back in the scans' order. A picture is the cell's texels as they lie in memory, 2 x `TEX` wide and `TEX` tall, a texel's two triangles side by side, so neighbours in the picture are neighbours on the ground (measured 2026-12-26: a sixth smaller than the two triangle sets stacked).
+//! - **The channels** travel as they are, each at full size, with no colour transform between them: AV1's identity matrix (4:4:4), whose planes are green, blue, red in that order. A cell's channels are three band values, not a colour, and the cells keep them apart the same way.
+//! - **No value** (a cell's byte 0) cannot survive a lossy stream, so the document says which texels hold one: no `mask` when every texel of every scan does, one mask when the scans all lack the same texels, else one a scan. A texel that holds a value comes back as 1 at least.
+//!
+//! `encode` (feature `encode`, rav1e) is the host's; `decode` (rav1d) is the host's and the device's.
+
+use mahere_tiles::{CellKey, ImgCell, TEX, TRI};
+use vsf::VsfType;
+
+/// A picture's width and height: a cell's texels as they lie in memory.
+pub const WIDE: usize = 2 * TEX;
+pub const TALL: usize = TEX;
+
+/// A cell's block read back: the cell, and each scan's start with the cell as that scan had it.
+pub struct Block {
+    pub key: CellKey,
+    pub scans: Vec<(VsfType, ImgCell)>,
+}
+
+/// The block's document from its cell, its scans oldest first and their stream (`encode`).
+#[cfg(feature = "encode")]
+pub fn build(bird: usize, picture: crate::Picture, key: CellKey, scans: &[(VsfType, &ImgCell)], quantizer: usize) -> Result<Vec<u8>, String> {
+    let tone = scans.first().ok_or("a block of no scans")?.1.tone;
+    if scans.iter().any(|(_, c)| c.tone != tone) {
+        return Err("a block's scans are of more than one tone".into());
+    }
+    let cells: Vec<&ImgCell> = scans.iter().map(|(_, c)| *c).collect();
+    let stream = encode(&cells, quantizer)?;
+    // Which texels hold a value, a scan: all three channels, as the paint asks.
+    let held = |c: &ImgCell| -> Vec<u8> { (0..TRI).map(|i| (c.red[i] != 0 && c.green[i] != 0 && c.blue[i] != 0) as u8).collect() };
+    let masks: Vec<Vec<u8>> = cells.iter().map(|c| held(c)).collect();
+    let masks: Vec<Vec<u8>> = if masks.iter().all(|m| m.iter().all(|&b| b == 1)) {
+        Vec::new()
+    } else if masks.iter().all(|m| *m == masks[0]) {
+        vec![masks[0].clone()]
+    } else {
+        masks
+    };
+    let mut s = vsf::VsfSection::new("sat_block");
+    s.add_field("bird", VsfType::u(bird, false));
+    s.add_field("picture", VsfType::u(picture as usize, false));
+    s.add_field("depth", VsfType::u(key.depth as usize, false));
+    s.add_field("cell", VsfType::wm(vsf::types::WorldCell::from_raw(key.raw())));
+    s.add_field("tone", VsfType::u(tone as usize, false));
+    s.add_field_multi("starts", scans.iter().map(|(t, _)| t.clone()).collect());
+    s.add_field("stream", VsfType::v(b'a', stream));
+    if !masks.is_empty() {
+        s.add_field_multi("mask", masks.iter().map(|m| VsfType::p(vsf::types::BitPackedTensor::pack(1, vec![TRI], m))).collect());
+    }
+    vsf::VsfBuilder::new().add_section_direct(s).build().map_err(|e| format!("block: {e:?}"))
+}
+
+/// The block from its document, checked to be the one asked for (its bird, its picture and its cell); None for anything else, a stream that does not decode to as many pictures as it names scans included.
+pub fn parse(doc: &[u8], bird: usize, picture: crate::Picture, key: CellKey) -> Option<Block> {
+    let fields = mahere_tiles::section_fields(doc, "sat_block")?;
+    let number = |n: &str| match fields.get(n)?.first()? {
+        VsfType::u(v, _) => Some(*v),
+        VsfType::u3(v) => Some(*v as usize),
+        VsfType::u4(v) => Some(*v as usize),
+        _ => None,
+    };
+    let VsfType::wm(cell) = fields.get("cell")?.first()? else { return None };
+    // WHY the depth's bound: it is a server's number, and a cell's prefix is a shift by twice it; Mahere's cells end at depth 30. The key's own depth is within it, so one equal to it is too.
+    if number("bird")? != bird || number("picture")? != picture as usize || number("depth")? != key.depth as usize || cell.raw() >> (60 - 2 * key.depth as u32) != key.prefix {
+        return None;
+    }
+    let tone = u8::try_from(number("tone")?).ok()?;
+    let starts = fields.get("starts")?;
+    if starts.is_empty() || !starts.iter().all(|s| matches!(s, VsfType::e(_))) {
+        return None;
+    }
+    let VsfType::v(b'a', stream) = fields.get("stream")?.first()? else { return None };
+    // No mask, one for every scan, or one a scan; each a bit a texel.
+    let masks: Vec<Vec<u8>> = match fields.get("mask") {
+        None => Vec::new(),
+        Some(ms) => ms
+            .iter()
+            .map(|m| match m {
+                VsfType::p(t) if t.bit_depth == 1 && t.shape == [TRI] => Some(t.unpack().into_u64().into_iter().map(|b| b as u8).collect()),
+                _ => None,
+            })
+            .collect::<Option<_>>()?,
+    };
+    if masks.len() > 1 && masks.len() != starts.len() {
+        return None;
+    }
+    let pictures = decode(stream, starts.len())?;
+    let scans = starts
+        .iter()
+        .zip(pictures)
+        .enumerate()
+        .map(|(n, (start, [green, blue, red]))| {
+            let mut c = ImgCell::new();
+            c.tone = tone;
+            let mask = match masks.len() {
+                0 => None,
+                1 => Some(&masks[0]),
+                _ => Some(&masks[n]),
+            };
+            for i in 0..TRI {
+                if mask.is_none_or(|m| m[i] != 0) {
+                    // WHY at least 1: 0 is a cell's word for no value, and a lossy stream may bring a dark texel that holds one back as 0.
+                    (c.red[i], c.green[i], c.blue[i]) = (red[i].max(1), green[i].max(1), blue[i].max(1));
+                }
+            }
+            (start.clone(), c)
+        })
+        .collect();
+    Some(Block { key, scans })
+}
+
+/// The cells of one block, oldest first, as one stream: one key frame and the rest coded against their neighbours, the planes green, blue, red (AV1's identity matrix).
+#[cfg(feature = "encode")]
+pub fn encode(cells: &[&ImgCell], quantizer: usize) -> Result<Vec<u8>, String> {
+    use rav1e::prelude::*;
+    let cfg = EncoderConfig {
+        width: WIDE,
+        height: TALL,
+        bit_depth: 8,
+        chroma_sampling: ChromaSampling::Cs444,
+        pixel_range: PixelRange::Full,
+        color_description: Some(ColorDescription { color_primaries: ColorPrimaries::Unspecified, transfer_characteristics: TransferCharacteristics::Unspecified, matrix_coefficients: MatrixCoefficients::Identity }),
+        still_picture: false,
+        // One key frame, the block's first: no other is asked for or allowed inside it.
+        min_key_frame_interval: cells.len() as u64,
+        max_key_frame_interval: cells.len() as u64,
+        // The encoder may code the pictures out of their order and against later ones; the decoder hands them back in order. Measured on the trial day, 2026-12-26: a block a third smaller than with each picture coded against earlier ones only.
+        low_latency: false,
+        time_base: Rational::new(1, 1),
+        speed_settings: SpeedSettings::from_preset(SPEED),
+        quantizer,
+        min_quantizer: 0,
+        ..Default::default()
+    };
+    let mut ctx: Context<u8> = Config::new().with_encoder_config(cfg).with_threads(1).new_context().map_err(|e| format!("av1: rav1e context: {e}"))?;
+    for cell in cells {
+        let mut frame = ctx.new_frame();
+        for (p, plane) in [&cell.green, &cell.blue, &cell.red].into_iter().enumerate() {
+            frame.planes[p].copy_from_raw_u8(plane, WIDE, 1);
+        }
+        ctx.send_frame(frame).map_err(|e| format!("av1: send_frame: {e}"))?;
+    }
+    ctx.flush();
+    let mut out = Vec::new();
+    loop {
+        match ctx.receive_packet() {
+            Ok(packet) => out.extend_from_slice(&packet.data),
+            Err(EncoderStatus::LimitReached) => break,
+            Err(EncoderStatus::Encoded | EncoderStatus::NeedMoreData) => continue,
+            Err(e) => return Err(format!("av1: encoding: {e:?}")),
+        }
+    }
+    Ok(out)
+}
+
+/// rav1e's speed preset for a block: 6 of its 0 (slowest) to 10.
+#[cfg(feature = "encode")]
+const SPEED: u8 = 6;
+
+/// A block's stream back to its pictures, each its three planes (green, blue, red) of `TRI` bytes; None unless it holds exactly `scans` pictures, every one 8 bits, 4:4:4, `WIDE` by `TALL`.
+pub fn decode(stream: &[u8], scans: usize) -> Option<Vec<[Vec<u8>; 3]>> {
+    use core::ptr::NonNull;
+    use rav1d::include::dav1d::data::Dav1dData;
+    use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dSettings};
+    use rav1d::include::dav1d::headers::DAV1D_PIXEL_LAYOUT_I444;
+    use rav1d::include::dav1d::picture::Dav1dPicture;
+    use rav1d::src::lib::{dav1d_close, dav1d_data_create, dav1d_data_unref, dav1d_default_settings, dav1d_get_picture, dav1d_open, dav1d_picture_unref, dav1d_send_data};
+    // rav1d answers with a negated errno, the host's own; again is 11 on Linux and on ferros (the fork's libc arm).
+    const AGAIN: i32 = -11;
+    let mut settings = core::mem::MaybeUninit::<Dav1dSettings>::uninit();
+    // SAFETY: the pointer is to this frame's own settings, which the call fills whole.
+    unsafe { dav1d_default_settings(NonNull::new(settings.as_mut_ptr()).unwrap()) };
+    let mut settings = unsafe { settings.assume_init() };
+    // One thread and no frame held back: a block is a dozen small pictures, and each is handed out as it is decoded.
+    settings.n_threads = 1;
+    settings.max_frame_delay = 1;
+    // A stream that names a larger picture than a cell's is refused before its planes are made.
+    settings.frame_size_limit = (WIDE * TALL) as u32;
+    let mut ctx: Option<Dav1dContext> = None;
+    // SAFETY: both pointers are to this frame's own values, alive for the call.
+    if unsafe { dav1d_open(NonNull::new(&mut ctx as *mut _), NonNull::new(&settings as *const _ as *mut _)) }.0 < 0 {
+        return None;
+    }
+    let ctx = ctx?;
+    let mut d = Dav1dData::default();
+    // SAFETY: rav1d makes a buffer of the stream's length and gives its start, or null.
+    let data = unsafe { dav1d_data_create(NonNull::new(&mut d), stream.len()) };
+    if data.is_null() {
+        unsafe { dav1d_close(NonNull::new(&mut Some(ctx) as *mut _)) };
+        return None;
+    }
+    // SAFETY: `data` is `stream.len()` bytes rav1d just made, apart from `stream`.
+    unsafe { core::ptr::copy_nonoverlapping(stream.as_ptr(), data, stream.len()) };
+    let mut out: Vec<[Vec<u8>; 3]> = Vec::new();
+    let mut whole = true;
+    // Each round sends what is left and takes one picture; a round that neither takes the stream further nor gives a picture ends it, so a stream that holds too few pictures cannot spin.
+    loop {
+        let before = d.sz;
+        if d.sz > 0 {
+            // SAFETY: the context is open and `d` is the data rav1d made above.
+            let sent = unsafe { dav1d_send_data(Some(ctx), NonNull::new(&mut d)) };
+            if sent.0 < 0 && sent.0 != AGAIN {
+                whole = false;
+                break;
+            }
+        }
+        let mut pic = Dav1dPicture::default();
+        // SAFETY: the context is open and `pic` is this round's own.
+        let got = unsafe { dav1d_get_picture(Some(ctx), NonNull::new(&mut pic)) };
+        if got.0 == AGAIN {
+            // No picture yet: more of the stream next round, or its end.
+            if d.sz == before {
+                break;
+            }
+            continue;
+        }
+        if got.0 != 0 {
+            whole = false;
+            break;
+        }
+        let fits = pic.p.w as usize == WIDE && pic.p.h as usize == TALL && pic.p.bpc == 8 && pic.p.layout == DAV1D_PIXEL_LAYOUT_I444 && out.len() < scans;
+        let planes: Option<Vec<Vec<u8>>> = if fits {
+            (0..3)
+                .map(|p| {
+                    let ptr = pic.data[p]?.as_ptr() as *const u8;
+                    let stride = pic.stride[(p != 0) as usize] as usize;
+                    let mut plane = Vec::with_capacity(TRI);
+                    for y in 0..TALL {
+                        // SAFETY: an 8-bit 4:4:4 picture of the checked width and height holds `TALL` rows of `stride` bytes a plane, each at least `WIDE` samples.
+                        plane.extend_from_slice(unsafe { core::slice::from_raw_parts(ptr.add(y * stride), WIDE) });
+                    }
+                    Some(plane)
+                })
+                .collect()
+        } else {
+            None
+        };
+        // SAFETY: `pic` holds the picture rav1d just gave.
+        unsafe { dav1d_picture_unref(NonNull::new(&mut pic)) };
+        match planes.and_then(|p| <[Vec<u8>; 3]>::try_from(p).ok()) {
+            Some(p) => out.push(p),
+            None => {
+                whole = false;
+                break;
+            }
+        }
+    }
+    // SAFETY: the data and the context are the ones made above, released once.
+    unsafe {
+        dav1d_data_unref(NonNull::new(&mut d));
+        dav1d_close(NonNull::new(&mut Some(ctx) as *mut _));
+    }
+    (whole && out.len() == scans).then_some(out)
+}
+
+#[cfg(all(test, feature = "encode"))]
+mod tests {
+    use super::*;
+
+    /// A block of smooth scans that drift comes back with every scan, each texel near what went in, a texel with no value still none and one with a value never 0.
+    #[test]
+    fn block_round_trip() {
+        let key = CellKey { depth: 2, prefix: 5 };
+        let scan = |n: usize| {
+            let mut c = ImgCell::new();
+            for i in 0..TRI {
+                let (x, y) = ((i % WIDE + 3 * n) as f32, (i / WIDE) as f32);
+                // The first rows hold no value, as a cell at the disc's edge.
+                if i / WIDE >= 16 {
+                    c.red[i] = (128. + 100. * (x / 40.).sin() * (y / 30.).cos()) as u8;
+                    c.green[i] = (128. + 100. * (x / 55.).cos()) as u8;
+                    c.blue[i] = (1. + 2. * (y / 20.).sin().abs()) as u8;
+                }
+            }
+            c
+        };
+        let cells: Vec<ImgCell> = (0..4).map(scan).collect();
+        let starts: Vec<VsfType> = (0..4).map(|n| VsfType::e(vsf::EagleTime::from_seconds_f64(1.8e9 + 600. * n as f64).et_type().clone())).collect();
+        let scans: Vec<(VsfType, &ImgCell)> = starts.iter().cloned().zip(&cells).collect();
+        let doc = build(18, crate::Picture::Emitted, key, &scans, 60).unwrap();
+        assert!(parse(&doc, 19, crate::Picture::Emitted, key).is_none());
+        assert!(parse(&doc, 18, crate::Picture::Emitted, CellKey { depth: 2, prefix: 6 }).is_none());
+        let block = parse(&doc, 18, crate::Picture::Emitted, key).unwrap();
+        assert_eq!(block.scans.len(), 4);
+        for ((start, got), (want_start, want)) in block.scans.iter().zip(&scans) {
+            assert!(start == want_start);
+            let mut worst = 0i32;
+            for i in 0..TRI {
+                assert_eq!(got.red[i] == 0, want.red[i] == 0);
+                assert_eq!(got.blue[i] == 0, want.blue[i] == 0);
+                worst = worst.max((got.red[i] as i32 - want.red[i] as i32).abs()).max((got.green[i] as i32 - want.green[i] as i32).abs());
+            }
+            assert!(worst < 24, "a texel came back {worst} codes off");
+        }
+        // The four scans in one stream weigh less than four times the first alone.
+        let one = build(18, crate::Picture::Emitted, key, &scans[..1], 60).unwrap();
+        assert!(doc.len() < 4 * one.len());
+    }
+}
