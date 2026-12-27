@@ -88,6 +88,8 @@ pub mod caps {
     pub const DIAG: &[u8] = b"ferros.dev.diag";
     /// Memory — read/write MMIO regions.
     pub const MEM: &[u8] = b"ferros.dev.mem";
+    /// Blocks: a logical unit's 4 KiB blocks read as they are, in binary (development builds).
+    pub const BLOCKS: &[u8] = b"ferros.dev.blocks";
     /// Vault — get/put objects.
     pub const STORE: &[u8] = b"ferros.dev.store";
     /// USB — device info, endpoint status.

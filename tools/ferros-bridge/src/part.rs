@@ -1,5 +1,5 @@
 //! `part`: Android's partitions read off the device block for block, for the per-unit backups (persist, efs, efs_backup, modem_userdata, devinfo, the GPTs: keys/<device>/, never in git), read-only.
-//! Every block comes thru the kernel's development `diag lun <lu> <lba> <count>` (service.rs: up to 8 blocks a call, a hex dump of their non-zero 16-byte rows, left out of production builds), so nothing on the device changes and no kernel flash is needed.
+//! Every block comes thru the kernel's development block read (ferros_cable `caps::BLOCKS`, service.rs: binary, any count a call, left out of production builds; the hex dump `diag lun` it replaced went 2026-12-27), so nothing on the device changes and no kernel flash is needed.
 //! The GPT is read and walked here on the host from the same raw blocks, and a dump covers exactly the partition's GPT extent.
 //! The output files hold the device's identity (IMEIs, serials): this prints sizes and places only, never the bytes.
 
@@ -8,8 +8,8 @@ use std::io::Write;
 
 /// A UFS logical block (the LUs on husky and akita are 4 KiB-block LUs; the kernel's dump is of its 4 KiB data buffer).
 const BLOCK: usize = 1 << 12;
-/// Blocks per `diag lun` call: the kernel's own most.
-const PER_CALL: u64 = 1 << 3;
+/// Blocks a call: one UFS run (ferros_hal RUN_MAX), 1 MiB. The kernel takes any count; this is the bridge's step, not a limit of the device's.
+const PER_CALL: u64 = 1 << 8;
 /// LUs the kernel's lookup walks (partfs.rs find): 0 to 7.
 const LUS: u8 = 1 << 3;
 /// GPT header fields (UEFI spec 5.3.2).
@@ -46,71 +46,29 @@ fn le32(b: &[u8], at: usize) -> u64 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as u64
 }
 
-async fn diag(link: &UsbLink, params: &str) -> Result<Vec<u8>, String> {
-    let cmd = crate::build_cmd(ferros_cable::command::caps::DIAG, ferros_cable::Op::Read, params.as_bytes());
+/// Blocks `first..first + count` of LU `lu`, as the kernel's development block read answers them: binary, one status byte and then the blocks (ferros_cable `caps::BLOCKS`, service.rs).
+/// The answer is the device's (external input), so its status and its length are checked: a kernel without the capability refuses the command, and a short answer is an error, never padded.
+async fn blocks(link: &UsbLink, lu: u8, first: u64, count: u64) -> Result<Vec<u8>, String> {
+    let mut params = vec![lu];
+    params.extend_from_slice(&first.to_be_bytes());
+    params.extend_from_slice(&count.to_be_bytes());
+    let cmd = crate::build_cmd(ferros_cable::command::caps::BLOCKS, ferros_cable::Op::Read, &params);
     let c = crate::pt_send(link, &cmd).await?;
     if !c.success {
-        return Err(format!("the device refused `diag {params}`"));
+        return Err(String::from("the device refused the block read: a production kernel, or one from before the binary block read (2026-12-27)"));
     }
-    crate::pt_recv(link).await
-}
-
-fn hexval(c: u8) -> Result<u8, String> {
-    match c {
-        b'0'..=b'9' => Ok(c - b'0'),
-        b'A'..=b'F' => Ok(c - b'A' + 10),
-        _ => Err(format!("not a hex digit in the dump: G#{c:X}")),
+    let mut rep = crate::pt_recv(link).await?;
+    match rep.first().copied() {
+        Some(0) if rep.len() == 1 + count as usize * BLOCK => {
+            rep.remove(0);
+            Ok(rep)
+        }
+        Some(0) => Err(format!("the device answered A#{} bytes for A#{count} blocks", rep.len() - 1)),
+        Some(1) if rep.len() == 9 => Err(format!("LU A#{lu}: the run at LBA A#{} unreadable", u64::from_be_bytes(rep[1..9].try_into().unwrap()))),
+        Some(2) => Err(format!("the device has no memory for A#{count} blocks in one answer: ask for fewer a call")),
+        Some(3) => Err(format!("LU A#{lu} LBA A#{first} count A#{count}: no such blocks (an LU past 7, no blocks, or a block past 2^32)")),
+        _ => Err(String::from("the device's answer to the block read is not in its shape")),
     }
-}
-
-/// Blocks `first..first + count` of LU `lu` (count at most PER_CALL), from the kernel's hex dump.
-/// The dump leaves out all-zero rows, so the buffer starts zeroed; every row the dump has is placed at its offset.
-/// Anything not in the dump's exact shape (an older kernel answering with its boot log, an unreadable block, a block missing) is an error, never a guess.
-async fn blocks(link: &UsbLink, lu: u8, first: u64, count: u64) -> Result<Vec<u8>, String> {
-    let rep = diag(link, &format!("lun {lu} {first} {count}")).await?;
-    let mut out = vec![0u8; count as usize * BLOCK];
-    let mut seen = 0u64;
-    for line in rep.split(|&c| c == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix(b"LBA ") {
-            let s = std::str::from_utf8(rest).map_err(|_| String::from("the dump's LBA line is not text"))?;
-            let lba: u64 = s.split(' ').next().unwrap_or("").parse().map_err(|_| format!("the dump's LBA line has no number: `diag lun` may be missing on this kernel"))?;
-            if lba != first + seen {
-                return Err(format!("the dump gave LBA A#{lba} where A#{} was due", first + seen));
-            }
-            if s.contains("unreadable") {
-                return Err(format!("LU A#{lu} LBA A#{lba} unreadable (four tries on the device)"));
-            }
-            seen += 1;
-            continue;
-        }
-        // A row: "  XXXX: hh hh … hh" (16 bytes), under the last LBA line.
-        // Checked because it is the device's answer (external input): a short or foreign line would otherwise index past the row or the block.
-        if seen == 0 || line.len() != 2 + 4 + 1 + 16 * 3 || &line[0..2] != b"  " || line[6] != b':' {
-            return Err(format!("unexpected line in the dump ({} bytes): `diag lun` may be missing on this kernel", line.len()));
-        }
-        let mut off = 0usize;
-        for &c in &line[2..6] {
-            off = off << 4 | hexval(c)? as usize;
-        }
-        if off & 15 != 0 || off >= BLOCK {
-            return Err(format!("row offset G#{off:X} outside a block"));
-        }
-        let base = (seen as usize - 1) * BLOCK + off;
-        for i in 0..16 {
-            let p = 7 + i * 3;
-            if line[p] != b' ' {
-                return Err(String::from("malformed row in the dump"));
-            }
-            out[base + i] = hexval(line[p + 1])? << 4 | hexval(line[p + 2])?;
-        }
-    }
-    if seen != count {
-        return Err(format!("the dump had A#{seen} of A#{count} blocks"));
-    }
-    Ok(out)
 }
 
 /// Blocks `first..=last` of LU `lu` into `out`, PER_CALL a call, the progress on stderr.
@@ -180,7 +138,7 @@ async fn entries(link: &UsbLink) -> Result<Vec<Entry>, String> {
 fn usage() -> ! {
     eprintln!("Usage: ferros-bridge part list | dump <name> <out> | gpt <lu> <primary-out> <backup-out>");
     eprintln!("  list    every partition on LUs 0-7: LU, first..=last LBA, KiB (the primary GPTs)");
-    eprintln!("  dump    a partition's blocks, exactly its GPT extent, into <out> (read-only; development kernels: `diag lun`)");
+    eprintln!("  dump    a partition's blocks, exactly its GPT extent, into <out> (read-only; development kernels)");
     eprintln!("  gpt     an LU's GPT: LBA 0 to the first usable LBA (protective MBR, header, entries) and the last usable LBA to the backup header");
     std::process::exit(1);
 }

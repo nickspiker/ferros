@@ -3609,6 +3609,7 @@ pub fn run(mut b: Boot) -> ! {
     let cap_spawn = ferros_cable::command::dev_cap(ferros_cable::command::caps::SPAWN);
     let cap_seal = ferros_cable::command::dev_cap(ferros_cable::command::caps::SEAL);
     let cap_mem = ferros_cable::command::dev_cap(ferros_cable::command::caps::MEM);
+    let cap_blocks = ferros_cable::command::dev_cap(ferros_cable::command::caps::BLOCKS);
     let cap_display = ferros_cable::command::dev_cap(ferros_cable::command::caps::DISPLAY);
     let cap_store = ferros_cable::command::dev_cap(ferros_cable::command::caps::STORE);
     // Not a development door (docs/USB.md "Offering a kist"): a production build answers it too.
@@ -4901,43 +4902,6 @@ pub fn run(mut b: Boot) -> ! {
                 // Development tools: not in a production build at all (FERROS_PRODUCTION=1, build.rs), which answers only the plain DIAG below and a reboot.
                 #[cfg(not(ferros_production))]
                 {
-                if cmd.params.starts_with(b"lun ") {
-                    // Hex dump of UFS blocks: `diag lun <lun> <first lba> <count>`, non-zero 16-byte rows only (LU3: devinfo LBA 6, pinfo 8, blenv 10; LU0 partitions at the LBAs `diag ufsdesc` prints) — for finding where the bootloader keeps the active slot besides devinfo (2026-10-17). devinfo carries the device's identity (serials, IMEIs, MACs): don't paste it anywhere.
-                    let mut it = cmd.params[4..].split(|&c| c == b' ').filter_map(|t| core::str::from_utf8(t).ok()?.parse::<u32>().ok());
-                    let (lun, first, count) = (it.next().unwrap_or(3).min(7) as u8, it.next().unwrap_or(6), it.next().unwrap_or(1).min(8));
-                    // Under the UFS lock (process.rs `UFS`), as every UFS command: processes on the other cores drive the flash too (the vault process's blocks, the partitions' readers).
-                    crate::process::UFS.with(|| {
-                        let ufs = ferros_hal::ufs::UfsController::new(0x1320_0000);
-                        let hex = b"0123456789ABCDEF";
-                        for lba in first..first + count {
-                            let mut ok = false;
-                            for _ in 0..4 {
-                                if ufs.read_block_lun(lun, lba) == 0 && ufs.last_response_status() == 0 {
-                                    ok = true;
-                                    break;
-                                }
-                            }
-                            resp.extend_from_slice(alloc::format!("LBA {lba}{}\n", if ok { "" } else { " unreadable" }).as_bytes());
-                            if !ok {
-                                continue;
-                            }
-                            let b = ufs.data_buffer();
-                            for (i, row) in b.chunks(16).enumerate() {
-                                if row.iter().any(|&x| x != 0) {
-                                    resp.extend_from_slice(alloc::format!("  {:04X}:", i * 16).as_bytes());
-                                    for &x in row {
-                                        resp.push(b' ');
-                                        resp.push(hex[(x >> 4) as usize]);
-                                        resp.push(hex[(x & 15) as usize]);
-                                    }
-                                    resp.push(b'\n');
-                                }
-                            }
-                        }
-                    });
-                    queue_pt_response(&mut pt_out_data, &resp);
-                    continue;
-                }
                 if cmd.params.starts_with(b"bootlun ") {
                     // `diag bootlun <1|2>`: write the UFS device's bBootLunEn attribute (1 = Boot LU A, 2 = Boot LU B) and read it back. The ROM boots the bootloader chain from that LU, and the bootloader's "boot slot" follows the LU's letter before devinfo is read (its log: "ufshc: bBootLunEn 0x2" then "boot slot: b"; devinfo's active flag gets re-synced to it). Only 1 or 2 are accepted: 0 disables boot.
                     // Under the UFS lock (process.rs `UFS`), as every UFS command: processes on the other cores drive the flash too (the vault process's blocks, the partitions' readers).
@@ -6979,6 +6943,45 @@ pub fn run(mut b: Boot) -> ! {
                         queue_pt_response(&mut pt_out_data, &rep);
                     }
                 }
+                }
+            } else if cfg!(not(ferros_production)) && cmd.cap == cap_blocks && cmd.op == ferros_cable::Op::Read && cmd.params.len() == 17 {
+                // A development door: compiled out of a production build (its `open` check refuses it there anyway).
+                #[cfg(not(ferros_production))]
+                {
+                // A logical unit's blocks as they are on the flash, in binary (owner, 2026-12-27: "you can pull whatever you want in blocks in whatever size you want in dev builds"; the hex dump `diag lun` this replaces went the same day).
+                // Params [lu:1][first block:8 BE][count:8 BE]; the answer is one status byte and then, at status 0, count x 4 KiB bytes.
+                // Status 1: a run did not read, and its first block follows (8 BE). Status 2: no memory for the count. Status 3: the request names no blocks the flash has.
+                // Read only, under the UFS lock a run (process.rs `ufs_read_run`), so the vault's own block calls go on between runs.
+                let lu = cmd.params[0];
+                let first = u64::from_be_bytes(cmd.params[1..9].try_into().unwrap());
+                let count = u64::from_be_bytes(cmd.params[9..17].try_into().unwrap());
+                let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                // WHY: the three values are the cable's (external input). PROOF: READ(10) carries a 32-bit block address and the LUs are numbered 0 to 7, so a block past 2^32 or an LU past 7 would be cut to another block of another unit and answered as if it were the one asked for; `checked_add` because first and count are any 64-bit values and their sum decides the comparison.
+                let named = lu < 8 && count != 0 && first.checked_add(count).is_some_and(|end| end <= 1 << 32);
+                // WHY: the count is the caller's and the answer is built in the kernel's heap. PROOF: without the fallible reserve a count past the free memory panics the kernel; with it the caller is told (status 2) and asks for less.
+                let bytes = count.checked_mul(1 << 12).and_then(|b| usize::try_from(b).ok()).and_then(|b| b.checked_add(1));
+                if !named {
+                    out.push(3);
+                } else if bytes.is_none_or(|b| out.try_reserve_exact(b).is_err()) {
+                    out.push(2);
+                } else {
+                    out.push(0);
+                    out.resize(bytes.unwrap(), 0);
+                    let mut failed = None;
+                    for (k, run) in out[1..].chunks_mut(ferros_hal::ufs::RUN_MAX << 12).enumerate() {
+                        let at = first + ((k * ferros_hal::ufs::RUN_MAX) as u64);
+                        if !crate::process::ufs_read_run(lu, at as u32, run) {
+                            failed = Some(at);
+                            break;
+                        }
+                    }
+                    if let Some(at) = failed {
+                        out.clear();
+                        out.push(1);
+                        out.extend_from_slice(&at.to_be_bytes());
+                    }
+                }
+                queue_pt_response(&mut pt_out_data, &out);
                 }
             } else if cfg!(not(ferros_production)) && cmd.cap == cap_mem && cmd.op == ferros_cable::Op::Write && cmd.params.len() >= 12 {
                 // A development door: compiled out of a production build (its `open` check refuses it there anyway).

@@ -149,7 +149,7 @@ async fn main() {
         "store" => cmd_store(&args[2..]).await,
         "icon" => cmd_icon(&args[2..]).await,
         "items" => items::cmd_items(&args[2..]).await,
-        // part list | dump <name> <out> | gpt <lu> <primary> <backup>: Android's partitions read block for block thru the development `diag lun`, for the per-unit backups (part.rs).
+        // part list | dump <name> <out> | gpt <lu> <primary> <backup>: Android's partitions read block for block thru the development block read, for the per-unit backups (part.rs).
         "part" => part::cmd(&args[2..]).await,
         "door" => door::cmd(&args[2..]).await,
         // session join | <verb> [--at ADDRESS[:PORT]] [out]: the fleet session, this computer attested as a device of the person's fleet; a production build answers it (session.rs).
