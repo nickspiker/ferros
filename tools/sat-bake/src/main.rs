@@ -4,13 +4,13 @@
 //! The same day: "the standard fix is for you to read Mahere." So the layer is Mahere imagery cells (mahere-tiles `ImgCell`, its tone and its pyramid), one set a bird a scan, and never a grid or a tile of this tool's own.
 //!
 //! `sat-bake bake` reads one full-disk scan from NOAA's public bucket and writes cells; `sat-bake view` draws baked cells top down around a point as a VSF visual, the puck's view, to look at before anything is served or signed.
-//! `sat-bake list` turns a bake into what a device fetches (owner, 2026-12-20: the device asks for a bird and one of the icosahedron's twenty faces, gets that face's list of cell hashes for the current scan, every depth in one list, then fetches cells by hash): each cell's published imagery layer under its BLAKE3, and a list a face.
+//! `sat-bake blocks` turns bakes into what a device fetches (owner, 2026-12-20: the device asks for a bird and one of the icosahedron's twenty faces, gets what that face holds by hash, then fetches by hash): each cell's scans as AV1 blocks and each face's spans naming them. Until 2026-12-27 a `list` command also served each scan as lossless cells; it went with them (owner: "I'd say drop the lossless").
 //! Nothing here signs or uploads: the lists are unsigned until the weather key exists, and they are read from a folder or a server on this machine.
 
 mod goes;
 mod himawari;
 
-use mahere_tiles::{Cell, CellKey, ImgCell, Loss, TEX, cells_covering, decode_cell, img_pyramid, tone, tri_idx, tri_off, write_cell};
+use mahere_tiles::{CellKey, ImgCell, TEX, TRI, cells_covering, img_pyramid, tone, tri_idx, tri_off};
 use rayon::prelude::*;
 use std::path::PathBuf;
 use vsf::VsfType;
@@ -35,13 +35,12 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("bake") => bake(&args[1..]),
         Some("view") => view(&args[1..]),
-        Some("list") => list(&args[1..]),
         Some("day") => day(&args[1..]),
         Some("blocks") => blocks(&args[1..]),
         Some("disc") => disc(&args[1..]),
         Some("mix") => mix(&args[1..]),
         Some("range") => range(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--picture daylight|emitted|crossover] [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --about LAT LON | --all) [--scan START] [--keep DIR]\n  sat-bake list --cells DIR --out DIR\n  sat-bake blocks --bakes DIR --out DIR [--quantizer Q] [--speed S]\n  sat-bake day --served DIR --lat LAT --lon LON --picture 0|1|2 --px N --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON [--km SPAN] [--picture 0|1|2] --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: VALUE:DARK:BRIGHT, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART)"),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--picture daylight|emitted|crossover] [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --about LAT LON | --all) [--scan START] [--keep DIR]\n  sat-bake blocks --bakes DIR --out DIR [--quantizer Q] [--scan-quantizer Q] [--speed S]\n  sat-bake day --served DIR --lat LAT --lon LON --picture 0|1|2 --px N --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON [--km SPAN] [--picture 0|1|2] --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: VALUE:DARK:BRIGHT, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART)"),
     }
 }
 
@@ -151,7 +150,7 @@ fn bake(args: &[String]) {
     let t2 = std::time::Instant::now();
     // Each cell is a file of its own: written on every thread.
     base.par_iter().chain(above.par_iter()).for_each(|(key, img)| {
-        write_cell(&out, *key, &Cell { img: Some(img.clone()), ..Default::default() }, &Loss::LOSSLESS).unwrap_or_else(|e| die(e));
+        write_plain(&out, *key, img);
     });
     println!("the levels above in {} ms, written in {} ms", t2.duration_since(t15).as_millis(), t2.elapsed().as_millis());
     // What was baked, beside the cells: the bird and the scan's start, for the lists.
@@ -529,73 +528,15 @@ const DAY_S: f64 = 86400.;
 const SPAN_S: f64 = 7200.;
 /// rav1e's quantizer for a block unless `--quantizer` names one (0 the finest, 255 the coarsest): the middle of the three tried on 2026-12-26, where a crop of the crossover picture was hard to tell from the cells.
 const QUANTIZER: usize = 80;
+/// rav1e's quantizer for a filling span's scan, a picture on its own: the newest of them is the still picture a person looks at, so it is coded finer than a day's loop that passes at 60 scans a second.
+/// Measured on one scan of a view against its plain cells, mean error in 8-bit display steps for daylight, emitted and crossover (2026-12-27): 80 gave 1.34, 0.83 and 0.96 and showed as bands in smooth sky; 32 gave 0.76, 0.53 and 0.59 for four fifths more bytes; 24 gave 0.63, 0.45 and 0.51 for eleven tenths more.
+const SCAN_QUANTIZER: usize = 1 << 5;
 
 /// A scan's start as NOAA's keys spell it (the year, the day of the year, the hour, minute and second, and tenths; UTC) as Eagle time.
 fn scan_time(start: &str) -> Option<vsf::EagleTime> {
     let n = |a: usize, b: usize| start.get(a..b)?.parse::<u32>().ok();
     let at = chrono::NaiveDate::from_yo_opt(n(0, 4)? as i32, n(4, 7)?)?.and_hms_milli_opt(n(7, 9)?, n(9, 11)?, n(11, 13)?, n(13, 14)? * 100)?;
     Some(vsf::datetime_to_eagle_time(at.and_utc()))
-}
-
-/// A bake's folder as what a device fetches: under `out`, `cells/` holds each cell's published imagery layer (mahere-tiles `publish::split`: green and blue coded against red) named by the BLAKE3 of its bytes, and `lists/` one document a face.
-/// A face's list names every cell of the scan that touches the face, every depth, each as its depth, its world cell and its hash; a cell the diamond's diagonal crosses is on both of its faces' lists.
-/// A list's file name is its bird and face as VSF values spelled base64url, as Mahere names a cell.
-fn list(args: &[String]) {
-    let dir = PathBuf::from(arg(args, "--cells").unwrap_or_else(|| die("--cells DIR")));
-    let out = PathBuf::from(arg(args, "--out").unwrap_or_else(|| die("--out DIR")));
-    let scan = std::fs::read(dir.join(SCAN_FILE)).unwrap_or_else(|e| die(format!("{SCAN_FILE}: {e}")));
-    let fields = mahere_tiles::section_fields(&scan, "sat_scan").unwrap_or_else(|| die("scan.vsf holds no sat_scan"));
-    let one = |n: &str| fields.get(n).and_then(|v| v.first()).cloned().unwrap_or_else(|| die(format!("scan.vsf: no {n}")));
-    let (bird, start, picture) = (one("bird"), one("start"), one("picture"));
-    for d in ["cells", "lists"] {
-        std::fs::create_dir_all(out.join(d)).unwrap_or_else(|e| die(format!("{d}: {e}")));
-    }
-    let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap_or_else(|e| die(format!("{}: {e}", dir.display()))).filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
-    names.sort();
-    let mut faces: Vec<Vec<VsfType>> = vec![Vec::new(); mahere_coord::FACE_COUNT];
-    let (mut cells, mut bytes) = (0usize, 0usize);
-    for name in names {
-        let Some(key) = CellKey::from_name(&name) else { continue };
-        let doc = std::fs::read(dir.join(&name)).unwrap_or_else(|e| die(format!("{name}: {e}")));
-        let layers = mahere_tiles::publish::split(&doc).unwrap_or_else(|e| die(format!("{name}: {e}")));
-        let Some(img) = layers.get(&mahere_tiles::publish::Layer::Img) else { continue };
-        let hash = blake3::hash(img);
-        let hex: String = hash.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-        std::fs::write(out.join("cells").join(format!("{hex}.vsf")), img).unwrap_or_else(|e| die(format!("{hex}: {e}")));
-        cells += 1;
-        bytes += img.len();
-        // The faces the cell touches: its square's least corner under the diagonal u + v = 1 is the lower face, its greatest corner over it the upper.
-        let (n, (cu, cv)) = (1u64 << key.depth, key.grid());
-        let (lower, upper) = (cu + cv < n, cu + cv + 2 > n);
-        for (f, entries) in faces.iter_mut().enumerate() {
-            let m = mahere_coord::face_map(f);
-            if m.diamond == key.diamond() && if m.upper { upper } else { lower } {
-                entries.extend([VsfType::u(key.depth as usize, false), VsfType::wm(vsf::types::WorldCell::from_raw(key.raw())), VsfType::hb(hash.as_bytes().to_vec())]);
-            }
-        }
-    }
-    let (mut lists, mut most) = (0usize, 0usize);
-    for (f, entries) in faces.into_iter().enumerate() {
-        if entries.is_empty() {
-            continue;
-        }
-        let face = VsfType::u(f, false);
-        let mut s = vsf::VsfSection::new("sat_list");
-        s.add_field("bird", bird.clone());
-        s.add_field("face", face.clone());
-        s.add_field("start", start.clone());
-        s.add_field("picture", picture.clone());
-        s.add_field_multi("cells", entries);
-        let doc = VsfBuilder::new().add_section_direct(s).build().unwrap_or_else(|e| die(format!("list: {e:?}")));
-        let mut address = bird.flatten();
-        address.extend(face.flatten());
-        address.extend(picture.flatten());
-        let name = format!("{}.vsf", mahere_tiles::base64url(&address));
-        std::fs::write(out.join("lists").join(name), &doc).unwrap_or_else(|e| die(format!("list: {e}")));
-        lists += 1;
-        most = most.max(doc.len());
-    }
-    println!("{cells} cells, {bytes} bytes in all; {lists} faces' lists, the longest {most} bytes; under {}", out.display());
 }
 
 /// Bakes as what a device plays (ferros_sat `block`, `Spans`): `--bakes` holds one folder a scan and picture, each as `bake` wrote it; under `out`, `blocks/` holds the blocks, each named by the BLAKE3 of its document, and `spans/` one document a face and picture naming every entry's blocks, oldest first.
@@ -607,6 +548,7 @@ fn blocks(args: &[String]) {
     let out = PathBuf::from(arg(args, "--out").unwrap_or_else(|| die("--out DIR")));
     let quantizer = num(args, "--quantizer").map_or(QUANTIZER, |q| q as usize);
     let speed = num(args, "--speed").map_or(ferros_sat::block::SPEED, |s| s as u8);
+    let scan_quantizer = num(args, "--scan-quantizer").map_or(SCAN_QUANTIZER, |q| q as usize);
     // The workers' stacks: rav1e's encode is deep, and a worker that takes another cell's work while it waits stands one encode on another.
     // With the default 2 MiB a whole disc's blocks overflowed the stack (2026-12-27), where a view's 68 cells had not; with 64 MiB the same 23,936 blocks were made.
     rayon::ThreadPoolBuilder::new().stack_size(1 << 26).build_global().unwrap_or_else(|e| die(format!("the workers: {e}")));
@@ -682,12 +624,12 @@ fn blocks(args: &[String]) {
                     .par_iter()
                     .filter_map(|key| {
                         // The cell as each scan of the unit has it; a scan without it is not in the cell's block.
-                        let scans: Vec<(VsfType, ImgCell)> = unit.iter().filter_map(|b| Some((b.2.clone(), std::fs::read(b.3.join(key.path())).ok().and_then(|d| decode_cell(&d).ok()).and_then(|c| c.img)?))).collect();
+                        let scans: Vec<(VsfType, ImgCell)> = unit.iter().filter_map(|b| Some((b.2.clone(), read_plain(&b.3, *key)?))).collect();
                         if scans.is_empty() {
                             return None;
                         }
                         let borrowed: Vec<(VsfType, &ImgCell)> = scans.iter().map(|(s, c)| (s.clone(), c)).collect();
-                        let doc = ferros_sat::block::build(bird, picture, *key, &borrowed, quantizer, speed).unwrap_or_else(|e| die(e));
+                        let doc = ferros_sat::block::build(bird, picture, *key, &borrowed, if open { scan_quantizer } else { quantizer }, speed).unwrap_or_else(|e| die(e));
                         let hash = *blake3::hash(&doc).as_bytes();
                         std::fs::write(out.join("blocks").join(ferros_sat::block_name(&hash)), &doc).unwrap_or_else(|e| die(format!("a block: {e}")));
                         Some((*key, hash, doc.len()))
@@ -800,6 +742,35 @@ fn day(args: &[String]) {
     println!("{held} frames held, {left} spans left out; {asked} fetches, {bytes} bytes, fetched and decoded in {took} ms; {} bytes a frame held", map.as_ref().map_or(0, |(_, m)| 3 * m.m * m.m));
 }
 
+/// A baked cell as the baker keeps it between runs, under its Mahere name in the bake's folder: a VSF document, section `sat_cell`, the tone and the three planes as they lie in memory, a byte a texel, nothing coded.
+/// Until 2026-12-27 a bake wrote Mahere's lossless cells, whose coding and decoding were a third of a scan's work and whose only reader left was `blocks` (owner: "I'd say drop the lossless"); a plain cell is 393 kB where a coded one was about 100.
+fn write_plain(dir: &std::path::Path, key: CellKey, img: &ImgCell) {
+    let mut s = vsf::VsfSection::new("sat_cell");
+    s.add_field("tone", VsfType::u(img.tone as usize, false));
+    for (name, plane) in [("red", &img.red), ("green", &img.green), ("blue", &img.blue)] {
+        s.add_field(name, VsfType::t_u3(vsf::Tensor::new(vec![TRI], plane.clone())));
+    }
+    let doc = VsfBuilder::new().add_section_direct(s).build().unwrap_or_else(|e| die(format!("a cell: {e:?}")));
+    std::fs::write(dir.join(key.path()), doc).unwrap_or_else(|e| die(format!("{}: {e}", key.path())));
+}
+
+/// A cell `write_plain` wrote, None where the folder has none of that key or the file is not one.
+fn read_plain(dir: &std::path::Path, key: CellKey) -> Option<ImgCell> {
+    let fields = mahere_tiles::section_fields(&std::fs::read(dir.join(key.path())).ok()?, "sat_cell")?;
+    let plane = |n: &str| match fields.get(n)?.first()? {
+        VsfType::t_u3(t) if t.shape == [TRI] => Some(t.data.clone()),
+        _ => None,
+    };
+    let tone = match fields.get("tone")?.first()? {
+        VsfType::u(v, _) => u8::try_from(*v).ok()?,
+        VsfType::u3(v) => *v,
+        _ => return None,
+    };
+    let mut cell = ImgCell::new();
+    (cell.red, cell.green, cell.blue, cell.tone) = (plane("red")?, plane("green")?, plane("blue")?, tone);
+    Some(cell)
+}
+
 /// One of a diamond's two faces as a plane: the point of the face at diamond (u, v) is `o + u du + v dv`, and its direction from the Earth's centre is the place's (Mahere's `uv_to_lat_lon` before its normalise and its two inverse functions, which a bake of a hundred million texels has no use for).
 /// Made from Mahere's own `face_map`: each of the face's three vertices has its (u, v) by the map's projective form, and (u, v) is affine on the face's plane, so three points fix the plane's point for any (u, v).
 struct Face {
@@ -895,7 +866,7 @@ fn view(args: &[String]) {
     } else {
         let dir = PathBuf::from(arg(args, "--cells").unwrap_or_else(|| die("--cells DIR or --served DIR")));
         let depth = need("--depth") as u8;
-        let cells = v.cells(px, depth).into_iter().filter_map(|key| Some((key, std::fs::read(dir.join(key.path())).ok().and_then(|b| decode_cell(&b).ok()).and_then(|p| p.img)?))).collect();
+        let cells = v.cells(px, depth).into_iter().filter_map(|key| Some((key, read_plain(&dir, key)?))).collect();
         (depth, cells)
     };
     let lights = v.paint(px, depth, &cells);

@@ -1,10 +1,10 @@
 [package]
 name = "ferros-sat"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "The satellite puck's own code (owner, 2026-12-19 and 2026-12-20): which bird and which face a place is under, a face's list of cell hashes read, the cells a view needs fetched by hash and checked, and the view from straight above painted from them. The host's tools/sat-bake runs this same code against a folder; the puck runs it on the device."
+description = "The satellite puck's own code (owner, 2026-12-19 and 2026-12-20): which bird and which face a place is under, a face's spans read, the blocks a view needs fetched by hash, checked and decoded, and the view from straight above painted from them. The host's tools/sat-bake runs this same code against a folder; the puck runs it on the device."
 
 # Its own workspace, as the other std crates have.
 [workspace]
@@ -34,9 +34,9 @@ mahere-tiles = { path = "../../../mahere/crates/mahere-tiles" }
 mahere-coord = { path = "../../../mahere/crates/mahere-coord" }
 # The fetch: Mahere's plain HTTP client over a platform's dial (its `plain_http`), the same on the host and the device.
 mahere-engine = { path = "../../../mahere/crates/mahere-engine" }
-# The lists are VSF documents; the version Mahere takes.
+# The spans and the blocks are VSF documents; the version Mahere takes.
 vsf = { version = "0.11", features = ["text"] }
-# A fetched cell is checked against the hash its list names.
+# A fetched block is checked against the hash its spans name.
 blake3 = "1"
 # A block's stream is read with rav1d (the house's AV1 decoder, as vsf's own planes are), 8 bits only.
 rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8"] }

@@ -1,9 +1,9 @@
-//! The puck: while its circle is on the glass and a place is kept, the scan's cells around that place fetched (the library's `gather`: the bird and the face from the place, the face's list, each cell by its hash and checked), painted once upright at a pixel a texel, then turned and sized into the square at every change of the circle's view (the library's `turned`), so a pinch or a turn fetches and walks nothing.
+//! The puck: while its circle is on the glass and a place is kept, the newest scan's cells around that place fetched (the library's `gather`: the bird and the face from the place, the face's spans, each cell's newest block by its hash and checked), painted once upright at a pixel a texel, then turned and sized into the square at every change of the circle's view (the library's `turned`), so a pinch or a turn fetches and walks nothing.
 //! The view is the widest the bird's disc holds well (ten degrees inside its limb) with the place in the middle (the library's `widest`; owner, 2026-12-26: "as zoomed out as we can get whilist keeping me center and not going off the disk edge").
 //! A tap goes to the next of the scan's three pictures (the library's `Picture`: daylight, the emitted glow, the crossover; owner, 2026-12-26: "a tap to cycle thru the three views of my location"). Which one is shown is kept in the puck's own domain, and each picture fetched stays held while the puck runs, so going round costs a fetch only the first time.
 //! The place is the kept one every place-bound puck shares the rule of (ferros_puck `rt::place`): a fix only when the person granted GPS, cut to its coarse cell before it is kept; the view is centred on that cell's middle, and nothing finer leaves the process. Nothing of the place is ever said on the console, and so neither the view's width nor its depth, which follow from the place.
 //! What it asks the source for names the bird, the face (one of twenty), the picture and cells of hundreds of km: the source learns the region, never the place.
-//! It asks again only while shown: when the next scan is due (a scan every ten minutes; `AGAIN_S`), paying one list when the scan is still the one held, and after a failure (`RETRY_S`: nothing rings when the network comes back).
+//! It asks again only while shown: when the next scan is due (a scan every ten minutes; `AGAIN_S`), paying one spans document when the scan is still the one held, and after a failure (`RETRY_S`: nothing rings when the network comes back).
 //! The source is the build's (`FERROS_SAT_SOURCE`, `http://host[:port]`): no address is the puck's own until the owner names one, and a build without one says so on the console.
 //! Its place and the network are asked for at the person's tap on its circle while it lacks them (docs/KISTS.md "Asking at use"; owner, 2026-12-26: "Both"): that tap asks and goes no picture on, and a yes reaches the running puck on its rights' bell.
 //! While a tap's picture is fetched the one on the glass stays up under the deck's loading pie (ferros_glow `pie`, `look`; owner, 2026-12-26: "no text, whatever makes sense for the pie load"): the share of its cells asked for is swept from the top in colour, the rest wears the not-loaded look. A newer scan of the picture shown is fetched with no pie.
@@ -73,7 +73,7 @@ fn loading(look: &ferros_glow::look::Tables, picture: &[u64], m: usize, px: &mut
 const AGAIN_S: u64 = 1 << 9;
 /// How long after a failed fetch the next is tried: 2^8 s, the weather puck's.
 const RETRY_S: u64 = 1 << 8;
-/// Where the lists and the cells are, when the build names it.
+/// Where the spans and the blocks are, when the build names it.
 const SOURCE: Option<&str> = option_env!("FERROS_SAT_SOURCE");
 
 /// What is held of the last fetch: the place it was for, what was gathered, and its picture upright, `m` a side.
@@ -308,7 +308,7 @@ pub fn main() {
             (Some(base), Some((lat, lon))) => {
                 let view = widest(lat, lon);
                 let d = v.d as usize;
-                // Held for this place at the depth this size wants: the same scan costs one list.
+                // Held for this place at the depth this size wants: the same scan costs one spans document.
                 let fits = view.is_some_and(|view| per.held.as_ref().is_some_and(|h| h.at == (lat, lon) && view.depth(d, h.g.deepest) == h.g.depth));
                 if now >= per.not_before || per.tried != Some((lat, lon)) || (!fits && !per.refused) {
                     per.tried = Some((lat, lon));
@@ -360,7 +360,7 @@ pub fn main() {
                             per.says = Some(["no satellite", "sees this place"]);
                         }
                         Err(Refused::NoList) => {
-                            println!("sat: no list of the {which:?} picture (A#{} fetches in A#{} ms); again in A#{} s", asked, began.elapsed().as_millis(), RETRY_S);
+                            println!("sat: no spans of the {which:?} picture (A#{} fetches in A#{} ms); again in A#{} s", asked, began.elapsed().as_millis(), RETRY_S);
                             per.not_before = ferros_sys::now() + RETRY_S * ferros_sys::freq();
                             per.refused = true;
                             // A picture held for this place stays up, whatever depth this size wants.

@@ -2,11 +2,10 @@
 //!
 //! - **The bird** (`bird_for`): one bird for a place, never two blended (owner, 2026-12-20: "so we don't have seams between birds"): the nearer of the GOES pair by the angle between the place and the point below each, and none where neither sees the place well (owner, 2026-12-19: "show an out of coverage error for shit like the south pole or japan").
 //! - **The face** (`face_for`): the icosahedron's face the place is on, Mahere's own.
-//! - **The list** (`List::parse`): a face's cells for the current scan, each its depth, its world cell and the BLAKE3 of its published imagery layer.
-//! - **The picture** (`Picture`): which of the pictures a scan is baked into is shown, a daylight one and two of the ground's and the air's own glow; a list is one picture's.
+//! - **The picture** (`Picture`): which of the pictures a scan is baked into is shown, a daylight one and two of the ground's and the air's own glow; a face's spans are one picture's.
 //! - **The view** (`View`): a square of ground seen from straight above its middle, north up; `depth` picks the cells' depth for a square's pixels, `cells` names the cells it touches, `paint` gives each pixel the light of the texel under its centre.
-//! - **The fetch** (`gather`): the list, then each cell the view needs that the list names, by hash, each checked against its hash before it is decoded. How bytes are fetched is the caller's (a folder on the host, the ip server on the device).
-//! - **The day** (`Spans`, `Blocks`, `gather_span`; module `block`): a face's day as spans of two hours, each cell's scans of a span one block (an AV1 stream, the scans coded against each other), named by its hash; one span gathered gives its scans' cells as `gather` gives the newest scan's.
+//! - **The day** (`Spans`, `Blocks`, `gather_span`; module `block`): a face's day as entries, oldest first, each cell's scans of an entry one block (an AV1 stream, the scans coded against each other), named by its hash: a span of two hours that is over is one entry, and the span still filling one entry a scan.
+//! - **The fetch** (`gather`): the newest entry's newest scan, each block the view needs by hash, checked against its hash before it is decoded. How bytes are fetched is the caller's (a folder on the host, the ip server on the device). Until 2026-12-27 it read a list of lossless cells; that reader is gone with what it read (owner: "I'd say drop the lossless").
 //! - **The frame** (`Map`, `Frame`): a scan of a view as its cells' own bytes, three a pixel, the texel under each pixel worked out once a view; what a day of scans is held as and drawn from.
 
 pub mod block;
@@ -90,7 +89,7 @@ pub fn face_for(lat: f64, lon: f64) -> usize {
     (1..mahere_coord::FACE_COUNT).fold(0, |best, f| if dot(f) > dot(best) { f } else { best })
 }
 
-/// A list's address under a server's `lists/`: its bird, face and picture as VSF values spelled base64url, as tools/sat-bake names it.
+/// A face's address under a server's `spans/`: its bird, face and picture as VSF values spelled base64url, as tools/sat-bake names it.
 pub fn list_name(bird: usize, face: usize, picture: Picture) -> String {
     let mut address = VsfType::u(bird, false).flatten();
     address.extend(VsfType::u(face, false).flatten());
@@ -98,59 +97,10 @@ pub fn list_name(bird: usize, face: usize, picture: Picture) -> String {
     format!("{}.vsf", mahere_tiles::base64url(&address))
 }
 
-/// A cell's address under a server's `cells/`: its hash in hex.
-pub fn cell_name(hash: &[u8; 32]) -> String {
-    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{hex}.vsf")
-}
-
-/// A face's list: the scan's start (the VSF value as the list holds it, Eagle time) and each cell with its hash.
-pub struct List {
-    pub start: VsfType,
-    pub cells: Vec<(CellKey, [u8; 32])>,
-}
-
-impl List {
-    /// The list from its document, checked to be the one asked for (its bird, its face and its picture); None for anything else.
-    /// The values are told by their types, never by their place alone: a cell is a depth, then a world cell, then a hash, and an entry short of one of them ends the list as refused.
-    pub fn parse(doc: &[u8], bird: usize, face: usize, picture: Picture) -> Option<List> {
-        let fields = mahere_tiles::section_fields(doc, "sat_list")?;
-        let number = |n: &str| match fields.get(n)?.first()? {
-            VsfType::u(v, _) => Some(*v),
-            VsfType::u3(v) => Some(*v as usize),
-            VsfType::u4(v) => Some(*v as usize),
-            _ => None,
-        };
-        if number("bird")? != bird || number("face")? != face || number("picture")? != picture as usize {
-            return None;
-        }
-        let start = fields.get("start")?.first()?.clone();
-        if !matches!(start, VsfType::e(_)) {
-            return None;
-        }
-        let mut cells = Vec::new();
-        let mut values = fields.get("cells")?.iter();
-        while let Some(first) = values.next() {
-            let depth = match first {
-                VsfType::u(d, _) => *d as u8,
-                VsfType::u3(d) => *d,
-                _ => return None,
-            };
-            let VsfType::wm(cell) = values.next()? else { return None };
-            let VsfType::hb(hash) = values.next()? else { return None };
-            // WHY the depth's bound: it is a server's byte, and a cell's prefix is a shift by twice it; Mahere's cells end at depth 30.
-            if depth > 30 {
-                return None;
-            }
-            cells.push((CellKey { depth, prefix: cell.raw() >> (60 - 2 * depth as u32) }, hash.as_slice().try_into().ok()?));
-        }
-        Some(List { start, cells })
-    }
-}
-
 /// A block's address under a server's `blocks/`: its document's hash in hex (`block`).
 pub fn block_name(hash: &[u8; 32]) -> String {
-    cell_name(hash)
+    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{hex}.vsf")
 }
 
 /// One span of a face's day: its start (Eagle time, the VSF value as held) and each cell that has a block for it, with the BLAKE3 of that block's document.
@@ -238,6 +188,8 @@ impl Blocks {
 /// What a span of a view is painted from: the depth, and each of its scans oldest first, its start and the cells of it.
 pub struct Spanned {
     pub depth: u8,
+    /// The deepest depth the entry names: what `View::depth` is held to.
+    pub deepest: u8,
     pub scans: Vec<(VsfType, Vec<(CellKey, ImgCell)>)>,
     /// The blocks the view touches that the spans name, and of them those that could not be fetched, were not what the spans said or did not decode.
     pub wanted: usize,
@@ -260,7 +212,7 @@ pub fn gather_span(view: &View, px: usize, start: &VsfType, blocks: &mut Blocks,
         }
     }
     let wanted: Vec<_> = view.cells(px, depth).into_iter().filter_map(|key| named.iter().find(|(k, _)| *k == key).map(|(_, hash)| (key, *hash))).collect();
-    let mut out = Spanned { depth, scans: Vec::new(), wanted: 0, failed: 0 };
+    let mut out = Spanned { depth, deepest, scans: Vec::new(), wanted: 0, failed: 0 };
     progress(0, wanted.len());
     let mut held: Vec<block::Block> = Vec::new();
     for (key, hash) in &wanted {
@@ -650,65 +602,40 @@ mod tests {
 pub enum Refused {
     /// No bird sees the place well: the puck says so.
     OutOfCoverage,
-    /// No list of a face the square touches could be fetched, or none was that face's.
+    /// The spans of the face the view's middle is on could not be fetched, were not that face's, or name nothing.
     NoList,
-    /// The list is of the scan the caller already holds: nothing new to fetch.
+    /// The newest entry is the one the caller already holds: nothing new to fetch.
     Same,
 }
 
-/// What a view is painted from: the bird, the scan's start, the depth and the cells of it that were fetched and are what their list says.
+/// What a view is painted from: the bird, the newest entry's start, the depth and the cells of its newest scan that were fetched and are what the spans say.
 pub struct Gathered {
     pub bird: Bird,
+    /// The start of the entry the scan came from: what a later `gather` is told as `unless`.
     pub start: VsfType,
     pub depth: u8,
-    /// The deepest depth the list has: what `View::depth` is held to.
+    /// The deepest depth the entry has: what `View::depth` is held to.
     pub deepest: u8,
     pub cells: Vec<(CellKey, ImgCell)>,
-    /// The cells the view touches that the list names, and of them those that could not be fetched or were not what the list said.
+    /// The blocks the view touches that the entry names, and of them those that could not be fetched or were not what the spans said.
     pub wanted: usize,
     pub failed: usize,
 }
 
-/// Everything a square of `px` pixels needs of one picture, fetched: `get(path)` gives the bytes at a path under the server's root (`lists/...`, `cells/...`) or None.
-/// The depth is the view's own, held to the deepest the list has; a cell is decoded only when its bytes hash to what the list names, so a server can withhold a cell and never swap one.
-/// `unless`: the start of the scan the caller holds for this same view; a list of that scan ends the fetch there (`Refused::Same`), at the cost of the one list.
-/// `progress(done, of)`: how many of the cells the square needs have been asked for, said once the lists are read (0) and after each cell, had or not.
+/// Everything a square of `px` pixels needs of one picture as it is now, fetched: `get(path)` gives the bytes at a path under the server's root (`spans/...`, `blocks/...`) or None.
+/// The newest entry of the face's spans is gathered as any other (`gather_span`) and its newest scan given: while a span fills that entry is one scan, so the fetch is a picture a cell.
+/// `unless`: the start of the entry the caller holds for this same view; spans whose newest entry is that one end the fetch there (`Refused::Same`), at the cost of the one document.
+/// `progress(done, of)`: how many of the blocks the square needs have been asked for, said once the spans are read (0) and after each block, had or not.
 pub fn gather(view: &View, picture: Picture, px: usize, unless: Option<&VsfType>, mut get: impl FnMut(&str) -> Option<Vec<u8>>, progress: impl FnMut(usize, usize)) -> Result<Gathered, Refused> {
     let bird = bird_for(view.lat, view.lon).ok_or(Refused::OutOfCoverage)?;
-    gather_lists(view, bird, px, unless, |face, get| get(&format!("lists/{}", list_name(bird.number, face, picture))).and_then(|d| List::parse(&d, bird.number, face, picture)), &mut get, progress)
-}
-
-/// `gather` over lists however they are named: `lists(face, get)` gives a face's list.
-fn gather_lists(view: &View, bird: Bird, px: usize, unless: Option<&VsfType>, mut lists: impl FnMut(usize, &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Option<List>, get: &mut dyn FnMut(&str) -> Option<Vec<u8>>, mut progress: impl FnMut(usize, usize)) -> Result<Gathered, Refused> {
-    // The middle's face first: its list says how deep the scan goes, and so the view's depth; then the lists of the other faces the square touches at that depth.
-    let mut fetch = |face: usize, get: &mut dyn FnMut(&str) -> Option<Vec<u8>>| lists(face, get);
-    let middle = face_for(view.lat, view.lon);
-    let mut list = fetch(middle, get).ok_or(Refused::NoList)?;
-    if unless == Some(&list.start) {
+    let mut blocks = Blocks { bird, picture, faces: Vec::new() };
+    let start = blocks.starts(view, &mut get).pop().ok_or(Refused::NoList)?;
+    if unless == Some(&start) {
         return Err(Refused::Same);
     }
-    let deepest = list.cells.iter().map(|(k, _)| k.depth).fold(0, |a, d| if d > a { d } else { a });
-    let depth = view.depth(px, deepest);
-    for face in view.faces(px, depth) {
-        if face != middle {
-            // A neighbour's list that cannot be had leaves its part of the square empty; lists of one scan only, so no seam in time crosses the square.
-            if let Some(more) = fetch(face, get).filter(|m| m.start == list.start) {
-                list.cells.extend(more.cells);
-            }
-        }
-    }
-    let mut out = Gathered { bird, start: list.start.clone(), depth, deepest, cells: Vec::new(), wanted: 0, failed: 0 };
-    // The cells the lists name of those the square touches: what is fetched, and the whole the progress is a share of.
-    let named: Vec<_> = view.cells(px, depth).into_iter().filter_map(|key| list.cells.iter().find(|(k, _)| *k == key).map(|(_, hash)| (key, hash))).collect();
-    progress(0, named.len());
-    for (key, hash) in named.iter().copied() {
-        out.wanted += 1;
-        let img = get(&format!("cells/{}", cell_name(hash))).filter(|b| blake3::hash(b).as_bytes() == hash).and_then(|b| mahere_tiles::publish::decode_layers(None, None, Some(&b), None).ok()).and_then(|p| p.img);
-        match img {
-            Some(img) => out.cells.push((key, img)),
-            None => out.failed += 1,
-        }
-        progress(out.wanted, named.len());
-    }
-    Ok(out)
+    let mut span = gather_span(view, px, &start, &mut blocks, &mut get, progress)?;
+    // No scan whole (a block withheld from every one, or none fetched): nothing to paint, and every block wanted counts as failed.
+    let cells = span.scans.pop().map(|(_, cells)| cells);
+    let failed = if cells.is_some() { span.failed } else { span.wanted };
+    Ok(Gathered { bird, start, depth: span.depth, deepest: span.deepest, cells: cells.unwrap_or_default(), wanted: span.wanted, failed })
 }
