@@ -597,7 +597,12 @@ A first try read A#112 packets with no interrupt and never got past the chip's l
 - then, with nothing asking for location, a packet of A#304 bytes about every 0.7 s (not seen; the tree's gps.cfg turns on sensor and context aiding the 8a's lacks), G#02D8 (`49 01 02`) and G#0398 (one changing byte) every A#40 packets or so;
 - with Maps asking (its location button tapped, the provider's request HIGH_ACCURACY at 1 s), no small record that the 8a's session had: what starts navigation on K042 is in a packet over 64 bytes.
 
-So the next step is the AP's larger packets: the hv reading the DMA engine's source address when Linux starts a transfer on the port, and dumping the bytes from there.
+So the next step is the AP's larger packets, the ones Linux sends by DMA (pdma1 at G#1013_0000, a PL330; the port's transmit channel is the one whose destination register reads G#111E_0018).
+Three tries at reading them from the hv that night, none good, the patch kept beside the captures (hv-gnss-tx-attempt.diff):
+- the bytes at the channel's source address as Linux writes the port's mode word: all zeros (the engine has not loaded the new address yet);
+- the bytes before the source address at the port's reset that ends the transfer: no CHPP preamble in them;
+- and any read of the engine while it sleeps is an SError in Linux, which panics (A#78 to A#98 s in, three runs), so a trap on the port alone cannot tell when the engine may be read.
+What is left to try: trap pdma1's own page, where Linux writes the address of each transfer's program, and read the buffer address out of the program in RAM, never touching the engine.
 Keeping the port off DMA (`FERROS_HV_SPI_PIO`: `dma-mode` given another name in that node alone; renamed for every port, Linux falls on a null pointer A#6.8 s in) shows the larger packets whole, but the chip stops answering after the first one sent in 64-byte pieces, so it only shows gnssd's first two records.
 Android's CP on komodo falls about every 90 s on this device (gnssd: "SIT reported CP STATE_CRASH_EXIT"), and gnssd loads the core again each time, which is why every capture begins with a link reset.
 
