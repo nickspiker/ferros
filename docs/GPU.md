@@ -478,6 +478,13 @@ That fits the bus error with nothing latched in the S2MPU, but it is a reading o
 A restart thru the hv's kept seed does not clear the broken state (b218: the S2MPU's deny answered G#E2, no GPU service), so a cold reference needs the bootloader.
 Next, on a jumped session: read the four SSMTs' and the SysMMU's own registers after the power-on against a cold start's, and write back what differs.
 
+A second jumped session the same day (b222) against a cold start (b223):
+- The S2MPU's own words (CTRL0, CFG, the per-VID enables, VERSION, STATUS, NUM_CONTEXT, the valid VIDs, SYNC_COMP, FAULT_STATUS) read the same on both, after the top domain alone, after the whole power-on, and cold. So the S2MPU has not lost what the kernel can read of it, and the reading above of the ten state words stands unproven.
+- The ten state words are not steady before the embedded part is on (top domain only: values from 0 to 7), and after the whole power-on they repeat the first session's pattern.
+- `diag pd words nocl1a`, run for the first time: of the 134 words of Linux's `nocl1a_save`, two differ after the power-on on the jumped session: BUS_COMPONENT_DRCG_EN (G#2642_0104) G#3F where a cold start has 0, and NOCL1A_HCHGEN_CLKMUX_CMUREF (G#2640_0840) 1 where a cold start has 0.
+- So Android leaves the bus block the GPU's four links end in with its components' dynamic clock gating on, where ABL leaves it off, and ferros's power-on writes the GPU's own side of that (G#1EE2_0104, 0) as ABL has it: the two ends of the links disagree. Whether that is the bus error is the next measure, by hand on a jumped session: both words written to their cold values (`ferros-bridge poke`), then `diag pd on g3d`.
+The lists are under /mnt/Harbor/Android/husky/captures-2026-12-26.
+
 ## GPU-cached buffers (2026-12-03)
 
 The owner, 2026-12-03: "build it: ferros needs it, Lumis needs it, Photon will like it when we get to beaming"; and the shape of it: "a stack that the GPU flattens into phases; the CPU can touch them and swap them out but shouldn't actually be in the hot path".
