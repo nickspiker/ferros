@@ -748,7 +748,7 @@ impl Probe {
             );
             // Why its passes drew the screen whole (lumis_core `draw_why`), and those drawn in part.
             use lumis_core::ui::screen::*;
-            println!("lumis: preview, those passes drawn whole for: a new image A#{}, a touch A#{}, a turn A#{}, a calibration or the scale A#{}, the corner pixel A#{}, the histogram A#{}; drawn in part A#{}, among them the level alone A#{}; a new exposure begun A#{}", why[DRAW_WHY_IMAGE], why[DRAW_WHY_TOUCH], why[DRAW_WHY_ROTATION], why[DRAW_WHY_HOLD], why[DRAW_WHY_MAGIC], why[DRAW_WHY_HISTOGRAM], why[DRAW_WHY_PARTIAL], why[DRAW_WHY_LEVEL], why[DRAW_WHY_START]);
+            println!("lumis: preview, those passes drawn whole for: a new image A#{}, a touch A#{}, a turn A#{}, a calibration or the scale A#{}, the corner pixel A#{}, the histogram A#{}, RECORD's words A#{}; drawn in part A#{}, among them the level alone A#{}; a new exposure begun A#{}", why[DRAW_WHY_IMAGE], why[DRAW_WHY_TOUCH], why[DRAW_WHY_ROTATION], why[DRAW_WHY_HOLD], why[DRAW_WHY_MAGIC], why[DRAW_WHY_HISTOGRAM], why[DRAW_WHY_LABEL], why[DRAW_WHY_PARTIAL], why[DRAW_WHY_LEVEL], why[DRAW_WHY_START]);
             *why = [0; DRAW_WHY_COUNT];
             *self = Probe { counter: self.counter, ..Probe::new() };
         }
@@ -2582,9 +2582,11 @@ fn partial_parts(ui: &lumis_core::UserInterface, camera: &[fluor::canvas::PixelR
     // The level indicator's area (lumis_core `level_area`, saved at every whole draw): repainted alone when only the level moved.
     let (x, y, ex, ey) = ui.level_area;
     parts.push(PixelRect::new(x, y, ex, ey));
-    // The progress band: an exposure's, or in RAW video the recording space's (lumis_core draw_progress, from the platform's space words).
-    let space = ui.in_video() && ui.header[lumis_core::shared_memory::VIDEO_SPACE_TOTAL_IDX] > 0;
-    if ui.slider_thickness > 0. && (ui.exposure_time_ms > 0 || space) {
+    // In CLIP the recording space's bar along the top (lumis_core `space_bar_area`; its words are among the counters' rows), and the exposure's progress band in every mode (lumis_core draw_progress).
+    if let Some((x0, y0, x1, y1)) = lumis_core::ui::screen::space_bar_area(ui) {
+        parts.push(PixelRect::new(x0, y0, x1, y1));
+    }
+    if ui.slider_thickness > 0. && ui.exposure_time_ms > 0 {
         // The band is the slider's line widened by its thickness each side, the dot's cup inside it; a float below zero casts to 0, and the host cuts the rect at the frame.
         let t = ui.slider_thickness;
         let (xa, xb) = (ui.slider_start_x.min(ui.slider_end_x), ui.slider_start_x.max(ui.slider_end_x));
@@ -3182,6 +3184,11 @@ impl FluorApp<G2t16> for Lumis {
                 let on_host = planes._own.is_none();
                 let mut layers = planes.layers();
                 layers.develop_on_host = on_host;
+                // RECORD's words moved (STOP and its frames while a clip records, its note, its dropped count): lumis_core asked to draw whole, the controls with it. Read before the draw, not after: a pass for a new image alone redraws only the parts that tick, which hold no button, so the host showing the whole frame showed the old words until a touch (the owner, 2026-12-27: "the frame counter does not increment in video mode unless you touch something").
+                let label_moved = video_label_moved(&mut self.video_label, &mut self.video_drawn, ui);
+                if label_moved {
+                    ui.draw_asked |= 1 << lumis_core::ui::screen::DRAW_WHY_LABEL;
+                }
                 let pass = app::ui_frame_layers(ui, &mut layers, Buttons::default(), gravity.unwrap_or(UPRIGHT), self.finger);
                 ranger_want(ui.focus_visible);
                 if pass.develop.is_some() {
@@ -3210,7 +3217,7 @@ impl FluorApp<G2t16> for Lumis {
                     || before.4
                     || ui.last_touch_valid
                     || self.finger.is_some()
-                    || video_label_moved(&mut self.video_label, &mut self.video_drawn, ui)
+                    || label_moved
                     // A turn of the device: the controls are drawn whole. A level that moved repaints its own area alone (lumis_core `repaint_level`), among the parts (`partial_parts`, `level_area`).
                     || ui.device_rotation != before.5;
                 self.parts.clear();
