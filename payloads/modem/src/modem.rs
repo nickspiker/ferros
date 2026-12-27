@@ -317,6 +317,9 @@ fn power_on(rep: &mut Vec<u8>, watch: bool) {
     ms(10);
     CP_PWR.out(true);
     ms(10);
+    if ferros_sys::komodo() {
+        line(rep, alloc::format!("S5910 on_seq: acknowledged G#{:X} of G#F\n", s5910_on_seq()));
+    }
     NRESET.out(true);
     ms(10);
     CP_WRST_N.out(true);
@@ -2193,6 +2196,109 @@ fn trace_text() -> alloc::string::String {
 fn link_suspends() -> bool {
     !ferros_sys::komodo()
 }
+/// komodo's bit-banged SPMI bus to the CP's chips (its tree's `s5910_bb`: clk gpa3-2, dat gpa3-3 in the alive block, 10 us a half clock), the signalling of Google's `spmi_bit_bang.c` step for step: one register of target `sid` written with the extended long write, true when the target acknowledged.
+/// The chips answer only while the CP's power chip is out of its reset and the CP is not running: the CP is the bus's other master and holds the clock low while it runs (measured 2026-12-27: gpa3-2 driven high read low with the CP up), and a CP that fell takes its chips' power with it.
+fn spmi_write(sid: u32, reg: u32, val: u32) -> bool {
+    const GPA3: usize = GPIO_ALIVE + 0x60;
+    let mode = |pin: u32, out: bool| wr(GPA3, (rd(GPA3) & !(0xF << (pin * 4))) | (out as u32) << (pin * 4));
+    let set = |pin: u32, high: bool| {
+        let v = rd(GPA3 + 4);
+        wr(GPA3 + 4, if high { v | 1 << pin } else { v & !(1 << pin) });
+    };
+    let clk = |h: bool| set(2, h);
+    let dat = |h: bool| set(3, h);
+    let d = || us(10);
+    let pulse = || {
+        clk(true);
+        d();
+        clk(false);
+        d();
+    };
+    // Both lines outputs, low, then the arbitration.
+    set(2, false);
+    mode(2, true);
+    set(3, false);
+    mode(3, true);
+    d();
+    d();
+    dat(true);
+    for _ in 0..5 {
+        d();
+    }
+    pulse();
+    for bit in [false, true] {
+        clk(true);
+        dat(bit);
+        d();
+        clk(false);
+        d();
+    }
+    clk(true);
+    dat(false);
+    mode(3, false);
+    d();
+    clk(false);
+    d();
+    for _ in 0..4 {
+        pulse();
+    }
+    clk(true);
+    set(3, true);
+    mode(3, true);
+    d();
+    clk(false);
+    d();
+    dat(false);
+    // The sequence start.
+    dat(true);
+    d();
+    dat(false);
+    d();
+    // The frames, each with odd parity: the command (12 bits), the address (two bytes), the value.
+    let frame = |data: u32, bits: u32| {
+        let p = (data & ((1 << bits) - 1)).count_ones() + 1 & 1;
+        let v = data << 1 | p;
+        for k in (0..bits + 1).rev() {
+            clk(true);
+            dat(v >> k & 1 != 0);
+            d();
+            clk(false);
+            d();
+        }
+    };
+    frame((sid & 0xF) << 8 | 0x30, 12);
+    frame(reg >> 8 & 0xFF, 8);
+    frame(reg & 0xFF, 8);
+    frame(val & 0xFF, 8);
+    let park = || {
+        clk(true);
+        dat(false);
+        d();
+        mode(3, false);
+        clk(false);
+        d();
+    };
+    park();
+    clk(true);
+    d();
+    clk(false);
+    let ack = rd(GPA3 + 4) & 1 << 3 != 0;
+    d();
+    park();
+    mode(2, false);
+    mode(3, false);
+    ack
+}
+/// The S5910's `on_seq` (komodo's tree: G#211 = G#47, G#236 = G#0E, G#215 = G#7F, G#20E = 0), as Android writes it in every power-on of the CP. A bit for each write acknowledged, the first lowest.
+/// Without it a CP that fell by itself never passes its ROM stage again short of a cold restart; with it the next power-on boots (measured 2026-12-27, docs/oracle/MODEM-BOOT-RECON.md "The S5910's on_seq").
+fn s5910_on_seq() -> u32 {
+    let mut acks = 0;
+    for (k, (reg, val)) in [(0x211, 0x47), (0x236, 0x0E), (0x215, 0x7F), (0x20E, 0x00)].into_iter().enumerate() {
+        acks |= (spmi_write(5, reg, val) as u32) << k;
+    }
+    acks
+}
+
 fn suspend() {
     trace(1);
     AP2CP_WAKEUP.out(false);

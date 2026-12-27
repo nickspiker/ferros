@@ -79,6 +79,7 @@ mod base;
 mod follow;
 mod aoc;
 mod gps;
+mod spmi;
 mod nfc;
 mod bt;
 mod gsa;

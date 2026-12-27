@@ -681,3 +681,43 @@ What is not found: which step of the drop the camped CP cannot take (PME_Turn_Of
 A guess, not measured: a camped CP with its link in L2 enters its deep sleep between paging occasions for the first time, and something that sleep needs is missing on this device.
 The driver now leaves the link up on komodo (`link_suspends`), at the cost of the CP's deep sleep.
 The order of the carrier the CP asks for changes by run (TMO, ATT, VZW): it takes the one it hears best at that moment.
+
+### The drop split: PERST is the step (2026-12-27, night)
+Two more runs of the service on komodo, link drops held off until A#150 s and then made with one step left out:
+
+| Run | The drop | The CP |
+|---|---|---|
+| 5 | whole, but the PHY left powered | woke the link itself four times, A#1147 ms after each drop (once A#593), then fell A#296 ms into the fifth |
+| 6 | whole, but PERST left high | did not fall: PHONE_ACTIVE high at A#268 s, A#117 s into one drop; it raised CP2AP_WAKEUP for nothing after it, not for itself and not in answer to AP2CP_WAKEUP (A#46 sends given up) |
+
+So the PHY's power-down and its reference clock are not it, and with PERST never asserted the CP lives (and takes no further part in the link).
+The camped CP wakes on its own about every 1.15 s when its link is down, and it lives thru some drops and dies in one (the second in run 2, the fifth in run 5).
+Where in a drop the fall comes is not measured: the service saw PHONE_ACTIVE low only at its next pass, up to five seconds on, so the offsets noted that night (A#296, A#996, A#1869 ms) are when it was noticed.
+A healthy CP can be stopped and started again by the driver with no cold restart (killed at A#20 s, started again: registered as before); only a CP that fell by itself fails the ROM stage afterwards.
+
+What Android does that ferros does not, read from its kernel log and komodo's tree: before each CP power-on it writes the S5910's `on_seq` over a bit-banged SPMI bus (`s5910_bb`: clk gpa3-2, dat gpa3-3; the S5910 is target 5, registers G#211 = G#47, G#236 = G#0E, G#215 = G#7F, G#20E = 0), logging the chip's "DCXO LPM mode" as it goes: 1 after a CP has run, 0 after the writes.
+Its writes are refused ("not acked") while the CP is off and taken inside the power-on that follows a crash; its warm reset of the CP's PMIC (target 0, G#675 = G#A1, G#67D = G#BE) is refused each time.
+
+### The S5910's on_seq: a fallen CP starts again (2026-12-27, night)
+The kernel has that bus (`diag spmi`, kernel/src/spmi.rs), and so does the driver (modem.rs `spmi_write`).
+When the chips answer, measured on komodo:
+
+| The CP | A read or write of either chip |
+|---|---|
+| off (the driver killed, PM_WRST_N low) | no answer: zeros, parity bad, nothing acknowledged |
+| running | no answer: it is the bus's other master and holds the clock low (gpa3-2 driven high read low) |
+| just fallen (within A#8 ms, and three minutes on) | no answer: a CP that falls takes its chips' power with it |
+| powered by a start that then failed its ROM stage | answers: S5910 G#211 read G#47 with good parity after the write, the PMIC's G#30E read G#31, all four `on_seq` writes acknowledged |
+
+What `on_seq` does, each case run on a CP made to fall by a link drop:
+
+| After the fall | The next start |
+|---|---|
+| started again, twice, nothing written | failed both times: boot_stage did not reach its end, link up at A#394 ms and no more |
+| `on_seq` written by hand between two starts | booted: ROM done A#528 ms, INIT_END A#2827 ms, registered A#78 s on |
+| the driver's own power-on writing it (below), one start | booted and registered (PS state G#1400000E at A#83 s, G#14000015 at A#88 s), all four writes acknowledged |
+
+So the cold restart a fallen CP needed was this sequence missing, and nothing else.
+The driver writes it on komodo inside `power_on`, after PM_WRST_N and CP_PWR go high and before NRESET and CP_WRST_N: the one place the chips are powered and the CP is not yet running.
+It does not cure the fall itself: with `on_seq` written at power-on and the link dropped from A#150 s the CP fell at A#160 s as before, so `link_suspends` stays false on komodo.
+Not done: the service starting the CP again by itself when PHONE_ACTIVE falls (it still leaves the CP as it is and says so).

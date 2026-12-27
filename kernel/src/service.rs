@@ -5477,6 +5477,23 @@ pub fn run(mut b: Boot) -> ! {
                     queue_pt_response(&mut pt_out_data, &resp);
                     continue;
                 }
+                if let Some(a) = cmd.params.strip_prefix(b"spmi ").and_then(|t| core::str::from_utf8(t).ok()) {
+                    // `diag spmi <target G#> <register G#> [value G#]`: one register of a chip on komodo's bit-banged SPMI bus read, or written when a value is given (spmi.rs: the CP's PMIC is target 0, the S5910 target 5). Bring-up only, and only on komodo: the pins are its tree's.
+                    let t: alloc::vec::Vec<u64> = a.split_whitespace().filter_map(|s| u64::from_str_radix(s.trim_start_matches("G#"), 16).ok()).collect();
+                    match (crate::board::komodo(), t.as_slice()) {
+                        (true, [target, reg]) => {
+                            let (ok, v) = crate::spmi::read(*target as u8, *reg as u16);
+                            resp.extend_from_slice(alloc::format!("spmi target G#{target:X} register G#{reg:X}: G#{v:02X}, parity {}\n", if ok { "good" } else { "bad" }).as_bytes());
+                        }
+                        (true, [target, reg, val]) => {
+                            let ok = crate::spmi::write(*target as u8, *reg as u16, *val as u8);
+                            resp.extend_from_slice(alloc::format!("spmi target G#{target:X} register G#{reg:X} written G#{val:02X}: {}\n", if ok { "acknowledged" } else { "not acknowledged" }).as_bytes());
+                        }
+                        _ => resp.extend_from_slice(b"spmi <target> <register> [value], komodo only\n"),
+                    }
+                    queue_pt_response(&mut pt_out_data, &resp);
+                    continue;
+                }
                 if cmd.params == b"aoc" {
                     // `diag aoc`: the AoC block from the AP (aoc.rs `report`). Its bring-up tools (on, off, peek, boot, log, mmu, fault, services, svc, usf, pins, gpio; gsa, ffa, trusty) went on 2026-11-01: the `sensors` switch starts it.
                     crate::aoc::report(&mut resp);
