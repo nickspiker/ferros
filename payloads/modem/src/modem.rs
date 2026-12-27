@@ -2187,6 +2187,12 @@ fn trace_text() -> alloc::string::String {
 }
 
 /// The CP idle and nothing waiting to go up: AP2CP_WAKEUP low and the link down (s5100_poweroff_pcie: AP2CP_WAKEUP 0, then exynos_pcie_poweroff). The CP raises CP2AP_WAKEUP when it next has something for the AP.
+/// Whether the service drops the link under an idle CP: not on komodo.
+/// Measured there, 2026-12-26: its S5400, once it has a network, resets itself with no word within two seconds of a link drop (PHONE_ACTIVE low A#996 and A#1869 ms after), and with the link never dropped it registered and stayed up for the A#300 s watched; AP2CP_WAKEUP low under a link left up did it no harm (A#23 times, CP up at A#264 s).
+/// The cost is the CP kept from its deep sleep; which step of the drop it cannot take is not found yet (docs/oracle/MODEM-BOOT-RECON.md, "The fall follows the link drop").
+fn link_suspends() -> bool {
+    !ferros_sys::komodo()
+}
 fn suspend() {
     trace(1);
     AP2CP_WAKEUP.out(false);
@@ -3057,7 +3063,7 @@ impl Online {
         let dark = ferros_sys::pref(ferros_sys::PREF_SCREEN_OFF) == 1;
         let mut t = u64::MAX;
         // WHY the mins: the earliest of the deadlines, not a bound on anyone's value.
-        if let (Some(t1), false, true) = (self.idle_since, LINK_DOWN.load(core::sync::atomic::Ordering::Relaxed), self.probe == SERVICE) {
+        if let (Some(t1), false, true) = (self.idle_since, LINK_DOWN.load(core::sync::atomic::Ordering::Relaxed), self.probe == SERVICE && link_suspends()) {
             // Only while the 30 ms are still ahead. Once they have passed, what holds the link up is a ring the CP has not emptied or its wakeup line, and neither changes by the clock: offered as a deadline then, it ended every wait at once.
             // Measured on the Pro, 2026-12-16: A#1478365 passes and as many waits in 64 s with "deadlines due now G#01", the command ring at head 1352 tail 1376 for hours, the A715s busy A#238/256 and the chip at A#72 C with the screen off.
             // The step looks again at every pass an interrupt or a call brings (`service_poll`).
@@ -3091,7 +3097,7 @@ impl Online {
         let home = matches!(self.reg_last[1], Some([1 | 5, ..]));
         let dark = ferros_sys::pref(ferros_sys::PREF_SCREEN_OFF) == 1;
         let mut due = 0;
-        if let (Some(t1), false, true) = (self.idle_since, LINK_DOWN.load(core::sync::atomic::Ordering::Relaxed), self.probe == SERVICE) {
+        if let (Some(t1), false, true) = (self.idle_since, LINK_DOWN.load(core::sync::atomic::Ordering::Relaxed), self.probe == SERVICE && link_suspends()) {
             due |= ((t1 + 30_000 * f / 1_000_000 + 1 <= now) as u32) << 0;
         }
         if self.probe >= 3 {
@@ -3550,7 +3556,7 @@ impl Online {
         if wake {
             self.idle_since = None;
         }
-        if let (Some(t1), false, true) = (self.idle_since, down, self.probe == SERVICE) {
+        if let (Some(t1), false, true) = (self.idle_since, down, self.probe == SERVICE && link_suspends()) {
             let tx_idle = rd(TXQ_HEAD) == rd(TXQ_TAIL) && rd(FMT_TXQ_HEAD) == rd(FMT_TXQ_TAIL) && (0..2usize).all(|q| rd(PP_UL_INFO + 8 + 20 * q + 12) == rd(PP_UL_INFO + 8 + 20 * q + 16));
             if since_us(t1) > 30_000 && tx_idle && !CP2AP_WAKEUP.get() {
                 suspend();

@@ -661,3 +661,23 @@ The kernel's lines each time: `cp_active_handler: new_state = CRASH_EXIT` (PHONE
 The capture of 2026-12-22, before any ferros modem work on this device, holds the same: the ATT file asked at 02:30:18.553, "CP status CRASH" at 02:30:18.856.
 So the fall about 70 s in is not ferros's link suspends or its answers: this device's CP resets itself a quarter second after it takes its carrier file, with no profile on the eUICC, under Android's own stack.
 Why is not known (the CP's reason needs its crash dump, which wants root or a debug build); what Android has that ferros lacks is the recovery, the warm reset and a fresh boot each time.
+
+### The fall follows the link drop (2026-12-26, night)
+The section above is half withdrawn: the fall is this device's under Android too, but it is the link's suspends that bring it on, under both.
+Five runs of the service on komodo, each from a cold start where the CP had fallen before, the carrier file answered whole unless said:
+
+| Run | Link suspends | The carrier read | The CP |
+|---|---|---|---|
+| 0 | as built (30 ms idle) | told not found | fell at 78.0 s, 1.3 s after the read, A#996 ms into a link drop |
+| 1 | none | whole (TMO) | registered at 80 s (PS state G#1400000E then G#14000015), signal reports every 20 s, up at A#300 s when the run was ended |
+| 2 | none until A#150 s, then as built | whole (TMO) | registered at 85 s, fell at 154.0 s: the second drop, A#1869 ms in, CP2AP_WAKEUP never raised |
+| 3 | none; from A#150 s AP2CP_WAKEUP alone goes low at each idle, the link left up | whole (ATT) | registered, the line low A#23 times, up at A#264 s |
+| 4 | none (the komodo gate, as committed) | whole (VZW, twice) | registered at 94 s, up at A#230 s |
+
+So the carrier file's content is not it (run 0), the CP's leave to sleep is not it (run 3), and a link that is never dropped keeps the CP up and registered (runs 1, 3, 4).
+The nineteen drops before the CP had a network did it no harm in run 0; the drops after it had one killed it within two seconds (runs 0, 2).
+Android's kernel log fits: the link resumed (L0) 350 ms before its crash to carry the carrier file, and its driver drops the link again after 30 ms idle.
+What is not found: which step of the drop the camped CP cannot take (PME_Turn_Off and L2, PERST, the PHY's power-down and its reference clock), and why stock Android on this device has the same fall.
+A guess, not measured: a camped CP with its link in L2 enters its deep sleep between paging occasions for the first time, and something that sleep needs is missing on this device.
+The driver now leaves the link up on komodo (`link_suspends`), at the cost of the CP's deep sleep.
+The order of the carrier the CP asks for changes by run (TMO, ATT, VZW): it takes the one it hears best at that moment.
