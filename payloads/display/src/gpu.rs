@@ -1169,8 +1169,18 @@ pub fn fills() -> bool {
     arrows() && unsafe { (*(&raw const CTX)).as_ref().is_some_and(|c| c.dfkernel.is_some()) }
 }
 
-/// A job with the pucks' circles failed (a square the GPU's view did not map: a service from before the pucks' view, which takes op 5 and ignores its pucks, or a slot shrunk under a job): the circles stay on the CPU for the display's life, so a fault is not met again at every frame.
+/// A job with the pucks' circles failed (a square the GPU's view did not map, a slot shrunk under a job, or a job past its guard): the circles show their icons, drawn on the CPU, so a fault is not met again at every frame.
+/// Not for the display's life (owner, 2026-12-28: "Probably bring them back"; husky, 2026-12-27: one job past its guard left fourteen pucks on their icons until the display restarted): after `ARROWS_BACK` composed deck frames they are the GPU's again.
+/// The wait is 2 frames after the first failure and doubles at each failure that follows (`ARROWS_FAILS`) until as many jobs with circles as the last wait have run to their end (`ARROWS_CLEAN`), so a fault that stays is met ever more seldom.
+/// A service from before the pucks' view sets this with no wait, and it stays.
 static ARROWS_FAILED: AtomicBool = AtomicBool::new(false);
+/// The jobs with circles that failed in a row.
+/// No bound on the shift it feeds: the wait before failure n + 1 can be met is 2^n composed frames, so it cannot reach 64 while the device runs.
+static ARROWS_FAILS: AtomicU64 = AtomicU64::new(0);
+/// The composed deck frames left before the circles are the GPU's again, 0 when none is counted.
+static ARROWS_BACK: AtomicU64 = AtomicU64::new(0);
+/// The jobs with circles still to run to their end before `ARROWS_FAILS` is 0 again, 0 when none is counted.
+static ARROWS_CLEAN: AtomicU64 = AtomicU64::new(0);
 
 /// The deck's jobs over a puck's flip are counted apart (`FLIP` set by the caller around them, main.rs): for the flips' kept line (docs/PUCK-LAYERS.md "What is measured").
 pub static FLIP: AtomicBool = AtomicBool::new(false);
@@ -1478,8 +1488,11 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
             return deck_held(Held::Starting, || alloc::string::String::from("the GPU service ended and the display's GPU side is being set up again"));
         }
         let reopened = c.q.reopen();
+        // The circles go to their icons, and come back after twice as many composed frames as the last time (`ARROWS_BACK`).
+        let back = if reach { 1u64 << ARROWS_FAILS.fetch_add(1, Ordering::AcqRel) + 1 } else { 0 };
         if reach {
             ARROWS_FAILED.store(true, Ordering::Release);
+            ARROWS_BACK.store(back, Ordering::Release);
         }
         // Kept in the flash log (`ferros-bridge log kept`), not only said on the console: a production device keeps no console, and this frame is not composed (the release session, 2026-12-09: "make it loud").
         return deck_held(Held::Job, || {
@@ -1489,7 +1502,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
             };
             let mut circles = alloc::string::String::new();
             if reach {
-                circles.push_str("; it composed the pucks' circles: they show their icons for the display's life; its squares:");
+                let _ = core::fmt::Write::write_fmt(&mut circles, format_args!("; it composed the pucks' circles: they show their icons for the next A#{back} composed deck frames, then the GPU is given them again; its squares:"));
                 // Each square the job could read (ordinal 15, 2026-12-09: a fault past a slot's first frame, which no line placed): its slot, where in it, its side, the frames it lies in and the frames the tables map.
                 for n in 0..ni {
                     let e = &table[n * ITEM_WORDS as usize..];
@@ -1501,6 +1514,19 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
             }
             alloc::format!("{} ({why}) over A#{} by A#{} pixels of A#{} phases; the queue opened again: {}{circles}", Held::Job.words(), r.x1 - r.x0, r.y1 - r.y0, (mask & 15).count_ones(), if reopened { "yes" } else { "no" })
         });
+    }
+    if ARROWS_BACK.load(Ordering::Acquire) != 0 {
+        if ARROWS_BACK.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // The wait after a failed job is over: the circles are the GPU's again, and the deck is drawn again whole so each goes to it (puck.rs `arrow`).
+            let fails = ARROWS_FAILS.load(Ordering::Acquire);
+            ARROWS_FAILED.store(false, Ordering::Release);
+            ARROWS_CLEAN.store(1 << fails, Ordering::Release);
+            ferros_sys::console_flash(unsafe { GRANTS }, alloc::format!("display: the pucks' circles are given to the GPU again, after A#{fails} failed jobs in a row with them\n").as_bytes());
+            crate::puck::redraw(1);
+        }
+    } else if reach && ARROWS_CLEAN.load(Ordering::Acquire) != 0 && ARROWS_CLEAN.fetch_sub(1, Ordering::AcqRel) == 1 {
+        // As many jobs with circles done as the wait was: the fault is taken to be gone, and the next failure waits its two frames again.
+        ARROWS_FAILS.store(0, Ordering::Release);
     }
     deck_taken();
     // The first deck frame the GPU composed since the display started, said once: the console's own time beside it is when the deck first had pixels in a phase (measuring the boot, owner 2026-12-11: "We're way over 1s from boot to deck"). The layer shows that phase at its next flip.
