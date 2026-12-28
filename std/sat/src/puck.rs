@@ -3,7 +3,7 @@
 //! A tap goes to the next of the scan's three pictures (the library's `Picture`: daylight, the emitted glow, the crossover; owner, 2026-12-26: "a tap to cycle thru the three views of my location"). Which one is shown is kept in the puck's own domain, and each picture fetched stays held while the puck runs, so going round costs a fetch only the first time.
 //! The place is the kept one every place-bound puck shares the rule of (ferros_puck `rt::place`): a fix only when the person granted GPS, cut to its coarse cell before it is kept; the view is centred on that cell's middle, and nothing finer leaves the process. Nothing of the place is ever said on the console, and so neither the view's width nor its depth, which follow from the place.
 //! What it asks the source for names the bird, the face (one of twenty), the picture and cells of hundreds of km: the source learns the region, never the place.
-//! It asks again only while shown: when the next scan is due (a scan every ten minutes; `AGAIN_S`), paying one spans document when the scan is still the one held, and after a failure (`RETRY_S`: nothing rings when the network comes back).
+//! It asks again only while shown: when the next scan is due (a scan every ten minutes; `AGAIN_S`), paying one spans document when the scan is still the one held, and after a failure (`RETRY_S`, or at once when the circle comes back onto the glass: nothing rings when the network comes back).
 //! The source is the build's (`FERROS_SAT_SOURCE`, `http://host[:port]`): no address is the puck's own until the owner names one, and a build without one says so on the console.
 //! Its place and the network are asked for at the person's tap on its circle while it lacks them (docs/KISTS.md "Asking at use"; owner, 2026-12-26: "Both"): that tap asks and goes no picture on, and a yes reaches the running puck on its rights' bell.
 //! While a tap's picture is fetched the one on the glass stays up under the deck's loading pie (ferros_glow `pie`, `look`; owner, 2026-12-26: "no text, whatever makes sense for the pie load"): the share of its cells asked for is swept from the top in colour, the rest wears the not-loaded look. A newer scan of the picture shown is fetched with no pie.
@@ -249,6 +249,8 @@ pub fn main() {
     let look = ferros_glow::look::Tables::fill(&mut look_light, &mut look_code);
     // Whether a square has ever been shown: until one is, the circle is the capsule's icon and stays so.
     let mut shown = false;
+    // Whether the circle was on the glass at the last look.
+    let mut on = false;
     // The view last drawn, and whether what it shows has changed since.
     let (mut drawn, mut dirty) = (None, true);
     // What the console was last told of the puck's state (on the glass, a place kept): said again only when it changes, and never where the place is.
@@ -289,9 +291,14 @@ pub fn main() {
         }
         if !v.shown || v.d == 0 {
             // Off the glass it fetches and draws nothing; the next view rings.
+            on = false;
             rt::wait_ticks(seen, u64::MAX);
             continue;
         }
+        // The circle has just come onto the glass: a person opened it, and a fetch that failed before is asked again now and not when its wait ends.
+        // Seen on the Pro, 2026-12-27: the puck's first fetch a restart, 22.8 s after it, failed in 0 ms with no link up yet, and the circle opened a minute later kept its icon for the rest of the 256 s.
+        let came = !on;
+        on = true;
         // The picture on the glass when it is another than the one wanted now, lent out of its place for the fetch to wear the pie over, and put back at the loop's end.
         let lent = glass.filter(|&g| g != which).and_then(|g| pers[g as usize].held.take().map(|h| (g, h)));
         let per = &mut pers[which as usize];
@@ -310,7 +317,7 @@ pub fn main() {
                 let d = v.d as usize;
                 // Held for this place at the depth this size wants: the same scan costs one spans document.
                 let fits = view.is_some_and(|view| per.held.as_ref().is_some_and(|h| h.at == (lat, lon) && view.depth(d, h.g.deepest) == h.g.depth));
-                if now >= per.not_before || per.tried != Some((lat, lon)) || (!fits && !per.refused) {
+                if now >= per.not_before || per.tried != Some((lat, lon)) || (!fits && !per.refused) || (came && per.refused) {
                     per.tried = Some((lat, lon));
                     let began = std::time::Instant::now();
                     let (mut asked, mut bytes) = (0usize, 0usize);
