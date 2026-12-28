@@ -9,7 +9,7 @@
 //! While a tap's picture is fetched the one on the glass stays up under the deck's loading pie (ferros_glow `pie`, `look`; owner, 2026-12-26: "no text, whatever makes sense for the pie load"): the share of its cells asked for is swept from the top in colour, the rest wears the not-loaded look. A newer scan of the picture shown is fetched with no pie.
 //! Until it has a picture it shows nothing, so its circle keeps the icon its capsule was signed with (owner, 2026-12-24: "icon if nothing has rendered on the puck yet, no text, no grey"): no source, no place yet and a source that does not answer are said on the console only.
 //! Words go on its face in two cases: no satellite sees the place (owner, 2026-12-19: an out-of-coverage message), and a picture already shown is for a place left behind while the source does not answer.
-//! While its circle is large it plays the day (owner, 2026-12-26: "a real 60fps loop"): a thread fetches the day of the picture shown from its newest span back (the library's `Blocks`, `gather_span`: each cell's two hours one AV1 block), each scan held as a frame of its cells' bytes, and the circle shows what is held oldest to newest and round again, 60 scans a second, stepped by the frames the deck shows (`Reel`, `Play`; docs/PUCKS.md "The day's loop").
+//! While its circle is on the glass it plays the day (owner, 2026-12-26: "a real 60fps loop"; 2026-12-28: "fetch all and play at 10fps when unfocused and preferrably not do anything when not in view, when focused, 60fps", "All three views"): a thread fetches the day of all three pictures, the shown one first and each from its newest entry back (the library's `Blocks`, `gather_span`: each cell's two hours one AV1 block), each scan held as a frame of its cells' bytes, and the circle shows what is held of the shown picture oldest to newest and round again, stepped by the frames the deck shows: 60 scans a second focused, a scan at each of the deck's own flips otherwise, and nothing fetched or drawn off the glass (`Reels`, `Play`; docs/PUCKS.md "The day's loop").
 
 use crate::net::Net;
 use ferros_puck::rt::{self, Link};
@@ -122,55 +122,88 @@ fn kept(domain: u64) -> Option<Picture> {
     }
 }
 
-/// The day's scans of one picture about one place, as frames (the library's `Frame`), oldest first: what the circle plays while it is large (owner, 2026-12-26: "we load 24h of images every 10 min so we can loop it at 60fps", and "let's see it on the Husky with a real 60fps loop").
-/// `of` is what the loop below wants loaded (the picture, the place, the depth its still was drawn at and the side the depth was picked for) and `job` counts each change of it; the loader works for the job it took and drops what it holds when the job has moved on.
-struct Reel {
+/// The day's scans of all three pictures about one place, as frames (the library's `Frame`), oldest first: what the circle plays while it is on the glass (owner, 2026-12-26: "we load 24h of images every 10 min so we can loop it at 60fps"; 2026-12-28: "it should fetch all and play at 10fps when unfocused and preferrably not do anything when not in view, when focused, 60fps", "All three views").
+/// `of` is what the loop below wants loaded (the place, the depth the stills are drawn at and the side that depth was picked for) and `job` counts each change of it; the loader works for the job it took and drops what it holds when the job has moved on.
+/// `first` is the picture shown, fetched before the two others; `fresh` counts the newer scans the stills have found, each a look for entries not yet held; `on` is whether the circle is on the glass, and nothing is fetched while it is not.
+struct Reels {
     job: u64,
-    of: Option<(Picture, (f64, f64), u8, usize)>,
-    /// Each frame with its scan's start, Eagle seconds, in that order.
-    frames: Vec<(f64, Arc<Frame>)>,
+    of: Option<((f64, f64), u8, usize)>,
+    first: Picture,
+    fresh: u64,
+    on: bool,
+    /// Each picture's frames (by `Picture`'s number), each with its scan's start, Eagle seconds, in that order.
+    frames: [Vec<(f64, Arc<Frame>)>; Picture::ALL.len()],
 }
 
-static REEL: Mutex<Reel> = Mutex::new(Reel { job: 0, of: None, frames: Vec::new() });
-/// Woken when `REEL.job` moves.
+static REELS: Mutex<Reels> = Mutex::new(Reels { job: 0, of: None, first: Picture::Daylight, fresh: 0, on: false, frames: [Vec::new(), Vec::new(), Vec::new()] });
+/// Woken when `REELS.job`, `fresh` or `on` moves.
 static REEL_JOB: Condvar = Condvar::new();
 
-/// The scans a second the loop plays (the owner's, of the host's clip at 60: "I think that's the right fps too").
+/// The scans a second the loop plays on the focused circle (the owner's, of the host's clip at 60: "I think that's the right fps too"); an unfocused one plays a scan at each of the deck's own flips, 10 a second.
 const LOOP_HZ: u64 = 60;
+/// How far back from a picture's newest scan its frames are kept, seconds: a day, the bake's own rule for its entries.
+const DAY_S: f64 = 86400.;
 
-/// The loader's thread: for each job, the day's spans from the newest back, each span's blocks fetched by their hashes and decoded (the library's `gather_span`), its scans cut to frames and put in the reel, the loop rung for each span.
-/// A day the source does not hold leaves the reel empty, and the circle stays on its still.
+/// The loader's thread: for each job, each picture's entries the source names and the reels do not hold yet, the shown picture's first and each from its newest back, an entry's blocks fetched by their hashes and decoded (the library's `gather_span`), its scans cut to frames and put in that picture's reel, the loop rung for each entry.
+/// It looks again at each newer scan a still finds (`fresh`), and sleeps while the circle is off the glass.
+/// A day the source does not hold leaves the reels empty, and the circle stays on its still.
 fn loader(base: &'static str) {
-    let mut done = 0;
+    let (mut job_done, mut fresh_done) = (0, 0);
+    // The entries held of each picture, by their starts; and which texel is under each pixel, the same for every scan of a job.
+    let mut had: [Vec<VsfType>; Picture::ALL.len()] = Default::default();
+    let mut map = None;
     loop {
-        let (job, picture, (lat, lon), depth, d) = {
-            let mut reel = REEL.lock().unwrap();
+        let (job, fresh, (lat, lon), depth, d) = {
+            let mut reels = REELS.lock().unwrap();
             loop {
-                match reel.of {
-                    Some((picture, at, depth, d)) if reel.job != done => break (reel.job, picture, at, depth, d),
-                    _ => reel = REEL_JOB.wait(reel).unwrap(),
+                match reels.of {
+                    Some((at, depth, d)) if reels.on && (reels.job != job_done || reels.fresh != fresh_done) => break (reels.job, reels.fresh, at, depth, d),
+                    _ => reels = REEL_JOB.wait(reels).unwrap(),
                 }
             }
         };
-        done = job;
+        if job != job_done {
+            had = Default::default();
+            map = None;
+        }
+        (job_done, fresh_done) = (job, fresh);
         let began = std::time::Instant::now();
         let mut get = source(base);
-        let Some((view, mut blocks)) = widest(lat, lon).and_then(|v| Some((v, Blocks::of(&v, picture)?))) else { continue };
-        let starts = blocks.starts(&view, &mut get);
-        println!("sat: the day of the {picture:?} picture: A#{} spans named", starts.len());
-        // Which texel is under each pixel, the same for every scan: worked out at the first one.
-        let mut map = None;
+        let Some(view) = widest(lat, lon) else { continue };
+        // Each picture's blocks, and its entries still to fetch, oldest first: the newest is taken from the end.
+        let mut todo = Picture::ALL.map(|p| {
+            let mut blocks = Blocks::of(&view, p);
+            let starts = blocks.as_mut().map_or(Vec::new(), |b| b.starts(&view, &mut get));
+            // An entry the source no longer names is forgotten, so the record of what is held stays a day long.
+            had[p as usize].retain(|s| starts.contains(s));
+            let new: Vec<VsfType> = starts.into_iter().filter(|s| !had[p as usize].contains(s)).collect();
+            (blocks, new)
+        });
+        println!("sat: the day: A#{}, A#{} and A#{} entries to fetch of the Daylight, Emitted and Crossover pictures", todo[0].1.len(), todo[1].1.len(), todo[2].1.len());
         let (mut held, mut failed, mut bytes, mut cut_ms) = (0usize, 0usize, 0usize, 0u128);
-        for start in starts.iter().rev() {
-            if REEL.lock().unwrap().job != job {
-                break;
-            }
-            let got = gather_span(&view, d, start, &mut blocks, |path| {
+        let given_up = loop {
+            let next = {
+                let mut reels = REELS.lock().unwrap();
+                // Off the glass nothing is fetched: asleep until the circle is back or the job has moved on.
+                while !reels.on && reels.job == job {
+                    reels = REEL_JOB.wait(reels).unwrap();
+                }
+                if reels.job != job {
+                    break true;
+                }
+                // The picture shown now, then the one a tap goes to, then the last.
+                let first = reels.first;
+                [first, first.next(), first.next().next()].into_iter().find(|p| !todo[*p as usize].1.is_empty())
+            };
+            let Some(p) = next else { break false };
+            let (blocks, starts) = &mut todo[p as usize];
+            let (Some(blocks), Some(start)) = (blocks.as_mut(), starts.pop()) else { continue };
+            let got = gather_span(&view, d, &start, blocks, |path| {
                 let b = get(path);
                 bytes += b.as_ref().map_or(0, Vec::len);
                 b
             }, |_, _| {});
-            // A span at another depth than the still's would not lie pixel on pixel with the others, and one short of a block would show a hole: left out.
+            // An entry at another depth than the stills' would not lie pixel on pixel with the others, and one short of a block would show a hole: left out, and asked again at the next look.
             let Some(g) = got.ok().filter(|g| g.depth == depth && g.failed == 0) else {
                 failed += 1;
                 continue;
@@ -179,28 +212,42 @@ fn loader(base: &'static str) {
             let map = map.get_or_insert_with(|| view.map(depth));
             let frames: Vec<(f64, Arc<Frame>)> = g.scans.iter().map(|(start, cells)| (vsf::EagleTime::new_from_vsf(start.clone()).to_seconds_f64(), Arc::new(map.frame(cells)))).collect();
             cut_ms += cut.elapsed().as_millis();
-            let mut reel = REEL.lock().unwrap();
-            if reel.job != job {
-                break;
+            let mut reels = REELS.lock().unwrap();
+            if reels.job != job {
+                break true;
             }
+            let reel = &mut reels.frames[p as usize];
             held += frames.len();
             for (at, frame) in frames {
-                let i = reel.frames.partition_point(|(t, _)| *t < at);
-                reel.frames.insert(i, (at, frame));
+                let i = reel.partition_point(|(t, _)| *t < at);
+                // A scan held already is replaced, not doubled: a span that has closed comes again as one entry of all its scans.
+                // WHY the `get`: `i` is the reel's length when the scan is newer than every one held, and indexing there would panic.
+                if reel.get(i).is_some_and(|(t, _)| *t == at) {
+                    reel[i].1 = frame;
+                } else {
+                    reel.insert(i, (at, frame));
+                }
             }
-            drop(reel);
+            if let Some(newest) = reel.last().map(|(t, _)| *t) {
+                reel.retain(|(t, _)| *t >= newest - DAY_S);
+            }
+            drop(reels);
+            had[p as usize].push(start);
             rt::ring();
-        }
-        println!("sat: the day of the {picture:?} picture: A#{held} frames held, A#{failed} spans left out, A#{bytes} bytes, in A#{} ms, A#{cut_ms} of them the map and the frames' cut{}", began.elapsed().as_millis(), if REEL.lock().unwrap().job != job { "; given up for another" } else { "" });
+        };
+        let reels = REELS.lock().unwrap();
+        let of = |p: usize| (reels.frames[p].len(), reels.frames[p].iter().map(|(_, f)| f.codes.len()).sum::<usize>());
+        println!("sat: the day: A#{held} frames cut, A#{failed} entries left out, A#{bytes} bytes fetched, in A#{} ms, A#{cut_ms} of them the map and the frames' cut; held now A#{} frames of A#{} bytes, A#{} of A#{}, A#{} of A#{}{}", began.elapsed().as_millis(), of(0).0, of(0).1, of(1).0, of(1).1, of(2).0, of(2).1, if given_up { "; given up for another job" } else { "" });
     }
 }
 
-/// Where the loop stands: the view's count at the last frame drawn (it moves with every frame the deck shows), the counter's tick then, the least gap between two shown frames seen (the panel's period, in ticks), the panel frames gone by since the loop began, and what the console was last told (the scans held and the panel frames each is on for).
+/// Where the loop stands: the view's count at the last frame drawn (it moves with every frame the deck shows), the counter's tick then, the least gap between two shown frames seen (the panel's period, in ticks), the panel frames gone by since the scan on the glass came on, which scan that is (counted on without end, the reel's length taken off at the draw), and what the console was last told (the scans held and the panel frames each is on for).
 struct Play {
     count: u32,
     tick: u64,
     period: u64,
     gone: u64,
+    scan: usize,
     told: (usize, u64),
     /// The draws since the console was last told, and the microseconds they took in all.
     draws: (u64, u64),
@@ -255,6 +302,9 @@ pub fn main() {
     let (mut drawn, mut dirty) = (None, true);
     // What the console was last told of the puck's state (on the glass, a place kept): said again only when it changes, and never where the place is.
     let mut told: Option<(bool, bool)> = None;
+    // The largest side a still's depth was picked for at the place held, with that place: every later fetch there is for that side or a larger one.
+    // So the three pictures and their days lie at one depth, and a circle that was focused and is small again draws from what is held and fetches no shallower day.
+    let mut deep: Option<((f64, f64), usize)> = None;
     // The loop's place while it plays, None while the circle is on a still.
     let mut play: Option<Play> = None;
     if let Some(base) = SOURCE {
@@ -290,8 +340,12 @@ pub fn main() {
             }
         }
         if !v.shown || v.d == 0 {
-            // Off the glass it fetches and draws nothing; the next view rings.
+            // Off the glass it fetches and draws nothing, the day's loader with it; the next view rings.
             on = false;
+            REELS.lock().unwrap().on = false;
+            if play.take().is_some() {
+                rt::moving(false);
+            }
             rt::wait_ticks(seen, u64::MAX);
             continue;
         }
@@ -314,7 +368,8 @@ pub fn main() {
             (Some(_), Some(_)) if !given(S_UDP) => {}
             (Some(base), Some((lat, lon))) => {
                 let view = widest(lat, lon);
-                let d = v.d as usize;
+                // WHY the larger of the two: it is the choice itself (the deepest depth asked for here so far), no bound on either.
+                let d = deep.filter(|(at, _)| *at == (lat, lon)).map_or(v.d as usize, |(_, px)| px.max(v.d as usize));
                 // Held for this place at the depth this size wants: the same scan costs one spans document.
                 let fits = view.is_some_and(|view| per.held.as_ref().is_some_and(|h| h.at == (lat, lon) && view.depth(d, h.g.deepest) == h.g.depth));
                 if now >= per.not_before || per.tried != Some((lat, lon)) || (!fits && !per.refused) || (came && per.refused) {
@@ -353,6 +408,12 @@ pub fn main() {
                             // A pixel no cell has a value for is the theme's plane, as behind every puck's face.
                             let picture: Vec<u64> = view.paint(m, g.depth, &g.cells).into_iter().map(|l| l.map_or(plane, pixel)).collect();
                             println!("sat: GOES-{}, the {which:?} picture: A#{} of A#{} cells, A#{} fetches, A#{} bytes in A#{} ms; painted in A#{} ms", g.bird.number, g.wanted - g.failed, g.wanted, asked, bytes, fetched, began.elapsed().as_millis() - fetched);
+                            // A newer scan than the one held: the loader looks for the entries it does not hold yet.
+                            if per.held.as_ref().is_some_and(|h| h.at == (lat, lon) && h.g.start != g.start) {
+                                REELS.lock().unwrap().fresh += 1;
+                                REEL_JOB.notify_all();
+                            }
+                            deep = Some(((lat, lon), d));
                             per.held = Some(Held { at: (lat, lon), g, m, picture });
                             per.says = None;
                             per.refused = false;
@@ -386,22 +447,28 @@ pub fn main() {
         dirty |= before != (per.held.is_some(), per.says);
         // The view as it is now: a fetch takes seconds and the circle may have moved.
         let v = rt::view();
-        // The day wanted: this picture about this place at the depth its still was drawn at, once the circle is large. A change of any of them is another job, and the frames of the last go.
-        if let (true, Some(h)) = (v.large, &per.held) {
-            let of = Some((which, h.at, h.g.depth, v.d as usize));
-            let mut reel = REEL.lock().unwrap();
-            if reel.of.map(|(p, at, depth, _)| (p, at, depth)) != of.map(|(p, at, depth, _)| (p, at, depth)) {
-                reel.of = of;
-                reel.job += 1;
-                reel.frames = Vec::new();
+        // The day wanted: all three pictures about this place at the depth the still was drawn at, the shown one first. Another place or depth is another job, and the frames of the last go.
+        if let Some(h) = &per.held {
+            let mut reels = REELS.lock().unwrap();
+            let mut moved = !reels.on || reels.first != which;
+            reels.on = true;
+            reels.first = which;
+            if reels.of.map(|(at, depth, _)| (at, depth)) != Some((h.at, h.g.depth)) {
+                reels.of = Some((h.at, h.g.depth, deep.map_or(v.d as usize, |(_, px)| px)));
+                reels.job += 1;
+                reels.frames = Default::default();
+                moved = true;
+            }
+            if moved {
                 REEL_JOB.notify_all();
             }
         }
-        // The loop plays while the circle is large and the reel holds two frames or more of what is wanted.
+        // The loop plays while the circle is on the glass and the shown picture's reel holds two frames or more of what is wanted.
         let frames: Vec<Arc<Frame>> = {
-            let reel = REEL.lock().unwrap();
-            let wanted = per.held.as_ref().is_some_and(|h| reel.of.map(|(p, at, depth, _)| (p, at, depth)) == Some((which, h.at, h.g.depth)));
-            if v.large && wanted && reel.frames.len() >= 2 { reel.frames.iter().map(|(_, f)| f.clone()).collect() } else { Vec::new() }
+            let reels = REELS.lock().unwrap();
+            let wanted = per.held.as_ref().is_some_and(|h| reels.of.map(|(at, depth, _)| (at, depth)) == Some((h.at, h.g.depth)));
+            let reel = &reels.frames[which as usize];
+            if wanted && reel.len() >= 2 { reel.iter().map(|(_, f)| f.clone()).collect() } else { Vec::new() }
         };
         if frames.is_empty() {
             if play.take().is_some() {
@@ -411,10 +478,10 @@ pub fn main() {
             }
         } else {
             let now = ferros_sys::now();
-            // Each new square at the next panel frame, as a picture in motion is shown (ferros_puck `call::MOVING`).
-            rt::moving(true);
+            // Focused (the large circle), each new square at the next panel frame, as a picture in motion is shown (ferros_puck `call::MOVING`); unfocused, each waits for the deck's own flip, and the display's rate is not this puck's to set.
+            rt::moving(v.large);
             let first = play.is_none();
-            let pl = play.get_or_insert(Play { count: v.count, tick: now, period: u64::MAX, gone: 0, told: (0, 0), draws: (0, 0) });
+            let pl = play.get_or_insert(Play { count: v.count, tick: now, period: u64::MAX, gone: 0, scan: 0, told: (0, 0), draws: (0, 0) });
             if first || v.count != pl.count {
                 if !first {
                     let gap = now - pl.tick;
@@ -433,7 +500,12 @@ pub fn main() {
                 // The panel frames a scan is on for: the scan's sixtieth of a second in periods, to the nearest whole one.
                 // WHY at least one: until two frames have been shown at one view the period is not known (the greatest value), the quotient is 0, and the division below would be by 0.
                 let each = ((ferros_sys::freq() / LOOP_HZ + pl.period / 2) / pl.period).max(1);
-                let frame = &frames[(pl.gone / each) as usize % frames.len()];
+                // The next scan once the one on the glass has been on for its panel frames, and never more than one on at a shown frame: at the deck's own 10 flips a second a scan a flip, none passed over.
+                if !first && pl.gone >= each {
+                    pl.scan += 1;
+                    pl.gone = 0;
+                }
+                let frame = &frames[pl.scan % frames.len()];
                 let dark = frame.darkness();
                 let theme = rt::theme();
                 let plane = square::solid(theme[theme::PLANE as usize] & 0xFF_FFFF);
