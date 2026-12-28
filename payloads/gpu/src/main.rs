@@ -70,7 +70,12 @@ const GPU_TIMESTAMP: usize = 0x098;
 const SHADER_PRESENT: usize = 0x100;
 const TILER_PRESENT: usize = 0x110;
 const L2_PRESENT: usize = 0x120;
+/// The cores powered and those changing power (panthor_gpu_regs.h), read for the measure of a job past its guard (serve.rs `reap`).
+const SHADER_READY: usize = 0x140;
+const TILER_READY: usize = 0x150;
 const L2_READY: usize = 0x160;
+const SHADER_PWRTRANS: usize = 0x200;
+const SHADER_PWRACTIVE: usize = 0x240;
 const L2_PWRON: usize = 0x1A0;
 const L2_PWRTRANS: usize = 0x220;
 const ASN_HASH: usize = 0x2C0;

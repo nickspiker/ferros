@@ -730,7 +730,7 @@ fn reap(st: &mut State, k: usize, now: u64, wake: &mut Option<usize>) -> bool {
         return call;
     }
     let n_as = k + 1;
-    let (_, _, sin, sout) = blocks(&s.sh, k);
+    let (cin, cout, sin, sout) = blocks(&s.sh, k);
     let fault = MMU_FAULTS[n_as].load(Ordering::Acquire);
     let cs = (s.sh.rd(sin) ^ s.sh.rd(sout)) & 1 << 31 != 0;
     let late = now >= st.slots[k].head_since + guard(s, st.slots[k].kist);
@@ -739,6 +739,16 @@ fn reap(st: &mut State, k: usize, now: u64, wake: &mut Option<usize>) -> bool {
     }
     MMU_FAULTS[n_as].store(0, Ordering::Relaxed);
     let addr = MMU_ADDRS[n_as].load(Ordering::Relaxed);
+    // The firmware writes a stream's status words only when it is asked to or when it suspends the group, so a job past its guard read CS_STATUS_CMD_PTR 0 whatever it had done (husky, 2026-12-27 and 2026-12-28: the deck's job, no fault, nothing to tell whether the firmware had taken it).
+    // So they are asked for first, on this path alone: CSG_REQ's STATUS_UPDATE (bit 5, panthor_fw.h) toggled against its ack and the group's doorbell rung, 64 ms at most.
+    // The stream's request and acknowledge words are read before it, as `cs` read them.
+    let (cs_req, cs_ack) = (s.sh.rd(sin), s.sh.rd(sout));
+    let updated = fault == 0 && {
+        s.sh.wr(cin, (s.sh.rd(cin) & !(1 << 5)) | ((s.sh.rd(cout) ^ 1 << 5) & 1 << 5));
+        unsafe { core::arch::asm!("dmb osh") };
+        glb_doorbell(&s.g, &s.sh, 1 << k);
+        s.g.wait(64, |_| (s.sh.rd(cin) ^ s.sh.rd(cout)) & 1 << 5 == 0)
+    };
     let (cf, info, ptr) = (s.sh.rd(sout + 0x80), s.sh.rd(sout + 0x88) as u64 | (s.sh.rd(sout + 0x8C) as u64) << 32, s.sh.rd(sout + 0x40) as u64 | (s.sh.rd(sout + 0x44) as u64) << 32);
     let h = st.slots[k].flight[st.slots[k].head];
     let epoch = st.slots[k].client.map_or(0, |c| c.epoch);
@@ -746,6 +756,13 @@ fn reap(st: &mut State, k: usize, now: u64, wake: &mut Option<usize>) -> bool {
         say!(s.grants, "gpu: slot {k} (epoch A#{epoch}): a job reached outside its memory: GPU address G#{addr:X}, AS_FAULTSTATUS G#{:X} ({}) in its own address space {n_as}; its group ended\n", fault as u32, exception(fault as u32));
     } else {
         say!(s.grants, "gpu: slot {k} (epoch A#{epoch}): a job {}: CS_FAULT G#{cf:X} ({}), CS_FAULT_INFO G#{info:X}, CS_STATUS_CMD_PTR G#{ptr:X}; its group ended\n", if cs { "faulted" } else { "did not finish in its guard" }, exception(cf));
+        // The measure of it, every word as the hardware holds it now (GPU.md "A job past its guard" reads them).
+        let sl = &st.slots[k];
+        let ms = |t: u64| (now - t) * 1000 / s.g.f;
+        let (gin, gout) = (s.sh.rd(0x0400_0008), s.sh.rd(0x0400_000C));
+        say!(s.grants, "gpu: slot {k}'s job A#{} (sequence A#{}), taken A#{} ms ago, the oldest of A#{} in flight for A#{} ms; the stream's insert G#{:X} (the service's G#{:X}), extract G#{:X}, active G#{:X}; the status words {}: CS_STATUS_WAIT G#{:X}, CS_STATUS_REQ_RESOURCE G#{:X}, CS_STATUS_SCOREBOARDS G#{:X}, CS_STATUS_BLOCKED_REASON G#{:X}, CS_FATAL G#{:X}\n", h.job, h.seq, ms(h.submitted), sl.len, ms(sl.head_since), rd64(sl.mem.uio), sl.insert, rd64(sl.mem.uio + PAGE), rd32(sl.mem.uio + PAGE + 8), if updated { "fresh" } else { "not updated in 64 ms" }, s.sh.rd(sout + 0x48), s.sh.rd(sout + 0x4C), s.sh.rd(sout + 0x5C), s.sh.rd(sout + 0x60), s.sh.rd(sout + 0x84));
+        say!(s.grants, "gpu: slot {k}'s stream CS_REQ G#{cs_req:X} CS_ACK G#{cs_ack:X}; its group CSG_REQ G#{:X} CSG_ACK G#{:X}, CSG_DB_REQ G#{:X} CSG_DB_ACK G#{:X}, CSG_IRQ_REQ G#{:X} CSG_IRQ_ACK G#{:X}, CSG_STATUS_EP_CURRENT G#{:X}, CSG_STATUS_EP_REQ G#{:X}, CSG_STATUS_STATE G#{:X}; GLB_REQ G#{:X} GLB_ACK G#{:X}, GLB_DB_REQ G#{:X} GLB_DB_ACK G#{:X}\n", s.sh.rd(cin), s.sh.rd(cout), s.sh.rd(cin + 0x08), s.sh.rd(cout + 0x08), s.sh.rd(cout + 0x0C), s.sh.rd(cin + 0x0C), s.sh.rd(cout + 0x10), s.sh.rd(cout + 0x14), s.sh.rd(cout + 0x18), s.sh.rd(gin), s.sh.rd(gout), s.sh.rd(gin + 0x08), s.sh.rd(gout + 0x08));
+        say!(s.grants, "gpu: the GPU then: GPU_STATUS G#{:X}, SHADER_READY G#{:X} of G#{:X}, SHADER_PWRTRANS G#{:X}, SHADER_PWRACTIVE G#{:X}, TILER_READY G#{:X}, L2_READY G#{:X}, MCU_STATUS G#{:X}, GPU_IRQ_RAWSTAT G#{:X}, JOB_IRQ_RAWSTAT G#{:X}, GPU_FAULTSTATUS G#{:X}; the clock wanted A#{}, A#{} jobs in flight over every slot\n", s.g.rd(GPU_STATUS), s.g.rd64(SHADER_READY), s.g.rd64(SHADER_PRESENT), s.g.rd64(SHADER_PWRTRANS), s.g.rd64(SHADER_PWRACTIVE), s.g.rd64(TILER_READY), s.g.rd64(L2_READY), s.g.rd(MCU_STATUS), s.g.rd(GPU_IRQ_RAWSTAT), s.g.rd(JOB_IRQ_RAWSTAT), s.g.rd(GPU_FAULTSTATUS), WANT.load(Ordering::Relaxed), st.inflight);
     }
     // The job ended with its group, whatever state it is in (past its guard, stalled, faulted): no other client's job waits behind it, and its group starts afresh at its client's next job or queue.
     if !group_end(&s.g, &s.sh, k) || !caches_flush(&s.g) {

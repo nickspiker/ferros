@@ -618,3 +618,22 @@ The owner, 2026-12-11: "I just want a nice system keyboard we can use everywhere
   - **The face's table** holds every character the keyboard's pages show (tools/glyph-table `characters`, twelve added: 247 glyphs, 710 rows); tools/compose-check runs the kernel over the letters and each page of symbols and fails on a label with no glyph.
   - **Not yet**: the keys on the hit map from the layer (touches still follow ahau's own pixels, which are still there); the keyboard docked under the deck, which still shows ahau's pixels alone; a frame the cores compose (a blend mode, a layered window, more than four windows) shows ahau's own keys in this step and would show none after the next.
 - **Not built**: ahau's own drawing gone, the keys owned on the hit map from their layer, the docked keyboard from the same layer.
+
+## A job past its guard (2026-12-28; the measure built, not yet run on a device)
+
+On husky the display's deck job (455 by 455 pixels, one phase) passed its guard of 1024 ms twice, on 2026-12-27 and after a cold start on 2026-12-28, each time about twenty seconds into the Satellite puck's loop.
+The service said CS_FAULT 0, CS_FAULT_INFO 0 and CS_STATUS_CMD_PTR 0, and no address space had faulted.
+That says nothing of where the job stood: the firmware writes a stream's status words only when asked (CSG_REQ's STATUS_UPDATE, bit 5) or when it suspends the group, so the pointer read 0 whatever the stream had done.
+The display then gives its circles up for its life (payloads/display gpu.rs), so every puck shows its icon and each pushed square redraws the deck whole.
+
+So the guard's branch (serve.rs `reap`) now asks for the status first, 64 ms at most, and says three more lines before it ends the group. Nothing else changes.
+- **The job and its stream:** the job's number and sequence, how long since the service took it, how many are in flight on the slot; the stream's insert as the firmware's page holds it and as the service counts it, its extract and its active word; then CS_STATUS_WAIT, CS_STATUS_REQ_RESOURCE, CS_STATUS_SCOREBOARDS, CS_STATUS_BLOCKED_REASON and CS_FATAL, marked fresh or not updated.
+- **The requests:** CS_REQ against CS_ACK, CSG_REQ against CSG_ACK, the group's doorbell and interrupt words, CSG_STATUS_EP_CURRENT, CSG_STATUS_EP_REQ, CSG_STATUS_STATE, and the global request, acknowledge and doorbell words.
+- **The GPU:** GPU_STATUS, SHADER_READY against SHADER_PRESENT, SHADER_PWRTRANS, SHADER_PWRACTIVE, TILER_READY, L2_READY, MCU_STATUS, the raw GPU and job interrupts, GPU_FAULTSTATUS, the clock's want and the jobs in flight over every slot.
+
+How to read them:
+- extract equal to insert with CS_STATUS_BLOCKED_REASON 0: the stream ran every word, so the job's last word (its sequence) or its interrupt was lost on the way back.
+- extract behind insert with CS_STATUS_WAIT's scoreboard bits set (BLOCKED_REASON 1): the stream waits on a compute job the cores never finished; SHADER_READY and SHADER_PWRTRANS say whether they were powered.
+- BLOCKED_REASON 5 (a resource) or CSG_STATUS_EP_CURRENT 0: the group asked for cores and was given none.
+- the status "not updated in 64 ms" with GLB_DB_REQ unlike GLB_DB_ACK: the firmware itself stopped answering, and MCU_STATUS says whether it still runs.
+- CSG_ACK's state not 1 (START): the firmware had already suspended or ended the group.
