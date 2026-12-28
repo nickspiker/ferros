@@ -2942,6 +2942,8 @@ struct Online {
     per_ch: [u32; 256],
     /// Each stack's SIM status as the CP last answered it (G#200): the card state and how many applications it has. Nothing of the card's identity.
     sim: [Option<(u8, u8)>; 2],
+    /// Per stack: the last RIL frame was one of a message in several frames with more to come, so the next frame on that channel is the message's next piece and carries no RIL header.
+    ril_more: [bool; 2],
     last: (u32, u32, bool),
     dl: alloc::collections::VecDeque<Vec<u8>>,
     dl_dropped: u32,
@@ -3573,6 +3575,7 @@ impl Online {
             changes: 0,
             per_ch: [0; 256],
             sim: [None; 2],
+            ril_more: [false; 2],
             last: (rd(CP2AP_MSG), rd(IPC + 0x80C), PHONE_ACTIVE.get()),
             dl: alloc::collections::VecDeque::new(),
             dl_dropped: 0,
@@ -3866,6 +3869,21 @@ impl Online {
             }
             // A RIL message: the RCM header (type, id, length, then token and error for a response) decoded; the parameters as their first 16 bytes at most. The frame length is the CP's: a frame too short for the header it claims is logged raw below instead of read past its end.
             let ril = ch == CH_FMT0 || ch == CH_FMT0 + 1;
+            // A RIL message longer than one frame comes as several (the CP's side of `ring_send`'s cut: cfg bit 15 with bit 14 clear on every frame but the last, bit 14 alone on the last, both on a message of one frame).
+            // Only the first carries the RIL header: a later piece is the message's next bytes and is never read as a header. Measured 2026-12-27 (husky): the eUICC's pending notifications, a RIL message of A#2561 bytes, its first frame carrying A#2020 of the parameters.
+            let more = at(5) & 0xC0 == 0x80;
+            let piece = ril && self.ril_more[(ch - CH_FMT0) as usize];
+            if ril {
+                self.ril_more[(ch - CH_FMT0) as usize] = more;
+            }
+            if piece {
+                let bytes: Vec<u8> = (12..flen).map(|i| at(i)).collect();
+                // The eUICC's answer whole, when this piece ends it.
+                if let Some((h, body)) = euicc_piece(ch, &bytes, !more) {
+                    euicc_answer(rep, since_us(t0) / 1000, &mut self.link, ch, &h, &body);
+                }
+            }
+            let ril = ril && !piece;
             // The carrier-config handshake and the radio's setup (`ril_frame`): the RCM header, a response's token and error included (12 bytes; an indication needs only its 8).
             if ril && flen >= 12 + 8 {
                 let mut h = [0u8; 12];
@@ -3889,7 +3907,12 @@ impl Online {
                 // An answer to the eUICC's exchange (`euicc_answer`): a response on the eUICC's stack to one of its three messages, its parameters whole (the chip's reply; never logged).
                 if h[0] == 1 && matches!(u16::from_le_bytes([h[2], h[3]]), SIT_SIM_OPEN_CHANNEL | SIT_SIM_TRANSMIT_APDU_CHANNEL | SIT_SIM_CLOSE_CHANNEL) {
                     let body: Vec<u8> = (24..flen).map(|i| at(i)).collect();
-                    euicc_answer(rep, since_us(t0) / 1000, &mut self.link, ch, &h, &body);
+                    // The first frame of several: kept until the last piece comes (`euicc_piece`).
+                    if more {
+                        euicc_first(ch, &h, body);
+                    } else {
+                        euicc_answer(rep, since_us(t0) / 1000, &mut self.link, ch, &h, &body);
+                    }
                 }
             }
             let rcm_hdr = if at(12) == 2 { 8 } else { 12 };
@@ -4521,9 +4544,26 @@ struct Euicc {
     sw: [u8; 2],
     due: u64,
     end: Vec<u8>,
+    /// An answer coming in several frames: its RIL header and the parameters so far.
+    part: Option<([u8; 12], Vec<u8>)>,
 }
 
 static mut EUICC: Option<Euicc> = None;
+
+/// The first frame of an answer in several: kept when it answers the message the exchange waits on, on its stack.
+fn euicc_first(ch: u8, h: &[u8; 12], body: Vec<u8>) {
+    let (id, tok) = (u16::from_le_bytes([h[2], h[3]]), u32::from_le_bytes([h[6], h[7], h[8], h[9]]));
+    if let Some(e) = unsafe { &mut *(&raw mut EUICC) }.as_mut().filter(|e| e.ch == ch && e.wait == (id, tok)) {
+        e.part = Some((*h, body));
+    }
+}
+
+/// A later piece of a RIL message on stack `ch`: joined to the eUICC's answer when one is being kept; the header and the parameters whole when `last`.
+fn euicc_piece(ch: u8, bytes: &[u8], last: bool) -> Option<([u8; 12], Vec<u8>)> {
+    let e = unsafe { &mut *(&raw mut EUICC) }.as_mut().filter(|e| e.ch == ch)?;
+    e.part.as_mut()?.1.extend_from_slice(bytes);
+    if last { e.part.take() } else { None }
+}
 
 /// rmnet G#12 (under the lock): the exchange begun with the channel's open. None: held, answered by `euicc_answer` or `euicc_expire_locked`.
 fn euicc_command(req: &[u8], tok: &[u8; 32]) -> Option<Vec<u8>> {
@@ -4541,7 +4581,7 @@ fn euicc_command(req: &[u8], tok: &[u8; 32]) -> Option<Vec<u8>> {
     p.extend_from_slice(&ISD_R);
     p.push(0);
     let Ok(t) = sit_request(&mut o.link, ch, SIT_SIM_OPEN_CHANNEL, &p) else { return Some(alloc::vec![1]) };
-    unsafe { *(&raw mut EUICC) = Some(Euicc { tok: *tok, ch, cmd, sent: 0, chunk: 0, channel: None, wait: (SIT_SIM_OPEN_CHANNEL, t), answer: Vec::new(), sw: [0; 2], due: euicc_deadline(), end: Vec::new() }) };
+    unsafe { *(&raw mut EUICC) = Some(Euicc { tok: *tok, ch, cmd, sent: 0, chunk: 0, channel: None, wait: (SIT_SIM_OPEN_CHANNEL, t), answer: Vec::new(), sw: [0; 2], due: euicc_deadline(), end: Vec::new(), part: None }) };
     // The service loop woken, so its wait takes the new deadline.
     RUNG.fetch_add(1, core::sync::atomic::Ordering::Release);
     ferros_sys::wake(&RUNG, 1);
@@ -4610,6 +4650,8 @@ fn euicc_answer(rep: &mut Vec<u8>, t_ms: u64, link: &mut SitLink, ch: u8, h: &[u
         SIT_SIM_TRANSMIT_APDU_CHANNEL if end.is_none() => {
             let n = if body.len() >= 4 { u16::from_le_bytes([body[2], body[3]]) as usize } else { usize::MAX };
             if body.len() < 4 || n > body.len() - 4 {
+                // The shape of what did not read, never the chip's bytes: the RIL header's own length word, the frame's parameter bytes, and the answer's status and length words.
+                line(rep, alloc::format!("t={t_ms} ms: eUICC: an answer that does not read: RIL length word A#{}, A#{} parameter bytes in the frame, its first four G#{:02X?}\n", u16::from_le_bytes([h[4], h[5]]), body.len(), &body[..body.len().min(4)]));
                 end = Some(alloc::vec![6]);
             } else {
                 e.sw = [body[0], body[1]];

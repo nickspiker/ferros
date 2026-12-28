@@ -41,11 +41,12 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         // Any other reply: its first sixteen bytes.
         // WHY the cut by `n` and by the room: the length is the driver's (external to this program), and a reply longer than the room would index past it.
         let cut = if matches!(req, 0x12 | 0x13) && n > 0 && r[0] == 0 { r.len() } else { 16 };
-        console(grants, b"rmnetctl: reply G#");
-        // 2^5 bytes a line.
-        for row in r[..n.min(cut)].chunks(1 << 5) {
-            let mut line = [0u8; 65];
-            let mut k = 0;
+        // 2^5 bytes a line, each line one write so another process's line cannot land inside it: the first begins `reply G#`, each after it `+` (the host's relay reads them back in order, tools/esim-relay).
+        for (i, row) in r[..n.min(cut)].chunks(1 << 5).enumerate() {
+            let mut line = [0u8; 18 + 64 + 1];
+            let head: &[u8] = if i == 0 { b"rmnetctl: reply G#" } else { b"+" };
+            line[..head.len()].copy_from_slice(head);
+            let mut k = head.len();
             for &b in row {
                 line[k] = h[(b >> 4) as usize];
                 line[k + 1] = h[(b & 15) as usize];
