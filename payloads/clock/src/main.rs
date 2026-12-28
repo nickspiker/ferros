@@ -36,7 +36,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         let seen = common::rt::bell();
         let v = common::rt::view();
         if v.shown {
-            let tm = time(v.large);
+            // Focused (the circle a tap centred), not large: a clock on the deck at rest is large too, and drew ten squares a second there (owner, 2026-12-28: "was wondering why the clock was busted too").
+            let tm = time(v.focused);
             let th = ferros_sys::theme::current();
             if let Some(glyphs) = common::glyphs() {
                 let t0 = ferros_sys::now();
@@ -50,9 +51,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 }
             }
         }
-        // The next tenth of a second of the time of day while large, the next second otherwise, or a view change; off the glass a view change only.
+        // The next tenth of a second of the time of day while focused, the next second otherwise, or a view change; off the glass a view change only.
         if v.shown {
-            common::rt::wait_ticks(seen, next_draw(v.large));
+            common::rt::wait_ticks(seen, next_draw(v.focused));
         } else {
             common::rt::wait(seen, None);
         }
@@ -62,11 +63,11 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
 // The arc grows on demand to 2^26 (64 MiB of addresses): the scratch its square is drawn in before it goes thru the handle, as large as its circle asks (ferros_puck::rt `scratch`; at most two squares of `SIDE_MAX` fill the slot, one fills half of this).
 ferros_sys::entry!(payload_main, grows ferros_sys::HEAP_DEVICE, starts common::HEAP_START_LOG2);
 
-/// Draws a second while the circle is large (centred or focused) and while it is not: the owner's 10 and 1.
+/// Draws a second while the circle is focused (the one a tap centred, ferros_puck::rt `View::focused`) and while it is not: the owner's 10 and 1.
 const RATE_LARGE: u64 = 10;
 const RATE_SMALL: u64 = 1;
 
-/// The counter tick of the clock's next square: the next whole tenth of a second of the time of day while large, the next whole second otherwise, so a digit changes on the square that shows it.
+/// The counter tick of the clock's next square: the next whole tenth of a second of the time of day while focused (`large` here), the next whole second otherwise, so a digit changes on the square that shows it.
 fn next_draw(large: bool) -> u64 {
     let hz = ferros_sys::freq();
     let period = hz / if large { RATE_LARGE } else { RATE_SMALL };
