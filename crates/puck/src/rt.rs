@@ -41,7 +41,7 @@ pub struct View {
     pub shown: bool,
     /// At least half the panel's width across: room for the fuller face.
     pub large: bool,
-    /// Focused: the circle a tap centred, at the panel's middle and tangent to its left and right edges (the display's `seen`). What a rate goes by; `large` is only room. False from a display from before it.
+    /// Focused: the circle a tap centred, at the panel's middle and tangent to its left and right edges, by the deck's word (the camera op's byte 18, passed on by the display). What a rate goes by; `large` is only room. False from a display from before it.
     pub focused: bool,
     /// Its diameter in pixels, the side of the square to draw.
     pub d: u16,

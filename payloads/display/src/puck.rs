@@ -40,7 +40,7 @@ struct Square {
     fill: Option<[u8; ferros_puck::fill::WEEK_SPIRAL_BYTES]>,
 }
 
-/// A circle's view: on the glass, large, focused (`seen`), diameter in pixels, turn (Q14).
+/// A circle's view: on the glass, large, focused (the deck's word, `seen`), diameter in pixels, turn (Q14).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct View {
     shown: bool,
@@ -440,16 +440,11 @@ pub fn scene_start() {
 }
 
 /// Puck j's circle is on the glass this scene as scene circle `i`, centred at (sx, sy) radius sr (Q8 pixels), its face turned (fc, fs) Q14; the panel `width` pixels across.
-pub fn seen(j: usize, i: usize, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, width: usize) {
+/// `focused`: the deck says this is the circle a tap centred (the camera op's byte 18). The deck is the one judge of it, as it is for the taps and the drags it sends the centred puck; large is not it (husky, 2026-12-28: a circle of 750 pixels on the deck at rest, 1344 across, is large and no tap has centred it).
+pub fn seen(j: usize, i: usize, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, width: usize, focused: bool) {
     // WHY the bound: a circle zoomed past the slot's room is drawn from the largest square the slot holds, scaled.
     let d = ((2 * sr) >> 8).min(ferros_puck::SIDE_MAX as i64) as u16;
     unsafe {
-        // Focused: the circle as the deck's tap centres it (map `centred`, `shows_centred`), its centre on the panel's middle column, tangent to the left and right edges, its face level.
-        // Large is not it (husky, 2026-12-28: a circle of 750 pixels on the deck at rest, 1344 across, is large and no tap has centred it; owner: "Still stays at high framerate when not focused").
-        // Each within two pixels (Q8): the map judges its own camera to a pixel and the placing here floors once more.
-        let half = (width as i64) << 7;
-        let near = |v: i64| v.abs() <= 1 << 9;
-        let focused = near(sx - half) && near(sr - half) && fc > 0 && near(fs * half >> 14);
         SEEN[j] = View { shown: true, large: 2 * d as usize >= width, focused, d, c: fc as i16, s: fs as i16 };
         GEOM[j] = (sx, sy, sr, fc, fs);
         BY_SCENE[i] = j as u8;

@@ -4714,8 +4714,12 @@ impl Map {
             View::Open(i) => self.ask_page(&mut b, i, region),
         }
         // Flag bit 1: something moves (a finger is down, or a flight, fling or spring goes on): the display may pan by shifting what it drew (COMPOSITOR.md "Pans from the last frame"); a frame without it is drawn whole, at rest.
-        let mut cam = self.cam.op(true);
+        let mut cam = [0u8; 19];
+        cam[..18].copy_from_slice(&self.cam.op(true));
         cam[13] |= ((self.touching || self.settling) as u8) << 1;
+        // Byte 18: the focused circle, the puck this camera shows centred (`shows_centred`, as a tap's centring leaves it), G#FF none (owner, 2026-12-28, of a flag in place of the display's own test of the edges: "I'd say go for it").
+        // The deck is the one judge of it: the same test sends the centred puck its taps and its drags, and the display passes this on, so only that puck may ask for the panel's rate.
+        cam[18] = if self.view == View::Map { (0..self.deck.n()).find(|&i| self.kist(i).is_some_and(|k| k.is_puck()) && self.shows_centred(self.cam, i)).map_or(0xFF, scene_byte) } else { 0xFF };
         b.op(&cam);
         let t_send = ferros_sys::now();
         b.send(self.display);

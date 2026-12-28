@@ -20,7 +20,7 @@
 //! - 12 `scene clear`: empty the map's retained scene (SHELL.md: the device is a map of your life).
 //! - 13 `scene add [count u8][count x circle]`: append circles, each 30 bytes — `x i32`, `y i32` (world units), `r u16`, `ring u8` (0 none, 1 thin, 2 heavy — importance), `lit u8` (1 = changed since last seen, the only colour on the map), `icon u8` (n = the n-th icon in the embedded bundle, 7 the ferros mark the display draws itself, 0 = none), `len u8`, `label [16]`. Since 2026-12-11 no circle shows a name (every kist and puck has an icon; a circle with none is slate grey): the bytes that held it are not read, but for 13 and 14, since 2026-12-14 the place's 256ths of a world unit (`fx u8`, `fy u8`; 0 from a map before then).
 //! - 14 `camera [cx i32][cy i32][zoom u32, 16.16]`, the centre in world units ×256 (24.8, so a pan at high zoom moves by a pixel, not a world unit): draw the scene through the camera and present. Reply byte 1 = whether DECON advanced.
-//!   Optional flag byte 13, bit 0: keep the frame's overlay (see 15). Optional bytes 14-17: the turn, `[cos i16][sin i16]` in Q14 (world to screen is that rotation, then the zoom); absent = upright.
+//!   Optional flag byte 13, bit 0: keep the frame's overlay (see 15). Optional bytes 14-17: the turn, `[cos i16][sin i16]` in Q14 (world to screen is that rotation, then the zoom); absent = upright. Optional byte 18 (2026-12-28): the scene index of the circle the deck holds focused (the puck a tap centred), G#FF or absent = none; the display tells that puck so (`puck::seen`) and only it may ask for the panel's rate.
 //! - 15 `batch [len u16][op…]…`: several ops in one call, in order — a frame with an overlay is `begin`, its text and rects and discs, then `camera` with the keep flag, which draws the scene under them and presents. One call per frame rather than one per op: each call is a round trip through the scheduler. While the GPU composes the pucks' circles, a plain frame's page ops before its camera op are a layer of their own in front of those circles too (`over_frame`, docs/PUCK-LAYERS.md "The deck's overlay": the map's drop targets), no longer part of the canvas. The reply is the last op's, its status the first failure's.
 //! - 16 `disc [x i16][y i16][r u16][colour]`: a filled circle in panel pixels (the shell's shapes are circles; a ring is a smaller disc of the ground colour sent first, since what is sent first is on top).
 //! - 17 `scene move [index u8][x i32][y i32][r u16]` (optionally `[cos i16][sin i16]`, the circle's own turn in Q14, and after it `[fx u8][fy u8]`, the place's 256ths of a world unit, and `[fr u8]`, the radius's): one circle of the scene moved, resized and turned in place (the owner arranging by hand).
@@ -10717,6 +10717,9 @@ fn server(grants: u64) -> ! {
                     let cy = i32::from_le_bytes([m[5], m[6], m[7], m[8]]) as i64;
                     let z = u32::from_le_bytes([m[9], m[10], m[11], m[12]]) as i64;
                     let (rc, rs) = if m.len() >= 18 { (i16::from_le_bytes([m[14], m[15]]) as i64, i16::from_le_bytes([m[16], m[17]]) as i64) } else { (16384, 0) };
+                    // The scene circle the deck holds focused, G#FF none.
+                    // WHY the `get`: the byte is optional in a client's message (a flight's own camera and a map from before it carry 18 bytes), and absent is none.
+                    let focus = m.get(18).copied().unwrap_or(0xFF);
                     // Pans from the last frame (COMPOSITOR.md): a plain plane frame (a `begin`, nothing drawn over the scene, no region, no flight, no widget on the map) with the moving flag (bit 1), at the zoom, turn, theme and scene the canvas was last drawn whole at, is that frame shifted by whole pixels; only the strips the shift uncovers are drawn. Shifted, the scene is drawn at the anchor's camera moved by the whole shift, so every circle's whole-pixel centre is where a whole frame at that camera would put it.
                     let t_pan = now();
                     let mut cam_key = [0u8; 18];
@@ -10974,7 +10977,7 @@ fn server(grants: u64) -> ! {
                                 // Its face's turn: the camera's and the circle's own, as a kist's icon turns (owner, 2026-11-18: "use it for the screen orientation instead so it rotates with the kists and then we don't have to update with the gravity and then re-render everything every movement and it'll be crisp"; until then gravity's).
                                 let (cc, cs) = (cir.c as i64, cir.s as i64);
                                 let (fc, fs) = ((rc * cc - rs * cs) >> 14, (rs * cc + rc * cs) >> 14);
-                                puck::seen((cir.icon - puck::PUCK0) as usize, i, sx, sy, sr, fc, fs, width);
+                                puck::seen((cir.icon - puck::PUCK0) as usize, i, sx, sy, sr, fc, fs, width, focus != 0xFF && i == focus as usize);
                                 if pre != 2 {
                                     let loading = cir.pie != ferros_glow::pie::Shares::DONE;
                                     puck::arrow((cir.icon - puck::PUCK0) as usize, arrows_on, loading, width, height, sx, sy, sr, fc, fs, plane, shift.is_some());
