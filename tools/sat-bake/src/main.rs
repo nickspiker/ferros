@@ -40,7 +40,8 @@ fn main() {
         Some("disc") => disc(&args[1..]),
         Some("mix") => mix(&args[1..]),
         Some("range") => range(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--picture daylight|emitted|crossover] [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --about LAT LON | --north | --all) [--scan START] [--keep DIR]\n  sat-bake blocks --bakes DIR --out DIR [--quantizer Q] [--scan-quantizer Q] [--speed S]\n  sat-bake day --served DIR --lat LAT --lon LON --picture 0|1|2 --px N --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON [--km SPAN] [--picture 0|1|2] --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: VALUE:DARK:BRIGHT, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART)"),
+        Some("latest") => latest(&args[1..]),
+        _ => die("usage:\n  sat-bake latest --bird 18|19\n  sat-bake bake --bird 18|19 --out DIR [--picture daylight|emitted|crossover] [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --about LAT LON | --north | --all) [--scan START] [--keep DIR]\n  sat-bake blocks --bakes DIR --out DIR [--quantizer Q] [--scan-quantizer Q] [--speed S]\n  sat-bake day --served DIR --lat LAT --lon LON --picture 0|1|2 --px N --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON [--km SPAN] [--picture 0|1|2] --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: VALUE:DARK:BRIGHT, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART)"),
     }
 }
 
@@ -58,6 +59,16 @@ const AHI_BANDS: [u8; 3] = [5, 4, 1];
 const WIDE: i64 = 1;
 const EMITTED: [&str; 3] = ["-0.76923*8/13+2.12766*10/13:0.459029:1.459029:0.7763", "13:317.0:193.2:1.1276", "11/13:0.82:1.26:1.2127"];
 const CROSSOVER: [&str; 3] = ["15/13:1.03:0.70:1.5755", "11/13:0.82:1.26:1.2235", "~7/13:0:1.30:0.6479"];
+
+/// The start of the bird's latest scan that holds every band the three pictures read, as NOAA's keys spell it and as `bake --scan` takes it: one line, for the job that bakes each scan as it lands (tools/sat-job.sh).
+/// One scan for all three pictures: asked a picture at a time, a scan still arriving could be the latest for one and not for the next.
+fn latest(args: &[String]) {
+    let bird = arg(args, "--bird").unwrap_or_else(|| die("--bird 18 or 19"));
+    let mut numbers: Vec<u8> = EMITTED.iter().chain(&CROSSOVER).flat_map(|c| channel(c).terms.iter().flat_map(Term::bands).collect::<Vec<u8>>()).chain(BANDS).collect();
+    numbers.sort();
+    numbers.dedup();
+    println!("{}", goes::find_scan(&bird, None, &numbers).unwrap_or_else(|e| die(e)).start);
+}
 
 fn bake(args: &[String]) {
     let bird = arg(args, "--bird").unwrap_or_else(|| die("--bird 18 or 19"));
