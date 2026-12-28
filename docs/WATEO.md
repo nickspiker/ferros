@@ -279,6 +279,10 @@ The first version's relay is the development machine over the cable.
 
 The read-only part ran under ferros on husky 2026-12-27, on the second stack (op G#13) after a cold start: the chip gave its id (ES10c GetEID, `BF3E035C015A`), its profile list (`BF2D00`: the one profile Android had downloaded that afternoon, enabled, an operational profile, its name and its provider's as Android showed them) and its pending notifications (`BF2800`: none), each with status G#9000.
 
+The switch ran the same evening, with Android's own two commands (read from its log of that afternoon): DisableProfile `BF32 11 A0 0C 5A 0A <the ICCID> 81 01 FF` and EnableProfile `BF31` with the same body, the profile named by its ICCID, the refresh flag set, and no port named.
+Each answered result 0; after the disable the stack's SIM status fell to no applications and the list showed the profile disabled, with the chip still answering on that stack; after the enable the application was back on the same stack about 1.3 s later, so the port, and with it the IMEI, did not move.
+The chip then held two notifications for the profile's server, one for each change (sequence numbers G#2F and G#30); they wait for the relay.
+
 What a relay can do: refuse, learn the chip's id, and spend a code on another chip first, which is why a relay is the person's own machine or Wāteo's and never a stranger's.
 What this gives up: a device alone, holding a code from another carrier with no relay in reach, cannot download.
 

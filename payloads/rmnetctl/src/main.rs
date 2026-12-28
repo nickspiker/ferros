@@ -11,10 +11,11 @@ use ferros_sys::{cap, console, exit, CALL_LIVE, ERR};
 #[unsafe(no_mangle)]
 pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let base = ferros_sys::arc_base();
-    // The request is the input (up to 16 bytes: TRACE takes a count after its byte); none is STATE.
-    let mut q = [4u8; 16];
+    // The request is the input (up to 2^8 bytes: TRACE takes a count after its byte, an eUICC op one ES10 command); none is STATE.
+    // WHY the cut at the room: the input's length is the host's.
+    let mut q = [4u8; 1 << 8];
     let ql = (input_len as usize).min(q.len()).max(1);
-    for k in 0..input_len.min(16) as usize {
+    for k in 0..(input_len as usize).min(q.len()) {
         q[k] = unsafe { core::ptr::read_volatile((base + input + k as u64) as *const u8) };
     }
     let req = q[0];
