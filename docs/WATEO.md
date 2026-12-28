@@ -241,6 +241,27 @@ The capture read again for it corrects three things above: the request's leading
 
 What this settles for the build order above: step 1 is three messages in the modem driver and a reply reader; step 2, the SGP.22 client, can be written against SGP.22's ES10 ASN.1 alone, with the two Hologram codes left for its first download. What it does not settle: whether a code can download a second time (the test profile stays on the chip, enabled), and the data path, which needs the APN `hologram` set in the modem's data profile (the dashboard showed the line Connected on Verizon LTE with a session open and no bytes passed).
 
+## Step 2's reference, measured (2026-12-27): a download, a port move and two carriers
+
+Captured on husky under stock Android (CP1A.260505.005) with Hologram's first test profile; the radio logs carry the ICCID and stay under /mnt/Harbor/Android/husky/esim-capture-2026-12-27*/.
+Android's log holds every command sent to the chip and redacts every answer, and nothing of the exchange with the server; the answers are in the capture of 2026-12-02.
+
+- **A code downloads a second time on the same chip.** The profile was deleted and the same activation code scanned again five minutes later: Hologram's SM-DP+ (consumer.rsp.world) authenticated, sent the profile's details in 2 s, and the chip had it installed 12 s after the person confirmed (prepare 2 s, the bound package about 6 kB in 24 chunks, 10.5 s on the chip).
+  Whether another chip may redeem a code already used is not tried.
+- **The chip keeps a notification until the server takes it.** The delete's notice failed its first two sends ("service-side error"), went out four minutes later with the next command, and only then was removed from the chip; the client must list, send and remove them the same way.
+- **A profile is enabled on a port, and the port decides the stack and the IMEI.** The profile was found enabled on port 1 (most likely left so by the work of 2026-12-02 to 2026-12-14; not traced), and Android, with only port 0 mapped, could neither disable nor delete it ("UiccPort is null", nothing sent to the chip).
+  Switching it on moved it to port 0, which on husky feeds the second stack, and the supplier's record showed the line's IMEI change from the device's first to its second.
+  So the client names the port in every enable and disable, powers a port before using it, never leaves a profile enabled on a port it does not use, and keeps a line on one port so its IMEI holds (owner, 2026-12-27: "Should keep it stable, agreed.").
+- **The access point name is `hologram`, always sent.** Android's own data profile for the line's network code (240 42) has an empty name.
+  T-Mobile gave that a data session in under a second; Verizon registered the line and refused every session, 13 of 13 across two visits, with cause G#37 (multiple connections to the same PDN not allowed), and gave one in 74 ms once the name was `hologram` (the modem then attaches with it too).
+  The supplier was told (the owner's note to Hologram, 2026-12-27).
+- **Left to itself the modem chose the network that refused it.** On automatic selection the line went to Verizon after the second download and stayed; the person's hand moved it to T-Mobile in 9 s.
+  Android's retry gap had grown to three and a half minutes on Verizon's refusals and it carried that gap over to T-Mobile, which then answered its first request at once: after a change of network the earlier failures say nothing, and step 3 asks at once.
+- **The line is a roaming subscriber on every network here**, so a roaming switch that is off by default means no data and no word why; Android's was, and a session came up the moment it was turned on.
+  How ferros shows and sets that is the owner's to say.
+
+komodo could give none of this: its eUICC hangs on `AuthenticateServer` and its CP falls while that chip is alive (docs/oracle/MODEM-BOOT-RECON.md, "The fall is this unit's eUICC"), and the unit goes back to its seller.
+
 ## The sponsor's side by its API (2026-12-02)
 
 Hologram's REST API (docs.hologram.io/api/v1; the OpenAPI document at dashboard.hologram.io/api/1/docs/openapi.json; HTTP basic with an API key and an organization id, which live in keys/hologram and never here) covers what Wāteo's pool needs without the dashboard, and settles W4 and W5 in part:

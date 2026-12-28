@@ -721,3 +721,26 @@ So the cold restart a fallen CP needed was this sequence missing, and nothing el
 The driver writes it on komodo inside `power_on`, after PM_WRST_N and CP_PWR go high and before NRESET and CP_WRST_N: the one place the chips are powered and the CP is not yet running.
 It does not cure the fall itself: with `on_seq` written at power-on and the link dropped from A#150 s the CP fell at A#160 s as before, so `link_suspends` stays false on komodo.
 Not done: the service starting the CP again by itself when PHONE_ACTIVE falls (it still leaves the CP as it is and says so).
+
+### The fall is this unit's eUICC (2026-12-27, afternoon)
+Measured under stock Android on komodo all afternoon (the captures under /mnt/Harbor/Android/komodo/esim-capture-2026-12-27*, `b` to `k`): the CP falls only while the embedded SIM chip is alive.
+The owner's answer on the unit: bought refurbished, it never held service under Android.
+
+| The eUICC | The CP |
+|---|---|
+| alive, no plastic SIM | falls 25 to 85 s apart, 70 falls in half an hour in one boot |
+| alive, airplane mode, WiFi on | falls every 50.7 s, 31 s after each start |
+| alive, a plastic Verizon SIM in the tray | falls about every 24 s, neither line registers |
+| hung (after `AuthenticateServer`, below) | no fall: 12 minutes in one boot, 23 in another, registered on Verizon LTE on the plastic SIM |
+
+The chip hangs on ES10b `AuthenticateServer`, six times of the six it was sent: the first three chunks answer in about 20 ms each, the last never does, and 18 s later the CP fails the command (status 6F 00) and reports the card removed.
+The secure element on the same chip dies with it (its reset over SPI times out from then on, where at boot it answered with its ATR), and both stay dead until a restart.
+The first hang came on a boot with no CP fall at all, so the hang is the chip's own.
+Android's eSIM app sends that command unasked: its discovery check (lpa.live.esimdiscovery.com, then lpa.ds.gsma.com) runs about a minute after boot and again when the setup screen opens, before any scan.
+What changed nothing: a radio eight months newer (g5400c-260818-261007, flashed to `radio_b` alone and the first one put back), cpif's `s5100_wake_lock`, its `power/control` (unsupported there), airplane mode, and Google's whole factory image for CP1A.260505.005 with the data wiped.
+A Verizon eSIM and a Hologram one both failed to download; nothing of either reached its server.
+husky under the same Android build is the healthy reference: `AuthenticateServer` three times in a minute, a whole download, no CP fall in an hour.
+
+So the fall about 70 s in, on this unit, is not the link drop alone: the link drop is what ferros could change, and the chip is what the unit has wrong.
+The runs of 2026-12-26 where a link never dropped kept the CP up and registered with the eUICC answering, so the two meet somewhere not found, and it will not be found on this unit: it goes back to its seller.
+Read the komodo sections above with that in mind when the replacement arrives: the fall, the failed ROM stage after it and the need for `on_seq` may all be this one unit's.
