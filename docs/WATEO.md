@@ -214,7 +214,7 @@ These are what today's code must not break, so real service slots in:
 
 0. The person key and the kernel's derivation (FACETS.md; built, on the Pro since 2026-11-16); the Wāteo key, the Wāteo device key and the member key beside the kist alias, for the system only, with no binding.
 1. **Reaching the eUICC**: the SGP.22 client speaks to the eSIM chip thru the modem's SIM interface (logical channels, APDUs), over the Samsung modem's closed protocol. This is ferros's own biggest unknown in the whole path, and it comes first.
-2. The SGP.22 client: profile download, enable, disable, delete; profiles kept per device (rustls in one std process, trusting only the GSMA CI root).
+2. The SGP.22 client: profile download, enable, disable, delete; profiles kept per device. The device holds the chip's half only, and a relay holds the server's half ("Step 2's shape", below).
 3. The modem driver taking its APN and network selection from the active profile and the person's carrier setting (today: Verizon's table, RADIO-CONTROLS.md).
 4. The tunnel in `ip`: the handshake, the ticket, the standby and resumption, lean data frames, the person tunnel and the device tunnel, the ledger-only path for a lapsed ticket, and the rule that a Wāteo profile's traffic goes nowhere else.
 5. **The wallet, the identity's and not Wāteo's**: bitcoin, Litecoin and USDC keys derived from the person key (domain-separated, one per chain, no seed phrase anywhere; the chain's address is the key), signing after attest, state in the identity space; Wāteo is its first customer, Photon payments the next.
@@ -262,6 +262,26 @@ Android's log holds every command sent to the chip and redacts every answer, and
 
 komodo could give none of this: its eUICC hangs on `AuthenticateServer` and its CP falls while that chip is alive (docs/oracle/MODEM-BOOT-RECON.md, "The fall is this unit's eUICC"), and the unit goes back to its seller.
 
+## Step 2's shape (owner, 2026-12-27): the device speaks to the chip, a relay speaks to the server
+
+The profile server speaks TLS and JSON with base64 fields, and its certificate is signed by the GSMA's root, not by any public web authority (measured on Hologram's, 2026-12-27: TLS 1.2, a P-256 certificate).
+None of that protects the profile.
+The chip holds the GSMA root and checks the server's signature itself, and the profile is sealed to that one chip, so whatever carries the conversation can neither read, forge nor change it.
+TLS hides the activation code and the chip's id on the way, and it is the door the server insists on.
+
+So the client is in two halves.
+- **The device's half** is the chip conversation: the commands to the eUICC and its answers, typed values over ferros's own transport, no TLS, no JSON, no base64.
+- **The relay's half** is the server conversation: TLS trusting the GSMA root alone, the JSON, the base64, each of the chip's answers passed up and each of the server's passed down.
+
+The relay is the pool's server, which exists anyway: Wāteo buys the profiles and hands a code to a device, so it already knows what TLS would hide (the owner: "it costs what we are already paying").
+Of where it runs and what it speaks, the owner: "Either one is fine by me. if we need to TLS or json some shit because that's what they want, so be it."
+The first version's relay is the development machine over the cable.
+
+What a relay can do: refuse, learn the chip's id, and spend a code on another chip first, which is why a relay is the person's own machine or Wāteo's and never a stranger's.
+What this gives up: a device alone, holding a code from another carrier with no relay in reach, cannot download.
+
+Unchecked: whether a Cloudflare worker's outbound connection can be made to trust one root outside the public web list; if not, the relay runs TLS itself over a plain socket, or runs elsewhere.
+
 ## The sponsor's side by its API (2026-12-02)
 
 Hologram's REST API (docs.hologram.io/api/v1; the OpenAPI document at dashboard.hologram.io/api/1/docs/openapi.json; HTTP basic with an API key and an organization id, which live in keys/hologram and never here) covers what Wāteo's pool needs without the dashboard, and settles W4 and W5 in part:
@@ -281,7 +301,7 @@ The gateway-side adapter for this, Wāteo's and not ferros's (build order step 6
 - **W1. One device or several**: whether a person's service runs on one device at a time or on every device they attest on at once; either way it is the ticket's limit on Wāteo device keys per Wāteo key, never a list on the membership.
 - **W2. The gateways**: run by Wāteo as its own service, or riding FGTW's network (FGTW's peers, "Claude memories/fgtw_duna_runanga.md"); either way placed beside the supplier's breakout points.
 - **W3. Bring your own SIM**: kept as today (any carrier, the person's business) beside Wāteo, or Wāteo only on ferros devices.
-- **W4. The supplier and SGP.22** (blocks build step 2): does Hologram issue SGP.22 downloadable profiles to a phone's eUICC, or only to its own cards and servers? If not, another supplier (an eSIM wholesaler issuing consumer profiles on the same carriers).
+- **W4. The supplier and SGP.22**: answered 2026-12-27, Hologram issues SGP.22 profiles that download to a device's eUICC by an activation code ("Step 2's reference, measured").
 - **W5. The profiles' shape**: one profile reaching all three networks with the device choosing the network, or one profile per carrier; and whether a profile downloaded but disabled costs anything.
 - **W6. Hosting**: where the supplier's packet gateways are, whether it offers cloud interconnect or only IPsec, and cloud against colocation by egress cost.
 - **W7. Pay** for the people who build and run it: how it is set and approved (the rest of money's edges settled above, 2026-12-02).
