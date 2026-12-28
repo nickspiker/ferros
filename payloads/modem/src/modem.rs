@@ -3967,9 +3967,10 @@ impl Online {
             }
             // A RIL message: the RCM header (type, id, length, then token and error for a response) decoded; the parameters as their first 16 bytes at most. The frame length is the CP's: a frame too short for the header it claims is logged raw below instead of read past its end.
             let ril = ch == CH_FMT0 || ch == CH_FMT0 + 1;
-            // A RIL message longer than one frame comes as several (the CP's side of `ring_send`'s cut: cfg bit 15 with bit 14 clear on every frame but the last, bit 14 alone on the last, both on a message of one frame).
+            // A RIL message longer than one frame comes as several (the CP's side of `ring_send`'s cut): cfg bit 15 on the first, bit 14 on the last, both on a message of one frame, neither on a frame between, so bit 14 clear says more follow.
+            // Measured 2026-12-27 night (husky): the chip's four pending notifications, a RIL message of A#5095 bytes in three frames, cfg G#8202, G#0201, G#4200; until then only the first frame's pattern was taken for "more", the middle frame ended the message short and the answer did not read (status 6).
             // Only the first carries the RIL header: a later piece is the message's next bytes and is never read as a header. Measured 2026-12-27 (husky): the eUICC's pending notifications, a RIL message of A#2561 bytes, its first frame carrying A#2020 of the parameters.
-            let more = at(5) & 0xC0 == 0x80;
+            let more = at(5) & 0x40 == 0;
             let piece = ril && self.ril_more[(ch - CH_FMT0) as usize];
             if ril {
                 self.ril_more[(ch - CH_FMT0) as usize] = more;
