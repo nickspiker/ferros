@@ -288,6 +288,13 @@ Hologram's server answered 204 to each over TLS by rustls with one certificate i
 The chip's pending list is a RIL message of about 2.5 kB, longer than one frame of the modem's link: the driver joins such a message's frames since that evening.
 The relay reads the chip's answers from the device's console, which is a scaffold; the device's half becomes a process of its own with a typed reply.
 
+**A profile downloaded and installed under ferros, 2026-12-27 night (husky):** `esim-relay download <the code's file> --tac <the model's type allocation code>`, a second Hologram code beside the profile already there.
+- The order is SGP.22's: the chip's challenge and EuiccInfo1 to the server (InitiateAuthentication), the server's four signed parts and this device's context to the chip (AuthenticateServer), the chip's signed answer to the server (AuthenticateClient, which names the profile offered), the server's second signed part to the chip (PrepareDownload), the chip's answer back for the sealed package (GetBoundProfilePackage, 6354 bytes), then the package to the chip in twelve pieces, the last answered with the installation's result. The install's notification was delivered and removed after.
+- The context the chip signs holds the matching id from the code, the model's type allocation code and its radio capabilities as Android declared them; the IMEI, which Android also sent, is optional and is left out.
+- **One channel for the whole conversation.** The modem driver opened and closed a channel around every command; a download's commands build on each other, and Android's client held one channel open thru all of them. The driver's ops G#14 and G#15 are G#12 and G#13 with the channel kept open after, G#16 and G#17 close it. Not measured: whether the chip would have kept the session across a closed channel.
+- **A broken download is run again.** The first run stopped at the ninth piece: the relay never saw an answer the chip had given (the device's log has it), cause not found; the relay now waits by the clock and counts console reads that come back empty. The same code, run again from the start minutes later, was authenticated, sealed and installed whole; the chip had kept nothing of the first.
+- The new profile is installed and disabled; the profile that was enabled still is.
+
 What a relay can do: refuse, learn the chip's id, and spend a code on another chip first, which is why a relay is the person's own machine or Wāteo's and never a stranger's.
 What this gives up: a device alone, holding a code from another carrier with no relay in reach, cannot download.
 

@@ -6,6 +6,7 @@
 //! Usage:
 //!   esim-relay notices            the notifications the chip holds for profile servers: sequence number, operation, server
 //!   esim-relay deliver            each of them sent to its server (ES9+ HandleNotification), and removed from the chip when the server took it
+//!   esim-relay download <file> --tac <8 digits>   the profile an activation code names, downloaded and installed (left disabled); the file holds the code (`LPA:1$server$matching id`), the digits are the device model's type allocation code
 //!
 //! The trust store holds one certificate, the GSMA's RSP2 Root CI1 (gsma-rsp2-root-ci1.der), and its key identifier must be among those the chip itself names (EuiccInfo1) before anything is sent.
 //! Nothing here is kept: no file is written.
@@ -56,17 +57,32 @@ fn newest_reply(console: &[u8]) -> Option<(u64, Vec<u8>)> {
 
 /// One ES10 command to the chip on the device's second stack (the modem driver's `rmnet` op G#13), its answer after the driver's status and the card's two status bytes.
 fn chip(cmd: &[u8]) -> Vec<u8> {
+    chip_op(0x13, cmd)
+}
+
+/// The same with the driver's op named: G#13 a command on a channel of its own, G#15 a session's command (the channel kept open after it), G#17 the session's channel closed (no command, no answer).
+fn chip_op(op: u8, cmd: &[u8]) -> Vec<u8> {
     let before = newest_reply(&bridge(&["diag", "console kept 64"])).map(|(t, _)| t);
-    let mut hex = String::from("13");
+    let mut hex = format!("{op:02X}");
     for b in cmd {
         hex.push_str(&format!("{b:02X}"));
     }
     let bin = repo().join("target/el0/aarch64-unknown-none/release/rmnetctl.bin");
     bridge(&["spawn", bin.to_str().unwrap(), &hex, "--name", "rmnetctl", "--use", "rmnet"]);
-    // The answer is on the console once the chip has given it: asked for until a newer one than the last is there (the driver gives each of the exchange's messages 2^3 s).
-    for _ in 0..1 << 5 {
-        if let Some((t, r)) = newest_reply(&bridge(&["diag", "console kept 64"])) {
+    // The answer is on the console once the chip has given it: asked for until a newer one than the last is there, for 2^5 s (the driver gives each of the exchange's messages 2^3 s, and a long command is several).
+    // A read of the console that comes back with nothing is counted and said: the cable's session, not the chip, failed then.
+    let t0 = std::time::Instant::now();
+    let mut empty = 0;
+    while t0.elapsed().as_secs() < 1 << 5 {
+        let console = bridge(&["diag", "console kept 64"]);
+        if console.is_empty() {
+            empty += 1;
+        }
+        if let Some((t, r)) = newest_reply(&console) {
             if Some(t) != before {
+                if op == 0x17 {
+                    return r;
+                }
                 if r.len() < 3 || r[0] != 0 {
                     die(&format!("the modem driver's status for the command: {:02X?}", &r[..r.len().min(5)]));
                 }
@@ -76,8 +92,9 @@ fn chip(cmd: &[u8]) -> Vec<u8> {
                 return r[3..].to_vec();
             }
         }
+        std::thread::sleep(std::time::Duration::from_millis(1 << 8));
     }
-    die("no answer from the chip on the device's console")
+    die(&format!("no answer from the chip on the device's console in 2^5 s (A#{empty} reads of the console came back empty; the last answer's stamp before the command: {before:?})"))
 }
 
 /// One BER element at the start of `b`: its tag, its value, and what follows it. None when `b` does not hold one whole.
@@ -214,6 +231,165 @@ fn check_root() {
     }
 }
 
+/// Base64 read (RFC 4648, padding and line ends passed over). None when a character is not of its alphabet.
+fn unbase64(t: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let (mut v, mut bits) = (0u32, 0u32);
+    for c in t.bytes() {
+        let d = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' => continue,
+            _ => return None,
+        };
+        v = v << 6 | d as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((v >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// A DER length.
+fn der_len(n: usize) -> Vec<u8> {
+    match n {
+        0..=0x7F => vec![n as u8],
+        0x80..=0xFF => vec![0x81, n as u8],
+        _ => vec![0x82, (n >> 8) as u8, n as u8],
+    }
+}
+
+/// One element: the tag's bytes, the length, the value.
+fn element(tag: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut e = tag.to_vec();
+    e.extend_from_slice(&der_len(value.len()));
+    e.extend_from_slice(value);
+    e
+}
+
+/// One ES9+ function on a profile server: the JSON sent, the JSON answered. A function the server did not execute ends the run with the server's own reason.
+fn es9(agent: &ureq::Agent, server: &str, function: &str, body: serde_json::Value) -> serde_json::Value {
+    let url = format!("https://{server}/gsma/rsp2/es9plus/{function}");
+    let resp = agent.post(&url).set("Content-Type", "application/json").set("X-Admin-Protocol", "gsma/rsp/v2.2.0").set("User-Agent", "gsma-rsp-lpad").send_string(&body.to_string()).unwrap_or_else(|e| die(&format!("{function}: {e}")));
+    let v: serde_json::Value = resp.into_string().ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| die(&format!("{function}: an answer that is not JSON")));
+    let status = &v["header"]["functionExecutionStatus"];
+    if status["status"] != "Executed-Success" {
+        die(&format!("{function}: the server refused: {}", status));
+    }
+    v
+}
+
+/// A field of a server's answer as the bytes its base64 holds.
+fn field(v: &serde_json::Value, name: &str) -> Vec<u8> {
+    v[name].as_str().and_then(unbase64).unwrap_or_else(|| die(&format!("the server's answer lacks {name}")))
+}
+
+/// The device's radio capabilities as Android's client declared them for husky (its AuthenticateServer of 2026-12-27): GSM release 8, UTRAN 9, and release 15 for LTE and the three 5G cores.
+const CAPABILITIES: [u8; 30] = [0x80, 0x03, 0x08, 0, 0, 0x81, 0x03, 0x09, 0, 0, 0x85, 0x03, 0x0F, 0, 0, 0x88, 0x03, 0x0F, 0, 0, 0x89, 0x03, 0x0F, 0, 0, 0x8A, 0x03, 0x0F, 0, 0];
+
+/// The profile an activation code names, downloaded to the chip and installed (SGP.22 section 3.1.3): the chip and the server authenticate each other thru this relay, the server seals the profile to the chip, and the sealed package goes to the chip in its pieces.
+fn download(code: &str, tac: &str) {
+    let mut parts = code.trim().split('$');
+    let (Some("LPA:1"), Some(server), Some(matching)) = (parts.next(), parts.next(), parts.next()) else { die("the activation code does not read (LPA:1$server$matching id)") };
+    if tac.len() != 8 || !tac.bytes().all(|c| c.is_ascii_digit()) {
+        die("the type allocation code is 8 digits");
+    }
+    // The code's digits two to a byte, the first of each pair in the low half (as Android sent husky's).
+    let tac: Vec<u8> = tac.as_bytes().chunks(2).map(|p| (p[1] - b'0') << 4 | (p[0] - b'0')).collect();
+    check_root();
+    let agent = agent();
+    // The chip's challenge and what it will verify a server by.
+    let r = chip_op(0x15, &[0xBF, 0x2E, 0x00]);
+    let Some(challenge) = tlv(&r).filter(|t| t.0 == 0xBF2E).and_then(|t| find(t.1, 0x80)) else { die("the chip's challenge does not read") };
+    let info1 = chip_op(0x15, &[0xBF, 0x20, 0x00]);
+    let a = es9(&agent, server, "initiateAuthentication", serde_json::json!({ "euiccChallenge": base64(challenge), "euiccInfo1": base64(&info1), "smdpAddress": server }));
+    let transaction = a["transactionId"].as_str().unwrap_or_else(|| die("no transaction id")).to_string();
+    println!("the server answered the chip's challenge; transaction {transaction}");
+    // AuthenticateServer: the server's four signed parts as it gave them, then what this device is and which profile is wanted.
+    let mut device = element(&[0x80], &tac);
+    device.extend_from_slice(&element(&[0xA1], &CAPABILITIES));
+    let mut ctx = element(&[0x80], matching.as_bytes());
+    ctx.extend_from_slice(&element(&[0xA1], &device));
+    let mut body = Vec::new();
+    for name in ["serverSigned1", "serverSignature1", "euiccCiPKIdToBeUsed", "serverCertificate"] {
+        body.extend_from_slice(&field(&a, name));
+    }
+    body.extend_from_slice(&element(&[0xA0], &ctx));
+    let r = chip_op(0x15, &element(&[0xBF, 0x38], &body));
+    if tlv(&r).filter(|t| t.0 == 0xBF38).and_then(|t| find(t.1, 0xA0)).is_none() {
+        die(&format!("the chip did not accept the server: {:02X?}", &r[..r.len().min(16)]));
+    }
+    println!("the chip verified the server and signed its answer");
+    let c = es9(&agent, server, "authenticateClient", serde_json::json!({ "transactionId": transaction, "authenticateServerResponse": base64(&r) }));
+    let meta = field(&c, "profileMetadata");
+    let names = tlv(&meta).filter(|t| t.0 == 0xBF25).map(|t| (find(t.1, 0x91).map(|v| String::from_utf8_lossy(v).into_owned()), find(t.1, 0x92).map(|v| String::from_utf8_lossy(v).into_owned())));
+    println!("the server offers: {names:?}");
+    let signed2 = field(&c, "smdpSigned2");
+    // A confirmation code asked for (the signed part's flag): not carried by this relay.
+    if tlv(&signed2).and_then(|t| find(t.1, 0x01)).is_some_and(|f| f != [0]) {
+        die("the server asks for a confirmation code, which this relay does not carry");
+    }
+    let mut body = signed2;
+    body.extend_from_slice(&field(&c, "smdpSignature2"));
+    body.extend_from_slice(&field(&c, "smdpCertificate"));
+    let r = chip_op(0x15, &element(&[0xBF, 0x21], &body));
+    if tlv(&r).filter(|t| t.0 == 0xBF21).and_then(|t| find(t.1, 0xA0)).is_none() {
+        die(&format!("the chip did not prepare the download: {:02X?}", &r[..r.len().min(16)]));
+    }
+    println!("the chip prepared the download");
+    let g = es9(&agent, server, "getBoundProfilePackage", serde_json::json!({ "transactionId": transaction, "prepareDownloadResponse": base64(&r) }));
+    let bpp = field(&g, "boundProfilePackage");
+    println!("the sealed package: A#{} bytes", bpp.len());
+    // The package's pieces (SGP.22 section 2.5.5): its own header with the secure channel's opening; the first sequence whole; the second's header, then each of its elements; the optional third whole; the last's header, then each of its elements.
+    let Some((0xBF36, inner, _)) = tlv(&bpp) else { die("the package does not read") };
+    let mut pieces: Vec<Vec<u8>> = Vec::new();
+    let mut b = inner;
+    while let Some((tag, v, rest)) = tlv(b) {
+        let whole = &b[..b.len() - rest.len()];
+        let head = &whole[..whole.len() - v.len()];
+        match tag {
+            0xBF23 => {
+                let mut first = bpp[..bpp.len() - inner.len()].to_vec();
+                first.extend_from_slice(whole);
+                pieces.push(first);
+            }
+            0xA0 | 0xA2 => pieces.push(whole.to_vec()),
+            0xA1 | 0xA3 => {
+                pieces.push(head.to_vec());
+                let mut e = v;
+                while let Some((_, _, r2)) = tlv(e) {
+                    pieces.push(e[..e.len() - r2.len()].to_vec());
+                    e = r2;
+                }
+            }
+            _ => die(&format!("a piece of the package this relay does not know: tag G#{tag:X}")),
+        }
+        b = rest;
+    }
+    let mut last = Vec::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        last = chip_op(0x15, piece);
+        println!("piece A#{i} of A#{}: A#{} bytes, the chip answered A#{}", pieces.len(), piece.len(), last.len());
+        // The chip's result before the last piece is its refusal.
+        if !last.is_empty() {
+            break;
+        }
+    }
+    chip_op(0x17, &[]);
+    // The installation's result (`BF37`): its data's final result is success (`A0`) or an error (`A1`: the command and the reason).
+    let result = tlv(&last).filter(|t| t.0 == 0xBF37).and_then(|t| find(t.1, 0xBF27)).and_then(|d| find(d, 0xA2));
+    match result.and_then(tlv) {
+        Some((0xA0, _, _)) => println!("installed"),
+        Some((0xA1, e, _)) => println!("the chip refused the profile: {e:02X?}"),
+        _ => println!("no installation result read: {:02X?}", &last[..last.len().min(16)]),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -244,6 +420,11 @@ fn main() {
                 }
             }
         }
-        _ => die("usage: esim-relay notices | deliver"),
+        Some("download") => {
+            let (Some(file), Some("--tac"), Some(tac)) = (args.get(2), args.get(3).map(String::as_str), args.get(4)) else { die("usage: esim-relay download <file holding the activation code> --tac <8 digits>") };
+            let code = std::fs::read_to_string(file).unwrap_or_else(|e| die(&format!("{file}: {e}")));
+            download(&code, tac);
+        }
+        _ => die("usage: esim-relay notices | deliver | download <file> --tac <8 digits>"),
     }
 }

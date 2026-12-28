@@ -4413,6 +4413,7 @@ fn ul_shape(p: &[u8], down: bool) -> alloc::string::String {
 /// - 9 WATCH: held until DL packets wait or the call's state changes (`WATCH`) → [1]; [0] when a newer WATCH replaces it.
 /// - G#10 GNSS command (the 8a): the bytes after the op to the CP on gnss_boot (channel 240) → the CP's answer, held until it comes, empty after 2 s or when not up (`gnss_command`).
 /// - G#12 eUICC command (WATEO.md step 1): the bytes after the op are one ES10 command for the eSIM chip's ISD-R → [0][sw1][sw2][the chip's answer], held until it comes, or one status byte: [1] the service is not up or a message did not go, [2] the CP refused one (its error u16 LE and the message's id u16 LE follow), [3] no answer in time, [4] another command is under way, [5] an empty command, [6] an answer that does not read (`euicc_command`).
+/// - G#13 the same on the second stack; G#14 and G#15 the same on the first and the second with the channel kept open after, for a session's next command (a profile download); G#16 and G#17 that kept channel closed → [0], [1] or [4] (`euicc_close`).
 /// - G#11 GNSS write: `offset u32` then bytes into GNSS_FW (the `modem-gnss` window at slot 26) → [0], [1] without the window, [3] past it (`gnss_write`).
 /// Returns the reply, or None for a held WATCH (its token kept; the caller does not reply).
 pub fn rmnet_call(req: &[u8], tok: &[u8; 32]) -> Option<Vec<u8>> {
@@ -4435,7 +4436,9 @@ pub fn rmnet_call(req: &[u8], tok: &[u8; 32]) -> Option<Vec<u8>> {
         Some(0x10) => crate::hw::locked(|| gnss_command(req, tok)),
         Some(0x11) => Some(crate::hw::locked(|| gnss_write(req))),
         // The eUICC (WATEO.md step 1): G#12 one ES10 command to the chip's ISD-R, held for its answer.
-        Some(0x12 | 0x13) => crate::hw::locked(|| euicc_command(req, tok)),
+        Some(0x12..=0x15) => crate::hw::locked(|| euicc_command(req, tok)),
+        // G#16 and G#17: the channel a session kept open on the first or the second stack, closed.
+        Some(0x16 | 0x17) => Some(crate::hw::locked(|| euicc_close(req[0] == 0x17))),
         // DOWN: one shot (owner, 2026-11-08): this process ends with no teardown of its own; the CP stays as it was (the modem has no kernel power switch yet; the `off` mode powers it down on purpose).
         Some(5) => ferros_sys::exit(0),
         Some(7) => {
@@ -4546,9 +4549,13 @@ struct Euicc {
     end: Vec<u8>,
     /// An answer coming in several frames: its RIL header and the parameters so far.
     part: Option<([u8; 12], Vec<u8>)>,
+    /// The channel stays open after this command, for the session's next one (ops G#14 and G#15).
+    keep: bool,
 }
 
 static mut EUICC: Option<Euicc> = None;
+/// The channel a session keeps open on the ISD-R, per stack (ops G#14 and G#15): a profile download is one conversation with the chip, the server's authentication, the download's preparation and the package's pieces each building on the one before, and Android's client held one channel open thru all of it (its log of 2026-12-27: channel 1 from the challenge to the last piece).
+static mut EUICC_KEPT: [Option<u32>; 2] = [None; 2];
 
 /// The first frame of an answer in several: kept when it answers the message the exchange waits on, on its stack.
 fn euicc_first(ch: u8, h: &[u8; 12], body: Vec<u8>) {
@@ -4571,21 +4578,46 @@ fn euicc_command(req: &[u8], tok: &[u8; 32]) -> Option<Vec<u8>> {
     if unsafe { (*(&raw const EUICC)).is_some() } {
         return Some(alloc::vec![4]);
     }
-    // The stack: G#12 the first (channel 245, where Android's LPA spoke), G#13 the second (246), until which of them reaches the chip under ferros is measured.
-    let ch = if req[0] == 0x13 { CH_FMT0 + 1 } else { CH_FMT0 };
+    // The stack: G#12 and G#14 the first (channel 245, where Android's LPA spoke), G#13 and G#15 the second (246, where the chip answers under ferros on husky).
+    let ch = if req[0] & 1 == 1 { CH_FMT0 + 1 } else { CH_FMT0 };
+    let keep = req[0] >= 0x14;
     let cmd = req[1..].to_vec();
     if cmd.is_empty() {
         return Some(alloc::vec![5]);
     }
-    let mut p = alloc::vec![ISD_R.len() as u8];
-    p.extend_from_slice(&ISD_R);
-    p.push(0);
-    let Ok(t) = sit_request(&mut o.link, ch, SIT_SIM_OPEN_CHANNEL, &p) else { return Some(alloc::vec![1]) };
-    unsafe { *(&raw mut EUICC) = Some(Euicc { tok: *tok, ch, cmd, sent: 0, chunk: 0, channel: None, wait: (SIT_SIM_OPEN_CHANNEL, t), answer: Vec::new(), sw: [0; 2], due: euicc_deadline(), end: Vec::new(), part: None }) };
+    let mut e = Euicc { tok: *tok, ch, cmd, sent: 0, chunk: 0, channel: None, wait: (0, 0), answer: Vec::new(), sw: [0; 2], due: euicc_deadline(), end: Vec::new(), part: None, keep };
+    // A session's channel already open: the command goes on it at once.
+    let kept = if keep { unsafe { (*(&raw const EUICC_KEPT))[(ch - CH_FMT0) as usize] } } else { None };
+    if let Some(channel) = kept {
+        e.channel = Some(channel);
+        let Ok(t) = euicc_chunk(&mut o.link, &mut e, channel) else { return Some(alloc::vec![1]) };
+        e.wait = (SIT_SIM_TRANSMIT_APDU_CHANNEL, t);
+    } else {
+        let mut p = alloc::vec![ISD_R.len() as u8];
+        p.extend_from_slice(&ISD_R);
+        p.push(0);
+        let Ok(t) = sit_request(&mut o.link, ch, SIT_SIM_OPEN_CHANNEL, &p) else { return Some(alloc::vec![1]) };
+        e.wait = (SIT_SIM_OPEN_CHANNEL, t);
+    }
+    unsafe { *(&raw mut EUICC) = Some(e) };
     // The service loop woken, so its wait takes the new deadline.
     RUNG.fetch_add(1, core::sync::atomic::Ordering::Release);
     ferros_sys::wake(&RUNG, 1);
     None
+}
+
+/// rmnet G#16 and G#17 (under the lock): a session's kept channel closed. [0] closed or none was open, [1] the service is not up or the message did not go, [4] a command is under way.
+fn euicc_close(second: bool) -> Vec<u8> {
+    let Some(o) = (unsafe { (*(&raw mut ONLINE)).as_mut() }) else { return alloc::vec![1] };
+    if unsafe { (*(&raw const EUICC)).is_some() } {
+        return alloc::vec![4];
+    }
+    let Some(channel) = (unsafe { (*(&raw mut EUICC_KEPT))[second as usize].take() }) else { return alloc::vec![0] };
+    // The CP's answer to the close finds no exchange waiting and is passed by (`euicc_answer`).
+    match sit_request(&mut o.link, CH_FMT0 + second as u8, SIT_SIM_CLOSE_CHANNEL, &channel.to_le_bytes()) {
+        Ok(_) => alloc::vec![0],
+        Err(_) => alloc::vec![1],
+    }
 }
 
 fn euicc_deadline() -> u64 {
@@ -4680,6 +4712,18 @@ fn euicc_answer(rep: &mut Vec<u8>, t_ms: u64, link: &mut SitLink, ch: u8, h: &[u
     }
     let Some(end) = end else { return };
     // The channel closed before the caller is answered, so the next command finds none left open; with no channel (the open itself failed) the caller is answered now.
+    // A session's command that the chip answered leaves its channel open for the next; any other end closes it and the session's with it.
+    let k = (ch - CH_FMT0) as usize;
+    if e.keep && end[0] == 0 && end.len() >= 3 && end[1] == 0x90 {
+        unsafe { (*(&raw mut EUICC_KEPT))[k] = e.channel };
+        let e = slot.take().expect("the exchange was matched above");
+        line(rep, alloc::format!("t={t_ms} ms: eUICC: ch A#{ch}: a session's command of A#{} bytes in A#{} APDUs, answered A#{} bytes, status G#{:02X}{:02X}, the channel kept\n", e.cmd.len(), e.chunk, e.answer.len(), e.sw[0], e.sw[1]));
+        ferros_sys::reply(&e.tok, &end);
+        return;
+    }
+    if e.keep {
+        unsafe { (*(&raw mut EUICC_KEPT))[k] = None };
+    }
     let closing = e.channel.and_then(|c| sit_request(link, ch, SIT_SIM_CLOSE_CHANNEL, &c.to_le_bytes()).ok());
     match closing {
         Some(t) => {

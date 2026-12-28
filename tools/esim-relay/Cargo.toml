@@ -13,3 +13,5 @@ description = "The relay's half of the SGP.22 client (docs/WATEO.md \"Step 2's s
 ureq = { version = "2", default-features = false, features = ["tls"] }
 # The trust store built here holds one root, the GSMA's; the same rustls ureq carries.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The profile server speaks JSON (SGP.22 ES9+): read and written here, on the relay, and never on the device.
+serde_json = "1"

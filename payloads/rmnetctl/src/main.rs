@@ -11,9 +11,10 @@ use ferros_sys::{cap, console, exit, CALL_LIVE, ERR};
 #[unsafe(no_mangle)]
 pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let base = ferros_sys::arc_base();
-    // The request is the input (up to 2^8 bytes: TRACE takes a count after its byte, an eUICC op one ES10 command); none is STATE.
+    // The request is the input (up to 2^12 bytes: TRACE takes a count after its byte, an eUICC op one ES10 command); none is STATE.
     // WHY the cut at the room: the input's length is the host's.
-    let mut q = [4u8; 1 << 8];
+    static mut REQUEST: [u8; 1 << 12] = [4; 1 << 12];
+    let q = unsafe { &mut *(&raw mut REQUEST) };
     let ql = (input_len as usize).min(q.len()).max(1);
     for k in 0..(input_len as usize).min(q.len()) {
         q[k] = unsafe { core::ptr::read_volatile((base + input + k as u64) as *const u8) };
@@ -37,10 +38,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         console(grants, &r[..n]);
     } else {
         let h = b"0123456789ABCDEF";
-        // An eUICC answer (ops G#12 and G#13) is printed whole: it may name the device or a line (the EID, an ICCID), which may be shown on the owner's machine and in the device's log and never committed (owner, 2026-12-27).
+        // An eUICC answer (ops G#12 to G#15) is printed whole: it may name the device or a line (the EID, an ICCID), which may be shown on the owner's machine and in the device's log and never committed (owner, 2026-12-27).
         // Any other reply: its first sixteen bytes.
         // WHY the cut by `n` and by the room: the length is the driver's (external to this program), and a reply longer than the room would index past it.
-        let cut = if matches!(req, 0x12 | 0x13) && n > 0 && r[0] == 0 { r.len() } else { 16 };
+        let cut = if matches!(req, 0x12..=0x15) && n > 0 && r[0] == 0 { r.len() } else { 16 };
         // 2^5 bytes a line, each line one write so another process's line cannot land inside it: the first begins `reply G#`, each after it `+` (the host's relay reads them back in order, tools/esim-relay).
         for (i, row) in r[..n.min(cut)].chunks(1 << 5).enumerate() {
             let mut line = [0u8; 18 + 64 + 1];
