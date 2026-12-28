@@ -557,7 +557,7 @@ version = "0.1.0"
 
 [[package]]
 name = "ferros-sat"
-version = "0.1.9"
+version = "0.1.13"
 dependencies = [
  "blake3",
  "ferros-rt",
@@ -1591,8 +1591,6 @@ dependencies = [
 [[package]]
 name = "rav1d"
 version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1932f060d5e7bd49dc9f8b272c1dc5e9ce0ffe141c28be900265d3989b36c9ed"
 dependencies = [
  "assert_matches",
  "atomig",

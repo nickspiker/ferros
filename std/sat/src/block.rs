@@ -167,8 +167,95 @@ pub fn encode(cells: &[&ImgCell], quantizer: usize, speed: u8) -> Result<Vec<u8>
 #[cfg(feature = "encode")]
 pub const SPEED: u8 = 10;
 
-/// A block's stream back to its pictures, each its three planes (green, blue, red) of `TRI` bytes; None unless it holds exactly `scans` pictures, every one 8 bits, 4:4:4, `WIDE` by `TALL`.
+/// The sequence header the baker's encoder writes for a block, its 13 bytes whole: profile 1 (4:4:4), 8 bits, `WIDE` by `TALL` at most (511 and 255 in 9 and 8 bits), one operating point, no timing or decoder model, no frame numbers, 64 by 64 superblocks, no screen content tools (so no palette and no copy within a frame), no warped motion, no superresolution, the identity matrix at full range, no film grain.
+/// Two forms, one bit apart: loop restoration off, as rav1e's speed 10 writes it (`SPEED`), and on, as its slower presets do.
+/// Read out of every block of two bakes, 9756 documents (2026-12-28): no other form among them.
+const SEQUENCES: [[u8; 13]; 2] = [[0x20, 0x00, 0x00, 0xFA, 0x1F, 0xFF, 0xFE, 0x21, 0x0A, 0x90, 0x20, 0x20, 0x0D], [0x20, 0x00, 0x00, 0xFA, 0x1F, 0xFF, 0xFE, 0x21, 0x0A, 0xD0, 0x20, 0x20, 0x0D]];
+
+/// Whether a stream is of the one shape the baker makes, judged before the decoder reads a byte of it (owner, 2026-12-28, of a key for the feed held by a rented machine: "Right. the decoder", and of refusing what we would not have made: "Yup").
+/// A stream is signed data, but the signer's key may be stolen, and the decoder is the largest thing a stolen key could reach: what is refused here, the decoder's seldom-run paths, is where a decoder's faults have been found.
+/// Admitted, a stream is:
+/// - units of four kinds only, each with its size and no extension (the header bytes G#12, G#0A, G#1A, G#32): a temporal delimiter, the sequence header, a frame header, a frame; nothing of metadata, tile lists, padding or layers; the sizes cover the stream to its last byte;
+/// - a delimiter first, empty as every delimiter is, then the sequence header, one of `SEQUENCES` to the byte, and no other sequence header after;
+/// - every frame header a show of a frame already decoded, nothing else (its first bit);
+/// - the first frame a shown key frame and no other key frame; every other an inter frame; none intra-only, none a switch frame; none with a size of its own (`frame_size_override_flag` 0), so every frame, shown or not, is `WIDE` by `TALL` and no reference is ever scaled;
+/// - exactly `scans` pictures shown.
+/// The bits read of a frame are its header's first eight at most, laid out as the pinned sequence header fixes them (no frame numbers, no decoder model, the screen content choice forced off): `show_existing_frame`, `frame_type` (2), `show_frame`, then `showable_frame` where it is not shown, `error_resilient_mode` but for a shown key frame, `disable_cdf_update`, `frame_size_override_flag`.
+fn admit(stream: &[u8], scans: usize) -> bool {
+    let (mut at, mut units, mut frames, mut shown) = (0usize, 0usize, 0usize, 0usize);
+    while at < stream.len() {
+        let head = stream[at];
+        at += 1;
+        // The unit's size, LEB128: four bytes at most (2^28, past any block), so the shift below stays inside the word.
+        let (mut size, mut shift) = (0usize, 0);
+        loop {
+            // WHY the `get`, here and below: the stream is a server's bytes, and a size or a unit cut short must refuse, not panic.
+            let Some(&b) = stream.get(at) else { return false };
+            at += 1;
+            size |= ((b & 0x7F) as usize) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                break;
+            }
+            if shift == 28 {
+                return false;
+            }
+        }
+        let Some(body) = stream.get(at..at + size) else { return false };
+        at += size;
+        let ok = match (head, units) {
+            (0x12, _) => body.is_empty(),
+            (0x0A, 1) => SEQUENCES.iter().any(|s| s == body),
+            (0x1A, 2..) => {
+                shown += 1;
+                body.first().is_some_and(|b| b & 0x80 != 0)
+            }
+            (0x32, 2..) => {
+                let Some(&b) = body.first() else { return false };
+                let bit = |n: u32| b >> (7 - n) & 1;
+                let (existing, kind, show) = (bit(0), bit(1) << 1 | bit(2), bit(3));
+                frames += 1;
+                shown += show as usize;
+                // Where the size override lies: after `disable_cdf_update`, which follows `error_resilient_mode` (absent in a shown key frame), which follows `showable_frame` (present where the frame is not shown).
+                let over = match (kind, show) {
+                    (0, 1) => bit(5),
+                    (1, 1) => bit(6),
+                    (1, _) => bit(7),
+                    _ => 1,
+                };
+                existing == 0 && (kind == 0) == (frames == 1) && over == 0
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+        units += 1;
+    }
+    frames >= 1 && shown == scans
+}
+
+/// A block's stream back to its pictures, each its three planes (green, blue, red) of `TRI` bytes; None unless it is of the baker's shape (`admit`) and holds exactly `scans` pictures, every one 8 bits, 4:4:4, `WIDE` by `TALL`.
 pub fn decode(stream: &[u8], scans: usize) -> Option<Vec<[Vec<u8>; 3]>> {
+    if !admit(stream, scans) {
+        return None;
+    }
+    decode_any(stream, scans)
+}
+
+/// `decode` with no look at the stream's shape first: the decoder alone, for the fuzzing that tells what `admit` keeps from it (tools/sat-fuzz).
+#[cfg(feature = "fuzz")]
+pub fn decode_unadmitted(stream: &[u8], scans: usize) -> Option<Vec<[Vec<u8>; 3]>> {
+    decode_any(stream, scans)
+}
+
+/// Whether `decode` would hand a stream to the decoder, for the same.
+#[cfg(feature = "fuzz")]
+pub fn admits(stream: &[u8], scans: usize) -> bool {
+    admit(stream, scans)
+}
+
+fn decode_any(stream: &[u8], scans: usize) -> Option<Vec<[Vec<u8>; 3]>> {
     use core::ptr::NonNull;
     use rav1d::include::dav1d::data::Dav1dData;
     use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dSettings};
@@ -306,4 +393,46 @@ mod tests {
         let one = build(18, crate::Picture::Emitted, key, &scans[..1], 60, SPEED).unwrap();
         assert!(doc.len() < 4 * one.len());
     }
+
+    /// What the encoder writes is admitted at the baker's speed and at a slower one, for one scan and for several; and a stream changed in any of the ways `admit` names is refused before the decoder.
+    #[test]
+    fn only_the_baker_s_shape_is_admitted() {
+        let mut c = ImgCell::new();
+        for i in 0..TRI {
+            (c.red[i], c.green[i], c.blue[i]) = ((i % 251) as u8 | 1, (i / WIDE) as u8 | 1, 77);
+        }
+        for speed in [SPEED, 6] {
+            for n in [1, 2, 5, 12] {
+                let stream = encode(&vec![&c; n], 80, speed).unwrap();
+                assert!(admit(&stream, n), "speed {speed}, {n} scans");
+                assert!(!admit(&stream, n + 1));
+            }
+        }
+        let stream = encode(&[&c, &c, &c], 80, SPEED).unwrap();
+        assert!(decode(&stream, 3).is_some());
+        // The sequence header's place: after the delimiter's two bytes and its own two.
+        assert_eq!(stream[..4], [0x12, 0x00, 0x0A, 13]);
+        let changed = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut s = stream.clone();
+            f(&mut s);
+            assert!(!admit(&s, 3));
+            assert!(decode(&s, 3).is_none());
+        };
+        // Superresolution on, film grain on, a larger picture, 10 bits.
+        changed(&|s| s[4 + 8] |= 1);
+        changed(&|s| s[4 + 12] |= 2);
+        changed(&|s| s[4 + 4] ^= 0x10);
+        changed(&|s| s[4 + 9] |= 0x20);
+        // The key frame with a size of its own; a second sequence header; a unit of metadata; a unit with an extension; a size past the end; the last byte gone.
+        // The key frame's first byte lies past its unit's head and its size, which runs while a byte's top bit is set.
+        let key = 18 + stream[18..].iter().position(|b| b & 0x80 == 0).unwrap() + 1;
+        changed(&|s| s[key] |= 0x04);
+        changed(&|s| { let seq = s[2..17].to_vec(); s.extend_from_slice(&seq) });
+        changed(&|s| s.extend_from_slice(&[0x2A, 0x01, 0x00]));
+        changed(&|s| s[0] |= 4);
+        changed(&|s| s.extend_from_slice(&[0x32, 0x7F]));
+        changed(&|s| { s.pop(); });
+        assert_eq!(stream[17], 0x32, "the key frame follows the sequence header");
+    }
 }
+

@@ -1,6 +1,6 @@
 [package]
 name = "ferros-sat"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -45,10 +45,14 @@ rav1e = { version = "0.7", default-features = false, features = ["asm", "threadi
 
 [features]
 encode = ["dep:rav1e"]
+# The decoder with no look at the stream first, and the look alone: for tools/sat-fuzz only.
+fuzz = []
 
 [patch.crates-io]
 # rav1d spells its types through libc, whose ferros arm lives in this fork (as the icon decoder's and Photon's builds take it).
 libc = { path = "../../forks/libc" }
+# rav1d with the fault of a failed frame mended (forks/rav1d/FERROS.md): upstream ends the process where a frame does not decode.
+rav1d = { path = "../../forks/rav1d" }
 
 [profile.release]
 panic = "abort"

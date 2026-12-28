@@ -1,0 +1,24 @@
+[package]
+name = "sat-fuzz"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "The satellite puck's block decoder under damaged streams (owner, 2026-12-28, of hardening the decode against a stolen feed key: \"Yup. two and three\"): real blocks' streams changed at random and handed to the puck's own decode, with and without its look at the stream's shape first, in worker processes so a crash is counted and its stream kept."
+
+# Its own workspace, as the other host tools under tools/ have.
+[workspace]
+
+[dependencies]
+ferros-sat = { path = "../../std/sat", features = ["fuzz"] }
+mahere-tiles = { path = "../../../mahere/crates/mahere-tiles" }
+vsf = { version = "0.11", features = ["text"] }
+
+# The decoder the device runs (forks/rav1d/FERROS.md); a path dependency's own patches do not reach here.
+[patch.crates-io]
+rav1d = { path = "../../forks/rav1d" }
+
+# A panic in the decoder is caught and counted (a device's puck would end: a refusal of service, no more), so it unwinds.
+[profile.release]
+panic = "unwind"
+debug = "line-tables-only"
