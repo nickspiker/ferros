@@ -79,8 +79,11 @@ impl Client {
         if !self.bound {
             return None;
         }
+        if !self.member_held(&hp) {
+            return None;
+        }
         let chain = self.held.borrow().get(&hp).cloned()?;
-        chain.is_member(&self.me).then_some((hp, chain))
+        Some((hp, chain))
     }
 
     /// The facets served now, at the top of the loop's pass and between its slow steps (2026-11-17, the Pro: a kist's first wait for be you was answered 5 to 6 s after it came, behind the pass's other work): calls taken in and a held be you checked and signed. A call is so answered within one slow step of its coming, never a whole pass; nothing here waits or runs on a clock. True when a call came.
@@ -170,7 +173,7 @@ impl Client {
     /// Be you would be answered now when both terms hold: a fleet this service is a member of, and the person key in the kernel, so a kist's alias exists. The kernel's present word follows the roots, which the member chain needs.
     fn ready_count(&mut self) {
         // Each term said when it changes (2026-11-17: a launch waited on readiness and nothing said which half was missing).
-        let terms = self.member_chain().is_some() as u8 | (self.person_in_kernel() as u8) << 1;
+        let terms = (self.bound && self.hp.is_some_and(|hp| self.member_held(&hp))) as u8 | (self.person_in_kernel() as u8) << 1;
         if terms != self.facets.said_terms {
             self.facets.said_terms = terms;
             self.log.put(b"fgtw: facets: be you's readiness: the member chain ");
