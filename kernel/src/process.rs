@@ -13031,6 +13031,15 @@ fn spawn_queued(name: &[u8], key: &[u8], objects: &[(Object, u32)], once: bool) 
         spawn_step(1);
         let capsule = read(key).ok_or("spawn: no such capsule in the vault")?;
         spawn_step(2);
+        // The heap's second region joins here, ahead of the service loop's 2 s (main.rs `heap2_join`, once whoever calls it), when the first region cannot hold what the gate takes next: the capsule's code copied out of it, at most the capsule's own length.
+        // WHY: husky, 2026-12-27, three boots of the tree's kernel: the first program's capsule read (about 4 MB) left A#6396933 bytes in use of the first region's A#12582912 and the largest free block A#2800896, the gate's A#3999632 bytes were refused, and the kernel panicked; the kernel before had under 2^20 bytes in use beside its capsule at that step.
+        // The A#1.4 MB more in use fits the vault's open keeping the index blocks its walk reads (manifestus 39360c5, the same day); that it is those blocks is not measured.
+        // A test of the fact and no guessed size: the need is the capsule's length, and a heap busy on another core (all ones) leaves the join to the service loop as before.
+        #[cfg(not(shim_handoff))]
+        if crate::heap_largest_free() < capsule.len() {
+            crate::heap2_join();
+            crate::flashlog::line(&alloc::format!("spawn: the heap's second region joined early for a capsule of A#{} bytes: the largest free block now A#{}", capsule.len(), crate::heap_largest_free()));
+        }
         // The seals list, a `seals` document since 2026-11-17 (service.rs `seals_read`): one that does not read is none here, and a masked image is refused as not installed (the flash log says why since the vault's open).
         let sealed = read(crate::kvault::SEALED.as_bytes()).and_then(|d| ferros_kist::seal::list_of(&d)).unwrap_or_default();
         let t_read = crate::platform::cntpct();
@@ -13093,9 +13102,11 @@ fn push_dec(out: &mut ferros_console::ConRing, v: u64) {
 /// And while the kernel heap's largest free block is under 2^22 bytes, each step goes to the flash log too, with that block: a spawn short of heap names itself whatever kind of hang follows.
 fn spawn_step(step: u64) {
     crate::platform::crumb(0x90 + SYS_SPAWN | step << 24);
-    let largest = crate::heap_largest_free();
-    if largest < 1 << 22 {
-        crate::flashlog::line(&alloc::format!("spawn step A#{step}: the kernel heap's largest free block A#{largest} bytes"));
+    // The heap busy on another core says nothing here, as before (`heap_largest_free`'s all ones passed the test).
+    let Some(r) = crate::heap_report() else { return };
+    if r.largest < 1 << 22 {
+        // What is held beside the largest block: a heap short at a spawn says whether it is full or in pieces (2026-12-27: the tree's kernel had A#2805008 bytes at step 2 where the kernel before had over 2^22, and nothing said what held the rest).
+        crate::flashlog::line(&alloc::format!("spawn step A#{step}: the kernel heap's largest free block A#{} bytes, A#{} in use of A#{}, A#{} free in A#{} blocks", r.largest, r.in_use, r.size, r.free, r.free_blocks));
     }
 }
 

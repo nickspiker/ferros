@@ -59,7 +59,7 @@ fn wr(a: usize, v: u32) {
     unsafe { write_volatile(a as *mut u32, v) }
 }
 
-/// Error codes: G#1 controller not brought up, G#2 master busy before the transfer, G#4 no device (NACK on the address), G#8 bus error bits, G#10 timed out waiting for transfer done, G#20 the read returned nothing.
+/// Error codes: G#1 controller not brought up, G#2 master busy before the transfer, G#4 no device (NACK on the address), G#8 bus error bits, G#10 timed out waiting for transfer done, G#20 the read returned nothing, G#40 the gauge names no design capacity (`gauge::share`).
 pub const E_NOT_UP: u32 = 1;
 pub const E_BUSY: u32 = 2;
 pub const E_NODEV: u32 = 4;
@@ -356,7 +356,7 @@ pub mod gauge {
     pub const AVG_VCELL: u8 = 0x19;
 
     pub struct Sample {
-        /// Per cent, from RepSOC's high byte.
+        /// Per cent of the cell's design capacity (`share`); on komodo still RepSOC's high byte.
         pub soc: u8,
         /// Hundredths of a degree C.
         pub temp_cc: i32,
@@ -389,13 +389,39 @@ pub mod gauge {
         Ok((r(REP_SOC)?, r(REP_CAP)?, r(QH)?))
     }
 
+    /// DesignCap, the cell's capacity as the battery's model was written, in RepCap's counts (husky reads G#9CF).
+    pub const DESIGN_CAP: u8 = 0x18;
+    /// DesignCap as first read, 0 until then: the model's constant, so one read serves every sample.
+    static DESIGN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+    /// The charge held as whole per cent of the cell's design capacity, RepCap over DesignCap, floored (owner, 2026-12-27).
+    /// RepSOC is not this: it is RepCap over the gauge's own learned full (FullCapRep), which fell to two thirds of DesignCap on husky with the charge cap at 4.18 V (RepSOC G#63F6 with the cell at 4.17 V, RepCap G#6BC, FullCapRep G#68B, DesignCap G#9CF), so the cell read full at the cap.
+    /// A cell holding more than its design capacity reads past A#100: the count is the gauge's, shown as it is.
+    /// WHY the zero test: DesignCap is the chip's word and the divisor. A gauge that answers 0 has no model loaded, and the read fails (G#40) so the share reads unknown.
+    fn share(rep_soc: u16) -> Result<u8, u32> {
+        use core::sync::atomic::Ordering::Relaxed;
+        // komodo's MAX77779 keeps its words at other numbers and DesignCap's place there is not checked: RepSOC as before.
+        if crate::board::komodo() {
+            return Ok((rep_soc >> 8) as u8);
+        }
+        let mut design = DESIGN.load(Relaxed);
+        if design == 0 {
+            design = super::read_word(bus(), TARGET, DESIGN_CAP)? as u32;
+            if design == 0 {
+                return Err(0x40);
+            }
+            DESIGN.store(design, Relaxed);
+        }
+        Ok((super::read_word(bus(), TARGET, REP_CAP)? as u32 * 100 / design) as u8)
+    }
+
     pub fn sample() -> Result<Sample, u32> {
         let r = |r| super::read_word(bus(), TARGET, reg(r));
         let uv = |raw: u16| ((raw as u64) * 78125 / 1000) as u32;
         let ua = |raw: u16| (raw as i16 as i32) * 3125 / sense_div();
         // The same six reads in the same order as before the raw words were kept (2026-12-08).
         let raw = [r(REP_SOC)?, r(TEMP)?, r(VCELL)?, r(CURRENT)?, r(AVG_CURRENT)?, r(AVG_VCELL)?];
-        Ok(Sample { soc: (raw[0] >> 8) as u8, temp_cc: (raw[1] as i16 as i32) * 100 / 256, vcell_uv: uv(raw[2]), current_ua: ua(raw[3]), avg_current_ua: ua(raw[4]), avg_vcell_uv: uv(raw[5]), raw })
+        Ok(Sample { soc: share(raw[0])?, temp_cc: (raw[1] as i16 as i32) * 100 / 256, vcell_uv: uv(raw[2]), current_ua: ua(raw[3]), avg_current_ua: ua(raw[4]), avg_vcell_uv: uv(raw[5]), raw })
     }
 }
 

@@ -92,6 +92,16 @@ The charger's own JEITA stays on, and the cap only ever lowers the limit; the fu
   The cap is set at the lift or the tap (one write to the vault), the value under the finger shown while it moves.
   Words in all sixteen languages (ferros_lang `ChargeCap`, `ChargeCapNote`, `ChargeCapWear`, `ChargeCapAt`, `ChargeCapDefault`, `ChargeCapCycles`).
 
+### The share shown is of the design capacity (owner, 2026-12-27)
+
+The battery's share on the glass is the gauge's remaining capacity over its design capacity (RepCap over DesignCap, floored; hsi2c.rs `gauge::share`), and no longer the gauge's own RepSOC.
+RepSOC is remaining capacity over the gauge's learned full, and on husky with the cap at 4.18 V that learned full had fallen to two thirds of the design capacity: the cell at 4.17 V and about zero current read 99.96 %, so the cap looked ignored when the charger was holding it (float 4.18 V read back, MODE 5).
+Read the same minute: RepSOC G#63F6, RepCap G#6BC, FullCapRep G#68B, DesignCap G#9CF, FullCapNom G#860.
+Why the learned full fell is not measured; it fits the gauge taking a charge's end at the cap for full.
+With the change the same words give A#68 at the 4.18 V cap. A cell holding more than its design capacity reads past A#100.
+komodo keeps RepSOC: where its MAX77779 holds DesignCap is not checked.
+The kernel carrying it runs on husky (2026-12-27 night); the number on the glass itself was not read back.
+
 **The numbers on the page, and where they come from:**
 - **Wear:** Battery University, BU-808 "How to Prolong Lithium-based Batteries", Table 4 ("Discharge cycles and capacity as a function of charge voltage limit"): 4.30 V 150 to 250 cycles, 4.25 V 200 to 350, 4.20 V 300 to 500, 4.13 V 400 to 700, 4.06 V 600 to 1,000, 4.00 V 850 to 1,500, 3.92 V 1,200 to 2,000; "Every 0.10V drop below 4.20V/cell doubles the cycle but holds less capacity."
   Those cells were built for 4.20 V; this one is built for 4.48 V, so its own figures differ, and the page says so.
