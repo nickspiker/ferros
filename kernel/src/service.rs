@@ -3734,6 +3734,9 @@ pub fn run(mut b: Boot) -> ! {
     let mut out = alloc::vec::Vec::new();
     // The power-on is proven after ferros's own restart or reload (b157) and not after the hv's jump from Android: b159, 2026-12-15, the owner's power and volume up in Android, stopped the device at this point with the glass black until the watchdog's cold start.
     // So after that jump a GPU found down is left down, as every start left it before, until the jump's case is measured by hand (`diag pd on g3d`).
+    // Measured by hand 2026-12-27 (husky, b232, `diag pd on g3d` after the jump): the device did not stop, both domains came on and the reset completed, but the GPU service ended with "the MCU never raised its global interface" (GPU_IRQ_RAWSTAT G#600, MMU_IRQ_RAWSTAT G#10000, MCU_STATUS G#1).
+    // The restart thru the seed after it (b233) found the GPU on and its S2MPU's sync never completing (G#E2), so no service again; a cold start (b235) had the GPU.
+    // So the jump's power-on stays off: what the firmware's start lacks after a jump is not found.
     let power = if crate::platform::from_android() { crate::pd::Power::Leave } else { crate::pd::Power::On };
     // komodo too since 2026-12-16: Google's kernel for it has the same power sequence and CMU words as husky's (cal-if/zuma, compared file by file), and `diag "pd fresh gpu"` there brought its GPU to its reset, both PLLs locked, and the service up on the firmware its own vendor partition carries.
     let fresh = crate::pd::gpu_fresh(&mut out, power);
