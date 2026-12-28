@@ -1,0 +1,15 @@
+[package]
+name = "esim-relay"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The relay's half of the SGP.22 client (docs/WATEO.md \"Step 2's shape\"): TLS and JSON to a profile server, trusting the GSMA's root alone, the chip's half reached on a device over the cable."
+
+# Its own workspace, as the other host tools under tools/ have: TLS and the server's JSON stay out of the device workspace's lock.
+[workspace]
+
+[dependencies]
+# The profile server's door: HTTPS by rustls, as the bridge's own requests.
+ureq = { version = "2", default-features = false, features = ["tls"] }
+# The trust store built here holds one root, the GSMA's; the same rustls ureq carries.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

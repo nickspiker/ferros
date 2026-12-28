@@ -283,6 +283,11 @@ The switch ran the same evening, with Android's own two commands (read from its 
 Each answered result 0; after the disable the stack's SIM status fell to no applications and the list showed the profile disabled, with the chip still answering on that stack; after the enable the application was back on the same stack about 1.3 s later, so the port, and with it the IMEI, did not move.
 The chip then held two notifications for the profile's server, one for each change (sequence numbers G#2F and G#30); they wait for the relay.
 
+The relay's first piece is tools/esim-relay, and it delivered both the same evening: `notices` lists what the chip holds, `deliver` sends each to its server (ES9+ HandleNotification, the notification whole in base64 in one JSON field) and removes it from the chip once the server has taken it.
+Hologram's server answered 204 to each over TLS by rustls with one certificate in the trust store, the GSMA's RSP2 Root CI1 (kept in the tool as published, 589 bytes of X.509; the tool first checks that the chip itself names that root's key among the issuers it verifies servers by), and the chip's list was empty after.
+The chip's pending list is a RIL message of about 2.5 kB, longer than one frame of the modem's link: the driver joins such a message's frames since that evening.
+The relay reads the chip's answers from the device's console, which is a scaffold; the device's half becomes a process of its own with a typed reply.
+
 What a relay can do: refuse, learn the chip's id, and spend a code on another chip first, which is why a relay is the person's own machine or Wāteo's and never a stranger's.
 What this gives up: a device alone, holding a code from another carrier with no relay in reach, cannot download.
 
