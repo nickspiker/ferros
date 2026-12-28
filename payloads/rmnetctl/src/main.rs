@@ -1,7 +1,7 @@
 //! One request to the modem driver's `rmnet` endpoint from the host, its reply on the console: the driver's state (4), a call reset (6), a power-down (5) — payloads/modem's header has the requests.
 //!
 //! Spawn: ferros-bridge spawn rmnetctl.bin <request byte in hex> --name rmnetctl --use rmnet
-//! Grant slots: 0 console, 1 rmnet (use). A reply that is text (STATE) is printed as it is; any other as its first bytes in hex. INFO (3) is never printed: its addresses are the line's.
+//! Grant slots: 0 console, 1 rmnet (use). A reply that is text (STATE) is printed as it is; an eUICC answer whole in hex; any other as its first bytes in hex. INFO (3) is never printed: its addresses are the line's.
 
 #![no_std]
 #![no_main]
@@ -22,7 +22,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         console(grants, b"rmnetctl: INFO is not printed (the call's addresses)\n");
         exit(0)
     }
-    let mut r = [0u8; 2048];
+    // The reply's room: 2^14 bytes, static so it is not on the stack; an eUICC's profile list carries each profile's icon (up to 2^10 bytes each by SGP.22).
+    static mut REPLY: [u8; 1 << 14] = [0; 1 << 14];
+    let r = unsafe { &mut *(&raw mut REPLY) };
     // CALL_LIVE: no driver serving rmnet is an answer too, not a wait.
     let n = ferros_sys::svc(ferros_sys::nr::CALL, cap(grants, 1), ferros_sys::off(q.as_ptr()), ql as u64, ferros_sys::off(r.as_mut_ptr()), r.len() as u64 | CALL_LIVE);
     if n == ERR {
@@ -34,19 +36,23 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         console(grants, &r[..n]);
     } else {
         let h = b"0123456789ABCDEF";
-        let mut line = [0u8; 64];
-        let mut k = 0;
-        // An eUICC answer (ops G#12 and G#13) may hold what names the device or a line (the EID, an ICCID): of one that came, only its status and the card's two status bytes are printed, never the chip's bytes.
-        // The cut is by the reply's own length (the driver's, external to this program), as the sixteen before it was.
-        let cut = if matches!(req, 0x12 | 0x13) && n > 0 && r[0] == 0 { 3 } else { 16 };
-        for &b in r[..n.min(cut)].iter() {
-            line[k] = h[(b >> 4) as usize];
-            line[k + 1] = h[(b & 15) as usize];
-            k += 2;
-        }
+        // An eUICC answer (ops G#12 and G#13) is printed whole: it may name the device or a line (the EID, an ICCID), which may be shown on the owner's machine and in the device's log and never committed (owner, 2026-12-27).
+        // Any other reply: its first sixteen bytes.
+        // WHY the cut by `n` and by the room: the length is the driver's (external to this program), and a reply longer than the room would index past it.
+        let cut = if matches!(req, 0x12 | 0x13) && n > 0 && r[0] == 0 { r.len() } else { 16 };
         console(grants, b"rmnetctl: reply G#");
-        console(grants, &line[..k]);
-        console(grants, b"\n");
+        // 2^5 bytes a line.
+        for row in r[..n.min(cut)].chunks(1 << 5) {
+            let mut line = [0u8; 65];
+            let mut k = 0;
+            for &b in row {
+                line[k] = h[(b >> 4) as usize];
+                line[k + 1] = h[(b & 15) as usize];
+                k += 2;
+            }
+            line[k] = b'\n';
+            console(grants, &line[..k + 1]);
+        }
     }
     exit(0)
 }
