@@ -41,6 +41,8 @@ pub struct View {
     pub shown: bool,
     /// At least half the panel's width across: room for the fuller face.
     pub large: bool,
+    /// Focused: the circle a tap centred, at the panel's middle and tangent to its left and right edges (the display's `seen`). What a rate goes by; `large` is only room. False from a display from before it.
+    pub focused: bool,
     /// Its diameter in pixels, the side of the square to draw.
     pub d: u16,
     /// Its turn, Q14 (cos, sin).
@@ -48,7 +50,7 @@ pub struct View {
     pub s: i16,
 }
 
-/// The view, packed: count in bits 0-31, d in 32-47, shown bit 48, large bit 49; the turn beside it (c in 0-15, s in 16-31).
+/// The view, packed: count in bits 0-31, d in 32-47, shown bit 48, large bit 49, focused bit 50; the turn beside it (c in 0-15, s in 16-31).
 static VIEW: AtomicU64 = AtomicU64::new(0);
 static TURN: AtomicU64 = AtomicU64::new(1 << 14);
 /// Rung by anything the main loop should wake for besides the view (a fix, a fetch): its count moves.
@@ -60,7 +62,7 @@ static WANTS: AtomicU64 = AtomicU64::new(0);
 pub fn view() -> View {
     let v = VIEW.load(Ordering::Acquire);
     let t = TURN.load(Ordering::Acquire);
-    View { count: v as u32, d: (v >> 32) as u16, shown: v >> 48 & 1 == 1, large: v >> 49 & 1 == 1, c: t as u16 as i16, s: (t >> 16) as u16 as i16 }
+    View { count: v as u32, d: (v >> 32) as u16, shown: v >> 48 & 1 == 1, large: v >> 49 & 1 == 1, focused: v >> 50 & 1 == 1, c: t as u16 as i16, s: (t >> 16) as u16 as i16 }
 }
 
 /// Taps that passed thru to the circle and are not yet taken: (x, y) in Q14 of the radius, in the face's own frame. A ring the watch thread fills and `taps` empties; the oldest go when it is full.
@@ -154,7 +156,7 @@ extern "C" fn watcher(_: u64) -> ! {
         seen = u32::from_le_bytes(r[1..5].try_into().unwrap());
         let d = u16::from_le_bytes([r[7], r[8]]);
         TURN.store(u16::from_le_bytes([r[9], r[10]]) as u64 | (u16::from_le_bytes([r[11], r[12]]) as u64) << 16, Ordering::Release);
-        VIEW.store(seen as u64 | (d as u64) << 32 | (r[5] as u64 & 1) << 48 | (r[6] as u64 & 1) << 49, Ordering::Release);
+        VIEW.store(seen as u64 | (d as u64) << 32 | (r[5] as u64 & 1) << 48 | (r[6] as u64 & 1) << 49 | (r[6] as u64 >> 1 & 1) << 50, Ordering::Release);
         // WHY the bounds: the counts are the display's word and the reply holds at most `TAPS` taps and `DRAGS` drag points, in the `n` bytes it says it wrote.
         let n = n as usize;
         let k = (r[13] as usize).min(call::TAPS).min((n - 14) / 4);

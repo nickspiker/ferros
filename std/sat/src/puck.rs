@@ -478,8 +478,8 @@ pub fn main() {
             }
         } else {
             let now = ferros_sys::now();
-            // Focused (the large circle), each new square at the next panel frame, as a picture in motion is shown (ferros_puck `call::MOVING`); unfocused, each waits for the deck's own flip, and the display's rate is not this puck's to set.
-            rt::moving(v.large);
+            // Focused (the circle a tap centred), each new square at the next panel frame, as a picture in motion is shown (ferros_puck `call::MOVING`); unfocused, each waits for the deck's own flip, and the display's rate is not this puck's to set.
+            rt::moving(v.focused);
             let first = play.is_none();
             let pl = play.get_or_insert(Play { count: v.count, tick: now, period: u64::MAX, gone: 0, scan: 0, told: (0, 0), draws: (0, 0) });
             if first || v.count != pl.count {

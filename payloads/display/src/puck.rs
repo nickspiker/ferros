@@ -40,16 +40,17 @@ struct Square {
     fill: Option<[u8; ferros_puck::fill::WEEK_SPIRAL_BYTES]>,
 }
 
-/// A circle's view: on the glass, large, diameter in pixels, turn (Q14).
+/// A circle's view: on the glass, large, focused (`seen`), diameter in pixels, turn (Q14).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct View {
     shown: bool,
     large: bool,
+    focused: bool,
     d: u16,
     c: i16,
     s: i16,
 }
-const HIDDEN: View = View { shown: false, large: false, d: 0, c: 1 << 14, s: 0 };
+const HIDDEN: View = View { shown: false, large: false, focused: false, d: 0, c: 1 << 14, s: 0 };
 
 struct Entry {
     /// Its kist identity (developer key, option); zeros: free.
@@ -167,7 +168,7 @@ fn answer(e: &mut Entry, tok: &[u8; 32]) {
     let mut out = [0u8; call::WATCH_REPLY];
     out[1..5].copy_from_slice(&e.view_n.to_le_bytes());
     out[5] = e.view.shown as u8;
-    out[6] = e.view.large as u8;
+    out[6] = e.view.large as u8 | (e.view.focused as u8) << 1;
     out[7..9].copy_from_slice(&e.view.d.to_le_bytes());
     out[9..11].copy_from_slice(&e.view.c.to_le_bytes());
     out[11..13].copy_from_slice(&e.view.s.to_le_bytes());
@@ -443,7 +444,13 @@ pub fn seen(j: usize, i: usize, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, wid
     // WHY the bound: a circle zoomed past the slot's room is drawn from the largest square the slot holds, scaled.
     let d = ((2 * sr) >> 8).min(ferros_puck::SIDE_MAX as i64) as u16;
     unsafe {
-        SEEN[j] = View { shown: true, large: 2 * d as usize >= width, d, c: fc as i16, s: fs as i16 };
+        // Focused: the circle as the deck's tap centres it (map `centred`, `shows_centred`), its centre on the panel's middle column, tangent to the left and right edges, its face level.
+        // Large is not it (husky, 2026-12-28: a circle of 750 pixels on the deck at rest, 1344 across, is large and no tap has centred it; owner: "Still stays at high framerate when not focused").
+        // Each within two pixels (Q8): the map judges its own camera to a pixel and the placing here floors once more.
+        let half = (width as i64) << 7;
+        let near = |v: i64| v.abs() <= 1 << 9;
+        let focused = near(sx - half) && near(sr - half) && fc > 0 && near(fs * half >> 14);
+        SEEN[j] = View { shown: true, large: 2 * d as usize >= width, focused, d, c: fc as i16, s: fs as i16 };
         GEOM[j] = (sx, sy, sr, fc, fs);
         BY_SCENE[i] = j as u8;
     }
@@ -794,7 +801,7 @@ pub fn scene_end(deck: bool, moving: bool) {
         // sin of the angle between the two turns, Q28, times the radius in pixels: past half a pixel at the rim (2^27 · d, in the same units) the face would draw differently.
         let sin = (a.c as i64 * n.s as i64 - a.s as i64 * n.c as i64).abs();
         let turned = sin * n.d as i64 >= 1 << 28;
-        if a.shown != n.shown || a.large != n.large || ((a.d != n.d || turned) && !moving) || (rebased && n.shown) {
+        if a.shown != n.shown || a.large != n.large || a.focused != n.focused || ((a.d != n.d || turned) && !moving) || (rebased && n.shown) {
             e.view = n;
             tell(e);
             count(2);
@@ -806,7 +813,7 @@ pub fn scene_end(deck: bool, moving: bool) {
 /// The square each bound puck had on the glass at the last flip (its `seq`): what `quick` compares a new one with.
 static mut FLIPPED: [u32; N] = [0; N];
 
-/// Whether a flip is owed now rather than at the next 10 Hz one (owner, 2026-12-09: "when the finger is down, it should run at 120, not 10"): a puck on the glass has a square newer than the one the last flip showed, and a finger is on it, or it is the large circle (the one in the middle, `View::large`) and says its picture is in motion (`call::MOVING`).
+/// Whether a flip is owed now rather than at the next 10 Hz one (owner, 2026-12-09: "when the finger is down, it should run at 120, not 10"): a puck on the glass has a square newer than the one the last flip showed, and a finger is on it, or it is the focused circle (the one a tap centred, `View::focused`) and says its picture is in motion (`call::MOVING`).
 /// No other puck moves the flip (owner, 2026-12-28: "The display framerate should not be controlled by an unfocused puck"): its new squares wait for the 10 Hz one, whether the GPU composes its circle or not.
 /// Until then every circle the GPU composed flipped at once at each new square, so a puck asking for shown frames (`call::FRAMES`) answered each flip with a square that owed the next flip, at the panel's rate, from anywhere on the deck.
 pub fn quick() -> bool {
@@ -820,7 +827,7 @@ pub fn quick() -> bool {
             continue;
         }
         if let Some(e) = es.iter().find(|e| e.id == bound[j]) {
-            any |= (e.finger || (e.moving && seen[j].large)) && e.cur.is_some() && e.seq != flipped[j];
+            any |= (e.finger || (e.moving && seen[j].focused)) && e.cur.is_some() && e.seq != flipped[j];
         }
     }
     unlock();
