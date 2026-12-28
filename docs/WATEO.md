@@ -300,6 +300,20 @@ What this gives up: a device alone, holding a code from another carrier with no 
 
 Unchecked: whether a Cloudflare worker's outbound connection can be made to trust one root outside the public web list; if not, the relay runs TLS itself over a plain socket, or runs elsewhere.
 
+## Step 3, first measurements (2026-12-27 night): the line does not register under ferros yet
+
+The modem driver is Verizon's by constants: the carrier manifest it hands the CP, the profile table, the attach APN and the data APN (payloads/modem modem.rs).
+With the Hologram profile enabled and those constants, the data stack stays unregistered (registration state 0, technology code G#E).
+
+**How Android chooses the carrier's pack.** The vendor partition's `firmware/carrierconfig/cfg.db` is an SQLite file: `carrier_info` (3064 rows: a carrier id by network code, IMSI prefix, service provider name, group ids), `iin` (24 rows: a carrier id by ICCID prefix, Verizon's among them), `confmap` (417 rows: a carrier id to its manifest) and `regional_fallback` (one row, to carrier 0).
+The profile's network code has one row there, for another reseller and only with that reseller's group id; with no row matching, the fallback is carrier 0, named `wildcard`, whose manifest is `d36514226404a9178743f955dc647267b55bdee8`. Android's own log shows the line with carrier id -1, which fits.
+The file was read from a copy of the vendor partition taken over the cable under ferros (`ferros-bridge part read`, 800 MB in 41 s; the partition found in `super`'s own table), kept outside the repo.
+
+**Tried by hand, not kept:** the driver built with the wildcard manifest, one profile (`hologram`, default and attach, both families, roaming both) and `hologram` as the attach and data APN.
+The CP loaded the wildcard pack (its own log: "Confpack wildcard, stack[1]"), read that manifest and the `WILDCARD` capability file, and still did not register (state 0, technology code 3) in the two minutes watched, signal reports coming all the while.
+So the pack and the APN are not the whole difference.
+What Android sends the CP for this line is not known: its log does not carry the vendor RIL's messages. The way to know is the method that found the capability-file fault in October: a capture of the CP link under Android with root.
+
 ## The sponsor's side by its API (2026-12-02)
 
 Hologram's REST API (docs.hologram.io/api/v1; the OpenAPI document at dashboard.hologram.io/api/1/docs/openapi.json; HTTP basic with an API key and an organization id, which live in keys/hologram and never here) covers what Wāteo's pool needs without the dashboard, and settles W4 and W5 in part:
