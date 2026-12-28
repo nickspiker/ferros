@@ -314,6 +314,16 @@ The CP loaded the wildcard pack (its own log: "Confpack wildcard, stack[1]"), re
 So the pack and the APN are not the whole difference.
 What Android sends the CP for this line is not known: its log does not carry the vendor RIL's messages. The way to know is the method that found the capability-file fault in October: a capture of the CP link under Android with root.
 
+**Captured, and the line is up under ferros (same night).** husky's Android has had root since 2026-12-11 (I had not tried `su`; the owner said it was there). The link's frames were traced (tools/esim-trace.sh) across a restart of Android's RIL daemon with the Hologram profile enabled, and the data stack's requests read out. What Android sends for this line and the driver did not:
+- **The attach APN, as its own message.** SIT_SET_INITIAL_ATTACH_APN naming `hologram`, type default, both families at home and roaming, its first two parameter bytes G#10 and G#0E. For Verizon's line Android never sends this message (the attach rides in the profile table, on the IMS profile's type), so the driver never sent it either.
+- **Three profiles**, each unnumbered, both families at home and roaming, no network bitmap, no limits: `hologram` (default and HIPRI), `ims` (IMS), `sos` (emergency).
+- **The allowed networks G#3FE**, without the bit the driver sets for Verizon (G#403FE).
+- Also sent and not tried: a message carrying the profile's network code (G#090D, `24042#`), and others of the daemon's start not read yet.
+
+The driver built by hand with those three, the wildcard manifest, and `hologram` for the data call: registered as a roamer 5.4 s after its setup began (state 5), the data call up at once (IPv4, MTU 1500).
+Not committed: the constants are still Verizon's in the tree, and how the driver chooses a line's settings is the next design (the pack by Android's own table; the APN from whoever issued the profile).
+No packet has been sent over the call yet.
+
 ## The sponsor's side by its API (2026-12-02)
 
 Hologram's REST API (docs.hologram.io/api/v1; the OpenAPI document at dashboard.hologram.io/api/1/docs/openapi.json; HTTP basic with an API key and an organization id, which live in keys/hologram and never here) covers what Wāteo's pool needs without the dashboard, and settles W4 and W5 in part:
