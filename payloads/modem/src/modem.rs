@@ -3480,12 +3480,12 @@ impl Online {
             let tok = u32::from_le_bytes([h[6], h[7], h[8], h[9]]);
             if id == SIT_OEM_SET_CARRIER_CONFIG_MANIFEST && ch == CH_FMT0 + 1 && self.manifest == Some(tok) {
                 self.manifest = None;
-                if !self.manifest_in {
-                    self.manifest_in = true;
-                    if self.ril == RIL_POWERED && self.probe >= 6 {
-                        self.ril = RIL_MANIFEST;
-                        self.ril_step(rep);
-                    }
+                self.manifest_in = true;
+                // The first manifest moves the setup on from the radios' power-on; a later one (the CP names the SIM again: another profile enabled on the chip) runs the setup again from here, for the line now chosen.
+                // Measured on husky, 2026-12-27: the second Hologram profile enabled under ferros brought a new G#4602 and its manifest, the call was lost, and with nothing more sent the data stack stayed unregistered (state 0) for the A#80 s watched.
+                if matches!(self.ril, RIL_POWERED | RIL_DONE) && self.probe >= 6 {
+                    self.ril = RIL_MANIFEST;
+                    self.ril_step(rep);
                 }
             } else if self.ril_next == Some((ch, id, tok)) {
                 self.ril_next = None;

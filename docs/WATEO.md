@@ -332,6 +332,11 @@ Measured on husky with the driver built from the tree: the wildcard pack by the 
 Verizon's row is unchanged in its bytes and not tried since the change: no Verizon line is on husky.
 Not checked: whether komodo's and the 8a's vendor images carry the same list.
 
+**A profile switched under ferros, with the driver running (same night).** The second Hologram profile enabled on the chip (ES10 EnableProfile thru the driver's op G#13): the chip answered 0, the call was lost, the CP named the SIM again (a new G#4602) and took its manifest, and with nothing more sent the data stack stayed unregistered for the A#80 s watched.
+The driver now runs the radio's setup again from the manifest's answer whenever the CP names the SIM again (the subscription, the line's profiles, its attach message, its allowed networks, data on).
+With that, the switch back to the first profile: the setup sent within A#16 ms of the manifest, registered as a roamer A#6.4 s later, the call up at once, no restart of the driver.
+The second profile itself did not register (registration state byte G#14, not read against the vendor's table yet): its line may not be active on Hologram's side, which is not checked.
+
 ## The sponsor's side by its API (2026-12-02)
 
 Hologram's REST API (docs.hologram.io/api/v1; the OpenAPI document at dashboard.hologram.io/api/1/docs/openapi.json; HTTP basic with an API key and an organization id, which live in keys/hologram and never here) covers what Wāteo's pool needs without the dashboard, and settles W4 and W5 in part:
