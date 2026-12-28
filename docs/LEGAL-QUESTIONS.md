@@ -23,6 +23,7 @@ Detail: [APK-LEGAL.md](APK-LEGAL.md), the whole decision log.
 ## 2. Emergency calling
 
 Detail: [APK-LEGAL.md](APK-LEGAL.md) O5; the installer's sentence (owner, 2026-12-27).
+Under way (owner, 2026-12-27): "I have a guy on that." The aim is an emergency services bridge, offered as a courtesy and owed by no rule, done "legal and clean, which turns out is harder than you'd think".
 - ferros places no calls, texts or 911, and the installer says so before the erase: is that notice enough, in its wording and its place?
 - If Photon's emergency service ever reaches public-safety answering points directly, which 911 rules for internet telephony apply to it?
 - The data-only service owes no emergency service unless it offers interconnected voice or texting: confirmed for Wāteo as it is planned?
