@@ -1971,6 +1971,54 @@ const VZW_PROFILES: [DataProfile; 6] = [
     DataProfile { id: 0xFFFF_FFFF, apn: b"VZWEMERGENCY", pdp: 3, roaming: 3, auth: 0, max_time: 0, max_conns: 0, types: 0x200, networks: 0 },
 ];
 
+/// The two profiles Android's RIL sends beside a line's own on the `wildcard` pack (the kprobe trace of cpif txq_write on husky, 2026-12-27, the Hologram line): `ims` (types IMS) and `sos` (types emergency), each unnumbered, IPV4V6 at home and roaming, no network bitmap, no limits.
+const IMS_PROFILE: DataProfile = DataProfile { id: 0xFFFF_FFFF, apn: b"ims", pdp: 3, roaming: 3, auth: 0, max_time: 0, max_conns: 0, types: 0x40, networks: 0 };
+const SOS_PROFILE: DataProfile = DataProfile { id: 0xFFFF_FFFF, apn: b"sos", pdp: 3, roaming: 3, auth: 0, max_time: 0, max_conns: 0, types: 0x200, networks: 0 };
+/// Hologram's table, the same trace: its own `hologram` (types default | HIPRI) first.
+const HOLOGRAM_PROFILES: [DataProfile; 3] = [DataProfile { id: 0xFFFF_FFFF, apn: b"hologram", pdp: 3, roaming: 3, auth: 0, max_time: 0, max_conns: 0, types: 0x11, networks: 0 }, IMS_PROFILE, SOS_PROFILE];
+/// A line nothing here knows: the two profiles that name no carrier. Not yet tried on a device.
+const OTHER_PROFILES: [DataProfile; 2] = [IMS_PROFILE, SOS_PROFILE];
+
+/// What SIT_SET_INITIAL_ATTACH_APN carries beyond its fixed bytes: the APN, the attach context's id, the APN type in the CP's numbering (GetProtocolApnType: 0 default, 1 IMS, 2 emergency) and the roaming PDP type (2 IPV6, 3 IPV4V6).
+struct Attach {
+    apn: &'static [u8],
+    cid: u8,
+    kind: u8,
+    roaming: u8,
+}
+
+/// One line's settings: the carrier's name for the settings page, the carrier pack by its name in the vendor image (`pack_manifest`), the data profiles, the attach message where Android's RIL sends one after the profiles, the internet call's APN and its APN types (none where the line's access point name is not known), and the RATs the data stack may search (SIT_SET_ALLOW_NETWORK's bitmap).
+struct Line {
+    carrier: Option<&'static str>,
+    pack: &'static str,
+    profiles: &'static [DataProfile],
+    attach: Option<Attach>,
+    data: Option<(&'static [u8], u32)>,
+    rats: u32,
+}
+
+/// Verizon, as Android set this SIM up (the capture of 2026-10-29): the pack `us_vzw`, no attach message (Android's RIL never sends one on this build; the attach APN rides in the profile table, the IMS profile's types carrying IA), the internet call on VZWINTERNET (types default | SUPL | DUN | HIPRI, G#1D), and the RAT mask the CP itself reports unset (GET_ALLOW_NETWORK on a fresh boot, G#403FE).
+const VERIZON: Line = Line { carrier: Some("Verizon"), pack: "us_vzw", profiles: &VZW_PROFILES, attach: None, data: Some((b"VZWINTERNET", 0x1D)), rats: 0x0004_03FE };
+/// Hologram, as Android set its line up on husky (the capture of 2026-12-27): no row of Android's carrier database matches it, so it takes the pack `wildcard`; the attach message after the profiles (context G#10, type default, IPV4V6 roaming), the internet call on `hologram` (types default | HIPRI, G#11) and the mask G#3FE.
+/// With these the line registered as a roamer under ferros and its call came up (husky, 2026-12-27); with the wildcard pack and one profile alone, no attach message and Verizon's mask, it did not register in two minutes.
+const HOLOGRAM: Line = Line { carrier: Some("Hologram"), pack: "wildcard", profiles: &HOLOGRAM_PROFILES, attach: Some(Attach { apn: b"hologram", cid: 0x10, kind: 0, roaming: 3 }), data: Some((b"hologram", 0x11)), rats: 0x0000_03FE };
+/// Any other line: the pack `wildcard` (Android's own fallback, cfg.db's regional_fallback) and no access point name, so no attach message and no data call. Not yet tried on a device.
+const OTHER: Line = Line { carrier: None, pack: "wildcard", profiles: &OTHER_PROFILES, attach: None, data: None, rats: 0x0000_03FE };
+
+/// The lines that are not the default, by the ICCID's first digits (the issuer's number, the same on every line of that issuer; owner, 2026-12-27: a short table of our own in place of Android's cfg.db, which is SQLite). Verizon's prefix is the one Android's own `iin` table holds for its `us_vzw` pack.
+/// Hologram's row stands in for the pool: its access point name will come from whoever issued the profile, and this row goes then.
+const LINES: [(&[u8], &Line); 2] = [(b"8914800", &VERIZON), (b"894642", &HOLOGRAM)];
+
+/// The settings for the line whose ICCID begins `iccid` (ASCII digits, as the CP's G#4602 gives them): the table's row, or the default.
+fn line_for(iccid: &[u8]) -> &'static Line {
+    for (prefix, l) in LINES.iter() {
+        if iccid.starts_with(prefix) {
+            return l;
+        }
+    }
+    &OTHER
+}
+
 /// A profile's 234 parameter bytes (offsets above are into the whole message).
 fn data_profile_params(p: &DataProfile) -> Vec<u8> {
     let mut m = alloc::vec![0u8; 0xF6];
@@ -1992,48 +2040,63 @@ fn data_profile_params(p: &DataProfile) -> Vec<u8> {
 const SIT_GET_STACK_STATUS: u16 = 0x0810;
 const SIT_SET_UICC_SUBSCRIPTION: u16 = 0x0249;
 const SIT_SET_ALLOW_NETWORK: u16 = 0x074F;
-/// The RATs the data stack may search, as the CP reports them unset (GET_ALLOW_NETWORK on a fresh boot).
-const ALLOWED_RATS: u32 = 0x0004_03FE;
 const SIT_GET_CARRIER_RESTRICTIONS_V2: u16 = 0x0767;
 const SIT_OEM_SET_CARRIER_CONFIG_MANIFEST: u16 = 0x4600;
 /// The carrier-config root the CP opens its manifest and confseqs under, over the remote-file service (libsitril's CarrierConfigManager path; the Android capture's first remote-file open is `<root>/manifests/<id>`).
 const CARRIER_CONFIG_ROOT: &str = "/vendor/firmware/carrierconfig";
-/// Verizon's carrier manifest, as Android chose it for this SIM (the capture's open; a 4107-byte file in the vendor image's manifests, one per carrier, 269 of them). Android picks it from cfg.db by the SIM's ICCID, MCC-MNC and SIM info; until ferros reads cfg.db this one carrier is fixed here.
-const VZW_MANIFEST: &str = "822bc2aa697b011c516ad97bd29093a1c77b28a2";
+/// A carrier pack's manifest id, from the vendor image's own list of them: `manifests_symbolic_link_mapping` under the carrier-config root, text, one pack a line, `<the manifest's name, 40 hex digits> <- <the pack's name>` (269 lines on husky's CP1A.260505.005, `wildcard` and `us_vzw` among them).
+/// Read from the image the CP's files come from, so the id is always that image's own.
+/// The file is the vendor's: a row that is not 40 hex digits before the arrow is refused by name, and a pack the list does not hold is an error the setup stops on.
+fn pack_manifest(pack: &str) -> Result<[u8; 20], alloc::string::String> {
+    let file = rfs_vendor_file(&alloc::format!("{CARRIER_CONFIG_ROOT}/manifests_symbolic_link_mapping"))?;
+    let text = core::str::from_utf8(&file).map_err(|_| alloc::string::String::from("the pack list is not text"))?;
+    for row in text.lines() {
+        let Some((name, of)) = row.split_once(" <- ") else { continue };
+        if of != pack {
+            continue;
+        }
+        let d = name.as_bytes();
+        if d.len() != 40 {
+            return Err(alloc::format!("the pack list's row for {pack} is not 40 hex digits"));
+        }
+        let mut id = [0u8; 20];
+        for (o, p) in id.iter_mut().zip(d.chunks(2)) {
+            let (Some(hi), Some(lo)) = (hex_digit(p[0]), hex_digit(p[1])) else { return Err(alloc::format!("the pack list's row for {pack} is not 40 hex digits")) };
+            *o = (hi << 4 | lo) as u8;
+        }
+        return Ok(id);
+    }
+    Err(alloc::format!("the pack list holds no {pack}"))
+}
 
 /// SIT_OEM_SET_CARRIER_CONFIG_MANIFEST's parameters (ProtocolMiscBuilder::BuildSetCpCarrierConfig, 532 bytes with the header): u32 root length, the root [256], u32 manifest length, the manifest id as bytes [256] (CarrierManifest::getEncodedManifest: the hex name, two digits a byte).
-fn carrier_manifest_params() -> Vec<u8> {
+fn carrier_manifest_params(id: &[u8; 20]) -> Vec<u8> {
     let mut m = alloc::vec![0u8; 0x214 - 12];
     let root = CARRIER_CONFIG_ROOT.as_bytes();
     m[0..4].copy_from_slice(&(root.len() as u32).to_le_bytes());
     m[4..4 + root.len()].copy_from_slice(root);
-    let hexd = VZW_MANIFEST.as_bytes();
-    let id: Vec<u8> = hexd.chunks(2).map(|p| (hex_digit(p[0]).unwrap() << 4 | hex_digit(p[1]).unwrap()) as u8).collect();
     m[0x104..0x108].copy_from_slice(&(id.len() as u32).to_le_bytes());
-    m[0x108..0x108 + id.len()].copy_from_slice(&id);
+    m[0x108..0x108 + id.len()].copy_from_slice(id);
     m
 }
-/// The APN the data SIM attaches with, and its APN type in the CP's numbering (GetProtocolApnType: 0 default, 1 IMS, 2 emergency). Verizon attaches on its IMS APN: Android's own SET_INITIAL_ATTACH_APN on this SIM (the radio log, 2026-10-29) is "IMS", types ims and ia, IPV4V6 at home and IPV6 roaming. A per-carrier choice ferros will take from settings later.
-const ATTACH_APN: &[u8] = b"IMS";
-const ATTACH_APN_TYPE: u8 = 1;
+/// Verizon's attach message, sent only by stage f of the diagnostics: Android's own SET_INITIAL_ATTACH_APN on that SIM (the radio log, 2026-10-29) is "IMS", types ims and ia, the attach context 1 (PsService's; 0 is refused with RCM_E_GENERIC_FAILURE), IPV4V6 at home and IPV6 roaming.
+const VZW_STAGE_ATTACH: Attach = Attach { apn: b"IMS", cid: 1, kind: 1, roaming: 2 };
 
-/// SIT_SET_INITIAL_ATTACH_APN's 239 parameter bytes (ProtocolPsBuilder::BuildSetInitialAttachApn, 251 bytes with the header), as offsets into the whole message: G#C the attach CID 1 (PsService's attach context; 0 is refused with RCM_E_GENERIC_FAILURE), G#D 14 (22 when a PDP type is 5), G#E 0, G#F the APN type (ATTACH_APN_TYPE), G#10 the APN [101], G#75 user [50], G#A7 password [50], G#D9 auth 0 (none), G#DA PDP type 3 (IPV4V6; 1 IP, 2 IPV6), G#DB P-CSCF request 0, G#F8 the roaming PDP type 2 (IPV6, as Android sends for Verizon), G#F9 the roaming P-CSCF request 0, the rest 0.
-fn initial_attach_params(apn: &[u8]) -> Vec<u8> {
+/// SIT_SET_INITIAL_ATTACH_APN's 239 parameter bytes (ProtocolPsBuilder::BuildSetInitialAttachApn, 251 bytes with the header), as offsets into the whole message: G#C the attach context's id, G#D 14 (22 when a PDP type is 5), G#E 0, G#F the APN type, G#10 the APN [101], G#75 user [50], G#A7 password [50], G#D9 auth 0 (none), G#DA PDP type 3 (IPV4V6; 1 IP, 2 IPV6), G#DB P-CSCF request 0, G#F8 the roaming PDP type, G#F9 the roaming P-CSCF request 0, the rest 0.
+fn initial_attach_params(a: &Attach) -> Vec<u8> {
     let mut m = alloc::vec![0u8; 0xFB];
-    m[0xC] = 1;
+    m[0xC] = a.cid;
     m[0xD] = 14;
-    m[0xF] = ATTACH_APN_TYPE;
+    m[0xF] = a.kind;
     // The APN field is 101 bytes with its NUL; the name is our own constant, so one too long is a bug: fail loud.
-    assert!(apn.len() <= 100);
-    m[0x10..0x10 + apn.len()].copy_from_slice(apn);
+    assert!(a.apn.len() <= 100);
+    m[0x10..0x10 + a.apn.len()].copy_from_slice(a.apn);
     m[0xDA] = 3;
-    m[0xF8] = 2;
+    m[0xF8] = a.roaming;
     m[12..].to_vec()
 }
 const SIT_SETUP_DATA_CALL: u16 = 0x0600;
-/// The internet PDN: Verizon's VZWINTERNET profile (types default | SUPL | DUN | HIPRI, G#1D) and the call id the AP gives it (Android's RIL numbers its calls from G#11; SIT_DEACT_DATA_CALL names the same id).
-const DATA_APN: &[u8] = b"VZWINTERNET";
-const DATA_TYPES: u32 = 0x1D;
+/// The internet PDN's call id, the AP's to give (Android's RIL numbers its calls from G#11; SIT_DEACT_DATA_CALL names the same id). Its APN and APN types are the line's (`Line::data`).
 const DATA_CID: u8 = 0x11;
 
 /// SIT_SETUP_DATA_CALL's 971 parameter bytes (983 with the header), as offsets into the whole message, laid out as Android's RIL sends them for its internet call (the kprobe trace of cpif txq_write, 2026-10-29): G#C the call id, G#D the radio technology (14, LTE, in the RIL's numbering), G#10 the APN [101], G#DA PDP type 3 (IPV4V6), G#F1 the APN types (u32), G#F5 2 (u32), G#FC -1 (s32), G#100 0, G#101 -1 (s32), G#105 1, G#106 2 (G#E for VZWAPP), G#10A the APN again. The RIL leaves everything from about G#1F4 on uninitialised (stack bytes, a log line); here it is zero.
@@ -2915,6 +2978,8 @@ struct Online {
     /// The data stack's carrier manifest: the token of the one sent last, until it is answered, and whether one has been (the setup's step after the radios).
     manifest: Option<u32>,
     manifest_in: bool,
+    /// The data stack's line, chosen when the CP names its SIM (G#4602, `ril_frame`).
+    line_cfg: Option<&'static Line>,
     reg_last: [Option<[u8; 4]>; 2],
     /// The last IND_SIGNAL_STRENGTH's parameters (G#0906, no identity, up to 256 bytes) and their length: logged whole at each change, past the frame cap, to be decoded against Android's readings of the same moment.
     sig_last: [u8; 256],
@@ -3279,12 +3344,24 @@ impl Online {
         status_track(6, w(k::SUSPENDS, self.suspends as i64));
     }
 
-    /// The detail for the settings page (ferros_detail::CELLULAR, behind the Settings capability): the carrier pack loaded (fixed today), the data and attach APNs, and while a call is up its addresses and DNS servers (the line's: never logged, shown only to the person).
+    /// The detail for the settings page (ferros_detail::CELLULAR, behind the Settings capability): the line's carrier where the table names it, the data and attach APNs, and while a call is up its addresses and DNS servers (the line's: never logged, shown only to the person).
     fn publish_detail(&self) {
         use ferros_detail::vsf::VsfType;
         // The APNs are this driver's own ASCII constants.
         let text = |b: &[u8]| VsfType::a(ferros_detail::vsf::Ascii::checked("apn", b.iter().map(|&c| c as char).collect::<alloc::string::String>()));
-        let mut f = alloc::vec![("carrier", VsfType::a(ferros_detail::vsf::Ascii::lit("Verizon"))), ("apn", text(DATA_APN)), ("attach_apn", text(ATTACH_APN))];
+        // Each row only where the line has it: no carrier's name for a line the table does not hold, no APN where none is known, the attach APN only where an attach message names one (Verizon's rides in its profile table).
+        let mut f = alloc::vec![];
+        if let Some(l) = self.line_cfg {
+            if let Some(name) = l.carrier {
+                f.push(("carrier", VsfType::a(ferros_detail::vsf::Ascii::lit(name))));
+            }
+            if let Some((apn, _)) = l.data {
+                f.push(("apn", text(apn)));
+            }
+            if let Some(a) = &l.attach {
+                f.push(("attach_apn", text(a.apn)));
+            }
+        }
         if let Some(c) = self.call {
             if c.v4 != [0; 4] {
                 f.push(("ipv4", VsfType::ni(c.v4)));
@@ -3374,21 +3451,28 @@ impl Online {
         self.ril_ask(rep);
     }
 
-    /// A RIL message on channel `ch` (`h`: the first 12 bytes of its RCM message, zeros past its `len`): the CP's G#4602 indication (the SIM's identity for the carrier lookup) is answered with SIT_OEM_SET_CARRIER_CONFIG_MANIFEST on the same stack (stage G#10 on), and the answer the radio's setup waits for moves it on.
+    /// A RIL message on channel `ch` (`h`: the first 12 bytes of its RCM message, zeros past its `len`; `iccid`: the ICCID a G#4602 carries, else empty): the CP's G#4602 indication (the SIM's identity for the carrier lookup) is answered with SIT_OEM_SET_CARRIER_CONFIG_MANIFEST on the same stack (stage G#10 on), the pack the line's own (`line_for`), and the answer the radio's setup waits for moves it on.
+    /// G#4602 as husky's CP sends it (2026-12-27, A#207 bytes), offsets into the whole message: G#8 the rest's length (u32), G#C the ICCID as ASCII digits [21], G#21 the IMSI as ASCII digits, G#41 one byte (2 on the line measured, whose MNC has two digits; its meaning not checked), G#42 a name [16] and G#52 a name (both the provider's on the line measured).
     #[inline(never)]
-    fn ril_frame(&mut self, rep: &mut Vec<u8>, ch: u8, len: u32, h: &[u8; 12]) {
+    fn ril_frame(&mut self, rep: &mut Vec<u8>, ch: u8, len: u32, h: &[u8; 12], iccid: &[u8]) {
         let id = u16::from_le_bytes([h[2], h[3]]);
         if h[0] == 2 && id == 0x4602 && self.probe >= 6 {
             let t = since_us(self.t0) / 1000;
-            match sit_request(&mut self.link, ch, SIT_OEM_SET_CARRIER_CONFIG_MANIFEST, &carrier_manifest_params()) {
-                Ok(tok) => {
+            // The line's settings by its ICCID's first digits (`line_for`); the data stack's are the ones the setup and the call use.
+            let cfg = line_for(iccid);
+            if ch == CH_FMT0 + 1 {
+                self.line_cfg = Some(cfg);
+            }
+            // A pack the vendor image does not list stops the setup here, said by name: no other pack is tried in its place.
+            match pack_manifest(cfg.pack).and_then(|id| sit_request(&mut self.link, ch, SIT_OEM_SET_CARRIER_CONFIG_MANIFEST, &carrier_manifest_params(&id)).map(|tok| (id, tok))) {
+                Ok((id, tok)) => {
                     // The data stack's manifest is the one the setup waits for (the carrier pack in on the stack that registers); the other stack's is answered and moves nothing.
                     if ch == CH_FMT0 + 1 {
                         self.manifest = Some(tok);
                     }
-                    line(rep, alloc::format!("t={t} ms: -> SIT_OEM_SET_CARRIER_CONFIG_MANIFEST {} manifest {} ch A#{ch} token A#{tok}\n", CARRIER_CONFIG_ROOT, VZW_MANIFEST));
+                    line(rep, alloc::format!("t={t} ms: -> SIT_OEM_SET_CARRIER_CONFIG_MANIFEST {} pack {} manifest {} ch A#{ch} token A#{tok}\n", CARRIER_CONFIG_ROOT, cfg.pack, id.iter().map(|b| alloc::format!("{b:02x}")).collect::<alloc::string::String>()));
                 }
-                Err(e) => line(rep, alloc::format!("t={t} ms: carrier manifest not sent: {e}\n")),
+                Err(e) => line(rep, alloc::format!("t={t} ms: carrier manifest not sent for the pack {}: {e}\n", cfg.pack)),
             }
         }
         // A response: its token at 6 (its 12-byte header whole). The data stack's manifest answered moves the setup on once the radios are on (or as soon as they are, `ril_step`); any other answer only when it is the one awaited.
@@ -3413,8 +3497,8 @@ impl Online {
     /// The radio's setup, each step on the answer the step before waits for, in the order the timers sent them until 2026-11-12 (radio on 3 s, UICC 6.2, profiles 6.5, allowed networks 6.8, data allowed 7 s after INIT_END), which the CP answered in milliseconds every time (stage logs: GET_RADIO_POWER in 2 ms, SET_RADIO_POWER in under 200, the manifest, UICC and allowed networks within 3). The CP's errors do not stop it: the two data profiles with id -1 get error 2 on Android as well.
     /// - The opening question answered: the radios on, both stacks, as each Android RIL instance powers its own (state 2 = on; the two option bytes are forEmergencyCall and preferredForEmergencyCall, NetworkService::DoRadioPower and ProtocolNetworkBuilder::BuildRadioPower: both 0, a plain power-on for data), and each stack's SIM status. The CP's G#4602 came right after the radio-on answer on every run, and the manifest's answer moves the setup on.
     /// - The manifest answered: the SIM's applications enabled (SIT_SET_UICC_SUBSCRIPTION 1: ProtocolSimBuilder::BuildSetUicc, what Android's enableUiccApplications(true) sends for each SIM at boot).
-    /// - That answered: the data profiles (Android's RIL never sends SIT_SET_INITIAL_ATTACH_APN on this build; the attach APN rides in the profile table, the IMS profile's types carrying IA).
-    /// - The last profile answered: the allowed networks (SIT_SET_ALLOW_NETWORK, a u32 RAT bitmap in the CP's numbering: ProtocolNetworkBuilder::BuildSetAllowedNetworkTypeBitmap; the mask the CP itself reports, GET_ALLOW_NETWORK G#4_03FE). The data stack sits not searching until this one (Android's boot trace, 2026-10-29) and registered 1.2 s after it on the Pro (2026-11-12: 6801 to 7982 ms).
+    /// - That answered: the line's data profiles, then its attach message where it has one (`Line`: Verizon's attach APN rides in the profile table, the IMS profile's types carrying IA; the Hologram line gets SIT_SET_INITIAL_ATTACH_APN after its profiles, as Android sends it).
+    /// - The last of those answered: the allowed networks (SIT_SET_ALLOW_NETWORK, a u32 RAT bitmap in the CP's numbering: ProtocolNetworkBuilder::BuildSetAllowedNetworkTypeBitmap; the line's mask, for Verizon the one the CP itself reports, GET_ALLOW_NETWORK G#4_03FE). The data stack sits not searching until this one (Android's boot trace, 2026-10-29) and registered 1.2 s after it on the Pro (2026-11-12: 6801 to 7982 ms).
     /// - That answered: data on the data stack (the preferred data modem, one byte, the stack's index: ProtocolPsBuilder::BuildSetPreferredDataModem; SIT_SET_PS_SERVICE 1: ProtocolNetworkBuilder::BuildAllowData), and in the stage diagnostics the read-only queries (the stack's enabled state, the carrier-restriction policy, voice registration, network-selection mode, preferred network type, packet service, allowed networks), whose answers only a stage logs.
     /// Stages c to f stop short of the manifest: there the data stack's radio-on answer sends stage f's initial-attach APN and stage e's data requests.
     /// No radio cycle: until 2026-11-12 the data stack's radio went off and on again 9 and 9.5 s after INIT_END, on the theory that its first power-on predated the carrier pack. The Pro's run that day registered (01 00 00 14 at 7982 ms) and had its data call up (8623 ms) before the cycle, which then threw both away: registration 00 00 00 14, then 00 00 00 0E, the call lost, home again only at 11786 ms and the call back at 12553 ms.
@@ -3423,6 +3507,8 @@ impl Online {
         let t = since_us(self.t0) / 1000;
         let probe = self.probe;
         let data = CH_FMT0 + 1;
+        // The data stack's line: chosen at its G#4602, which every step from the manifest on comes after.
+        let cfg = self.line_cfg;
         let link = &mut self.link;
         let mut send = |rep: &mut Vec<u8>, ch: u8, id: u16, p: &[u8], what: &str| -> Option<u32> {
             match sit_request(link, ch, id, p) {
@@ -3458,7 +3544,7 @@ impl Online {
             }
             RIL_POWERED => {
                 if probe == 5 {
-                    send(rep, data, SIT_SET_INITIAL_ATTACH_APN, &initial_attach_params(ATTACH_APN), "SIT_SET_INITIAL_ATTACH_APN IMS IPV4V6 (roaming IPV6)");
+                    send(rep, data, SIT_SET_INITIAL_ATTACH_APN, &initial_attach_params(&VZW_STAGE_ATTACH), "SIT_SET_INITIAL_ATTACH_APN IMS IPV4V6 (roaming IPV6)");
                 }
                 if probe >= 4 {
                     send(rep, data, SIT_SET_PREFERRED_DATA_MODEM, &[1], "SIT_SET_PREFERRED_DATA_MODEM 1");
@@ -3471,16 +3557,23 @@ impl Online {
                 self.ril = RIL_UICC;
             }
             RIL_UICC => {
+                // The manifest's answer brought the setup here, and the manifest goes only at the data stack's G#4602, which sets the line: none here is a bug in that order, fail loud.
+                let cfg = cfg.expect("the data stack's line is chosen before its profiles");
                 let mut last = None;
-                for p in VZW_PROFILES.iter() {
-                    last = send(rep, data, SIT_SET_DATA_PROFILE, &data_profile_params(p), "");
+                for p in cfg.profiles.iter() {
+                    last = send(rep, data, SIT_SET_DATA_PROFILE, &data_profile_params(p), "").map(|tok| (data, SIT_SET_DATA_PROFILE, tok));
                 }
-                line(rep, alloc::format!("t={t} ms: -> SIT_SET_DATA_PROFILE x A#{} on ch A#{data}\n", VZW_PROFILES.len()));
-                self.ril_next = last.map(|tok| (data, SIT_SET_DATA_PROFILE, tok));
+                line(rep, alloc::format!("t={t} ms: -> SIT_SET_DATA_PROFILE x A#{} on ch A#{data}\n", cfg.profiles.len()));
+                // The line's attach message after its profiles, where Android's RIL sends one (the Hologram line's capture, 2026-12-27); the setup then waits for its answer.
+                if let Some(a) = &cfg.attach {
+                    last = send(rep, data, SIT_SET_INITIAL_ATTACH_APN, &initial_attach_params(a), "SIT_SET_INITIAL_ATTACH_APN").map(|tok| (data, SIT_SET_INITIAL_ATTACH_APN, tok)).or(last);
+                }
+                self.ril_next = last;
                 self.ril = RIL_PROFILES;
             }
             RIL_PROFILES => {
-                self.ril_next = send(rep, data, SIT_SET_ALLOW_NETWORK, &ALLOWED_RATS.to_le_bytes(), "SIT_SET_ALLOW_NETWORK G#403FE").map(|tok| (data, SIT_SET_ALLOW_NETWORK, tok));
+                let rats = cfg.expect("the data stack's line is chosen before its allowed networks").rats;
+                self.ril_next = send(rep, data, SIT_SET_ALLOW_NETWORK, &rats.to_le_bytes(), &alloc::format!("SIT_SET_ALLOW_NETWORK G#{rats:X}")).map(|tok| (data, SIT_SET_ALLOW_NETWORK, tok));
                 self.ril = RIL_ALLOWED;
             }
             RIL_ALLOWED => {
@@ -3555,6 +3648,7 @@ impl Online {
             ril_next: None,
             manifest: None,
             manifest_in: false,
+            line_cfg: None,
             reg_last: [None, None],
             sig_last: [0; 256],
             sig_len: 0,
@@ -3706,12 +3800,16 @@ impl Online {
             self.service_extras(rep);
         }
         let link = &mut self.link;
-        // Stage G#12: the internet data call once the data stack is home (registration state 1) or roaming (5): one SIT_SETUP_DATA_CALL on VZWINTERNET, as Android's RIL sends it after registering.
+        // Stage G#12: the internet data call once the data stack is home (registration state 1) or roaming (5): one SIT_SETUP_DATA_CALL on the line's internet APN, as Android's RIL sends it after registering.
+        // A line with no access point name known gets no call, said once: none is guessed.
         if probe >= 8 && !self.call_sent && since_us(t0) > self.call_retry && matches!(self.reg_last[1], Some([1 | 5, ..])) {
             self.call_sent = true;
-            match sit_request(link, CH_FMT0 + 1, SIT_SETUP_DATA_CALL, &setup_data_call_params(DATA_APN, DATA_TYPES, DATA_CID)) {
-                Ok(tok) => line(rep, alloc::format!("t={} ms: -> SIT_SETUP_DATA_CALL {} cid G#{DATA_CID:X} ch A#{} token A#{tok}\n", since_us(t0) / 1000, alloc::string::String::from_utf8_lossy(DATA_APN), CH_FMT0 + 1)),
-                Err(e) => line(rep, alloc::format!("t={} ms: SIT_SETUP_DATA_CALL not sent: {e}\n", since_us(t0) / 1000)),
+            match self.line_cfg.and_then(|l| l.data) {
+                Some((apn, types)) => match sit_request(link, CH_FMT0 + 1, SIT_SETUP_DATA_CALL, &setup_data_call_params(apn, types, DATA_CID)) {
+                    Ok(tok) => line(rep, alloc::format!("t={} ms: -> SIT_SETUP_DATA_CALL {} cid G#{DATA_CID:X} ch A#{} token A#{tok}\n", since_us(t0) / 1000, alloc::string::String::from_utf8_lossy(apn), CH_FMT0 + 1)),
+                    Err(e) => line(rep, alloc::format!("t={} ms: SIT_SETUP_DATA_CALL not sent: {e}\n", since_us(t0) / 1000)),
+                },
+                None => line(rep, alloc::format!("t={} ms: registered, and no data call: this line's access point name is not known\n", since_us(t0) / 1000)),
             }
         }
         // Stage G#12's test: a second after the call is up, one IPv6 router solicitation and one ICMPv6 echo request up its rmnet channel: the reply coming back down proves both packet paths.
@@ -3890,7 +3988,10 @@ impl Online {
                 for (i, b) in h.iter_mut().enumerate().take((flen - 12).min(12) as usize) {
                     *b = at(12 + i as u32);
                 }
-                self.ril_frame(rep, ch, flen - 12, &h);
+                // The ICCID a G#4602 indication carries (message offsets G#C to G#1F, `ril_frame`), for the line's settings; never logged.
+                // WHY the length test: the frame's length is the CP's, and `at` past it reads the ring's next frame. A G#4602 too short for the field gives no ICCID, and the line then takes the default settings.
+                let iccid: Vec<u8> = if h[0] == 2 && u16::from_le_bytes([h[2], h[3]]) == 0x4602 && flen >= 12 + 0x20 { (0xC..0x20).map(|i| at(12 + i)).collect() } else { Vec::new() };
+                self.ril_frame(rep, ch, flen - 12, &h, &iccid);
                 // The CP says a stack's SIM status changed (G#210): asked again, so what is kept is the card as it is now and not as it was at the radio's power-on.
                 if h[0] == 2 && u16::from_le_bytes([h[2], h[3]]) == 0x0210 {
                     let _ = sit_request(&mut self.link, ch, SIT_GET_SIM_STATUS, &[]);

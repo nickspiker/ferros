@@ -215,7 +215,7 @@ These are what today's code must not break, so real service slots in:
 0. The person key and the kernel's derivation (FACETS.md; built, on the Pro since 2026-11-16); the Wāteo key, the Wāteo device key and the member key beside the kist alias, for the system only, with no binding.
 1. **Reaching the eUICC**: the SGP.22 client speaks to the eSIM chip thru the modem's SIM interface (logical channels, APDUs), over the Samsung modem's closed protocol. This is ferros's own biggest unknown in the whole path, and it comes first.
 2. The SGP.22 client: profile download, enable, disable, delete; profiles kept per device. The device holds the chip's half only, and a relay holds the server's half ("Step 2's shape", below).
-3. The modem driver taking its APN and network selection from the active profile and the person's carrier setting (today: Verizon's table, RADIO-CONTROLS.md).
+3. The modem driver taking its APN and network selection from the active profile and the person's carrier setting (today: the pack and the settings by the line, a short table of our own, "Step 3" below; the pool's access point name and the person's carrier setting are still to come).
 4. The tunnel in `ip`: the handshake, the ticket, the standby and resumption, lean data frames, the person tunnel and the device tunnel, the ledger-only path for a lapsed ticket, and the rule that a Wāteo profile's traffic goes nowhere else.
 5. **The wallet, the identity's and not Wāteo's**: bitcoin, Litecoin and USDC keys derived from the person key (domain-separated, one per chain, no seed phrase anywhere; the chain's address is the key), signing after attest, state in the identity space; Wāteo is its first customer, Photon payments the next.
 6. The Wāteo page in settings, with the carrier choice and the three rails; credit notes in bytes made, blinded, unblinded, kept in the identity space and spent; the membership record (IDENTITY-SPACE.md), served notes, invites and ballots on the person's side.
@@ -300,7 +300,7 @@ What this gives up: a device alone, holding a code from another carrier with no 
 
 Unchecked: whether a Cloudflare worker's outbound connection can be made to trust one root outside the public web list; if not, the relay runs TLS itself over a plain socket, or runs elsewhere.
 
-## Step 3, first measurements (2026-12-27 night): the line does not register under ferros yet
+## Step 3 (2026-12-27 night): a line's settings chosen by the driver, the Hologram line registered and carrying traffic
 
 The modem driver is Verizon's by constants: the carrier manifest it hands the CP, the profile table, the attach APN and the data APN (payloads/modem modem.rs).
 With the Hologram profile enabled and those constants, the data stack stays unregistered (registration state 0, technology code G#E).
@@ -321,8 +321,16 @@ What Android sends the CP for this line is not known: its log does not carry the
 - Also sent and not tried: a message carrying the profile's network code (G#090D, `24042#`), and others of the daemon's start not read yet.
 
 The driver built by hand with those three, the wildcard manifest, and `hologram` for the data call: registered as a roamer 5.4 s after its setup began (state 5), the data call up at once (IPv4, MTU 1500).
-Not committed: the constants are still Verizon's in the tree, and how the driver chooses a line's settings is the next design (the pack by Android's own table; the APN from whoever issued the profile).
-No packet has been sent over the call yet.
+**In the tree, and traffic over the call (owner, 2026-12-27: no SQLite reader; the shape below).** The driver chooses a line's settings when the CP names the SIM (its G#4602 indication, which carries the ICCID):
+- **The default is the pack `wildcard`** for any line, as Android's own fallback.
+- **A short table of our own for the exceptions, by the ICCID's first digits.** Verizon's row gives `us_vzw` and its settings as before, with the prefix Android's own `iin` table holds for that pack. Hologram's row gives the wildcard pack with what the capture showed (the three profiles, the attach message after them, the mask G#3FE, `hologram` for the call). That row stands in for the pool: a pool line's access point name is to come from whoever issued the profile, and the row goes then.
+- **The pack's manifest id is read on the device**, from the vendor image's own text list beside the database (`manifests_symbolic_link_mapping`, one pack a line), so it is always that image's own. A pack the list does not hold stops the setup, said by name.
+- **A line no row names** gets the wildcard pack, the two profiles that name no carrier, and no data call, said once: no access point name is guessed. Not yet tried on a device.
+- **Android's database is not read.** A reader for it comes only if a person's own SIM needs its exact pack (W3).
+
+Measured on husky with the driver built from the tree: the wildcard pack by the list's id, registered as a roamer A#5.9 s after the setup began, the call up at once. Then one page fetched over the call alone (payloads/httptest, `ip`'s cellular-only mode): the name resolved in 325 ms, connected in 213 ms, 200 OK, and the bytes the same as the host's own fetch of that page (the same FNV-1a 64 once the host's copy is given the chunk framing the test counts in).
+Verizon's row is unchanged in its bytes and not tried since the change: no Verizon line is on husky.
+Not checked: whether komodo's and the 8a's vendor images carry the same list.
 
 ## The sponsor's side by its API (2026-12-02)
 
