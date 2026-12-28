@@ -631,6 +631,10 @@ So the guard's branch (serve.rs `reap`) now asks for the status first, 64 ms at 
 - **The requests:** CS_REQ against CS_ACK, CSG_REQ against CSG_ACK, the group's doorbell and interrupt words, CSG_STATUS_EP_CURRENT, CSG_STATUS_EP_REQ, CSG_STATUS_STATE, and the global request, acknowledge and doorbell words.
 - **The GPU:** GPU_STATUS, SHADER_READY against SHADER_PRESENT, SHADER_PWRTRANS, SHADER_PWRACTIVE, TILER_READY, L2_READY, MCU_STATUS, the raw GPU and job interrupts, GPU_FAULTSTATUS, the clock's want and the jobs in flight over every slot.
 
+**Run on husky, 2026-12-28 08:56** (73363c51, Satellite's loop playing, the SoC at 86 °C): the status was fresh, the stream stood one job short of its insert (extract G#3B9700 of G#3B9800, CS_STATUS_CMD_PTR G#10001700), the group was started and held its seven cores' endpoints (CSG_STATUS_EP_CURRENT 7), and no shader core was powered: SHADER_READY 0 of G#1110055, SHADER_PWRTRANS 0, SHADER_PWRACTIVE 0, with the tiler, the L2 and the firmware up.
+So the firmware held a job for cores it had switched off and was not switching on. Why is not known; two things stand beside it, neither measured apart: the service sets the cores' power-off delay to a frame and a quarter of the shortest frame spacing seen, and the loop's jobs come farther apart than that, so the cores go off after nearly every job; and the device was hot both times.
+The three lines were longer than a console line's 200 bytes and lost their ends (the wait words among them), so they are six shorter ones since, with the power-off delay as the firmware holds it and how long the GPU had been without a job when this one was taken.
+
 How to read them:
 - extract equal to insert with CS_STATUS_BLOCKED_REASON 0: the stream ran every word, so the job's last word (its sequence) or its interrupt was lost on the way back.
 - extract behind insert with CS_STATUS_WAIT's scoreboard bits set (BLOCKED_REASON 1): the stream waits on a compute job the cores never finished; SHADER_READY and SHADER_PWRTRANS say whether they were powered.
