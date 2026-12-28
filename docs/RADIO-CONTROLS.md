@@ -87,6 +87,19 @@ The owner, 2026-11-27: "this needs to be in network settings. they may prefer ip
   - *Families*: IPv6 first on the same network (the default), IPv6 first always, IPv4 first always. The default looks a name up for IPv6 first only when both families leave on the same link, else for the family on the first link first (the owner: IPv6 preferred "given the same network, otherwise it's no longer apples to apples"; 2026-11-27, a cellular call's IPv6 had carried Mahere's fetches at 0.01 MB/s while WiFi's IPv4 stood idle). Applied at the next lookup; an application that asks for one family gets that one whatever the knob.
 - ip reads the block with the person and the screen, once a second at most (no wake of its own), and says the order it took on the console when it changes.
 
+## Naming the carrier (owner, 2026-12-27)
+
+The person is told whose network the device is on, honestly: a line bought from one company may ride another's towers, and the towers' owner is the one named.
+The owner's aim: "how to be honest to users about what service they were using without 'copying' trademarks".
+
+- **The name, as text**, from the network and the SIM. This ships first and is always there.
+- **The logo is never ours to hand out.** No carrier's logo is in ferros, in a release, or on any server of Wāteo's, FGTW's or the owner's ("I don't want to serve their logo"). The device fetches the carrier's own icon from the carrier's own site and keeps it; the name stands until it comes and wherever it does not.
+- **What ferros ships** is a table: network code, name, the icon's address. Each carrier publishes an icon at a fixed address, so no page is read (measured 2026-12-27: Verizon's, AT&T's and T-Mobile's each answer at `/favicon.ico`, 16 to 48 pixels a side, over HTTPS only; a larger one at another fixed address is unchecked).
+- **The fetch is `fetch`'s**: the one process that speaks TLS and HTTPS on the device (the owner: "I say we do the fetch process and ilkely we'll need to build in TLS and HTTPS into ferros at some point anyway"). A std process, an address in and bytes out, rustls, the public web's roots compiled in, the GSMA's root kept apart for profile servers, no HTML, and no fetch until the device is confident of the time. No other process carries TLS: it asks `fetch`.
+
+Order: after the eSIM download (WATEO.md "Step 2's shape"). Not built.
+Not the owner's decision but advice given him: a lawyer's look before it ships, for implied sponsorship and for copyright in the more elaborate logos.
+
 ## Kernel calls
 
 - `SYS_CONTROL` 32: x0 the Settings capability's token offset, x1 the link (0 cellular, 1 WiFi, 2 Bluetooth, 3 NFC, 4 GPS, 5 USB, 6 the clock), x2 the slot (1-15), x3 the word. The generation counts up; a kept knob writes the settings document (refused, and the old value back, when the vault does not take it). → 0 or ERR.
