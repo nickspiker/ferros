@@ -40,7 +40,7 @@ fn main() {
         Some("disc") => disc(&args[1..]),
         Some("mix") => mix(&args[1..]),
         Some("range") => range(&args[1..]),
-        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--picture daylight|emitted|crossover] [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --about LAT LON | --all) [--scan START] [--keep DIR]\n  sat-bake blocks --bakes DIR --out DIR [--quantizer Q] [--scan-quantizer Q] [--speed S]\n  sat-bake day --served DIR --lat LAT --lon LON --picture 0|1|2 --px N --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON [--km SPAN] [--picture 0|1|2] --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: VALUE:DARK:BRIGHT, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART)"),
+        _ => die("usage:\n  sat-bake bake --bird 18|19 --out DIR [--picture daylight|emitted|crossover] [--depth D] [--min-depth M] [--white R] (--box LAT0 LON0 LAT1 LON1 | --about LAT LON | --north | --all) [--scan START] [--keep DIR]\n  sat-bake blocks --bakes DIR --out DIR [--quantizer Q] [--scan-quantizer Q] [--speed S]\n  sat-bake day --served DIR --lat LAT --lon LON --picture 0|1|2 --px N --out DIR\n  sat-bake view (--cells DIR --depth D | --served DIR | --served http://HOST[:PORT]) --lat LAT --lon LON [--km SPAN] [--picture 0|1|2] --px N --out FILE.vsf\n  sat-bake disc --bird 18|19|h9 (--px N | --icon [--over F]) --out FILE.vsf [--white R] [--scan START] [--half-turn]\n  sat-bake range --bird 18|19|h9 --bands N,N,... --scans START,START,... [--radiance]\n  sat-bake mix --bird 18|19|h9 --px N --out DIR [--scan START] [--lat LAT --lon LON --km SPAN] [--radiance] [--code] NAME=CHANNEL,CHANNEL,CHANNEL ...   (a channel: VALUE:DARK:BRIGHT, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART)"),
     }
 }
 
@@ -73,14 +73,18 @@ fn bake(args: &[String]) {
     if keep.is_some() || args.iter().any(|a| a == "--all") {
         goes::whole(keep);
     }
-    let keys: Vec<CellKey> = if args.iter().any(|a| a == "--all") {
-        (0..10u8).flat_map(|d| (0..1u64 << depth).flat_map(move |cu| (0..1u64 << depth).map(move |cv| CellKey::from_grid(d, depth, cu, cv)))).collect()
+    // `--north`: the cells with a corner on or north of the equator, and none of the rest (owner, 2026-12-28, of the half no view from the west coast of the United States reaches: "Hawaii does not matter. Equator first, yes.").
+    // A cell is under two degrees across at depth 4, so its corners say which side it is on; one the equator crosses is kept whole.
+    // Without `--keep` the bands are then read by ranges, the rows these cells reach and no others.
+    let north = args.iter().any(|a| a == "--north");
+    let keys: Vec<CellKey> = if north || args.iter().any(|a| a == "--all") {
+        (0..10u8).flat_map(|d| (0..1u64 << depth).flat_map(move |cu| (0..1u64 << depth).map(move |cv| CellKey::from_grid(d, depth, cu, cv)))).filter(|k| !north || k.corners().iter().any(|c| c.0 >= 0.)).collect()
     } else if let Some(i) = args.iter().position(|a| a == "--about") {
         // The cells of the puck's widest view about a place, and no others: what a device there asks for.
         let v: Vec<f64> = (1..=2).map(|k| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("--about takes two numbers"))).collect();
         ferros_sat::widest(v[0], v[1]).unwrap_or_else(|| die("no bird sees the place well")).map(depth).keys
     } else {
-        let i = args.iter().position(|a| a == "--box").unwrap_or_else(|| die("--box LAT0 LON0 LAT1 LON1, --about LAT LON, or --all"));
+        let i = args.iter().position(|a| a == "--box").unwrap_or_else(|| die("--box LAT0 LON0 LAT1 LON1, --about LAT LON, --north or --all"));
         let v: Vec<f64> = (1..=4).map(|k| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("--box takes four numbers"))).collect();
         cells_covering(v[0], v[1], v[2], v[3], depth)
     };
