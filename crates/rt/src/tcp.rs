@@ -171,6 +171,27 @@ impl Ip {
         }
     }
 
+    /// ip's flags (bit 0 an IPv4 route, bit 1 an IPv6 one, bit 2 the cellular call up, bit 3 a person present) once they are other than `seen`; with none seen, as they stand, at once.
+    /// One WATCH naming no ports, held by ip until the flags change or `until`, when the flags come back as they were: the doorbell for "the network came back", in place of asking again on a timer.
+    /// A held watch is one of ip's eight (`present` above), so a caller holds one only while it has something waiting on the answer.
+    pub fn flags_after(self, seen: Option<u8>, until: Until) -> Result<u8, Error> {
+        let mut req = [0u8; 19];
+        req[0] = WATCH;
+        // Level mode (bit 0): no datagram seen to compare with.
+        req[1] = 1;
+        req[2] = seen.unwrap_or(NO_FLAGS);
+        req[3..7].copy_from_slice(&watch_id().to_be_bytes());
+        // 0 is no deadline at ip, so NEVER goes as 0.
+        let d = if until == Until::NEVER { 0 } else { until.0 };
+        req[11..19].copy_from_slice(&d.to_be_bytes());
+        let mut r = [0u8; 8];
+        // A watch answer is 6 bytes at least; anything shorter is a server without WATCH, or nobody present (ip answers nothing then).
+        if self.call(&req, &mut r)? < 6 {
+            return Err(Error::BadReply);
+        }
+        Ok(r[0])
+    }
+
     /// `host`'s address from ip's resolver (the device's one cache), for `family`.
     /// Held by ip until the lookup ends (its tries run four, a second apart), `until` at most.
     pub fn resolve(self, host: &str, family: Family, until: Until) -> Result<IpAddr, Error> {

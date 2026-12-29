@@ -3,7 +3,7 @@
 //! A tap goes to the next of the scan's three pictures (the library's `Picture`: daylight, the emitted glow, the crossover; owner, 2026-12-26: "a tap to cycle thru the three views of my location"). Which one is shown is kept in the puck's own domain, and each picture fetched stays held while the puck runs, so going round costs a fetch only the first time.
 //! The place is the kept one every place-bound puck shares the rule of (ferros_puck `rt::place`): a fix only when the person granted GPS, cut to its coarse cell before it is kept; the view is centred on that cell's middle, and nothing finer leaves the process. Nothing of the place is ever said on the console, and so neither the view's width nor its depth, which follow from the place.
 //! What it asks the source for names the bird, the face (one of twenty), the picture and cells of hundreds of km: the source learns the region, never the place.
-//! It asks again only while shown: when the next scan is due (a scan every ten minutes; `AGAIN_S`), paying one spans document when the scan is still the one held, and after a failure (`RETRY_S`, or at once when the circle comes back onto the glass: nothing rings when the network comes back).
+//! It asks again only while shown: when the next scan is due (a scan every ten minutes; `AGAIN_S`), paying one spans document when the scan is still the one held, and after a failure (`RETRY_S`, or at once when the circle comes back onto the glass or the network's flags change: `net_watcher`).
 //! The source is the build's (`FERROS_SAT_SOURCE`, `http://host[:port]`): no address is the puck's own until the owner names one, and a build without one says so on the console.
 //! Its place and the network are asked for at the person's tap on its circle while it lacks them (docs/KISTS.md "Asking at use"; owner, 2026-12-26: "Both"): that tap asks and goes no picture on, and a yes reaches the running puck on its rights' bell.
 //! While a tap's picture is fetched the one on the glass stays up under the deck's loading pie (ferros_glow `pie`, `look`; owner, 2026-12-26: "no text, whatever makes sense for the pie load"): the share of its cells asked for is swept from the top in colour, the rest wears the not-loaded look. A newer scan of the picture shown is fetched with no pie.
@@ -138,6 +138,55 @@ struct Reels {
 static REELS: Mutex<Reels> = Mutex::new(Reels { job: 0, of: None, first: Picture::Daylight, fresh: 0, on: false, frames: [Vec::new(), Vec::new(), Vec::new()] });
 /// Woken when `REELS.job`, `fresh` or `on` moves.
 static REEL_JOB: Condvar = Condvar::new();
+
+/// Whether a fetch has failed and the network's watcher is to tell of the next change (`net_watcher`), and the changes it has told of.
+/// Seen on the Husky, 2026-12-28: the puck's first fetch 8 s after power-on failed in 8 ms, and the circle kept its icon for the 256 s of `RETRY_S` with the network up long before.
+static NET_ARMED: Mutex<bool> = Mutex::new(false);
+static NET_ARM: Condvar = Condvar::new();
+static NET_CAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The network's doorbell for a failed fetch: armed by the failure, it reads ip's flags as they stand, says them, and holds one watch at ip until they change (a route found, a person back), then rings the loop, which fetches again at once.
+/// Held only while a fetch has failed: a watch is one of ip's eight.
+/// With a route and a person already there at the failure it holds nothing: the network is not what failed, and `RETRY_S` stands.
+fn net_watcher() {
+    let ip = Ip::at(S_UDP);
+    loop {
+        let mut armed = NET_ARMED.lock().unwrap();
+        while !*armed {
+            armed = NET_ARM.wait(armed).unwrap();
+        }
+        drop(armed);
+        let came = match ip.flags_after(None, ferros_rt::tcp::Until::NEVER) {
+            // A route of either family (bits 0 and 1) and a person present (bit 3).
+            Ok(f) if f & 3 != 0 && f & 8 != 0 => {
+                println!("sat: the network's flags at the failure G#{f:X}: a route and a person, so the wait stands");
+                false
+            }
+            Ok(f) => {
+                println!("sat: the network's flags at the failure G#{f:X}: asked again when they change");
+                match ip.flags_after(Some(f), ferros_rt::tcp::Until::NEVER) {
+                    Ok(g) => {
+                        println!("sat: the network's flags are now G#{g:X}");
+                        true
+                    }
+                    Err(e) => {
+                        println!("sat: the network's watch did not answer ({e:?}); the wait stands");
+                        false
+                    }
+                }
+            }
+            Err(e) => {
+                println!("sat: the network's flags were not read ({e:?}); the wait stands");
+                false
+            }
+        };
+        *NET_ARMED.lock().unwrap() = false;
+        if came {
+            NET_CAME.fetch_add(1, std::sync::atomic::Ordering::Release);
+            rt::ring();
+        }
+    }
+}
 
 /// The scans a second the loop plays on the focused circle (the owner's, of the host's clip at 60: "I think that's the right fps too"); an unfocused one plays a scan at each of the deck's own flips, 10 a second.
 const LOOP_HZ: u64 = 60;
@@ -286,6 +335,9 @@ pub fn main() {
         return;
     };
     mahere_engine::plain_http::set_dial(Arc::new(Net(Ip::at(S_UDP))));
+    std::thread::Builder::new().name("sat-net".into()).spawn(net_watcher).expect("the network watcher's thread");
+    // The network's changes the loop has acted on (`NET_CAME`).
+    let mut net_seen = 0u32;
     // The picture shown, the kept one or daylight, and what is held of each of the three.
     let mut which = kept(domain).unwrap_or(Picture::Daylight);
     let mut pers: [Per; Picture::ALL.len()] = Default::default();
@@ -352,6 +404,10 @@ pub fn main() {
         // The circle has just come onto the glass: a person opened it, and a fetch that failed before is asked again now and not when its wait ends.
         // Seen on the Pro, 2026-12-27: the puck's first fetch a restart, 22.8 s after it, failed in 0 ms with no link up yet, and the circle opened a minute later kept its icon for the rest of the 256 s.
         let came = !on;
+        // The network changed since a fetch failed: that fetch is asked again now.
+        let net = NET_CAME.load(std::sync::atomic::Ordering::Acquire);
+        let net_came = net != net_seen;
+        net_seen = net;
         on = true;
         // The picture on the glass when it is another than the one wanted now, lent out of its place for the fetch to wear the pie over, and put back at the loop's end.
         let lent = glass.filter(|&g| g != which).and_then(|g| pers[g as usize].held.take().map(|h| (g, h)));
@@ -372,7 +428,7 @@ pub fn main() {
                 let d = deep.filter(|(at, _)| *at == (lat, lon)).map_or(v.d as usize, |(_, px)| px.max(v.d as usize));
                 // Held for this place at the depth this size wants: the same scan costs one spans document.
                 let fits = view.is_some_and(|view| per.held.as_ref().is_some_and(|h| h.at == (lat, lon) && view.depth(d, h.g.deepest) == h.g.depth));
-                if now >= per.not_before || per.tried != Some((lat, lon)) || (!fits && !per.refused) || (came && per.refused) {
+                if now >= per.not_before || per.tried != Some((lat, lon)) || (!fits && !per.refused) || ((came || net_came) && per.refused) {
                     per.tried = Some((lat, lon));
                     let began = std::time::Instant::now();
                     let (mut asked, mut bytes) = (0usize, 0usize);
@@ -431,6 +487,8 @@ pub fn main() {
                             println!("sat: no spans of the {which:?} picture (A#{} fetches in A#{} ms); again in A#{} s", asked, began.elapsed().as_millis(), RETRY_S);
                             per.not_before = ferros_sys::now() + RETRY_S * ferros_sys::freq();
                             per.refused = true;
+                            *NET_ARMED.lock().unwrap() = true;
+                            NET_ARM.notify_all();
                             // A picture held for this place stays up, whatever depth this size wants.
                             // One for another place goes, and the face says why only where a square was shown before: over the icon nothing is written.
                             if per.held.as_ref().is_some_and(|h| h.at != (lat, lon)) {
