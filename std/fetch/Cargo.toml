@@ -1,0 +1,33 @@
+[package]
+name = "fetch"
+version = "0.0.0"
+edition = "2024"
+description = "fetch: the one process that speaks TLS on the device (docs/RADIO-CONTROLS.md \"Naming the carrier\", docs/SERVICES.md 5a). Today a test of the handshake from the device: each of three carriers' own icon over HTTPS, said on the console"
+
+[dependencies]
+# The runtime as a library beside std's own copy: its TCP client without its entry and symbols (`runtime` off), which std's copy gives the link.
+ferros-rt = { path = "../../crates/rt", default-features = false }
+# TLS, with no provider of its own: the provider is the pure-Rust one below (owner, 2026-12-29: "pure Rust ideally").
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+# The crypto under it, pure Rust. It calls itself alpha and is unaudited: fit for a carrier's icon, to be decided again before anything sensitive rides this process.
+rustls-rustcrypto = "0.0.2-alpha"
+# The public web's roots, compiled in.
+webpki-roots = "1"
+# Its random bytes are the runtime's (`__getrandom_custom`, ferros_rt): the feature only lets the crate build for a target it does not know.
+getrandom = { version = "0.2", features = ["custom"] }
+
+[[bin]]
+name = "fetch"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
+debug = false
+panic = "abort"
+lto = true
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"
+
+[workspace]
