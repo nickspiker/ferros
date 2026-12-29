@@ -3,7 +3,7 @@ name = "ferros_keyface"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "A signing key as a person can tell it from another at a glance: six words of the voca list and a picture, a Julia set the key picks. Pure and no_std, host-tested; the map's kist card shows them (docs/KISTS.md)."
+description = "A signing key as a person can tell it from another at a glance: six words of the voca list; its picture is the attest mark's renderer's (tapuwae), look not yet chosen. Pure and no_std, host-tested; the map's kist card shows them (docs/KISTS.md)."
 
 [lib]
 path = "src/lib.rs"
@@ -11,5 +11,7 @@ path = "src/lib.rs"
 [dependencies]
 # The word list (the pairing words' own), with no std.
 voca = { path = "../../../voca", default-features = false }
-# The picture's cosine, sine, logarithm and root without std.
-libm = "0.2"
+
+[dev-dependencies]
+# The attest mark's own renderer, for the host's sheet of looks (examples/marks.rs).
+tapuwae = { path = "../../../tapuwae" }
