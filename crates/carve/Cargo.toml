@@ -1,0 +1,11 @@
+[package]
+name = "ferros_carve"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+description = "Regions of addresses carved as they are asked for (owner, 2026-12-29: \"Need to make slots. fixed sizes is a no go\"): where a puck's square, a surface or a GPU block lies in the kernel's window, sized to the frames it holds, with the proof that the window never runs out before the frame pool does. Pure: no syscall, no page table, tested on the host."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
