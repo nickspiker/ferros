@@ -98,13 +98,53 @@ static mut GEOM: [(i64, i64, i64, i64, i64); N] = [(0, 0, 0, 1 << 14, 0); N];
 /// Each scene circle's puck, by scene index (G#FF none), for ops 74 and 90.
 static mut BY_SCENE: [u8; 256] = [0xFF; 256];
 static LOCK: AtomicBool = AtomicBool::new(false);
+
+/// An orb (docs/PUCK-LAYERS.md "An orb"; owner, 2026-12-29, of a signing key's picture on a kist's card: "we just sampler it like a deck item"): a square in the slot of a program that is no puck, composed as a circle wherever a page op of the system's names its token (op 106).
+/// Kept by the slot and generation the kernel's stamp named when it was made, never by an identity: `cur` the square this server reads, `pending` one handed over that the render thread has not taken (with its reply token), `bytes` what the stamp last said the slot holds.
+struct Orb {
+    token: u32,
+    slot: u8,
+    generation: u8,
+    cur: Option<Square>,
+    pending: Option<(Square, [u8; 32])>,
+    bytes: u64,
+}
+/// The orbs, as many as were made and not let go; touched under `LOCK`, as the pucks' table is.
+static mut ORBS: alloc::vec::Vec<Orb> = alloc::vec::Vec::new();
+/// The last token given: each orb the next number, 0 never (it asks for a new one).
+static mut ORB_SERIAL: u32 = 0;
+/// Where the open page puts its orbs this frame (main.rs `ring_frame`, from its op 106s): token, then the circle's centre and radius on the glass, Q8 pixels. The render thread's alone.
+static mut ORB_AT: alloc::vec::Vec<(u32, i64, i64, i64)> = alloc::vec::Vec::new();
+/// The slots the orbs' squares lie in, as `WANT` names the pucks' (a nibble a slot, its generation), and the pucks' own set as the last scene left it: the view names both (`orbs_want`).
+static mut ORB_WANT: u64 = 0;
+static mut PUCK_WANT_SAID: u64 = 0;
+
+/// The orbs' table, for a caller that holds `LOCK`.
+fn orbs() -> &'static mut alloc::vec::Vec<Orb> {
+    unsafe { &mut *(&raw mut ORBS) }
+}
+
+/// The open page's orbs this frame, none with no page's ring up (main.rs `ring_frame`, each frame).
+pub fn orbs_at(at: impl Iterator<Item = (u32, i64, i64, i64)>) {
+    let list = unsafe { &mut *(&raw mut ORB_AT) };
+    list.clear();
+    list.extend(at);
+}
+
+/// The view's squares said again when the orbs' slots changed (`due`): the pucks' as the last scene named them and the orbs'.
+fn orbs_want(set: u64) {
+    if unsafe { ORB_WANT } != set {
+        unsafe { ORB_WANT = set };
+        crate::gpu::pucks_want(unsafe { PUCK_WANT_SAID } | set);
+    }
+}
 /// A new square or binding since the render thread last looked: the frame is drawn again.
 static DIRTY: AtomicBool = AtomicBool::new(false);
 /// Measuring (owner, 2026-12-23: "The pack to fit almost always jitters"; komodo the same day: a pack's passes of 33 and 48 ms with 14 and 46 ms of them the deck's last frame drawn again, and no line for who asked): who asked for the deck to be drawn again whole since the render thread last looked, bit k cause k of `WHY`.
 static ASKED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// The causes of a whole redraw of the deck (`redraw`, `due`), by number; main.rs says them in a long pass's line and counts them in the ten seconds' line.
-pub const WHY: [&str; 14] = [
+pub const WHY: [&str; 15] = [
     "the GPU came ready",
     "a square newly named in the GPU's view",
     "a stamp carried a slot's frames",
@@ -119,6 +159,7 @@ pub const WHY: [&str; 14] = [
     "a square's puck ended",
     "a readable square for a circle on its icon",
     "a new square with no flips",
+    "an orb's square taken or gone",
 ];
 
 /// The causes asked since the last read (`ASKED`), taken.
@@ -335,8 +376,8 @@ extern "C" fn receive(grants: u64) -> ! {
             continue;
         }
         let id: [u8; 64] = msg[..64].try_into().unwrap();
-        // A caller that is no kist carries zeros: it has no circle and nothing is kept for it.
-        if id == [0; 64] {
+        // A caller that is no kist carries zeros: it has no circle and nothing is kept for it but its orbs, which are kept by its slot.
+        if id == [0; 64] && !matches!(msg.get(STAMP), Some(&call::ORB | &call::ORB_DROP)) {
             ferros_sys::reply(&tok, &[call::NOT_ON_DECK]);
             continue;
         }
@@ -414,6 +455,61 @@ extern "C" fn receive(grants: u64) -> ! {
                 unlock();
                 // The render thread takes it at its next pass (`due`); drawn into the phases at the flips, not a whole frame.
                 ring_bell();
+            }
+            call::ORB if m.len() >= call::ORB_BYTES => {
+                let token = u32::from_le_bytes(m[1..5].try_into().unwrap());
+                let sq = Square { slot, generation, resizes, off: u32::from_le_bytes(m[5..9].try_into().unwrap()), d: u16::from_le_bytes([m[9], m[10]]), c: 1 << 14, s: 0, fill: None };
+                let mut out = [call::REFUSED, 0, 0, 0, 0];
+                // As a SHOW's: the square must lie inside what the kernel says the caller's slot holds, whole pixels, a side within the slot's two; anything else is never read.
+                let bytes = ferros_puck::square_bytes(sq.d as u64);
+                if slot as usize >= ferros_sys::PUCK_SLOTS || sq.off % 8 != 0 || sq.d == 0 || sq.d > ferros_puck::SIDE_MAX || sq.off as u64 + bytes > held {
+                    ferros_sys::reply(&tok, &out);
+                    continue;
+                }
+                let _es = lock();
+                let os = orbs();
+                // A new orb, or the caller's own by its token: a token of another slot's, or of this slot under an earlier holder, names nothing.
+                let k = if token == 0 {
+                    // WHY the max: the serial comes round to 0 after 2^32 orbs, and 0 is the call's word for a new one.
+                    let t = unsafe { ORB_SERIAL }.wrapping_add(1).max(1);
+                    unsafe { ORB_SERIAL = t };
+                    os.push(Orb { token: t, slot, generation, cur: None, pending: None, bytes: held });
+                    Some(os.len() - 1)
+                } else {
+                    os.iter().position(|o| o.token == token && (o.slot, o.generation) == (slot, generation))
+                };
+                let Some(k) = k else {
+                    unlock();
+                    ferros_sys::reply(&tok, &out);
+                    continue;
+                };
+                let o = &mut os[k];
+                o.bytes = held;
+                // One handed over and never taken (the render thread was away): answered now, the newer replaces it.
+                if let Some((_, old)) = o.pending.take() {
+                    out[0] = call::OK;
+                    out[1..5].copy_from_slice(&o.token.to_le_bytes());
+                    ferros_sys::reply(&old, &out);
+                }
+                o.pending = Some((sq, tok));
+                unlock();
+                ring_bell();
+            }
+            call::ORB_DROP if m.len() >= call::ORB_DROP_BYTES => {
+                let token = u32::from_le_bytes(m[1..5].try_into().unwrap());
+                let _es = lock();
+                let os = orbs();
+                let found = os.iter().position(|o| o.token == token && (o.slot, o.generation) == (slot, generation));
+                if let Some(k) = found {
+                    if let Some((_, old)) = os.swap_remove(k).pending {
+                        ferros_sys::reply(&old, &[call::REFUSED, 0, 0, 0, 0]);
+                    }
+                }
+                unlock();
+                ferros_sys::reply(&tok, &[if found.is_some() { call::OK } else { call::REFUSED }]);
+                if found.is_some() {
+                    redraw(14);
+                }
             }
             _ => {
                 ferros_sys::reply(&tok, &[call::REFUSED]);
@@ -677,7 +773,8 @@ fn left_out(j: usize) {
 
 /// The arrow table for a deck job (gpu_layout.rs `ITEMS_AT`, docs/PUCK-LAYERS.md "The flip: the arrow"): each circle the GPU composes from its puck's newest square, smallest first, its entry's words (gpu_layout.rs `item`). How many. A circle whose square the GPU may not read now (its puck ended, shrank, or handed over a square in a slot not named) is left out and the deck drawn again, so the next scene draws it on the CPU.
 /// `lift`: the scene circle composed in front of the text layer (main.rs `SCENE_LIFT`); the second number back is its entry in the table, None with no such circle or when the GPU composes none for it now.
-pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS as usize])], front: Option<[u32; crate::gpu_layout::ITEM_WORDS as usize]>, whole: u32, width: usize, height: usize, lift: Option<u8>) -> (usize, Option<u16>) {
+/// The third number back: how many of the table's first entries are the open page's orbs (`ORB_AT`), which the kernel composes in front of the page's ring (gpu_layout.rs `dslot::FRONTN`). None in a flight (`front`): the flight's page is a picture of the page taken before it, and the ring is not read.
+pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS as usize])], front: Option<[u32; crate::gpu_layout::ITEM_WORDS as usize]>, whole: u32, width: usize, height: usize, lift: Option<u8>) -> (usize, Option<u16>, usize) {
     // The lifted circle as this table names its circles: a puck's j, or `N` plus its place among the display's own.
     let lift = lift.and_then(|i| match unsafe { BY_SCENE[i as usize] } {
         0xFF => crate::sized::entry_of(i as usize).map(|o| N + o),
@@ -702,6 +799,32 @@ pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS a
     // The smaller in front (owner, 2026-12-09: "Interesting, smaller one in front, cool."); a sort of at most `ITEMS_MAX`.
     order[..n].sort_unstable();
     let mut k = 0;
+    let mut orbs_n = 0;
+    // The open page's orbs first: each from its newest square where the GPU may read it (its holder lives, the square lies in what its slot holds, the view names the slot and the tables map it); one it may not read yet is left out, and the page is drawn again when it can (`due`, the naming's own redraw).
+    if front.is_none() {
+        for &(token, cx, cy, r) in unsafe { &*(&raw const ORB_AT) } {
+            let _es = lock();
+            let sq = orbs().iter().find(|o| o.token == token).and_then(|o| o.cur.filter(|sq| live(sq) && sq.off as u64 + ferros_puck::square_bytes(sq.d as u64) <= o.bytes));
+            unlock();
+            let Some(sq) = sq.filter(|sq| crate::gpu::puck_named(sq.slot as usize, sq.generation) && mapped(sq)) else { continue };
+            // WHY the tests: the table's room is `ITEMS_MAX` entries, and a page's op may name any count of orbs; a radius under a pixel or a circle the kernel's 32-bit test has no room for has no entry (`item_place` panics on one). PROOF: a 257th entry would be written over the first fill's words.
+            if k >= ITEMS_MAX as usize || r < 256 || crate::gpu_layout::item_room(width as i64, height as i64, cx, cy, r).is_none() {
+                continue;
+            }
+            let w = &mut out[k * ITEM_WORDS as usize..(k + 1) * ITEM_WORDS as usize];
+            w.fill(0);
+            w[e::SQUARE as usize] = ((sq.slot as usize * ferros_sys::PUCK_BYTES + 64 + sq.off as usize) / 8) as u32;
+            w[e::SIDE as usize] = sq.d as u32;
+            // The square's own circle (at its centre, its radius half its side) to the circle on the page, with no turn: at the square's own size a texel a pixel.
+            let half = (sq.d as i64) << 7;
+            crate::gpu_layout::item_place(w, width as i64, height as i64, cx, cy, r, half, half, half, 1., 0.);
+            crate::gpu_layout::item_whole(w, 1 << 15);
+            k += 1;
+        }
+        orbs_n = k;
+        // WHY the min: the orbs took `k` of the table's `ITEMS_MAX` entries, and a scene may hold that many circles by itself; the largest of such a scene (the farthest behind) are left out while the page's orbs show, as one is for a flight's page below.
+        n = n.min(ITEMS_MAX as usize - k);
+    }
     // A flight's page (sized.rs `front`): in front of every circle whatever its side, as the page at rest is in front of the deck. WHY the min: with it the table holds one entry more than a scene's circles, and the table's room is `ITEMS_MAX` entries; PROOF: a scene of all 256 circles would write a 257th entry over the first fill's words. The last of such a scene (the largest, the farthest behind) is left out for the flight's frames.
     if let Some(f) = front {
         out[..ITEM_WORDS as usize].copy_from_slice(&f);
@@ -752,7 +875,7 @@ pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS a
         }
         k += 1;
     }
-    (k, lifted)
+    (k, lifted, orbs_n)
 }
 
 /// The person's base as the last scene saw it (ferros_sys `device_base`).
@@ -779,7 +902,8 @@ pub fn scene_end(deck: bool, moving: bool) {
                 }
             }
         }
-        crate::gpu::pucks_want(unsafe { WANT });
+        unsafe { PUCK_WANT_SAID = WANT };
+        crate::gpu::pucks_want(unsafe { WANT | ORB_WANT });
     }
     let es = lock();
     let bound = unsafe { &*(&raw const BOUND) };
@@ -938,7 +1062,36 @@ pub fn due(whole: bool) -> bool {
             ASKED.fetch_or(1 << 11, Ordering::AcqRel);
         }
     }
+    // The orbs' squares, taken as the pucks' are: one handed over since the stamp the GPU's tables were made from waits for a stamp that carries it, its holder waiting in its call; a taken one has the page drawn again, since its place is in no flip's list. An orb whose holder ended is dropped.
+    let os = orbs();
+    let mut want = 0u64;
+    os.retain_mut(|o| {
+        if let Some((sq, _)) = o.pending {
+            if !crate::gpu::puck_stamped(sq.slot as usize, sq.resizes) {
+                crate::gpu::puck_wait(sq.slot as usize, sq.resizes);
+            } else if let Some((sq, tok)) = o.pending.take() {
+                o.cur = Some(sq);
+                let mut out = [call::OK, 0, 0, 0, 0];
+                out[1..5].copy_from_slice(&o.token.to_le_bytes());
+                ferros_sys::reply(&tok, &out);
+                any = true;
+                ASKED.fetch_or(1 << 14, Ordering::AcqRel);
+            }
+        }
+        let gone = o.cur.or(o.pending.map(|p| p.0)).is_some_and(|sq| !live(&sq));
+        if gone {
+            if let Some((_, tok)) = o.pending.take() {
+                ferros_sys::reply(&tok, &[call::REFUSED, 0, 0, 0, 0]);
+            }
+            any = true;
+            ASKED.fetch_or(1 << 14, Ordering::AcqRel);
+        } else {
+            want |= (o.generation as u64) << (4 * o.slot as usize);
+        }
+        !gone
+    });
     unlock();
+    orbs_want(want);
     // A circle the last scene left on its icon for want of a readable square (`arrow`'s cause 4), whose puck has one now: the deck drawn again, so that scene asks the GPU for it. Measured on the Pro (2026-12-13, target/farm/kept-pucks-2.txt, the display at af491db9): after a display restart basecalc's circle said "its puck has no readable square" in the first whole frame and nothing more for thirty seconds while its square lay ready, until a move drew a scene; the Clock's went over 120 ms later, a square of its own coming each second. A square can become readable with no square taken after it (taken before the first frame, or said live by the kernel after it), and until 2026-12-13 the CPU's box at each flip showed it meanwhile.
     // A stamp came (`stamped`): a circle on its icon for want of it is the scene's to hand over, so the deck is drawn again; with none, the squares taken above are their circles' flips'.
     if STAMPED.swap(false, Ordering::AcqRel) {

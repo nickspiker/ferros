@@ -1161,6 +1161,18 @@ impl Batch {
         m[13..45].copy_from_slice(name);
         self.op(&m);
     }
+    /// An orb the display holds a square of under `token` (display op 106, keymark.rs): a circle `d` pixels across centred (cx, cy), composed by the GPU from the square where it lies.
+    fn orb(&mut self, cx: i64, cy: i64, d: u32, token: u32) {
+        let mut m = [0u8; 11];
+        m[0] = 106;
+        let cy = cy + self.dy;
+        // The clamps are the fields' own ranges, as for every op the display reads.
+        m[1..3].copy_from_slice(&(cx.clamp(-32768, 32767) as i16).to_le_bytes());
+        m[3..5].copy_from_slice(&(cy.clamp(-32768, 32767) as i16).to_le_bytes());
+        m[5..7].copy_from_slice(&(d.min(65535) as u16).to_le_bytes());
+        m[7..11].copy_from_slice(&token.to_le_bytes());
+        self.op(&m);
+    }
     fn disc(&mut self, x: i64, y: i64, r: i64, colour: u32) {
         let mut m = [0u8; 11];
         m[0] = 16;
@@ -7168,10 +7180,10 @@ impl Map {
                         y -= uu(3, 4);
                         let words_at = y;
                         row(self, b, &mut y, note, dim(), w.as_str(), None);
-                        // The key once more as its picture (keymark.rs: the attest mark's renderer in the signer's look, the owner's choice of 2026-12-29), under its words on the same card, whose colour stands around its disc; its place is the card's own until the worker has made it.
+                        // The key once more as its picture (keymark.rs: the attest mark's renderer in the signer's look, the owner's choice of 2026-12-29), an orb under its words on the same card; its place is the card's own colour until its first square is drawn.
                         let side = uu(6, 1);
                         let top = words_at + uu(1, 1);
-                        keymark::show(b, cx - side / 2, top, side, &k.developer, sh.look.card);
+                        keymark::show(b, cx - side / 2, top, side, &k.developer);
                         sh.at(top + side - uu(1, 2));
                         y = top + side + uu(2, 1);
                     }
@@ -9896,8 +9908,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     // Its stack holds a VSF document's parse and BLAKE3 over the picture's texels, whose depth grows with the logarithm of their length; the texels and the documents themselves are on the heap.
     static mut DEVICE_STACK: [u8; 1 << 16] = [0; 1 << 16];
     ferros_sys::thread_spawn(device::worker, unsafe { &mut *(&raw mut DEVICE_STACK) }, grants);
-    // A signing key's picture for a kist's card (keymark.rs `worker`): the attest mark's kernels recorded and run on the GPU, asleep until a card asks.
-    // Its stack holds the kernels' recording (as ahau's mark thread's, the same size) and BLAKE3 over the texels; the kernels' words, the stage and the texels are on the heap.
+    // A signing key's picture for a kist's card (keymark.rs `worker`): the attest mark's kernels recorded and run on the GPU into the map's puck square, asleep until a card asks.
+    // Its stack holds the kernels' recording (as ahau's mark thread's, the same size); the kernels' words and the stage are on the heap.
     static mut KEYMARK_STACK: [u8; 1 << 16] = [0; 1 << 16];
     ferros_sys::thread_spawn(keymark::worker, unsafe { &mut *(&raw mut KEYMARK_STACK) }, grants);
     // The Sound page's tests (devtest.rs): their calls, and the microphones' meter, each on a thread of its own.
@@ -10154,7 +10166,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 map.draw();
             }
         }
-        // A key's picture reached the display: the open card drawn again with it.
+        // A key's first square reached the display: the open card drawn again, now with its orb's op.
         if let Some(n) = keymark::done(keymark_seen) {
             keymark_seen = n;
             if matches!(map.view, View::Open(_)) && PAGES[map.page] == "deck" && !map.settling {

@@ -351,7 +351,9 @@ pub mod dslot {
     pub const TILE_LISTS: u8 = TILES + 1;
     /// [the tiles across the glass][a tile's side, log 2].
     pub const TILES_W: u8 = TILE_LISTS + 1;
-    pub const RESERVED: u8 = TILES_W + 1;
+    /// [how many of the arrow table's first entries stand in front of a scrolled page's ring (a page's orbs, puck.rs `table`; docs/PUCK-LAYERS.md "An orb")][0]: those are composed on the ring's rows alone, before the ring is read, and the walk behind the ring passes them by.
+    pub const FRONTN: u8 = TILES_W + 1;
+    pub const RESERVED: u8 = FRONTN + 1;
 }
 
 /// The lettering kernel's uniform slots (gpu_letters.rs; docs/GPU.md "The glyph tables").

@@ -1,73 +1,80 @@
 //! A signing key's picture on a kist's card (owner, 2026-12-29: "show the words and the fractal representation"; of a Julia set made for it, "yeahnah, use the real mandelbrot GPU code we have for the attest screen"; of the candidate looks, "2", the medal).
 //!
-//! The picture is the attest mark's own renderer (tapuwae) with the key as its salt and no text, in the signer's look (`ferros_keyface::look`), a disc on the card's colour.
-//! It is drawn on the GPU and nowhere else (owner, 2026-12-29: "I'd pull the CPU version and implement the GPU straight ... A hang and a no render is fine until we get it working"): tapuwae's disc kernels, recorded here and run by the GPU service into the map's own block of GPU memory, as ahau draws the attest button.
-//! Without the GPU service or the block (a kernel that grants the map neither) the picture's place stays the card's colour, and the console says why once.
+//! The picture is the attest mark's own renderer (tapuwae) with the key as its salt and no text, in the signer's look (`ferros_keyface::look`).
+//! It is an orb (docs/PUCK-LAYERS.md "An orb"; owner, the same day, of the gap while the card changed size: "we just sampler it like a deck item"; of the plan, "Go!"):
+//! - **Drawn on the GPU and nowhere else.** tapuwae's disc kernels, recorded here and run by the GPU service, write a square of the map's own puck slot: a quick pass, then 16 fine passes into a second square.
+//! - **Handed over as an arrow.** Each finished square is named to the display on the puck endpoint (`ferros_puck::call::ORB`), which answers a token; the card's page op 106 says where that orb's circle is. The display samples the square where it lies, every frame, at whatever size the card gives the circle: no pixel is copied, and a circle whose size moved shows the last square stretched until the next is drawn.
+//! - **One at a time.** A square is drawn for the size the card last asked; a size asked while one is being drawn is drawn after it, so a card changing size costs no more squares than the GPU has time for.
 //!
-//! What stays on the CPU: the key's placement (`Params::new`, as ahau places a handle), and the hand-over, which reads the GPU's pixels from the block, lays the card's colour under them and sends them to the display as the page's one picture (ops 95 to 98, device.rs `hand`).
-//! That place is the Device page's picture's too: whichever page handed over last holds it, and each asks again when it is shown (`forget`).
-//! A display that takes a picture from the block where it lies would end the copy; it has no such op yet.
+//! Without the GPU service, the map's GPU block or its puck slot (a kernel that grants the map none, or sixteen squares already held) nothing is drawn, the place stays the card's colour, and the console says why once.
+//! Still on the CPU: the key's placement (`Params::new`, as ahau places a handle), and the stage's list of pixels.
 
-use super::{cap, console, device, Batch, S_DISPLAY};
+use super::{cap, console, Batch};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use ferros_puck::call;
 use ferros_sys::{now, us_since};
 
-/// The GPU service (`use gpu`) and the map's own block of GPU memory, as the kernel grants them to ahau and wallgen.
-/// The two slots after the microphones' (devtest.rs `S_MIC`), which the kernel adds after the map's last as it adds the torch's: init's grants page is full.
-/// A kernel that adds neither leaves them empty: the block's length reads 0 and no picture is drawn.
+/// The GPU service (`use gpu`), the map's own block of GPU memory, its puck slot and the puck endpoint: the slots the kernel adds after the microphones' (devtest.rs `S_MIC`), as it adds the torch's, since init's grants page is full.
+/// A kernel that adds none leaves them empty: the block's length reads 0 and no picture is drawn.
 const S_GPU: u64 = 14;
 const S_BLOCK: u64 = 15;
+const S_SQUARE: u64 = 16;
+const S_PUCK: u64 = 17;
 /// The block through its handle: every access `base + (offset & mask)`, offsets into the block.
 type Block = ferros_sys::Handle<S_BLOCK>;
 /// The GPU's view of the block's start.
 const BLOCK_VA: u64 = ferros_sys::gpu::ARENA_VA;
-/// The kernel's words at the block's start, the pixels a mebibyte in (a kernel is a few thousand words, G#2000 of them a 16th of that room); the stage and the sums follow the pixels, each as long as the picture makes it.
+/// In the block: the kernel's words at its start, the stage a mebibyte in (a kernel is a few hundred words), the fine passes' sums after the stage, each as long as the picture makes it.
 const CODE: u64 = 0;
-const FRAME: u64 = 1 << 20;
+const STAGE: u64 = 1 << 20;
 
-/// What a picture is of: the key, its side in pixels, and the colour around its disc.
-type Of = ([u8; 32], u32, u32);
+/// What a picture is of: the key and its side in pixels.
+type Of = ([u8; 32], u32);
 
 /// The picture the card last asked for, until the worker takes it.
 static WANT: ferros_heap::SpinLock<Option<Of>> = ferros_heap::SpinLock::new(None);
 /// The picture the worker has in hand.
 static MAKING: ferros_heap::SpinLock<Option<Of>> = ferros_heap::SpinLock::new(None);
-/// The picture the display holds, by what it is of and its name.
-static SENT: ferros_heap::SpinLock<Option<(Of, [u8; 32])>> = ferros_heap::SpinLock::new(None);
+/// The orb the display holds: what its newest square is of, and its token.
+static SHOWN: ferros_heap::SpinLock<Option<(Of, u32)>> = ferros_heap::SpinLock::new(None);
 /// The picture the GPU could not draw, so each draw of the card does not ask for it again; a new display, or another key or size, asks afresh.
 static REFUSED: ferros_heap::SpinLock<Option<Of>> = ferros_heap::SpinLock::new(None);
 /// Moved at each picture asked for: the worker sleeps on it.
 static ASK: AtomicU64 = AtomicU64::new(0);
-/// Moved at each picture handed over: the main loop draws the card again (`done`).
+/// Moved at each key's first square handed over: the main loop draws the card again (`done`), now with its orb's op.
 static DONE: AtomicU32 = AtomicU32::new(0);
-/// Whether the console has been told there is no GPU for the map.
+/// Whether the console has been told why no picture is drawn.
 static SAID: AtomicBool = AtomicBool::new(false);
+/// The display started again: its orbs are gone, and the next square asks for a new one.
+static FORGOT: AtomicBool = AtomicBool::new(false);
 
-/// The key's picture with its top left at (x, y), `side` pixels square, on `ground`: drawn when the display holds it, else asked of the worker, its place left the card's own colour until it comes.
+/// The key's picture as a circle `side` pixels across with its top left at (x, y): the orb's op when the display holds a square of this key (of any size: the display samples it to the circle), and a square at this size asked of the worker when the newest is of another.
 /// Only for a batch that is drawn (a page's height is laid out first into one that is thrown away).
-pub(super) fn show(b: &mut Batch, x: i64, y: i64, side: i64, key: &[u8; 32], ground: u32) {
+pub(super) fn show(b: &mut Batch, x: i64, y: i64, side: i64, key: &[u8; 32]) {
     if !b.scrolled {
         return;
     }
-    let of: Of = (*key, side as u32, ground);
-    if let Some((_, name)) = SENT.lock().as_ref().filter(|s| s.0 == of) {
-        b.picture(x, y, side as u32, side as u32, name);
-        return;
+    // A whole count of pixel pairs, so the circle's centre lies between pixels and its square's centre between texels.
+    let of: Of = (*key, side as u32 & !1);
+    let shown = *SHOWN.lock();
+    if let Some((_, token)) = shown.filter(|s| s.0 .0 == of.0) {
+        b.orb(x + side / 2, y + side / 2, of.1, token);
     }
-    if *MAKING.lock() != Some(of) && *REFUSED.lock() != Some(of) && WANT.lock().replace(of) != Some(of) {
+    if shown.map(|s| s.0) != Some(of) && *MAKING.lock() != Some(of) && *REFUSED.lock() != Some(of) && WANT.lock().replace(of) != Some(of) {
         ASK.fetch_add(1, Ordering::AcqRel);
         ferros_sys::wake(&ASK, 1);
     }
 }
 
-/// The display's one picture is another's now (the Device page handed its own over, or the display started again): the next card shown asks again.
+/// The display started again: it holds no orb of the map's, and the next card shown asks for its picture anew.
 pub(super) fn forget() {
-    *SENT.lock() = None;
+    *SHOWN.lock() = None;
     *REFUSED.lock() = None;
+    FORGOT.store(true, Ordering::Release);
 }
 
-/// The worker's count of pictures handed over, when it moved from `seen`: the main loop's cue to draw the card again.
+/// The worker's count of first squares handed over, when it moved from `seen`: the main loop's cue to draw the card again.
 pub(super) fn done(seen: u32) -> Option<u32> {
     let n = DONE.load(Ordering::Acquire);
     (n != seen).then_some(n)
@@ -113,27 +120,71 @@ fn run(grants: u64, what: &str, addrs: &[u64], groups: u32, make: impl FnOnce() 
     (n != ferros_sys::ERR && reply[0] == 0).then(|| (compile, u32::from_le_bytes([reply[1], reply[2], reply[3], reply[4]]) as u64))
 }
 
-/// The frame as the display's texels (3 bytes a pixel, row by row), the card's colour under it.
-/// The mark in front, the ground under it: each channel is the mark's code times its coverage (tapuwae `pack16`, white and whole coverage at 2^14), and the ground takes the coverage left.
-fn texels(side: usize, ground: u32) -> Vec<u8> {
-    let g = [(ground >> 16) & 0xFF, (ground >> 8) & 0xFF, ground & 0xFF];
-    let mut t = Vec::with_capacity(side * side * 3);
-    for i in 0..(side * side) as u64 {
-        let v = Block::read64(FRAME + 8 * i);
-        let left = (1u64 << 14) - (v >> 48);
-        for ch in 0..3 {
-            // The mark's share as an 8-bit code (2^14 to 256 by the shift), the ground's by the coverage left.
-            let code = (((v >> (16 * ch)) & 0xFFFF) >> 6) + ((g[ch] as u64 * left) >> 14);
-            // WHY the lesser: white at whole coverage is 2^14 exactly, which the shift makes 256, one past a byte.
-            t.push(code.min(255) as u8);
+/// The map's puck slot as the worker keeps it: its base (the CPU's address of its first byte past the porch), the bytes it holds, the square the display reads (offset and bytes), and the orb's token there.
+struct Slot {
+    base: u64,
+    held: u64,
+    shown: Option<(u64, u64)>,
+    token: u32,
+}
+
+impl Slot {
+    /// A place for a square of `bytes` clear of the one the display reads: the slot's start when it ends before that one begins, else straight after that one. The slot grown to hold it; None when the kernel gives no more.
+    fn place(&mut self, grants: u64, bytes: u64) -> Option<u64> {
+        let off = match self.shown {
+            Some((at, len)) if bytes > at => at + len,
+            _ => 0,
+        };
+        if off + bytes > self.held {
+            // The kernel's rule for a square its holder's GPU jobs write: it only grows, and the service makes the map's tables again at its next call, which the job that follows is.
+            self.held = ferros_sys::puck_size(cap(grants, S_SQUARE), off + bytes)?;
+            if off + bytes > self.held {
+                return None;
+            }
         }
+        Some(off)
     }
-    t
+
+    /// The square at `off`, `d` a side, filled with opaque black (all ones: what the disc has tapered to at its rim, and the passes write only the staged pixels).
+    fn black(&self, off: u64, d: u32) {
+        let n = (ferros_puck::square_bytes(d as u64) / 8) as usize;
+        // SAFETY: the square lies inside the bytes the kernel says the slot holds (`place`), mapped read-write for this process from `base`, and the display reads another square (`place` keeps clear of the shown one).
+        unsafe { core::slice::from_raw_parts_mut((self.base + off) as *mut u64, n) }.fill(u64::MAX);
+        ferros_sys::gpu::wrote((self.base + off) as *const u8, 8 * n);
+    }
+
+    /// The square at `off` handed to the display as the orb's newest (`call::ORB`), answered once the display has taken it. A display that knows no such orb (it started again) is asked for a new one. True when it took it.
+    fn hand(&mut self, grants: u64, off: u64, d: u32) -> bool {
+        if FORGOT.swap(false, Ordering::AcqRel) {
+            self.token = 0;
+        }
+        for _ in 0..2 {
+            let mut m = [0u8; call::ORB_BYTES];
+            m[0] = call::ORB;
+            m[1..5].copy_from_slice(&self.token.to_le_bytes());
+            m[5..9].copy_from_slice(&(off as u32).to_le_bytes());
+            m[9..11].copy_from_slice(&(d as u16).to_le_bytes());
+            let mut r = [call::REFUSED; call::ORB_REPLY];
+            let n = ferros_sys::call_live(cap(grants, S_PUCK), &m, &mut r);
+            if n != ferros_sys::ERR && r[0] == call::OK {
+                self.token = u32::from_le_bytes([r[1], r[2], r[3], r[4]]);
+                self.shown = Some((off, ferros_puck::square_bytes(d as u64)));
+                return true;
+            }
+            // Refused under a token: the display's orbs are not the ones this map was told of. Once more as a new orb.
+            if self.token == 0 {
+                break;
+            }
+            self.token = 0;
+        }
+        false
+    }
 }
 
 /// The picture's making and its hand-over, on a thread of its own: asleep on `ASK` until a card asks.
 pub(super) extern "C" fn worker(grants: u64) -> ! {
-    let display = cap(grants, S_DISPLAY);
+    let base = ferros_sys::dma(cap(grants, S_SQUARE));
+    let mut slot = Slot { base, held: 0, shown: None, token: 0 };
     loop {
         let n = ASK.load(Ordering::Acquire);
         let Some(of) = WANT.lock().take() else {
@@ -141,81 +192,80 @@ pub(super) extern "C" fn worker(grants: u64) -> ! {
             continue;
         };
         *MAKING.lock() = Some(of);
-        let held = make(grants, display, of);
+        let made = make(grants, &mut slot, of);
         *MAKING.lock() = None;
-        if !held && WANT.lock().is_none() {
-            *REFUSED.lock() = Some(of);
+        if let Err(why) = made {
+            if WANT.lock().is_none() {
+                *REFUSED.lock() = Some(of);
+            }
+            if !SAID.swap(true, Ordering::AcqRel) {
+                console(grants, alloc::format!("map: no key pictures: {why}\n").as_bytes());
+            }
         }
     }
 }
 
-/// One picture drawn and handed over: the quick pass shown first, then the 16 fine passes' picture in its place. False when the GPU did not draw it or the display did not take it.
-fn make(grants: u64, display: u64, of: Of) -> bool {
-    let (key, side, ground) = of;
-    // The disc in tapuwae's square of side 2r + 4, so r from the side asked for; the square is `n` across, a pixel or less inside the place the card left.
-    let r = (side as usize - 4) / 2;
-    let n = 2 * r + 4;
+/// One picture drawn and handed over: the quick pass's square first, then the 16 fine passes' in a second square in its place. An error's words when nothing of it reached the display.
+fn make(grants: u64, slot: &mut Slot, of: Of) -> Result<(), alloc::string::String> {
+    let (key, d) = of;
+    // WHY the tests: a slot not granted has no base (0, or the kernel's refusal), and a side past a square's 16 bits or under a pixel pair is no square the display takes.
+    if slot.base == 0 || slot.base == ferros_sys::ERR {
+        return Err("the kernel gave the map no puck square (none granted, or all sixteen held)".into());
+    }
+    if d < 2 || d > ferros_puck::SIDE_MAX as u32 {
+        return Err(alloc::format!("a side of A#{d} pixels is no square"));
+    }
+    let row = ferros_puck::row(d as u64) as u32;
+    let bytes = ferros_puck::square_bytes(d as u64);
     let mut stage = Vec::new();
-    tapuwae::gpu::button_stage(r as f32, |i| stage.push(i));
-    let at_stage = FRAME + 8 * (n * n) as u64;
-    let at_sums = at_stage + 4 * stage.len() as u64;
+    tapuwae::gpu::disc_square_stage(d, row, |i| stage.push(i));
+    let at_sums = STAGE + 4 * stage.len() as u64;
     let end = at_sums + 16 * stage.len() as u64;
-    // WHY: the handle masks every offset by the block's size, so past its end the stage and the sums would wrap onto the kernel's words and the pixels without a fault; and a block not granted is length 0.
+    // WHY: the handle masks every offset by the block's size, so past its end the stage and the sums would wrap onto the kernel's words without a fault; and a block not granted is length 0.
     if Block::len() < end {
-        if !SAID.swap(true, Ordering::AcqRel) {
-            console(grants, alloc::format!("map: no key pictures: the GPU block granted is G#{:X} bytes and a picture A#{n} pixels a side takes G#{end:X}\n", Block::len()).as_bytes());
-        }
-        return false;
+        return Err(alloc::format!("the GPU block granted is G#{:X} bytes and a picture A#{d} pixels a side takes G#{end:X}", Block::len()));
     }
     let t0 = now();
     let p = tapuwae::Params::new(&key, "");
     let placed = us_since(t0);
-    // No pass writes outside the circle: the frame zeroed once, then the stage.
-    Block::fill64(FRAME, (n * n) as u64, 0);
     for (i, s) in stage.iter().enumerate() {
-        Block::write32(at_stage + 4 * i as u64, *s);
+        Block::write32(STAGE + 4 * i as u64, *s);
     }
     let look = ferros_keyface::look();
     let groups = (stage.len() / 16) as u32;
-    let addrs = [BLOCK_VA + FRAME, BLOCK_VA + at_stage, BLOCK_VA + at_sums];
     let gone = || WANT.lock().is_some();
-    let Some(quick) = run(grants, "key quick", &addrs[..2], groups, || tapuwae::gpu::disc_quick_staged_kernel(r as f32, &p, &look)) else {
-        if !SAID.swap(true, Ordering::AcqRel) {
-            console(grants, b"map: no key pictures: the GPU service did not run the quick pass\n");
-        }
-        return false;
-    };
-    let show = |t: Vec<u8>| {
-        let name = ferros_kept::picture::name(&t);
-        // Another picture asked for meanwhile ends this hand-over: the display then holds a part of this one, which the next whole picture replaces.
-        if device::hand(display, grants, &gone, &name, &t) != Some(true) {
-            return false;
-        }
-        *SENT.lock() = Some((of, name));
-        device::forget();
-        DONE.fetch_add(1, Ordering::AcqRel);
-        true
-    };
+    // The quick pass, into a square the display does not read, and shown.
+    let Some(q) = slot.place(grants, bytes) else { return Err(alloc::format!("the puck square holds G#{:X} bytes and the kernel gave no more for a square of G#{bytes:X}", slot.held)) };
+    slot.black(q, d);
+    let Some(quick) = run(grants, "key quick", &[ferros_sys::gpu::puck_va(slot.base + q), BLOCK_VA + STAGE], groups, || tapuwae::gpu::disc_square_quick_kernel(d, row, &p, &look)) else { return Err("the GPU service did not run the quick pass".into()) };
     let t1 = now();
-    if !show(texels(n, ground)) {
-        return false;
+    if !slot.hand(grants, q, d) {
+        return Err("the display did not take the square".into());
     }
     let handed = us_since(t1);
+    let first = SHOWN.lock().replace((of, slot.token)).is_none_or(|s| s.0 .0 != key || s.1 != slot.token);
+    if first {
+        DONE.fetch_add(1, Ordering::AcqRel);
+    }
+    // The fine passes, into the other square while the display shows the quick one, then that one shown; left at the quick pass when another picture is asked for meanwhile.
+    let Some(f) = slot.place(grants, bytes) else { return Ok(()) };
+    slot.black(f, d);
     let t2 = now();
     let (mut compile, mut job) = (0, 0);
     for m in 0..16u32 {
         if gone() {
-            return true;
+            return Ok(());
         }
-        let Some((c, j)) = run(grants, "key fine", &addrs, groups, || tapuwae::gpu::disc_fine_kernel(r as f32, &p, &look, m)) else {
+        let Some((c, j)) = run(grants, "key fine", &[ferros_sys::gpu::puck_va(slot.base + f), BLOCK_VA + STAGE, BLOCK_VA + at_sums], groups, || tapuwae::gpu::disc_square_fine_kernel(d, row, &p, &look, m)) else {
             console(grants, alloc::format!("map: a key's picture stays at its quick pass: the GPU service did not run fine pass A#{m}\n").as_bytes());
-            return true;
+            return Ok(());
         };
         compile += c;
         job += j;
     }
     let fine = us_since(t2);
-    let shown = show(texels(n, ground));
-    console(grants, alloc::format!("map: a key's picture A#{n} pixels a side, A#{} pixels staged, on the GPU: placed in A#{placed} us; quick pass compiled in A#{} us, run in A#{} us, handed to the display in A#{handed} us; 16 fine passes in A#{fine} us (compiles A#{compile} us, jobs A#{job} us){}\n", stage.len(), quick.0, quick.1, if shown { "" } else { ", not handed over" }).as_bytes());
-    true
+    let t3 = now();
+    let shown = slot.hand(grants, f, d);
+    console(grants, alloc::format!("map: a key's orb A#{d} pixels a side, A#{} pixels staged: placed in A#{placed} us; quick pass compiled in A#{} us, run in A#{} us, taken by the display in A#{handed} us; 16 fine passes in A#{fine} us (compiles A#{compile} us, jobs A#{job} us), {} in A#{} us; the square holds G#{:X} bytes\n", stage.len(), quick.0, quick.1, if shown { "taken" } else { "not taken" }, us_since(t3), slot.held).as_bytes());
+    Ok(())
 }

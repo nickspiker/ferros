@@ -1258,7 +1258,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     // In a flight to or from an open page (sized.rs `front`): the page's circle in front of every other, and every other circle and glow by what the flight's fade leaves of the deck.
     let (front, whole) = crate::sized::flight();
     // The lifted circle (main.rs `SCENE_LIFT`): its entry, composed in front of the text layer and named in no tile.
-    let (ni, lift) = if c.dikernel.is_some() { crate::puck::table(table, crate::sized::entries(), front, whole, width, height, unsafe { crate::SCENE_LIFT }) } else { (0, None) };
+    let (ni, lift, orbs) = if c.dikernel.is_some() { crate::puck::table(table, crate::sized::entries(), front, whole, width, height, unsafe { crate::SCENE_LIFT }) } else { (0, None, 0) };
     let reaches = |n: usize| {
         let e = &table[n * ITEM_WORDS as usize..];
         let ((x0, y0), d) = (crate::gpu_layout::item_corner(e), crate::gpu_layout::item_side(e));
@@ -1423,6 +1423,8 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     // The edge's curve (preference 8, `circle_edges`): the smoothstep unless the person chose fluor's linear ramp (1).
     u[dslot::ITEMN as usize] = ni as u64 | ((ferros_sys::pref(ferros_sys::PREF_EDGES) != 1) as u64) << 32;
     u[dslot::PUCKS as usize] = ferros_sys::gpu::PUCKS_VA;
+    // The open page's orbs: the table's first entries, composed in front of its ring (puck.rs `table`).
+    u[dslot::FRONTN as usize] = orbs as u64;
     // The text layer's rows (`text_rows`, each within the glass by the caller): the kernel reads the layer on those alone.
     let band = |b: (i32, i32)| b.0 as u64 | (b.1 as u64) << 16;
     u[dslot::TEXTB as usize] = band(text_rows[0]) | band(text_rows[1]) << 32;

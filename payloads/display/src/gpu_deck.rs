@@ -210,12 +210,18 @@ pub fn record(items: bool, fills: bool) -> Compiled {
     let zero = U::splat(0);
     let text_on: M = (layers & U::splat(1)).ne(zero);
     let wall_on: M = (layers & U::splat(2)).ne(zero);
-    let ring_on: M = (layers & U::splat(4)).ne(zero);
     let (cox, coy) = (ssa::uniform(slot::CANVAS_OFF, 0), ssa::uniform(slot::CANVAS_OFF, 1));
     // The screen's height: the canvas ring's rows.
     let hgt = ssa::uniform(slot::LAYERS, 1);
-    let (rb, ro) = (ssa::uniform(slot::RINGB, 0), ssa::uniform(slot::RINGB, 1));
-    let (ry0, ry1) = (rb & low, rb >> 16);
+    // The ring's rows (`RINGB`) are read where they are used, each use its own, so none is held across the walk of a page's orbs in front of it (that walk's `item` is the kernel's peak, and the values held across it found no register).
+    let ring_rows = || {
+        let rb = ssa::uniform(slot::RINGB, 0);
+        (rb & low, rb >> 16)
+    };
+    let in_ring = || {
+        let (ry0, ry1) = ring_rows();
+        (layers & U::splat(4)).ne(zero) & y.ge(ry0) & y.lt(ry1)
+    };
     // The text layer's rows (`TEXTB`): a warp on a row neither band names reads nothing of it (a row is one y across a warp, so the skip is the warp's).
     // WHY the two compares a band: they guard no memory (every row of the layer lies in the block) and change no pixel (the layer is clear on the rows no band names); they are the frame's cost alone, a whole glass of the deck's overlay being read for three discs at its edges otherwise (docs/PUCK-LAYERS.md "The deck's overlay").
     let rows_of = |b: U| y.ge(b & low) & y.lt(b >> 16);
@@ -242,7 +248,6 @@ pub fn record(items: bool, fills: bool) -> Compiled {
         let t = fhi >> 17;
         let empty = (zero, zero);
         let open = |a: (U, U)| (a.1 >> 16).lt(low);
-        let in_ring: M = ring_on & y.ge(ry0) & y.lt(ry1);
         // The scene alone (gpu_layout.rs `dslot::LAYERS` bit 4, the capture's job): made at every pixel whatever is in front, and stored as it is, a canvas pixel of two words at `PHASE`, with no front over it and no present.
         let cap: M = (layers & U::splat(16)).ne(zero);
         let p = ssa::when(t.ne(zero) | cap, empty, || {
@@ -255,20 +260,48 @@ pub fn record(items: bool, fills: bool) -> Compiled {
                 ssa::when(lift.ne(zero) & open(acc), acc, || item(acc, lift - U::splat(1), M::splat(true), x, y, ssa::uniform(slot::ITEMN, 1), fills))
             };
             let acc = ssa::when(text_here & open(acc), acc, || under(acc, (ssa::load(slot::TEXT, at, 3, 0), ssa::load(slot::TEXT, at, 3, 4))));
-            let acc = ssa::when(in_ring & open(acc), acc, || {
-                let r = y - ry0 + ro;
+            // The tile's words are read where they are used, each walk its own, so none is held across another.
+            let tile = || {
+                let side = ssa::uniform(slot::TILES_W, 1);
+                let t = y.shr_by(side).wrapping_mul(ssa::uniform(slot::TILES_W, 0)) + x.shr_by(side);
+                (ssa::load(slot::TILES, t, 3, 0), ssa::load(slot::TILES, t, 3, 4))
+            };
+            // A page's orbs (`dslot::FRONTN`; docs/PUCK-LAYERS.md "An orb"): the table's first entries, in front of the ring and on its rows alone, so an orb scrolls with its page and ends where the page's band does. They are the first of each tile's list (the lists keep the table's order), so the walk ends at the first entry that is not one.
+            let acc = if !items {
+                acc
+            } else {
+                let nf = ssa::uniform(slot::FRONTN, 0);
+                ssa::when(in_ring() & nf.ne(zero) & open(acc), acc, || {
+                    let (first, counts) = tile();
+                    let n_items = counts & low;
+                    ssa::when(n_items.ne(zero), acc, || {
+                        let curve = ssa::uniform(slot::ITEMN, 1);
+                        let (a0, a1, _) = ssa::iterate(
+                            crate::gpu_layout::ITEMS_MAX,
+                            (acc.0, acc.1, zero),
+                            |_, (a0, a1, k)| {
+                                let i = ssa::load16(slot::TILE_LISTS, first + k, 1, 0);
+                                let fore = k.lt(n_items) & i.lt(nf);
+                                // No orb lies on a fill: the walk without them.
+                                let a = item((a0, a1), i, fore, x, y, curve, false);
+                                let k1 = k + U::splat(1);
+                                ((a.0, a.1, k1), fore & k1.lt(n_items) & open(a))
+                            },
+                            |_, s| s,
+                        );
+                        (a0, a1)
+                    })
+                })
+            };
+            let acc = ssa::when(in_ring() & open(acc), acc, || {
+                let (ry0, ry1) = ring_rows();
+                let r = y - ry0 + ssa::uniform(slot::RINGB, 1);
                 let hh = ry1 - ry0;
                 let row = ry0 + U::select(r.ge(hh), r - hh, r);
                 let i = row.wrapping_mul(w) + x;
                 under(acc, (ssa::load(slot::RING, i, 3, 0), ssa::load(slot::RING, i, 3, 4)))
             });
             // The pucks' circles (docs/PUCK-LAYERS.md), front to back, by the pixel's tile (gpu_layout.rs `TILE_LOG2`): the tile's list names the circles that reach it, in the arrow table's order (smallest first), each `under` what is in front, the walk ended where the accumulator is opaque (a circle's interior) or at the list's end; none read when the list is empty or the pixel already opaque.
-            // The tile's words are read where they are used, each walk its own, so neither is held across the other.
-            let tile = || {
-                let side = ssa::uniform(slot::TILES_W, 1);
-                let t = y.shr_by(side).wrapping_mul(ssa::uniform(slot::TILES_W, 0)) + x.shr_by(side);
-                (ssa::load(slot::TILES, t, 3, 0), ssa::load(slot::TILES, t, 3, 4))
-            };
             let acc = if !items {
                 acc
             } else {
@@ -283,7 +316,8 @@ pub fn record(items: bool, fills: bool) -> Compiled {
                             (acc.0, acc.1, zero),
                             |_, (a0, a1, k)| {
                                 let i = ssa::load16(slot::TILE_LISTS, first + k, 1, 0);
-                                let a = item((a0, a1), i, k.lt(n_items), x, y, curve, fills);
+                                // A page's orb (the table's first `FRONTN`) is the walk in front of the ring's, never this one's.
+                                let a = item((a0, a1), i, k.lt(n_items) & i.ge(ssa::uniform(slot::FRONTN, 0)), x, y, curve, fills);
                                 let k1 = k + U::splat(1);
                                 ((a.0, a.1, k1), k1.lt(n_items) & open(a))
                             },

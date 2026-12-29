@@ -615,6 +615,15 @@ pub mod call {
     pub const HEARS_PRESSES: u8 = 2;
     /// The longest WATCH answer: the view, every tap and every drag point.
     pub const WATCH_REPLY: usize = 14 + 4 * TAPS + 1 + 5 * DRAGS;
+    /// `[ORB][token u32][offset u32][d u16]` → `[status][token u32]`: a square of the caller's slot for the display to compose as a circle wherever a page op of the system's names its token (display op 106; docs/PUCK-LAYERS.md "An orb"): `d` pixels a side, `offset` bytes past the slot's porch, G2t16 pixels with rows `row(d)` apart, as a SHOW's. Token 0 makes a new orb and answers its token; a token the caller was given replaces that orb's square. Answered once the display has taken the square, as a SHOW is, so the caller draws its next one elsewhere in its slot.
+    /// For a program that is no puck (the deck's own pages; owner, 2026-12-29, of a signing key's picture: "we just sampler it like a deck item"): it has no circle on the deck, and its squares are kept by the slot the kernel's stamp names, never by an identity.
+    pub const ORB: u8 = 4;
+    pub const ORB_BYTES: usize = 11;
+    /// An ORB's answer: the status, then the orb's token.
+    pub const ORB_REPLY: usize = 5;
+    /// `[ORB_DROP][token u32]` → `[status]`: the orb is let go; the display reads its square no more.
+    pub const ORB_DROP: u8 = 5;
+    pub const ORB_DROP_BYTES: usize = 5;
     /// SHOW's statuses.
     pub const OK: u8 = 0;
     /// The square was refused: past the slot's frames, no square held, or a malformed call.

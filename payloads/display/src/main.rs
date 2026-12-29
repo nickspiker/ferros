@@ -49,6 +49,7 @@
 //!   - 96 `picture put [name 32][length u64][offset u64][texels…]`: a piece, in order from 0; a piece at 0 lets go of the picture held and asks the arc for room for `length` → [0] more due, [1] whole, [2] no room, [3] refused (out of order, past the length, or whole and not its name's), [4] not the system's.
 //!   - 97 `picture drop`: the picture held let go, its bytes wiped.
 //!   - 98 `picture [x i16][y i16][columns u32][rows u32][name 32]`: a page op, the picture `name` with its top left at (x, y), under what is drawn in front of it; nothing when that picture is not held whole at that size.
+//! - 106 `orb [cx i16][cy i16][d u16][token u32]` (2026-12-29, docs/PUCK-LAYERS.md "An orb"), a page op in a scroll band, the system's alone: the orb `token` (a square handed over on the puck endpoint, ferros_puck `call::ORB`) as a circle `d` pixels across centred (cx, cy) in the page's rows, composed by the GPU from the square where it lies, in front of the page's own pixels and cut to its band. The op draws nothing itself; nothing shows while the orb's square is not readable.
 //! - 90 `puck drag [scene index u8][x u16][y u16][phase u8]`: a finger dragged on the centred puck's circle (phase 0 where it landed, 1 each frame it moves, 2 where it lifted), passed thru to the puck's held watch in the face's own frame as op 74's taps are (puck.rs `drag`); the system's alone.
 //! The scene is retained here so a frame costs the client three numbers rather than one call per circle: nothing on the map ever moves, so between scene changes only the camera does.
 //! fluor's order holds inside a frame: what a client sends first is on top.
@@ -1370,7 +1371,7 @@ static mut REPLAYING: bool = false;
 /// The lifted circle (op 105): the scene circle the GPU composes in front of the deck's overlay, None for none. The render thread's alone.
 pub static mut SCENE_LIFT: Option<u8> = None;
 /// The deck's whole replays since the ten seconds' line, by the cause that asked (puck.rs `WHY`).
-static mut AGAIN_BY: [u32; 14] = [0; 14];
+static mut AGAIN_BY: [u32; 15] = [0; 15];
 /// Inside the scene: icons, discs, labels (µs, the last camera op).
 static mut SCENE_US: [u64; 3] = [1; 3];
 /// Measuring the pucks' redraws between frames (a clipped replay, `CLIP_PHASE`): the last one's scene (the circles reaching the clip and the list drawn), the list's part across the cores, the publish, the clear and the clip's pixels, in µs; summed by the pass that runs them and told every 64 (2026-11-20, the Pro: passes of 31 to 38 ms with no calls, several puck boxes at about 7 ms each).
@@ -2601,6 +2602,12 @@ fn page_op(m: &[u8], px: Option<&mut [Px]>, width: usize, height: usize) -> Opti
             }
             Some(draw::Rect { x0: (x - r - 2) as i32, y0: (y - r - 2) as i32, x1: (x + r + 3) as i32, y1: (y + r + 3) as i32 })
         }
+        // 106 `orb [cx i16][cy i16][d u16][token u32]`: nothing is drawn here; the op holds the circle's rows in the page, and `ring_frame` gives its place to the arrow table (puck.rs `orbs_at`), from which the GPU composes it.
+        Some(106) if m.len() >= 11 => {
+            let (x, y, d) = (i16le(1), i16le(3), u16le(5));
+            let r = (d + 1) / 2;
+            Some(draw::Rect { x0: (x - r) as i32, y0: (y - r) as i32, x1: (x + r) as i32, y1: (y + r) as i32 })
+        }
         // 98 `picture [x i16][y i16][columns u32][rows u32][name 32]` (2026-12-10; owner: "literally draw it 1:1"): the picture held under that name (ops 95 and 96) with its top left at (x, y), one texel a pixel, each texel the pixel an op 3 rectangle of its colour makes, under what is there.
         // Nothing is drawn when that picture is not held whole; the rectangle is the op's either way, so the op's rows are the same every frame.
         Some(98) if m.len() >= 45 => {
@@ -3030,7 +3037,7 @@ fn op_moved<'a>(m: &[u8], dy: i32, keep: (i32, i32), out: &'a mut Room) -> Optio
         o[at..at + 2].copy_from_slice(&(v as i16).to_le_bytes());
     };
     match m[0] {
-        2 | 16 | 19 | 47 | 49 | 50 | 77 | 91 | 92 | 98 if m.len() >= 5 => mv(o, 3),
+        2 | 16 | 19 | 47 | 49 | 50 | 77 | 91 | 92 | 98 | 106 if m.len() >= 5 => mv(o, 3),
         48 if m.len() >= 7 => mv(o, 5),
         3 if m.len() >= 9 => {
             let (t, h) = (u16::from_le_bytes([m[3], m[4]]) as i32, u16::from_le_bytes([m[7], m[8]]) as i32);
@@ -3054,6 +3061,7 @@ fn ring_frame(width: usize, height: usize) -> draw::Rect {
     let Some((b0, b1, sc)) = (unsafe { SCROLL_REQ }) else {
         // No scroll band this frame: the ring shows nothing, and the band it showed is owed.
         unsafe { PAGE_RING = None };
+        puck::orbs_at(core::iter::empty());
         core::mem::swap(old, new);
         new.k = 0;
         new.n = 0;
@@ -3065,6 +3073,7 @@ fn ring_frame(width: usize, height: usize) -> draw::Rect {
     let band = draw::Rect { x0: 0, y0, x1: width as i32, y1 };
     if h <= 0 {
         unsafe { PAGE_RING = None };
+        puck::orbs_at(core::iter::empty());
         core::mem::swap(old, new);
         return was.map_or(draw::Rect::EMPTY, |(a, b, _)| draw::Rect { x0: 0, y0: a, x1: width as i32, y1: b });
     }
@@ -3078,6 +3087,7 @@ fn ring_frame(width: usize, height: usize) -> draw::Rect {
     if !rows.fit((old.k + new.k + 1) * pair) || !matched.fit(old.k) {
         // Refused by the arc: nothing drawn; the ring stays as it was and the next frame draws it whole.
         unsafe { PAGE_RING = None };
+        puck::orbs_at(core::iter::empty());
         core::mem::swap(old, new);
         return band;
     }
@@ -3177,6 +3187,11 @@ fn ring_frame(width: usize, height: usize) -> draw::Rect {
         draw::CLIP = draw::Rect { x0: 0, y0: 0, x1: i32::MAX, y1: i32::MAX };
         PAGE_RING = Some((y0, y1, sc));
     }
+    // The page's orbs (op 106) where they lie on the glass this frame: an op's rows are the page's, the scroll under the glass's (page row Y shows at glass row Y − scroll), the centre between pixels (d is across it), Q8.
+    puck::orbs_at((0..new.k).map(|k| new.op(k)).filter(|m| m.first() == Some(&106) && m.len() >= 11).map(|m| {
+        let (x, y, d) = (i16::from_le_bytes([m[1], m[2]]) as i64, i16::from_le_bytes([m[3], m[4]]) as i64, u16::from_le_bytes([m[5], m[6]]) as i64);
+        (u32::from_le_bytes([m[7], m[8], m[9], m[10]]), x << 8, (y - sc as i64) << 8, d << 7)
+    }));
     core::mem::swap(old, new);
     if n > 0 || was != unsafe { PAGE_RING } { band } else { draw::Rect::EMPTY }
 }
@@ -3185,6 +3200,7 @@ fn ring_frame(width: usize, height: usize) -> draw::Rect {
 fn ring_frame_off(width: usize) -> draw::Rect {
     unsafe {
         let was = core::mem::replace(&mut *(&raw mut PAGE_RING), None);
+        puck::orbs_at(core::iter::empty());
         RING_OLD.k = 0;
         RING_OLD.n = 0;
         was.map_or(draw::Rect::EMPTY, |(y0, y1, _)| draw::Rect { x0: 0, y0, x1: width as i32, y1 })
@@ -3215,6 +3231,7 @@ fn ring_into_front(width: usize) {
 fn region_off(width: usize, height: usize) {
     unsafe {
         PAGE_RING = None;
+        puck::orbs_at(core::iter::empty());
         RING_OLD.k = 0;
         RING_OLD.n = 0;
         REGION_ON = false;
@@ -4028,7 +4045,7 @@ static NOT_YOURS_COUNT: AtomicU64 = AtomicU64::new(0);
 /// The ops that name a surface or act on another's window, or carry such ops (a batch, a flight), the system's own (78 and 79, the icon cache; 80, the windows as they stood; 87, the loading pies; 95 to 98, a page's picture; 99 and 100, the deck's keyboard and its events; 101, the fade view) and the system's alone on a release build (58 the hit view, 84 the screenshot, 85 the offer): their caller's holdings are asked of the kernel as they arrive.
 /// An op left off this list runs with holdings 0, so a system-only op left off is refused to everyone (2026-11-20: 78 and 79 were, and no kist icon ever reached the glass).
 fn names_surface(op: u8) -> bool {
-    matches!(op, 15 | 22 | 23 | 26 | 27 | 29 | 43 | 45 | 54 | 56 | 58 | 59 | 60 | 61 | 62 | 66 | 67 | 68 | 69 | 70 | 71 | 73 | 74 | 76 | 78 | 79 | 80 | 84 | 85 | 87 | 88 | 89 | 90 | 95 | 96 | 97 | 98 | 99 | 100 | 101)
+    matches!(op, 15 | 22 | 23 | 26 | 27 | 29 | 43 | 45 | 54 | 56 | 58 | 59 | 60 | 61 | 62 | 66 | 67 | 68 | 69 | 70 | 71 | 73 | 74 | 76 | 78 | 79 | 80 | 84 | 85 | 87 | 88 | 89 | 90 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 106)
 }
 
 /// What the process behind the call holds (kernel SYS_CALLER: bit `CALLER_SURFACE0` + k surface slot k, `CALLER_SETTINGS`, `CALLER_KIST`), asked with its reply token before the reply; 0 when the kernel says nothing (a kernel from before the call: every op that names a surface is then refused, never trusted to the client's word).
@@ -10343,7 +10360,7 @@ fn server(grants: u64) -> ! {
                     }
                 }
                 // A picture (98) is the system's alone, as its texels are (ops 95 to 97): [4] (`NOT_YOURS`) from another caller, alone or inside a batch, and nothing drawn.
-                Some(98) if !system(unsafe { HOLDS }) => out[0] = NOT_YOURS,
+                Some(98 | 106) if !system(unsafe { HOLDS }) => out[0] = NOT_YOURS,
                 // After op 103 in its batch: the op drawn into the card's layer under what the batch drew there before, cut to the card's region.
                 Some(2 | 3 | 16 | 19 | 47 | 48 | 49 | 50 | 77 | 91 | 98) if unsafe { CARD_DRAW } => {
                     // SAFETY: `CARD_BUF` is a layer of the display's block, which holds a full screen (`deck_layout`), the render thread's alone, and no job is in flight while it draws (each is waited for); `CARD_DRAW` is set only with a card up and the layer there.
@@ -10354,7 +10371,7 @@ fn server(grants: u64) -> ! {
                     }
                     unsafe { draw::CLIP = held };
                 }
-                Some(2 | 3 | 16 | 19 | 47 | 48 | 49 | 50 | 77 | 91 | 98) => {
+                Some(2 | 3 | 16 | 19 | 47 | 48 | 49 | 50 | 77 | 91 | 98 | 106) => {
                     let collect = unsafe { { REGION_REQ }.is_some() } && front_layer(width, height).is_some();
                     let band = unsafe { PAGE_BAND };
                     if collect && unsafe { SCROLLED } {
@@ -13147,7 +13164,7 @@ fn server(grants: u64) -> ! {
                         }
                     }
                 }
-                unsafe { AGAIN_BY = [0; 14] };
+                unsafe { AGAIN_BY = [0; 15] };
                 tlog.s(b"; last frame held ");
                 tlog.dec(unsafe { LAST_FRAME.1 } as u64);
                 tlog.s(b" bytes, last emptied by op ");
