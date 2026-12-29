@@ -165,7 +165,8 @@ impl Slot {
             m[5..9].copy_from_slice(&(off as u32).to_le_bytes());
             m[9..11].copy_from_slice(&(d as u16).to_le_bytes());
             let mut r = [call::REFUSED; call::ORB_REPLY];
-            let n = ferros_sys::call_live(cap(grants, S_PUCK), &m, &mut r);
+            // A plain call, not a live one: while the display is starting again nobody receives on the endpoint, a live call is answered ERR at once, and the map took that for the display's no (on the Pro, 2026-12-29: "no key pictures: the display did not take the square" after a display restart). A plain call waits on the endpoint for the display that comes.
+            let n = ferros_sys::call(cap(grants, S_PUCK), &m, &mut r);
             if n != ferros_sys::ERR && r[0] == call::OK {
                 self.token = u32::from_le_bytes([r[1], r[2], r[3], r[4]]);
                 self.shown = Some((off, ferros_puck::square_bytes(d as u64)));
