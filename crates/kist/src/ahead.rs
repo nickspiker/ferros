@@ -107,6 +107,53 @@ impl Ahead {
     }
 }
 
+/// The head a stream gathers before the table of contents is read: the fleet's piece, as the stower's own read of a capsule's head.
+pub const HEAD: usize = 1 << 16;
+
+/// One web response's body handed to an [`Ahead`] as it streams (owner, 2026-12-29: the pandok's icons, brought from the developer's web host by range, checked against the `hp` its signed entry names).
+/// A web host answers a ranged request with the capsule from that byte to its end, in pieces of the network's own size. The first response (from 0) is gathered to the head's length before it is read; a later one is handed on as it comes.
+/// [`Stream::feed`] answers None while more of this response is wanted, and the step once this response has given all it can: the caller then ends the request, and asks again from an [`Step::Ask`]'s offset.
+pub struct Stream<'a> {
+    ahead: &'a mut Ahead,
+    /// The capsule's whole length, as its signed entry says it.
+    total: u64,
+    /// Where the next bytes of this response lie in the capsule.
+    off: u64,
+    /// The head so far, for a response from 0.
+    head: Vec<u8>,
+    /// The head's length: [`HEAD`], or the whole capsule when it is shorter.
+    head_len: usize,
+}
+
+impl<'a> Stream<'a> {
+    /// A response whose body starts at byte `from` of a capsule `total` long.
+    pub fn new(ahead: &'a mut Ahead, total: u64, from: u64) -> Stream<'a> {
+        // WHY the min: a capsule shorter than a head is whole in fewer bytes, and waiting for 2^16 of them would wait past its end.
+        let head_len = if from == 0 { (HEAD as u64).min(total) as usize } else { 0 };
+        Stream { ahead, total, off: from, head: Vec::new(), head_len }
+    }
+
+    /// The next bytes of the body.
+    pub fn feed(&mut self, bytes: &[u8]) -> Option<Step> {
+        if self.head.len() < self.head_len {
+            // WHY the min: the response runs on past the head into the code; only the head's own bytes are gathered.
+            let n = bytes.len().min(self.head_len - self.head.len());
+            self.head.extend_from_slice(&bytes[..n]);
+            if self.head.len() < self.head_len {
+                return None;
+            }
+            return Some(self.ahead.piece(0, self.total, &self.head));
+        }
+        let at = self.off;
+        self.off += bytes.len() as u64;
+        match self.ahead.piece(at, self.total, bytes) {
+            // The section goes on in this response's next bytes.
+            Step::Ask(next) if next == self.off => None,
+            step => Some(step),
+        }
+    }
+}
+
 #[cfg(all(test, feature = "bundle"))]
 mod tests {
     extern crate std;
@@ -157,6 +204,37 @@ mod tests {
                 assert!(asks[1..].iter().all(|&o| o >= at as u64 && o < (at + len) as u64), "asks {asks:?} outside the section {at}+{len}");
                 assert!(asks.len() <= 2 + len / piece, "{} asks", asks.len());
             }
+        }
+    }
+
+    /// A web host's ranged responses, in pieces of any size: the head from the first, the section from the second, whole and checked; a changed byte refused.
+    #[test]
+    fn the_icon_comes_from_a_stream() {
+        fn web(c: &[u8], want: Hp, piece: usize) -> (usize, Step) {
+            let mut a = Ahead::new(want);
+            let (mut from, mut requests) = (0u64, 0);
+            loop {
+                requests += 1;
+                let mut s = Stream::new(&mut a, c.len() as u64, from);
+                let step = c[from as usize..].chunks(piece).find_map(|b| s.feed(b));
+                match step {
+                    Some(Step::Ask(next)) => from = next,
+                    Some(end) => return (requests, end),
+                    None => return (requests, Step::Refused("the body ended first")),
+                }
+            }
+        }
+        for (code_len, av1_len) in [(200_000, 150_000), (256, 300), (70_000, 40)] {
+            let (c, icon, hp) = capsule(code_len, av1_len);
+            for piece in [1460, 7, 1 << 17] {
+                let (requests, end) = web(&c, hp, piece);
+                assert!(end == Step::Icon(icon.clone()), "code {code_len} icon {av1_len} piece {piece}");
+                assert!(requests <= 2, "{requests} requests");
+            }
+            let (at, len) = crate::icon_span(&c[..c.len().min(HEAD)]).unwrap().unwrap();
+            let mut bad = c.clone();
+            bad[at + len / 2] ^= 1;
+            assert!(matches!(web(&bad, hp, 1460).1, Step::Refused(_)));
         }
     }
 

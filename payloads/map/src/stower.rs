@@ -75,6 +75,8 @@ pub struct Row {
     pub channel: u8,
     pub name: String,
     pub about: String,
+    /// Its icon by its content identity, as its developer's signed entry names it (owner, 2026-12-29); None for an entry that names none. Decoded, it lies in `kists.` under this `hp` once the stower has brought it.
+    pub icon: Option<ferros_thing::Hp>,
 }
 
 /// The stower's state: whether it answered at all, the directory (0 not read, 1 reading, 2 read, 3 not reachable; its signature checked or not), its rows and the jobs.
@@ -304,6 +306,7 @@ fn read_directory(svc: u64) -> Option<Vec<Row>> {
                 channel: ferros_kist::channel::RELEASE,
                 name: String::from(core::str::from_utf8(&r[v_end + 1..v_end + 1 + nl]).unwrap_or("")),
                 about: String::from(core::str::from_utf8(&r[v_end + 2 + nl..v_end + 2 + nl + al]).unwrap_or("")),
+                icon: None,
             });
             p += v_end + 2 + nl + al;
         }
@@ -312,6 +315,15 @@ fn read_directory(svc: u64) -> Option<Vec<Row>> {
         if b.len() >= p + got {
             for (row, &c) in rows[first..].iter_mut().zip(&b[p..p + got]) {
                 row.channel = c;
+            }
+            // Then their icons, 33 bytes a row: `[1][hp]`, or `[0]` and zeros for none.
+            // WHY the length check: the bytes are the stower's; a reply cut short names no icons rather than indexing past it.
+            let q = p + got;
+            if b.len() >= q + got * 33 {
+                for (k, row) in rows[first..].iter_mut().enumerate() {
+                    let at = q + k * 33;
+                    row.icon = (b[at] == 1).then(|| ferros_thing::Hp::from_bytes(b[at + 1..at + 33].try_into().unwrap()));
+                }
             }
         }
         if got == 0 || rows.len() >= all {

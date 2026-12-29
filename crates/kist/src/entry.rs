@@ -1,7 +1,7 @@
 //! A kist's entry (docs/KIST-DISTRIBUTION.md 1.0; owner, 2026-11-24: "One entry format, yes."): one kist version as its developer states it, signed by the developer with every egg, so it verifies alone whoever passed it.
 //!
 //! - **The file**: a complete VSF document, its header naming the developer's Ed25519 key (`ke`) with an egg slot per scheme its bundle holds (`capsule::slots`, as a capsule's), stamped with Eagle time, its provenance `hp`. One section `kist_entry`:
-//!   `option` (`hR`), `name` (`a`), `developer_name` (`a`, optional), `version` (a `z` per part, as written), `channel` (`u`, 1 for a development build; absent for a release, docs/KISTS.md "The development channel"), `capsule` (`hb`, the capsule's BLAKE3), `size` (`u`), `kb` (the developer's public bundle: `ke`, `kvf`, `kvs`, read by type marker), `about` (`a`), `web` (`nu`, one or more: plain-http URLs where the developer hosts the capsule).
+//!   `option` (`hR`), `name` (`a`), `developer_name` (`a`, optional), `version` (a `z` per part, as written), `channel` (`u`, 1 for a development build; absent for a release, docs/KISTS.md "The development channel"), `capsule` (`hb`, the capsule's BLAKE3), `size` (`u`), `icon` (`hp`, the capsule's icon by its content identity, [`crate::icon_hp`]; absent for a capsule that carries none; owner, 2026-12-29), `kb` (the developer's public bundle: `ke`, `kvf`, `kvs`, read by type marker), `about` (`a`), `web` (`nu`, one or more: plain-http URLs where the developer hosts the capsule).
 //! - **Where it lives**: beside its capsule on its developer's host and on fgtw.org's phonebook, both at `capsules/<blake3>.entry.vsf` ([`path`]), the capsule at `capsules/<blake3>.vsf`.
 //! - **At stow** the capsule's own signed declaration must agree with the entry ([`agrees`]): developer, option, name, version, channel and the bundle it carries. One that does not is refused and the entry dropped.
 //! - **Text is ASCII** (`a`): the device's stower is no_std, as the capsule's declaration has it.
@@ -28,6 +28,9 @@ pub struct Entry {
     /// The capsule's BLAKE3: its name everywhere (the vault, the person's list, every host).
     pub capsule: [u8; 32],
     pub size: u64,
+    /// The capsule's icon by its content identity ([`crate::icon_hp`], the BLAKE3 of its `icon` section), None for a capsule that carries none (owner, 2026-12-29: the pandok shows a kist's icon before it is stowed).
+    /// What a device checks an icon against when it brings the section alone, ahead of the capsule, from a web host it does not trust (payloads/kists `web_icon`).
+    pub icon: Option<ferros_thing::Hp>,
     /// The developer's whole public bundle, every scheme: what every egg of the entry is checked against.
     pub bundle: KeyBundle,
     /// One line of what the kist is.
@@ -81,6 +84,9 @@ pub fn unsigned(e: &Entry, made: i64) -> Result<Vec<u8>, String> {
     }
     s.add_field("capsule", VsfType::hb(e.capsule.to_vec()));
     s.add_field("size", VsfType::u(e.size as usize, false));
+    if let Some(hp) = &e.icon {
+        s.add_field(ICON, hp.to_vsf());
+    }
     s.add_field_multi(BUNDLE, bundle_values(&e.bundle).map_err(String::from)?);
     s.add_field("about", text("the about line", &e.about)?);
     for u in &e.web {
@@ -135,6 +141,10 @@ pub fn read(doc: &[u8]) -> Result<Entry, &'static str> {
         // WHY: as `option`.
         capsule: value(&s, "capsule", |v| if let VsfType::hb(h) = v { h[..].try_into().ok() } else { None }).ok_or("an entry without its capsule's blake3")?,
         size: value(&s, "size", |v| v.as_u64()).ok_or("an entry without its size")?,
+        icon: match s.get_field(ICON) {
+            Some(f) => Some(f.values.iter().find_map(|v| ferros_thing::Hp::from_vsf(v).ok()).ok_or("an entry whose icon is not an hp")?),
+            None => None,
+        },
         bundle,
         about: ascii(&s, "about").ok_or("an entry without its about line")?,
         web,
@@ -196,6 +206,7 @@ mod tests {
             channel: channel_of(c).unwrap(),
             capsule: *blake3::hash(c).as_bytes(),
             size: c.len() as u64,
+            icon: crate::icon_hp(c).unwrap(),
             bundle: key.public(),
             about: String::from("the time, drawn as rings"),
             web: alloc::vec![alloc::format!("http://example.org{}", path(blake3::hash(c).as_bytes()).replace(".entry", ""))],
@@ -221,6 +232,13 @@ mod tests {
             assert!(verify(&t).is_err(), "a byte changed at {at}");
         }
         assert_eq!(path(&[0xAB; 32]), alloc::format!("/capsules/{}.entry.vsf", "ab".repeat(32)));
+        // Its icon's identity rides it signed: a capsule with none names none, one named reads back as named, and a changed one is another document.
+        assert_eq!(e.icon, None);
+        let mut named = e.clone();
+        named.icon = Some(ferros_thing::Hp::from_bytes([7; 32]));
+        let doc = signed(&named, &key);
+        assert_eq!(verify(&doc).unwrap().icon, named.icon);
+        assert_ne!(verify(&doc).unwrap(), e);
     }
 
     #[test]

@@ -148,6 +148,8 @@ fn make_entry(key: &SigningBundle, c: &[u8], about: &str, hosts: &[String]) -> R
         channel: ferros_kist::channel_of(c)?,
         capsule,
         size: c.len() as u64,
+        // Its icon's identity, from the capsule's own `icon` section (owner, 2026-12-29): what a device checks the icon against when it brings it ahead of the capsule.
+        icon: ferros_kist::icon_hp(c)?,
         bundle,
         about: about.into(),
         web,

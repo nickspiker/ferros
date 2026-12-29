@@ -2999,6 +2999,7 @@ pub mod directory {
                 channel,
                 capsule: [option ^ 2 ^ channel ^ version[0] as u8; 32],
                 size: 700,
+                icon: None,
                 bundle: key.public(),
                 about: String::from("the time, drawn as rings"),
                 web: alloc::vec![String::from("http://example.org/capsules/ab.vsf")],

@@ -73,6 +73,7 @@ One kist version, as its developer states it: a complete VSF file signed by the 
 - `name` (`a`), `developer_name` (`a`, optional);
 - `version` (`z`, one value per part, as written: kist_version_stages);
 - `capsule` (`hb`, the capsule's BLAKE3) and `size` (`u`);
+- `icon` (`hp`; owner, 2026-12-29): the capsule's icon by its content identity (the BLAKE3 of its `icon` section, ferros_kist `icon_hp`), written by kistcat from the capsule; absent for a capsule that carries none. What a device checks the icon against when it brings it alone, ahead of the capsule (docs/KISTS.md "The pandok's icons"). An entry made before names none, and its card shows the plain picture until its developer signs it again;
 - `kb`: the developer's public bundle (`ke`, `kvf`, `kvs`, read by type marker, as the capsule's), so the entry verifies alone, with no capsule in hand;
 - `about` (`a`), `icon` (`hb`, the icon's own BLAKE3, fetched like a capsule; today a path);
 - `web` (`nu`, one or more): plain-http URLs where the developer hosts the capsule, the web rung of the fetch (decided 2026-11-24: per developer). The owner's own kists name brobdingnagian.holdmyoscilloscope.com, commons kists name kists.fgtw.org. Where the bytes come from is never trusted: they are checked against the entry's BLAKE3 and the capsule's own signature, as from any peer.

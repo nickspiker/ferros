@@ -678,15 +678,17 @@ fn directory_reply(s: &State, from: u8) -> Vec<u8> {
     let mut n = 0u8;
     // Each entry's channel, after the entries (op 2's trailer).
     let mut channels = Vec::new();
+    // Then each entry's icon (owner, 2026-12-29: the pandok shows a kist's icon before it is stowed): `[1][hp 32]`, or `[0]` and 32 zeros for an entry that names none, the map reading the decoded icon from `kists.` under that `hp`.
+    let mut icons = Vec::new();
     for e in d.kists.iter().take(all).skip(from as usize) {
         // WHY: the page's rows; longer text is cut, never sent past one reply (4 KiB).
         let name = &e.name.as_bytes()[..e.name.len().min(32)];
         let about = &e.about.as_bytes()[..e.about.len().min(96)];
         // WHY: the part count is one byte. The version is sent as written (the page drops its leading zero parts itself, ferros_kist::significant); one past 255 parts is sent to its first 255, and an entry is then at most 32 * 3 + 8 + 1 + 255 * 8 + 2 + 32 + 96 = A#2275 bytes, so the first always fits the reply.
         let parts = &e.version.0[..e.version.0.len().min(255)];
-        // With its channel byte and the ones before it in the trailer.
-        let need = 32 * 3 + 8 + 1 + (parts.len() << 3) + 2 + name.len() + about.len() + 1;
-        if r.len() + channels.len() + need > 4000 {
+        // With its channel byte and its icon, and the ones before it in the trailer.
+        let need = 32 * 3 + 8 + 1 + (parts.len() << 3) + 2 + name.len() + about.len() + 1 + 33;
+        if r.len() + channels.len() + icons.len() + need > 4000 {
             break;
         }
         r.extend_from_slice(&e.capsule);
@@ -702,10 +704,13 @@ fn directory_reply(s: &State, from: u8) -> Vec<u8> {
         r.push(about.len() as u8);
         r.extend_from_slice(about);
         channels.push(e.channel);
+        icons.push(e.icon.is_some() as u8);
+        icons.extend_from_slice(e.icon.as_ref().map_or(&[0u8; 32], |hp| hp.as_bytes()));
         n += 1;
     }
     r[1] = n;
     r.extend_from_slice(&channels);
+    r.extend_from_slice(&icons);
     r
 }
 
@@ -830,7 +835,10 @@ extern "C" fn worker(grants: u64) -> ! {
             None
         });
         match task {
-            Some(Task::Directory) => fetch_directory(grants),
+            Some(Task::Directory) => {
+                fetch_directory(grants);
+                directory_icons(grants);
+            }
             Some(Task::Job(i)) => run(grants, i),
             Some(Task::Restore(fresh)) => restore_pass(grants, fresh),
             Some(Task::Update) => fetch_update(grants),
@@ -2228,6 +2236,100 @@ fn icons_ahead(grants: u64, list: &ferros_kist::Kists, have: &[[u8; 32]]) {
         }
     }
     keep(&alloc::format!("kists: icons ahead done: A#{brought} indexed"));
+}
+
+/// The pandok's icons (owner, 2026-12-29: "Need to see the icons in the pandok, they only show when stowed now."): each icon the directory's entries name (`Entry::icon`, its developer's signed word) that is not decoded here yet, brought alone from the developer's web host and decoded into `kists.` under its `hp`, where every icon is kept and the map reads it for the entry's card.
+/// Nothing is put in the icon index: that names the icons of the person's own kists, and a directory entry is nobody's until it is stowed.
+/// A network that is not there ends the pass (the directory came from a cache or the link fell since): the next read of the directory asks again.
+fn directory_icons(grants: u64) {
+    let Some(d) = with(|s| if s.dir_state == 2 { s.dir.clone() } else { None }) else { return };
+    let list_cap = cap(grants, S_KISTS);
+    let mut brought = 0usize;
+    for e in &d.kists {
+        let Some(hp) = e.icon else { continue };
+        if ferros_sys::store_get_addr(list_cap, hp.as_bytes(), &mut [0u8; 1]).is_some() {
+            continue;
+        }
+        match web_icon(grants, e, hp) {
+            Ok(icon) => {
+                if decode_icon(grants, &hp, &icon) {
+                    brought += 1;
+                    // The map reads the pandok's icons again when the deck's generation moves.
+                    // WHY wrapping: as `icons_ahead`.
+                    with(|s| s.deck_gen = s.deck_gen.wrapping_add(1));
+                    ring();
+                }
+            }
+            Err(why) => {
+                keep(&alloc::format!("kists: icon {} of {} in the pandok not brought from the web: {why}", hp_short(&hp), e.name));
+                if why == NO_NETWORK {
+                    break;
+                }
+            }
+        }
+    }
+    if brought != 0 {
+        keep(&alloc::format!("kists: the pandok's icons: A#{brought} brought from the web and decoded"));
+    }
+}
+
+/// Why `web_icon` brought nothing when no host could be reached at all.
+const NO_NETWORK: &str = "the network is not there";
+
+/// One kist's icon from its developer's web host, ahead of its capsule: the capsule's head, then its `icon` section from its own offset, each a ranged GET ended as soon as it has given what was wanted (ferros_kist::ahead `Stream`).
+/// The host is not trusted: the section is taken only if its BLAKE3 is the `hp` the developer's signed entry names, and the capsule's length is the entry's.
+/// A host that answers a ranged request with the whole capsule (a 200) is refused rather than read thru to the section.
+fn web_icon(grants: u64, e: &Entry, want: ferros_thing::Hp) -> Result<ferros_kist::Icon, &'static str> {
+    use ferros_kist::ahead::{Ahead, Step, Stream};
+    let udp = cap(grants, S_UDP);
+    let mut last = "its entry names no web host";
+    for url in &e.web {
+        let mut ahead = Ahead::new(want);
+        let mut from = 0u64;
+        loop {
+            let mut stream = Stream::new(&mut ahead, e.size, from);
+            let mut step = None;
+            let r = net::get_from(
+                udp,
+                url,
+                from,
+                |resp| if resp.starts_at() == from { Ok(()) } else { Err("the host does not answer byte ranges") },
+                |b| match stream.feed(b) {
+                    None => Ok(()),
+                    s => {
+                        step = s;
+                        // The request ends here: what was wanted of it has come.
+                        Err("taken")
+                    }
+                },
+            );
+            match (step, r) {
+                (Some(Step::Icon(icon)), _) => return Ok(icon),
+                (Some(Step::Ask(next)), _) => from = next,
+                (Some(Step::Refused(why)), _) => {
+                    last = why;
+                    break;
+                }
+                (None, Err(net::Fail::Network)) => {
+                    last = NO_NETWORK;
+                    break;
+                }
+                (None, Err(net::Fail::Missing(_))) => {
+                    last = "the host does not have the capsule";
+                    break;
+                }
+                (None, Err(net::Fail::Broken(why))) => {
+                    last = why;
+                    break;
+                }
+                (None, Ok(())) => {
+                    last = "the capsule ended before its icon";
+                    break;
+                }
+            }
+        }
+    }
+    Err(last)
 }
 
 /// Why `fleet_icon` brought nothing when no device answered (none heard, each said none or was given up on, or their time ran out).

@@ -2524,7 +2524,7 @@ fn page_op(m: &[u8], px: Option<&mut [Px]>, width: usize, height: usize) -> Opti
             }
             Some(draw::Rect { x0: x as i32, y0: y as i32, x1: (x + w.max(1)) as i32, y1: (y + h.max(1)) as i32 })
         }
-        // 77 `icon [cx i16][cy i16][r u16][scene index u8]`, optionally `[glow u8][count u16][blue u16][green u16][red u16]`: scene circle i's own picture, upright, in a circle of radius r at (cx, cy) on the page (owner, 2026-11-18: "icons in the settings/deck page ... Just names is bland"): its bundle icon, the ferros mark, a puck's square as it is now (its name's plane until it has one), else the theme's fill.
+        // 77 `icon [cx i16][cy i16][r u16][scene index u8]`, optionally `[glow u8][count u16][blue u16][green u16][red u16]`, then optionally `[hp 32]`: scene circle i's own picture, upright, in a circle of radius r at (cx, cy) on the page (owner, 2026-11-18: "icons in the settings/deck page ... Just names is bland"): its bundle icon, the ferros mark, a puck's square as it is now (its name's plane until it has one), else the theme's fill.
         // The longer form (2026-11-24, the Deck page made legible) carries the circle's state as op 57 says it and its loading pie as op 87 says it, so the page's bytes change when they do (the front layer draws again only ops whose bytes changed), and its state glow is drawn round it as on the deck, reaching a quarter of its radius (`PAGE_GLOW`) so it reads at a row's size. Index G#FF in that form is a thing with no circle yet (a kist being stowed from the pandok): its pie on the slate's not-loaded look, or a plain disc.
         Some(77) if m.len() >= 8 => {
             let (x, y, r, i) = (i16le(1), i16le(3), u16le(5), m[7] as usize);
@@ -2541,6 +2541,16 @@ fn page_op(m: &[u8], px: Option<&mut [Px]>, width: usize, height: usize) -> Opti
                 cir.glow = m[8];
                 cir.count = u16::from_le_bytes([m[9], m[10]]);
                 cir.pie = ferros_glow::pie::Shares::read(m[11..17].try_into().unwrap()).unwrap_or(ferros_glow::pie::Shares::DONE);
+            }
+            // The longest form, `[hp 32]` after the pie, for index G#FF (owner, 2026-12-29: the pandok's cards show a kist's icon before it is on the deck): the picture is that icon when the cache holds it, the plain fill when it does not.
+            // Named by its `hp` and looked up here at each draw, never by a slot's number: a slot handed on to another icon since would draw that one under this card's name.
+            // WHY the length test: the message is the client's; the shorter forms carry no `hp`.
+            if i == 0xFF && m.len() >= 49 {
+                let hp = ferros_thing::Hp::from_bytes(m[17..49].try_into().unwrap());
+                // SAFETY: the render thread's alone, as ops 78 and 79.
+                if let Some(k) = unsafe { (*(&raw mut ICON_CACHE)).as_mut() }.and_then(|c| c.slot(&hp)) {
+                    cir.icon = ICON_SLOT0 + k as u8;
+                }
             }
             let (cx, cy, rr) = ((x << 8) + 128, (y << 8) + 128, r << 8);
             let th = ferros_sys::theme::current();

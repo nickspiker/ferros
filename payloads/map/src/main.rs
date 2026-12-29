@@ -2450,6 +2450,8 @@ struct Map {
     card: Option<[u8; 32]>,
     /// The Deck page's pandok open as a page of its own (owner, 2026-12-29: "the pandok needs to be a sub page so it doesn't spew every available puck when I go to deck"); the deck's list shows one row that opens it.
     pandok_open: bool,
+    /// The pandok's icons the display holds (`pandok_icons`): a card names its icon in its picture op only once it is here.
+    pandok_held: Vec<ferros_thing::Hp>,
     /// The unstow sheet open on a kist's card, in the card's place (docs/KISTS.md "The unstow sheet"): what is kept and from where, as the person has it so far. Gone with the card.
     sheet: Option<Sheet>,
     /// What the sheet's kist kept for itself, as the stower last told it (stower.rs `size_take`): its capsule, and its bytes and values, None when the vault did not say.
@@ -3989,12 +3991,44 @@ impl Map {
         self.icon_slots = slots;
     }
 
+    /// The pandok's icons to the display while the pandok shows (owner, 2026-12-29: "Need to see the icons in the pandok, they only show when stowed now."): each icon a directory row names for a kist that is not on the deck, asked by its `hp` and handed over from the vault when the display lacks it and the stower has brought and decoded it (payloads/kists `directory_icons`).
+    /// Run when the pandok opens, when the stower's copy moves while it is open (an icon came, the directory was read again), and with every scene (a display started again holds none). True when what the display holds changed, so the page is drawn again.
+    /// The display's cache is the deck's too, 2^6 slots (payloads/display `ICON_SLOTS`): past that it keeps the scene's and hands on the one used longest ago, and a card whose icon went draws the plain picture (the display looks an icon up by its `hp` at each draw).
+    fn pandok_icons(&mut self) -> bool {
+        let mut held: Vec<ferros_thing::Hp> = Vec::new();
+        if self.pandok_open {
+            let ks = &self.kists.kists;
+            let want: Vec<ferros_thing::Hp> = self.stower.dir.iter().filter(|e| !ks.iter().any(|k| k.developer == e.developer && k.option == e.option)).filter_map(|e| e.icon).collect();
+            for h in want {
+                if held.contains(&h) {
+                    continue;
+                }
+                let mut m = [0u8; 33];
+                m[0] = OP_ICON_HAVE;
+                m[1..].copy_from_slice(h.as_bytes());
+                let mut r = [0u8; 1];
+                let have = call(self.display, &m, &mut r) >= 1 && r[0] != 0;
+                if have || read_decoded(self.grants, &h).is_some_and(|t| self.put_texels(&h, &t) != 0) {
+                    held.push(h);
+                }
+            }
+        }
+        let changed = held != self.pandok_held;
+        self.pandok_held = held;
+        changed
+    }
+
     /// One icon's texels to the display in pieces, from the start, in order (ferros_kept::icon `Pieces`): its slot once built, 0 when there is no decoded icon in the vault yet, the display dropped it, or it has no room.
     fn put_icon(&self, h: &ferros_thing::Hp) -> u8 {
         let Some(t) = read_decoded(self.grants, h) else {
             console(self.grants, b"map: icons: no decoded icon in the vault for one\n");
             return 0;
         };
+        self.put_texels(h, &t)
+    }
+
+    /// A decoded icon's texels to the display (`put_icon`).
+    fn put_texels(&self, h: &ferros_thing::Hp, t: &[u8]) -> u8 {
         let mut m = alloc::vec![0u8; 37 + ICON_PIECE];
         m[0] = OP_ICON_PUT;
         m[1..33].copy_from_slice(h.as_bytes());
@@ -4015,6 +4049,7 @@ impl Map {
     /// The whole scene to the display server: clear, then every circle in one call, then every circle's state (a fresh scene has none: `send_states`).
     fn send_scene(&mut self) {
         self.send_icons();
+        self.pandok_icons();
         let mut r = [0u8; 4];
         call(self.display, &[12], &mut r);
         // WHY the least: the display's scene names a circle by a byte (`SCENE_MOST`); past it the circles are not sent, and the console says so, a clear refusal rather than a circle drawn under another's byte.
@@ -6964,8 +6999,9 @@ impl Map {
                     }
                 };
                 // A thing's picture (display op 77's longer form): scene circle `index` (G#FF none), radius r, with the state its glow says and its loading pie, so the page's bytes change when they do.
-                let picture = |b: &mut Batch, x: i64, y: i64, r: i64, index: u8, glow: (ferros_glow::Glow, u16), pie: ferros_glow::pie::Shares| {
-                    let mut m = [0u8; 17];
+                // `icon`: for a card that is no circle of the deck (index G#FF), the icon the display holds for it, named by its `hp` (the op's longest form); the op carries it only once the display holds it (`pandok_held`), so the op's bytes change when the icon arrives and the card is drawn again.
+                let picture = |b: &mut Batch, x: i64, y: i64, r: i64, index: u8, glow: (ferros_glow::Glow, u16), pie: ferros_glow::pie::Shares, icon: Option<ferros_thing::Hp>| {
+                    let mut m = [0u8; 49];
                     m[0] = 77;
                     // Only cards meeting the band are drawn (`shows`), so x and y are on the screen, inside the fields.
                     // The row carries the band's scroll as every op of a scroll band does (`scroll_band`, `dy`): until 2026-12-08 this op alone was sent in the glass's rows, so the display, which draws a band's ops at their row less the scroll, moved the pictures twice as far as their cards (the owner, on the Pro: "The icons next to each item in the deck settings page scroll too fast and then go under other content").
@@ -6977,7 +7013,13 @@ impl Map {
                     m[8] = glow.0 as u8;
                     m[9..11].copy_from_slice(&glow.1.to_le_bytes());
                     m[11..17].copy_from_slice(&pie.bytes());
-                    b.op(&m);
+                    match icon {
+                        Some(hp) => {
+                            m[17..49].copy_from_slice(hp.as_bytes());
+                            b.op(&m);
+                        }
+                        None => b.op(&m[..17]),
+                    }
                 };
                 // A line cut to what fits `width` at `px`, by the face's average advance as `row` judges it (five eighths of the size), an ellipsis where it was cut (the Pro, 2026-11-24: Photon's about ran past its card).
                 let cut = |t: &str, width: i64, px: i64| -> Line {
@@ -6999,8 +7041,8 @@ impl Map {
                 let words_width = cr - u - (cl + uu(4, 1));
                 let grown = |t: &str, width: i64| (wrap_lines(t, width, note).len() as i64 - 1) * step;
                 // A card's top tier: its picture, its name cut to the column left of the chevron, the line under it (dim or grey) wrapped to that column, and the chevron saying it opens (when it does).
-                let face = |b: &mut Batch, y0: i64, index: u8, glow: (ferros_glow::Glow, u16), pie: ferros_glow::pie::Shares, name: &str, under: &str, under_colour: u32, opens: bool| {
-                    picture(b, cl + uu(2, 1), y0 + uu(2, 1), uu(3, 2), index, glow, pie);
+                let face = |b: &mut Batch, y0: i64, index: u8, glow: (ferros_glow::Glow, u16), pie: ferros_glow::pie::Shares, icon: Option<ferros_thing::Hp>, name: &str, under: &str, under_colour: u32, opens: bool| {
+                    picture(b, cl + uu(2, 1), y0 + uu(2, 1), uu(3, 2), index, glow, pie, icon);
                     b.text(cl + uu(4, 1), y0 + uu(7, 4), small as u16, white(), 0, cut(name, column, small).as_str());
                     // The faint colour on the card is the family's note colour, as on every page's cards.
                     let under_colour = if under_colour == dim() { sh.look.note } else { under_colour };
@@ -7045,7 +7087,7 @@ impl Map {
                             let mut t = Line::new();
                             let _ = write!(t, "{} ", o.name);
                             let _ = ferros_kist::write_version(&mut t, f, &o.version.0);
-                            picture(b, cl + uu(2, 1), y0 + uu(2, 1), uu(3, 2), 0xFF, (ferros_glow::Glow::None, 0), ferros_glow::pie::Shares::DONE);
+                            picture(b, cl + uu(2, 1), y0 + uu(2, 1), uu(3, 2), 0xFF, (ferros_glow::Glow::None, 0), ferros_glow::pie::Shares::DONE, None);
                             let mut yy = y0 + uu(5, 4);
                             lines(b, &mut yy, note, grey(), tr(Msg::OfferedOverUsb));
                             lines(b, &mut yy, small, white(), t.as_str());
@@ -7084,7 +7126,7 @@ impl Map {
                             if shows(y, uu(4, 1)) {
                                 let pie = if s < stower::DONE { stower::pie(j).unwrap_or(ferros_glow::pie::Shares::DONE) } else { ferros_glow::pie::Shares::DONE };
                                 let words = stower::words(j, f);
-                                face(b, y, 0xFF, (ferros_glow::Glow::None, 0), pie, if j.name.is_empty() { tr(Msg::OfferedOverUsb) } else { &j.name }, words.as_str(), if s == stower::FAILED { white() } else { grey() }, false);
+                                face(b, y, 0xFF, (ferros_glow::Glow::None, 0), pie, None, if j.name.is_empty() { tr(Msg::OfferedOverUsb) } else { &j.name }, words.as_str(), if s == stower::FAILED { white() } else { grey() }, false);
                                 card(self, b, y, uu(4, 1), None, None);
                             }
                             y += uu(4, 1) + gap;
@@ -7167,7 +7209,7 @@ impl Map {
                     split(b, &mut y);
                     // Its picture over its name, larger, with its state's glow and its loading pie, as on its card in the list.
                     let i = ki + 1;
-                    picture(b, cx, y + u, uu(2, 1), scene_byte(i), self.state(i), self.pie_of(i));
+                    picture(b, cx, y + u, uu(2, 1), scene_byte(i), self.state(i), self.pie_of(i), None);
                     y += uu(9, 2);
                     row(self, b, &mut y, uu(3, 2), white(), &k.name, None);
                     y -= uu(3, 4);
@@ -7380,7 +7422,7 @@ impl Map {
                             continue;
                         }
                         let i = ki + 1;
-                        face(b, y0, scene_byte(i), self.state(i), self.pie_of(i), &k.name, under, if failed.is_some() { white() } else { grey() }, true);
+                        face(b, y0, scene_byte(i), self.state(i), self.pie_of(i), None, &k.name, under, if failed.is_some() { white() } else { grey() }, true);
                         match &doing {
                             Some(w) => {
                                 for (kk, line) in wrap_lines(w.as_str(), words_width, note).iter().enumerate() {
@@ -7467,7 +7509,9 @@ impl Map {
                         if !shows(y0, h) {
                             continue;
                         }
-                        face(b, y0, index, glow, pie, t.as_str(), under, if failed.is_some() { white() } else { dim() }, mine.is_some());
+                        // Its own icon where it is not on the deck, once the display holds it (`pandok_icons`).
+                        let icon = e.icon.filter(|hp| mine.is_none() && self.pandok_held.contains(hp));
+                        face(b, y0, index, glow, pie, icon, t.as_str(), under, if failed.is_some() { white() } else { dim() }, mine.is_some());
                         match &doing {
                             Some(w) => {
                                 for (kk, line) in wrap_lines(w.as_str(), words_width, note).iter().enumerate() {
@@ -9306,6 +9350,7 @@ impl Map {
                     Some(Choice::PandokOpen) => {
                         self.pandok_open = true;
                         self.scroll = 0;
+                        self.pandok_icons();
                     }
                     Some(Choice::PandokBack) => {
                         self.pandok_open = false;
@@ -9569,6 +9614,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         recovery_armed: false,
         card: None,
         pandok_open: false,
+        pandok_held: Vec::new(),
         sheet: None,
         sheet_size: None,
         asked: None,
@@ -10173,6 +10219,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             if deck_gen != stower_deck {
                 stower_deck = deck_gen;
                 map.refresh_icons();
+            }
+            // The pandok's icons, while it shows: one the stower has brought since, or a directory read again.
+            if map.pandok_icons() && !map.app_front {
+                map.draw();
             }
             // Each loading circle's pie as its stages move (docs/KISTS.md "The loading pie"), drawn with a frame of its own unless an app is in front.
             if map.send_pies(false) && !map.app_front {
