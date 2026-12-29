@@ -32,3 +32,5 @@ ferros_space = { path = "../../crates/space" }
 ferros_kept = { path = "../../crates/kept" }
 # The fleet session (docs/FLEET-SESSION.md): this service is its far end, the host of fgtw's bridge (session.rs).
 ferros_session = { path = "../../crates/session" }
+# The ferros key and its pinned bundle, which the system's services are signed with (service.rs; docs/SERVICES.md).
+ferros_kist = { path = "../../crates/kist", features = ["native"] }

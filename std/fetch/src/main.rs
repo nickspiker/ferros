@@ -10,10 +10,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod service;
+
 use ferros_rt::tcp::{Conn, Family, Ip, Until};
 
 /// The `udp` endpoint's grant slot: first after the console in the spawn line above.
 const UDP_SLOT: u64 = 1;
+/// The identity service, for a service test (`--use fgtw` after `--use udp`).
+const FGTW_SLOT: u64 = 2;
 /// One host's whole exchange, name to close (WHY a deadline: a server gone silent mid-reply would hold the read for ever).
 const EXCHANGE: Duration = Duration::from_secs(1 << 5);
 /// The three carriers' own hosts, and the place of each one's icon on it (measured 2026-12-27 and 2026-12-29: each answers there over HTTPS with no redirect).
@@ -120,7 +124,47 @@ fn one(ip: Ip, config: &Arc<rustls::ClientConfig>, host: &str, path: &str) -> Re
     Ok(body)
 }
 
+/// Bytes built in as a test of the identity service's answer for a service (`service::ask`): `[flags: bit 1 `of` stated][service key 32][label 32][of u64 LE][the key's bundle, or nothing for the ferros key]`.
+/// Asked twice: as a process asks at first, then as one whose addresses all failed.
+#[cfg(feature = "service-test")]
+fn where_is(input: &[u8]) -> i32 {
+    // WHY the check: the input is a file named at build, sliced below at fixed offsets.
+    if input.len() < 73 {
+        println!("fetch: a service test's input is A#73 bytes or more, and this is A#{}", input.len());
+        return 1;
+    }
+    let service: [u8; 32] = input[1..33].try_into().unwrap();
+    let label: [u8; 32] = input[33..65].try_into().unwrap();
+    let of = (input[0] & 2 != 0).then(|| u64::from_le_bytes(input[65..73].try_into().unwrap()));
+    let bundle = (input.len() > 73).then(|| &input[73..]);
+    let mut failed = 0;
+    for anew in [false, true] {
+        let t = Instant::now();
+        match service::ask(FGTW_SLOT, &service, &label, of, bundle, &[], anew) {
+            Ok(a) => {
+                println!("fetch: service ask (anew {anew}): {}, A#{} addresses, in A#{} ms", service::status_text(a.status), a.addrs.len(), t.elapsed().as_millis());
+                failed += (a.status > service::NEWER) as i32;
+                for e in &a.addrs {
+                    let place = match &e.at {
+                        fgtw::phonebook::ServiceAt::Number(n) => n.to_string(),
+                        fgtw::phonebook::ServiceAt::Name { host, port } => format!("{host} port A#{port}"),
+                    };
+                    println!("fetch:   {place}, way A#{}{}", e.way, e.path.as_deref().map(|p| format!(", path {p}")).unwrap_or_default());
+                }
+            }
+            Err(e) => {
+                println!("fetch: service ask (anew {anew}): {e}");
+                failed += 1;
+            }
+        }
+    }
+    failed
+}
+
 fn main() {
+    // A std program has no way to its spawn input yet (the runtime's copy that ran the entry is std's own), so the test's bytes are built in: `FETCH_SERVICE_TEST=<file> tools/std-build.sh std/fetch --features service-test`.
+    #[cfg(feature = "service-test")]
+    std::process::exit(where_is(include_bytes!(env!("FETCH_SERVICE_TEST"))));
     let ip = Ip::at(UDP_SLOT);
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let config = match rustls::ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider())).with_safe_default_protocol_versions() {

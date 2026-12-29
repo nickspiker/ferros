@@ -88,6 +88,7 @@ struct Common {
     of: Option<u64>,
     to: Option<String>,
     out: Option<PathBuf>,
+    bundle_out: Option<PathBuf>,
     dry: bool,
     entries: Vec<ServiceAddr>,
 }
@@ -107,6 +108,7 @@ fn parse(args: &[String]) -> Common {
             }
             "--to" => c.to = Some(val()),
             "--out" => c.out = Some(val().into()),
+            "--bundle" => c.bundle_out = Some(val().into()),
             "--dry" => c.dry = true,
             "--at" => c.entries.push(ServiceAddr { at: at(&val()), way: u64::MAX, path: None }),
             "--way" => {
@@ -123,7 +125,7 @@ fn parse(args: &[String]) -> Common {
     c
 }
 
-/// `kistcat service put --key <secret .key.vsf> --label PHRASE [--of N] (--at PLACE --way WAY [--path P])... [--to URL] [--out FILE] [--dry]`.
+/// `kistcat service put --key <secret .key.vsf> --label PHRASE [--of N] (--at PLACE --way WAY [--path P])... [--to URL] [--out FILE] [--bundle FILE] [--dry]`.
 /// The set is signed with every egg of the key, checked here as a device that ships the key's bundle checks it, sent, then read back from the phonebook and checked again; `--out` keeps the answer read back, the copy a release or a capsule ships.
 /// `--dry` signs and checks and sends nothing.
 fn put(args: &[String]) {
@@ -148,6 +150,12 @@ fn put(args: &[String]) {
     println!("service {} \"{phrase}\"{}: label {}, {} entries, record {} bytes, eggs {} bytes, set {} bytes, every egg verified", short(&service), c.of.map(|n| format!(" of {n}")).unwrap_or_default(), hex(&label[..8]), c.entries.len(), rec.0.len(), eggs.len(), set.len());
     for e in &c.entries {
         println!("  {}", entry_text(e));
+    }
+    if let Some(out) = &c.bundle_out {
+        // The key's public halves (`KeyBundle::to_bytes`): what an asker that is not asking for the ferros key's service hands the identity service with its ask (payloads/fgtw service.rs).
+        let b = bundle.to_bytes();
+        std::fs::write(out, &b).unwrap_or_else(|e| fail(format!("{}: {e}", out.display())));
+        println!("{}: the key's public bundle, {} bytes", out.display(), b.len());
     }
     if c.dry {
         println!("dry: nothing sent");

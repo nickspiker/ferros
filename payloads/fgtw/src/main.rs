@@ -33,6 +33,8 @@ mod remove;
 mod route;
 /// The Security page's acts carried out here (fgtw::security): shred (op 33 [2]), revoke and reinstate (approved on the attest screen, taken from the kernel), and the page's line (op 41).
 mod security;
+/// Where a service answers, kept and handed to the process that asks (op 49; docs/SERVICES.md).
+mod service;
 /// The fleet session's far end (docs/FLEET-SESSION.md "The first slice").
 mod session;
 mod space;
@@ -2820,6 +2822,12 @@ impl Client {
                 if n >= 1 && req[0] == 17 {
                     let r = self.space_reply();
                     svc(ferros_sys::nr::REPLY, tok.as_ptr() as u64 - self.udp.base, r.as_ptr() as u64 - self.udp.base, r.len() as u64, 0, 0);
+                    continue;
+                }
+                // 49: where a service answers (service.rs `OP`): the newest verified address set of a key's label, read from fgtw.org when none is kept or the asker's addresses all failed.
+                if got >= 1 && req[0] == service::OP {
+                    let r = self.service_ask(&req[..got]);
+                    self.reply(&tok, &r);
                     continue;
                 }
                 // 48: whether any identity holds this device, as the network answered before a handle was typed (`holder`) → [0 not known, 1 none, 2 one does]. The attest screen's first line.

@@ -15,6 +15,12 @@ rustls-rustcrypto = "0.0.2-alpha"
 webpki-roots = "1"
 # Its random bytes are the runtime's (`__getrandom_custom`, ferros_rt): the feature only lets the crate build for a target it does not know.
 getrandom = { version = "0.2", features = ["custom"] }
+# A service's address set read (`fgtw::phonebook::service_set_entries`), as the identity service hands it (src/service.rs).
+fgtw = { path = "../../../fgtw", default-features = false, features = ["std"] }
+
+[features]
+# The identity service asked where a test service answers, in place of the carriers' icons (src/main.rs `where_is`).
+service-test = []
 
 [[bin]]
 name = "fetch"
