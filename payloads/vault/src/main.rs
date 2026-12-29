@@ -1034,7 +1034,8 @@ extern "C" fn work(_: u64) -> ! {
     say!("vault: block 0 blank {}, opening bounded at {} blocks a mirror", blank, bound);
     let mirror = Mirror::new(Half { base: 0, blocks: bound, max: HALF }, Half { base: HALF, blocks: bound, max: HALF }).with_events(alloc::boxed::Box::new(EngineEvents));
     // Lazily (manifestus `open_lazy`): reads are served from the head's index at once, and the walk that finds what is live is stepped between requests (`settle_step`, below); every write finishes it first, so writes are as after an eager open. The eager open walked the whole index before serving anything: 10.7 s on the 8a with 462,713 live blocks (2026-11-12), and every reader waited behind it, the person's space at attest among them (the deck's kists list 4.9 s, the GPU's firmware, the wallpaper), which an attest in a boot's first seconds met as "four seconds to the deck".
-    let vault = match Vault::open_lazy(mirror, RING_LOG2, eagle(), DeletePolicy::UnlinkOnly) {
+    // A blank region becomes a WOVEN vault (manifestus `open_lazy_new_woven`; the owner, 2026-12-28: full duplicate for the kernel, row and column parity for most things, one copy for clips): one copy of the tract alternating block by block over the two halves, with its parity in it, so the tract is twice a half's. A vault already there opens as what it is, and a mirrored one stays a mirror until the region is started afresh.
+    let vault = match Vault::open_lazy_new_woven(mirror, RING_LOG2, eagle(), DeletePolicy::UnlinkOnly) {
         Ok(v) => v,
         Err(e) => {
             say!("vault: the region did not open: {:?}", e);
@@ -1042,7 +1043,12 @@ extern "C" fn work(_: u64) -> ! {
         }
     };
     let st = vault.engine_stats();
-    say!("vault: tract {} blocks from {}, the window {} a mirror; generation {}, {} live blocks, plow {} reap {}{}", st.tract_blocks, vault.tract_base(), HALF, st.generation, st.live_blocks, st.plow, st.reap, if vault.settled() { "" } else { " (not settled: the walk that counts them follows, between requests)" });
+    let layout = match vault.woven_layout() {
+        0 => "two copies, each half a mirror of the other",
+        2 => "one copy woven with parity, alternating over the two halves",
+        _ => "one copy woven with parity, on one half",
+    };
+    say!("vault: tract {} blocks from {}, the window {} a half: {}; generation {}, {} live blocks, plow {} reap {}{}", st.tract_blocks, vault.tract_base(), HALF, layout, st.generation, st.live_blocks, st.plow, st.reap, if vault.settled() { "" } else { " (not settled: the walk that counts them follows, between requests)" });
     let mut store = Store::new(vault, Entropy { pool: [0; 4096], at: 4096 }, eagle);
     store.set_clock(now);
     say!("vault: open in {} ms, serving; the heap's high water {} KiB of {} KiB held, {} KiB in use", (now() - t0) * 1000 / freq(), ferros_heap::PEAK.load(Relaxed) >> 10, ALLOC.held() >> 10, ferros_heap::IN_USE.load(Relaxed) >> 10);
