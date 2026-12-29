@@ -149,6 +149,12 @@ The alternative, members paying in a volatile coin for a service priced in dolla
 **Joining**, invite only for now: an existing member's sponsorship and a first payment, done in a ferros settings page (the system's, never a kist's), never on a website.
 The invite is blind too: the roll signs a blinded invite for the sponsoring member (counting them against that member), the sponsor hands it over by Photon, and the newcomer spends it under their new Wāteo key with their first credit. The ledger learns that a good invite was spent, not whose.
 
+**Decided** (owner, 2026-12-29: "Def attested before provision. Credit must occur first too. I don't want every flash to pull a eSIM"): the order on a device is attest, then credit, then the profile.
+- A profile is downloaded only for a person attested on that device, and only once that person's Wāteo key holds credit.
+- A flash, a wipe or a first start downloads nothing: a profile costs the pool money each, and a device with no attested person and no credit has no claim on one.
+- So the bootstrap needs another way to the ledger for its first steps (WiFi), and the move to cellular comes after the profile.
+- Open beside it: what happens to a profile already on a chip when the device is flashed again (kept and found, or released), and whether an idle profile is released after unpaid periods (owner, the same day, as the Wāteo session passed it on: not decided).
+
 **What is left outside**: the supplier sees the eUICC's EID when a profile downloads, and the network sees where that chip is; an exchange that knows the payer knows they paid Wāteo. wateo.net's Privacy page lists these as the gaps Wāteo cannot close.
 
 **The price is three published lines, never one percent** (owner, 2026-12-02): data at the sponsor's rate, pass-thru, nothing on top; a per-line share of the fixed costs (the sponsor's per-SIM fee, the gateway machines, the bank, the filings), last period's spend divided by active lines, recomputed every period; and leakage (overshoot past limits, the lapsed line's slack, chain fees on sweeps, a dead profile), the one true percentage, starting at 1/16 of the data charge and re-set each period to what the ledger measured.
