@@ -50,15 +50,17 @@ const BANDS: [u8; 3] = [5, 3, 1];
 /// The same three wavelengths on Himawari's imager: its bands 5, 4 and 1.
 const AHI_BANDS: [u8; 3] = [5, 4, 1];
 
-/// The two pictures of the ground's and the air's own glow, each three channels (red, green, blue) as `channel` reads them: `VALUE:DARK:BRIGHT:GAIN` (owner, 2026-12-26, from the trial mixer: "Red=-1 * vap-high + 2 * vap-mid, Green=temp, Blue=phase" with the temperature turned over, and "red=split inverted, green=phase, blue=sun").
+/// The two pictures of the ground's and the air's own glow, each three channels (red, green, blue) as `channel` reads them: `VALUE:DARK:BRIGHT:GAIN:POWER` (owner, 2026-12-26, from the trial mixer: "Red=-1 * vap-high + 2 * vap-mid, Green=temp, Blue=phase" with the temperature turned over, and "red=split inverted, green=phase, blue=sun").
 /// The ends are where all but a ten-thousandth of a year's samples of GOES-18 lie (`range`, 48 scans of 2026): 10.3 um's temperature 317.0 to 193.2 K, the 6.2 um ratio 0.08 to 1.38, the 7.3 um ratio 0.23 to 1.17, the 8.4 um ratio 0.82 to 1.26, the 12.3 um ratio 0.70 to 1.03, the 3.9 um ratio turned over 0 to 1.30.
 /// Emitted's red is the two water vapour ratios, each as its share of its range, the 7.3 um one twice less the 6.2 um one, written out as one sum of the ratios and its two ends.
 /// The gains bring a year's mean colour to grey at the mean's own lightness (owner, 2026-12-26: "scale them all so the whitepoint is white"), the mean of the three birds' (GOES-18, GOES-19, Himawari-9: within 4 percent of each other but the 12.3 um channel, where Himawari's band is 12.4 um).
+/// Each share is squared before its gain (owner, 2026-12-29, of the two pictures shown both ways: "square the two!"; daylight stays as it is), and the gains are of the squared shares, over the same 48 scans a bird (`range` with each channel typed).
+/// Above paper white the tone rolls off and nothing is cut: with these gains a thousandth of GOES-18's samples pass 1.5 in the crossover's red and 1.1 in emitted's green, and the brightest ten-thousandth begin at 2.7 in the crossover's red, where the top byte is from 2.8, and under 1.9 in every other channel.
 /// How far each way a ratio's bands are averaged before it is taken, in the bird's samples: one, so the mean of nine (6 km at the point below the bird).
 /// Measured over Baja by day (GOES-18, 2026-12-26 19:30 UTC, the 8.4 um ratio): the ratio's fine detail along strong edges fell by a third with one and by more than half with two; one is under two pixels of the puck's widest view.
 const WIDE: i64 = 1;
-const EMITTED: [&str; 3] = ["-0.76923*8/13+2.12766*10/13:0.459029:1.459029:0.7763", "13:317.0:193.2:1.1276", "11/13:0.82:1.26:1.2127"];
-const CROSSOVER: [&str; 3] = ["15/13:1.03:0.70:1.5755", "11/13:0.82:1.26:1.2235", "~7/13:0:1.30:0.6479"];
+const EMITTED: [&str; 3] = ["-0.76923*8/13+2.12766*10/13:0.459029:1.459029:0.6206:2", "13:317.0:193.2:1.2387:2", "11/13:0.82:1.26:1.7234:2"];
+const CROSSOVER: [&str; 3] = ["15/13:1.03:0.70:2.6973:2", "11/13:0.82:1.26:1.8373:2", "~7/13:0:1.30:0.4819:2"];
 
 /// The start of the bird's latest scan that holds every band the three pictures read, as NOAA's keys spell it and as `bake --scan` takes it: one line, for the job that bakes each scan as it lands (tools/sat-job.sh).
 /// One scan for all three pictures: asked a picture at a time, a scan still arriving could be the latest for one and not for the next.
