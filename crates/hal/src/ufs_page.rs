@@ -21,6 +21,8 @@ pub const RUN_MAX: usize = 1 << 8;
 /// The device learns its controller's table entry size; a page has none to learn, and says the standard one from the start so every run is one command.
 pub static PRDT_STRIDE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(16);
 pub static RUNS_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// The device's one named block outside a write window (ufs.rs `WRITE_BLOCK`): a page's file has no window and rules no write, so the word is kept for the callers that set it and read by nothing.
+pub static WRITE_BLOCK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The one-block buffer every single-block command moves thru, as the device's controller has one.
 #[repr(align(4096))]

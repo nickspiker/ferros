@@ -449,4 +449,8 @@ pub mod modem {
     pub fn bootconfig_value(_text: &[u8], _key: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         None
     }
+    /// A page has no modem lines: every read and write of one is refused, as on a board that has none.
+    pub fn line_word(_addr: usize, _write: Option<u32>) -> Option<u32> {
+        None
+    }
 }
