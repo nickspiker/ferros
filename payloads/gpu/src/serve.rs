@@ -769,6 +769,16 @@ fn reap(st: &mut State, k: usize, now: u64, wake: &mut Option<usize>) -> bool {
         say!(s.grants, "gpu: GLB_REQ G#{:X} ACK G#{:X}, GLB_DB G#{:X} G#{:X}; the cores' power-off delay {} us; the job before landed {} us before this one was taken (slot {})\n", s.sh.rd(gin), s.sh.rd(gout), s.sh.rd(gin + 0x08), s.sh.rd(gout + 0x08), us((s.sh.rd(gin + 0x14) & 0x7FFF_FFFF) as i64), us(h.submitted.wrapping_sub(last.1) as i64), last.0);
         say!(s.grants, "gpu: GPU_STATUS G#{:X}, SHADER_READY G#{:X} of G#{:X}, PWRTRANS G#{:X}, PWRACTIVE G#{:X}, TILER_READY G#{:X}, L2_READY G#{:X}, MCU_STATUS G#{:X}\n", s.g.rd(GPU_STATUS), s.g.rd64(SHADER_READY), s.g.rd64(SHADER_PRESENT), s.g.rd64(SHADER_PWRTRANS), s.g.rd64(SHADER_PWRACTIVE), s.g.rd64(TILER_READY), s.g.rd64(L2_READY), s.g.rd(MCU_STATUS));
         say!(s.grants, "gpu: GPU_IRQ_RAWSTAT G#{:X}, JOB_IRQ_RAWSTAT G#{:X}, GPU_FAULTSTATUS G#{:X}; the clock wanted A#{}, A#{} in flight over every slot, the clock down at a frame A#{} times\n", s.g.rd(GPU_IRQ_RAWSTAT), s.g.rd(JOB_IRQ_RAWSTAT), s.g.rd(GPU_FAULTSTATUS), WANT.load(Ordering::Relaxed), st.inflight, CLOCK_FRAMES_DOWN.load(Ordering::Relaxed));
+        // A measure (2026-12-29): the stream's own doorbell rung once more before its group is ended, and what the firmware does in the 64 ms after.
+        // Four guards on husky showed one shape: the stream one job short of its insert, the group idle by the firmware's word (STATUS_STATE bit 0), no shader core on, the job taken while the one before was still in flight.
+        // If the second ring runs the job, the first was lost between the stream's last look at its insert and the firmware's calling it idle; if not, the cores do not come on for a ring at all.
+        // The group is ended either way: this only tells which.
+        if !cs {
+            let rung = ferros_sys::now();
+            s.g.doorbell(k + 1);
+            let ran = s.g.wait(64, |_| rd64(sl.mem.uio + PAGE) == rd64(sl.mem.uio));
+            say!(s.grants, "gpu: slot {k}'s doorbell rung again: extract G#{:X} of insert G#{:X} {} us after, the job {}; SHADER_READY G#{:X}, PWRTRANS G#{:X}, STATUS_STATE G#{:X}\n", rd64(sl.mem.uio + PAGE), rd64(sl.mem.uio), us((ferros_sys::now() - rung) as i64), if ran { "ran" } else { "did not run" }, s.g.rd64(SHADER_READY), s.g.rd64(SHADER_PWRTRANS), s.sh.rd(cout + 0x18));
+        }
     }
     // The job ended with its group, whatever state it is in (past its guard, stalled, faulted): no other client's job waits behind it, and its group starts afresh at its client's next job or queue.
     if !group_end(&s.g, &s.sh, k) || !caches_flush(&s.g) {
