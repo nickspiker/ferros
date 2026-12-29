@@ -23,3 +23,6 @@ cargo +nightly build -Zjson-target-spec -Zbuild-std=core,alloc,std,panic_abort -
 "$here/tools/std-fresh.sh" "$CARGO_TARGET_DIR" built
 out="$CARGO_TARGET_DIR/$target/release/sat"
 aarch64-linux-gnu-objcopy -O binary "$out" "$out.bin" && echo "$out.bin: $(stat -c %s "$out.bin") bytes"
+# The source is the build's alone (std/sat/src/puck.rs `SOURCE`): without it the fetching code is compiled out, and the image shows its icon and fetches nothing.
+# Said here because the capsule's version comes from Cargo.toml either way (2026-12-29: an image with no source is A#2245496 bytes against A#3896696 with one).
+[ -n "${FERROS_SAT_SOURCE:-}" ] && echo "built to fetch from $FERROS_SAT_SOURCE" || echo "built with NO source (FERROS_SAT_SOURCE is not set): this image fetches nothing" >&2
