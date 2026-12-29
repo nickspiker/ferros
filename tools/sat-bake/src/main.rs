@@ -373,7 +373,9 @@ fn range(args: &[String]) {
         if name.contains(':') {
             let ch = &wanted.iter().find(|(n, _)| n == name).unwrap().1;
             let light: f64 = count.iter().enumerate().map(|(i, &c)| (i as f64 / 100. + LOW as f64, c)).filter(|(v, _)| *v >= lo && *v <= hi).map(|(v, c)| c as f64 * ch.light((v + 0.005) as f32) as f64).sum();
-            println!("{name}: mean light {:.5}", light / n as f64);
+            // The light at a value's share from each end, the brighter of the two: a channel may run either way, and the light follows the value one way all along.
+            let top = |q: f64| ch.light(below(q) as f32).max(ch.light(below(1. - q) as f32));
+            println!("{name}: mean light {:.5}; its brightest hundredth from {:.4}, thousandth from {:.4}, ten-thousandth from {:.4} (paper white 1, the top byte from 2.8)", light / n as f64, top(1e-2), top(1e-3), top(1e-4));
         }
     }
 }
