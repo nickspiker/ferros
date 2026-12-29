@@ -65,6 +65,16 @@ fn entry_text(a: &ServiceAddr) -> String {
     format!("{place} {}{}", way_text(a), a.path.as_deref().map(|p| format!(" {p}")).unwrap_or_default())
 }
 
+/// The service's key from its secret file, on the Spirix lattice scheme (owner, 2026-12-22: every key takes its lattice half there): the eggs are Ed25519, the Spirix lattice one and SLH-DSA, the three a device's pinned ferros bundle holds keys for.
+fn spirix(path: &std::path::Path) -> fgtw::pq::SigningBundle {
+    signing_bundle(path).on_spirix().unwrap_or_else(|| fail("this key file holds no seed for its Spirix lattice key"))
+}
+
+/// The bundle a device checks this service's eggs against: for the ferros key the one pinned in every build (`ferros_kist::native::ferros_bundle`), so a set a device would refuse is refused here before it is sent; for any other key its own.
+fn reader_bundle(service: &[u8; 32], own: fgtw::pq::KeyBundle) -> fgtw::pq::KeyBundle {
+    if *service == ferros_kist::native::FERROS_KEY { ferros_kist::native::ferros_bundle() } else { own }
+}
+
 fn pb_text(e: PbError) -> String {
     e.to_string()
 }
@@ -118,7 +128,7 @@ fn parse(args: &[String]) -> Common {
 /// `--dry` signs and checks and sends nothing.
 fn put(args: &[String]) {
     let c = parse(args);
-    let key = signing_bundle(&c.key.clone().unwrap_or_else(|| fail("--key <the service's secret .key.vsf>")));
+    let key = spirix(&c.key.clone().unwrap_or_else(|| fail("--key <the service's secret .key.vsf>")));
     let phrase = c.label.clone().unwrap_or_else(|| fail("--label PHRASE (English, e.g. \"satellite images\")"));
     if c.entries.is_empty() {
         fail("a set needs at least one --at PLACE --way WAY");
@@ -126,8 +136,8 @@ fn put(args: &[String]) {
     if let Some(e) = c.entries.iter().find(|e| e.way == u64::MAX) {
         fail(format!("{}: its --way is not given", entry_text(e)));
     }
-    let bundle = key.public();
-    let service = bundle.ed25519();
+    let service = key.public().ed25519();
+    let bundle = reader_bundle(&service, key.public());
     let label = service_label(&phrase);
     let made = vsf::eagle_time_oscillations();
     let (rec, eggs, set) = Record::sign_service_address_set(&service, &label, c.of, &c.entries, made, |msg| key.eggs(msg, SERVICE_EGGS));
@@ -165,12 +175,14 @@ fn get(args: &[String]) {
     let c = parse(args);
     let phrase = c.label.clone().unwrap_or_else(|| fail("--label PHRASE"));
     let label = service_label(&phrase);
-    let bundle = c.key.as_ref().map(|k| signing_bundle(k).public());
-    let service = match (&bundle, c.service) {
+    let held = c.key.as_ref().map(|k| spirix(k).public());
+    let service = match (&held, c.service) {
         (Some(b), _) => b.ed25519(),
         (None, Some(s)) => s,
         (None, None) => fail("--key <secret .key.vsf> or --service HEX64"),
     };
+    // The ferros key's services are checked against the pinned bundle with no key file at all.
+    let bundle = held.map(|b| reader_bundle(&service, b)).or_else(|| (service == ferros_kist::native::FERROS_KEY).then(ferros_kist::native::ferros_bundle));
     let policy = EggPolicy { for_signer: &|who| bundle.as_ref().filter(|_| who == &service).map(|b| (b.clone(), SERVICE_EGGS)) };
     let seed = Seed(c.to.clone().unwrap_or_else(|| SEED.to_string()));
     let doc = fgtw::client::pb_service_doc(&service, &label, c.of).unwrap_or_else(|e| fail(e));
