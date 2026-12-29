@@ -71,6 +71,24 @@ Today: a no_std payload's stack is 64 KiB at the arc's top (process.rs:9419 `STA
 - **ferros_rt:** the main thread runs on the entry stack (no 1 MiB from the heap), threads ask the kernel for a reach (a new SYS_ARC op) instead of a heap block, and the guard page under each (`ARC_GUARD`, crates/rt/src/thread.rs:28) becomes the reach's end. std's `stack_size` is then a hint the kernel ignores.
 - **The one refusal that cannot be an answer:** a stack page touched when the pool is empty. The thread's process ends with "stack: the device is out of memory", named on the console and in the flash log. Every other "out" is a call's answer (0.5).
 
+### 0.4a Until step 6: a guard under every thread stack a payload makes (proposal, 2026-12-29; the owner: "Needs designed, yes.")
+
+What happened: the map's stower thread ran 8 KiB under its 2^14 stack on the Pro (2026-12-29) and wrote over the people thread's stack, which lay directly below it in .data. The map ended later, in the people thread, on a read thru address 3. Nothing pointed at the thread that overran.
+
+What is there today:
+- A no_std payload's threads run on arrays in .data that the payload sizes by hand, laid end to end: 99 `ferros_sys::thread_spawn` calls in 28 programs (the map 19, the display 14, ahau 8). Each size is a fixed size with no proof, and an overrun lands in the next thread's stack or the next static.
+- A std process's threads already have a guard page each (ferros_rt, SYS_ARC `ARC_GUARD`, 2026-11-14), which is how Photon's overrun of that day was caught. The no_std payloads never got it.
+- The real answer is 0.4 above, decided and unbuilt (step 6): a stack is a reach mapped as it is touched, so no payload names a stack's size at all.
+
+The proposal, three steps, each on its own:
+0. **`ferros_sys::thread_spawn` guards the stack it is given.** The first whole 4 KiB page at or above the array's base is made kernel-only (`ARC_GUARD`), so a thread that runs past its end faults there, at once, named on the console ("FAULT" and the guard's line), where today it corrupts its neighbour. No payload's source changes. Cost: up to two pages of each stack (the page, and what lies under it to the page boundary); a stack of 2^12 (the display's facts thread) has no whole page to give and is first made 2^13. A kernel that refuses the op leaves the stack as it is today. Sizes stay fixed sizes: this step turns a silent overrun into a loud one, it removes no ceiling.
+1. **Each program's stacks measured, and the gate keeps them so.** The tool written for the map's fault (objdump of the image, every function's frame, the deepest chain of direct calls from each thread's entry) run over every payload at build, in Rust under tools/, failing the build when a chain is past its stack less the guard. Calls thru a pointer are outside the sum, which is why step 0 comes first.
+2. **Step 6 itself**, the kernel's: reaches for a no_std payload's threads too, `thread_spawn` taking no array, and every `*_STACK` static deleted. This is where the fixed sizes end.
+
+Measured so far (direct calls, the images of 2026-12-29): the map's stower 24352 bytes against 2^14 (fixed, 2^16 now), every other map thread under its stack; the display's deepest are its console worker (73920 of 2^18), a publish worker (26000 of 2^15, 6.8 KiB to spare) and the wallpaper loader (19792 of 2^18).
+
+For the owner: whether step 0 goes in now (it touches every payload's threads at once, so it goes on a device as one build and is watched for a fault at a guard, each of which is a stack that was already overrunning or within a page of it); and whether step 6 moves up the order of "Steps" below.
+
 ### 0.5 Running out: a refusal, said plainly
 
 No frame is ever mapped on first touch except a stack's page: every heap frame is taken at a grow, so "out" shows at an allocation call, which can be refused.
