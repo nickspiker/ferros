@@ -574,3 +574,19 @@ fn the_fill_is_announced_before_the_first_byte_and_only_for_a_kernel_that_fits()
     assert_eq!(result, Err(Halt::Kernel(Which::Before, Fail::Destination)));
     assert!(!seen.0.iter().any(|e| matches!(e, Event::Filling(..))));
 }
+
+/// A woven vault's spine entry (manifestus `SpineEntry::woven`: the tract in one copy with row and column parity) is the same schema with one more field, a boolean the seed steps over: the seed reads from it exactly what it reads from the entry without it.
+/// The seed knows nothing of the profile and needs nothing of it: it reads the root ring, the spine and the kernels' furrows, which a woven vault keeps twice.
+#[test]
+fn the_seed_reads_a_woven_vaults_entry_as_any_other() {
+    let (v, a, _b, _kp, _k0, _k1) = two_kernels(4096);
+    let plain = SpineEntry::decode(&a.peek(head_block(&v))).unwrap();
+    assert!(!plain.woven);
+    let woven = SpineEntry { woven: true, tract_blocks: plain.tract_blocks & !(manifestus::parity::SPAN - 1), ..plain.clone() };
+    let plain = SpineEntry { tract_blocks: woven.tract_blocks, ..plain };
+    let (p, w) = (plain.encode(), woven.encode());
+    assert!(p != w && SpineEntry::decode(&w).unwrap().woven);
+    let (sp, sw) = (ferros_seedcore::spine(&p).unwrap(), ferros_seedcore::spine(&w).unwrap());
+    assert_eq!(sp, sw);
+    assert!(sw.active.is_some() && sw.before.is_some());
+}
