@@ -18,6 +18,8 @@ mod odt;
 mod fw;
 mod mem;
 
+extern crate alloc;
+
 use core::fmt::Write;
 use ferros_sys::{cap, console, exit, freq, now, window};
 use mem::{rd32, wr32, wr64, Mem, Table, PAGE};
@@ -271,9 +273,24 @@ impl Shared {
     }
 }
 
+/// The heap's ceiling in the image header: what the device holds (ferros_sys::HEAP_DEVICE, docs/NO-CEILINGS.md step 3), refused only when the device is out. Addresses only: the kernel maps the start at spawn and the rest as the heap grows.
+const HEAP_CEILING: usize = ferros_sys::HEAP_DEVICE;
+/// The heap the kernel maps at spawn, as a log2: 1 << 20, far over what a deck of squares and a request of their frames take (a square's head is 24 bytes and a frame 8).
+const HEAP_START_LOG2: usize = 20;
+
+unsafe extern "C" {
+    /// The end of .bss (payload.ld): the heap starts there, in the zeroed tail the kernel maps after it.
+    static __bss_end: u8;
+}
+
+/// The heap (2026-12-29, squares carved as asked): a request is as long as the frames its stamp lists and a slot keeps as many squares as its client views, so neither has a fixed array.
+#[global_allocator]
+static ALLOC: ferros_heap::ArcHeap<ferros_heap::Kernel> = ferros_heap::ArcHeap::new(ferros_heap::Kernel);
+
 #[unsafe(no_mangle)]
 pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     unsafe { ferros_sys::relocate() };
+    unsafe { ALLOC.init((&raw const __bss_end) as usize, input as usize, input_len as usize) };
     let regs = ferros_sys::dma(cap(grants, S_REGS)) as usize;
     let base = ferros_sys::dma(cap(grants, S_MEM)) as usize;
     let g = Gpu { regs, grants, f: freq() };
@@ -1240,4 +1257,4 @@ fn alloc_free_fmt(g: u32, a: u32, b: u32) -> Tail {
 }
 
 // The entry and its image header (ferros_sys::entry!: the kernel sizes the arc from the image and its .bss).
-ferros_sys::entry!(payload_main);
+ferros_sys::entry!(payload_main, grows HEAP_CEILING, starts HEAP_START_LOG2);

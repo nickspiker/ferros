@@ -74,8 +74,10 @@ const CALL_STAMPS: usize = 0x278;
 const BLOCK_RO: u64 = 0x4C1;
 /// The display's read-only windows' frames a slot keeps (`Slot::ro_frames`): every surface slot's 16.
 const RO_FRAMES: usize = ferros_sys::SURFACE_SLOTS * ferros_sys::gpu::SURFACE_FRAMES;
-/// The most puck frames a view names: every slot full (the kernel's pucks' window, one GiB).
-const PK_FRAMES: usize = ferros_sys::PUCK_SLOTS * ferros_sys::gpu::PUCK_FRAMES;
+/// A square as a slot keeps it to make its tables again: its head from the stamp and its frames' physical addresses.
+type Squares = alloc::vec::Vec<(ferros_sys::squares::Viewed, alloc::vec::Vec<u64>)>;
+/// The level-0 entries the squares' window may lie under in a client's space: from `squares::GPU_BASE` (2^42, entry 8) to 2^47. A client's own memory as entry 0 is: made again with each new tree (`tables`), never copied from the old root (`remake`), freed with it (`client_free`).
+const SQUARE_ENTRIES: core::ops::Range<usize> = (ferros_sys::squares::GPU_BASE >> 39) as usize..256;
 /// The display's slot (GPU-COMPOSE.md 2.4, 2026-11-21): slot 0 (group 0, address space 1, doorbell 1) is the display's alone and never given to another client, so no number of kists can take the compositor's GPU.
 const DISPLAY_SLOT: usize = 0;
 
@@ -154,10 +156,10 @@ struct Slot {
     phases: (u64, u64),
     ro: u32,
     ro_frames: [u64; RO_FRAMES],
-    /// The pucks' squares it composes (docs/PUCK-LAYERS.md, 2026-12-09): the slots (`pk`), each one's frame count, and their frames in slot order, read-only from `PUCKS_VA`.
-    pk: u32,
-    pk_n: [u8; ferros_sys::PUCK_SLOTS],
-    pk_frames: [u64; PK_FRAMES],
+    /// The squares the display composes (docs/PUCK-LAYERS.md; carved as asked since 2026-12-29), read-only at `squares::GPU_BASE` plus each one's place, as its last stamp listed them: as many as it views.
+    squares: Squares,
+    /// The client's own squares, which its GPU jobs write (an orb's): read-write at the same addresses.
+    own: Squares,
     /// Its client asked to run as a kist runs (op 7, a measure: a client may only give up its standing), until the slot is given to another client.
     demoted: bool,
     /// A job of its client's was refused for the resource table it named, and the console has said so (once a client: the record's status tells the client each time).
@@ -187,7 +189,7 @@ struct Slot {
 }
 
 impl Slot {
-    const EMPTY: Slot = Slot { mem: SlotMem { susp_va: 0, uio_va: 0, uio: 0 }, ring: 0, desc: 0, flag: 0, regions: [(0, 0); ferros_sys::gpu::REGIONS], nregions: 0, frames: [0; ferros_sys::gpu::FRAMES], nframes: 0, camera: false, camera_cached: true, cached: Cached::COHERENT, root: 0, stale: false, dirty: false, insert: 0, client: None, block: (0, 0), kist: false, display: false, phases: (0, 0), ro: 0, ro_frames: [0; RO_FRAMES], pk: 0, pk_n: [0; ferros_sys::PUCK_SLOTS], pk_frames: [0; PK_FRAMES], demoted: false, table_said: false, prio: 0, turn: 0, used: 0, running: false, kernels: 0, kfree: 0, klive: 0, code_next: KCODE_VA, call_pages: 0, queue: None, seq: 1, flight: [Flight { seq: 0, job: 0, refused: false, submitted: 0 }; FLIGHT], head: 0, len: 0, head_since: 0 };
+    const EMPTY: Slot = Slot { mem: SlotMem { susp_va: 0, uio_va: 0, uio: 0 }, ring: 0, desc: 0, flag: 0, regions: [(0, 0); ferros_sys::gpu::REGIONS], nregions: 0, frames: [0; ferros_sys::gpu::FRAMES], nframes: 0, camera: false, camera_cached: true, cached: Cached::COHERENT, root: 0, stale: false, dirty: false, insert: 0, client: None, block: (0, 0), kist: false, display: false, phases: (0, 0), ro: 0, ro_frames: [0; RO_FRAMES], squares: alloc::vec::Vec::new(), own: alloc::vec::Vec::new(), demoted: false, table_said: false, prio: 0, turn: 0, used: 0, running: false, kernels: 0, kfree: 0, klive: 0, code_next: KCODE_VA, call_pages: 0, queue: None, seq: 1, flight: [Flight { seq: 0, job: 0, refused: false, submitted: 0 }; FLIGHT], head: 0, len: 0, head_since: 0 };
 }
 
 struct State {
@@ -1053,27 +1055,22 @@ fn bind(s: &Svc, sl: &mut Slot, k: usize, stamp: &Stamp, bbase: u64, bsize: u64)
             }
         }
     }
-    // The pucks' squares (bit 5): their frames as the stamp lists them, each slot no more than its addresses hold (`Stamp::read` refused any other).
-    sl.pk = v.map_or(0, |v| v.pk);
-    sl.pk_n = v.map_or([0; ferros_sys::PUCK_SLOTS], |v| v.pk_n);
-    let mut at = 0;
-    for j in 0..ferros_sys::PUCK_SLOTS {
-        if let Some(v) = v.filter(|v| v.pk >> j & 1 == 1) {
-            for pa in v.puck_frames_of(j) {
-                sl.pk_frames[at] = pa;
-                at += 1;
-            }
-        }
-    }
+    // The squares (bits 6 and 7): the display's and the client's own, heads and frames as the stamp lists them (`Stamp::read` refused a section cut short).
+    let keep = |v: ferros_sys::squares::View| -> Squares { v.iter().map(|(h, f)| (h, f.collect())).collect() };
+    sl.squares = v.map_or(alloc::vec::Vec::new(), |v| keep(v.squares));
+    sl.own = keep(stamp.own);
     remake(s, sl, k, true, false)
 }
 
-/// The tables of a root's entry 0 (a client's own memory) and the root back to the room; the service's own region, which the root's other entries name, is not touched. Under the lock.
+/// The tables of a root's entry 0 and of the squares' entries (a client's own memory) and the root back to the room; the service's own region, which the root's other entries name, is not touched. Under the lock.
 fn client_free(s: &Svc, root: usize) {
     let (room, mut src) = room(s);
-    let e = rd64(root);
-    if e & 3 == 3 {
-        q::room::free_tree(room, &mut src, (e & 0x0000_FFFF_FFFF_F000) as usize, 1, false);
+    // Entry 0, and the squares' entries: the client's own memory, made with this root.
+    for i in core::iter::once(0).chain(SQUARE_ENTRIES) {
+        let e = rd64(root + 8 * i);
+        if e & 3 == 3 {
+            q::room::free_tree(room, &mut src, (e & 0x0000_FFFF_FFFF_F000) as usize, 1, false);
+        }
     }
     room.free(&mut src, root);
 }
@@ -1104,7 +1101,8 @@ fn remake(s: &Svc, sl: &mut Slot, k: usize, camera: bool, always: bool) -> Optio
     let root = root.unwrap();
     let old = sl.root;
     if old != 0 {
-        for i in 1..512 {
+        // The service's own region. Not the squares' entries: `tables` made those under the new root.
+        for i in (1..512).filter(|i| !SQUARE_ENTRIES.contains(i)) {
             wr64(root + 8 * i, rd64(old + 8 * i));
         }
     }
@@ -1158,9 +1156,6 @@ fn tables(s: &Svc, sl: &mut Slot, root: usize, camera: bool) -> bool {
                     ok = ok && put(CAMERA_VA + off, pa, 0, BLOCK_RO | if sl.camera_cached { 0 } else { NC } | NX);
                     sl.camera = true;
                 }
-            } else if ferros_sys::gpu::is_puck(b, sz) {
-                // Its own puck slot's square (2026-12-29, an orb its job draws and the display samples where it lies): read-write and never executable, at the address the display's view reads the slot at, in 2 MiB blocks from the slot's start; coherent, as the display's view of it is.
-                ok = ok && put(ferros_sys::gpu::PUCKS_VA + (b - ferros_sys::PUCKS_WINDOW) + off, pa, 0, BLOCK_RW | COHERENT | NX);
             } else if s.surfaces_ok {
                 // Its surface slot: the region lies in the surfaces' window (`in_window`, neither a block nor the camera), so under `SURFACE_SLOTS`.
                 let k = ((b - ferros_sys::SURFACES_WINDOW) / ferros_sys::SURFACE_BYTES as u64) as usize;
@@ -1189,17 +1184,17 @@ fn tables(s: &Svc, sl: &mut Slot, root: usize, camera: bool) -> bool {
                 at += 1;
             }
         }
-        // Each puck's square it composes, read-only and never executable at its place from `PUCKS_VA`, frame by frame from the slot's start, in 2 MiB blocks; coherent, as a window is: the puck writes it thru the CPU's caches.
-        let mut at = 0;
-        for j in 0..ferros_sys::PUCK_SLOTS {
-            if sl.pk >> j & 1 == 0 {
-                continue;
+        // Each square it composes, read-only and never executable at its place from `squares::GPU_BASE`, frame by frame in 2 MiB blocks; coherent, as a window is: the puck writes it thru the CPU's caches.
+        for (h, frames) in &sl.squares {
+            for (b, &pa) in frames.iter().enumerate() {
+                ok = ok && put(h.gpu_va() + b as u64 * ferros_sys::gpu::FRAME, pa as usize, 0, BLOCK_RO | COHERENT | NX);
             }
-            let base = ferros_sys::gpu::PUCKS_VA + (j * ferros_sys::PUCK_BYTES) as u64;
-            for b in 0..sl.pk_n[j] as usize {
-                ok = ok && put(base + b as u64 * ferros_sys::gpu::FRAME, sl.pk_frames[at] as usize, 0, BLOCK_RO | COHERENT | NX);
-                at += 1;
-            }
+        }
+    }
+    // The client's own squares (2026-12-29, an orb its job draws and the display samples where it lies): read-write and never executable, at the addresses the display's view reads them at; coherent, as the display's view of them is.
+    for (h, frames) in &sl.own {
+        for (b, &pa) in frames.iter().enumerate() {
+            ok = ok && put(h.gpu_va() + b as u64 * ferros_sys::gpu::FRAME, pa as usize, 0, BLOCK_RW | COHERENT | NX);
         }
     }
     ok
@@ -1398,10 +1393,15 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
     ferros_sys::thread_spawn(camera_watch, unsafe { &mut *(&raw mut CAMERA_STACK) }, 0);
     say!(grants, "gpu: a client's tables, code and kernels are pages of frames asked of the kernel as they are needed (gpu-mem holds A#{} KiB: the firmware, the MCU's tables, each slot's stream)\n", m.used() >> 10);
     say!(grants, "gpu: serving `gpu`, a group and an address space a client ({} at once), calls and queues: the arena {} ({} MiB), the surfaces {}, the clock {}\n", SLOTS, if arena_ok { "granted" } else { "not granted" }, arena_bytes >> 20, if surfaces_ok { "fenced in" } else { "not granted" }, if clock_ok { "by the queues (gpu-clock)" } else { "the kernel's (no gpu-clock grant)" });
-    let mut msg = [0u8; 1 << 13];
+    // The request's buffer: 8 KiB to begin with, grown to a message's length when one is longer (`recv_long` leaves it first in the queue), since a stamp lists every frame of every square its caller views.
+    let mut msg = alloc::vec![0u8; 1 << 13];
     let mut token = [0u8; 32];
     loop {
-        let n = ferros_sys::recv(cap(grants, S_GPU), &mut msg, &mut token, false);
+        let n = ferros_sys::recv_long(cap(grants, S_GPU), &mut msg, &mut token, false);
+        if let Some(len) = ferros_sys::too_long(n) {
+            msg.resize(len, 0);
+            continue;
+        }
         if n == ferros_sys::NOTHING || n == 0 {
             continue;
         }
@@ -1648,14 +1648,14 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
                         remake(s, &mut st.slots[k], k, true, false)?;
                     }
                     let sl = &st.slots[k];
-                    Some((sl.camera, sl.display, sl.pk_n))
+                    let mapped: alloc::vec::Vec<ferros_sys::squares::Mapped> = sl.squares.iter().map(|(h, _)| ferros_sys::squares::Mapped { id: h.id, resizes: h.resizes, at: h.at }).collect();
+                    Some((sl.camera, sl.display, mapped))
                 });
                 match cam {
-                    // The display's (docs/PUCK-LAYERS.md "The frames a square needs", 2026-12-09): after the two bytes, each puck slot's frames its tables map, from the stamp they were made from; a deck job is no call and carries no stamp, so this is what its jobs read until the display's next call. A caller that asked two bytes gets two.
-                    Some((c, true, pk_n)) => {
-                        let mut r = [0u8; 2 + ferros_sys::PUCK_SLOTS];
-                        r[1] = c as u8;
-                        r[2..].copy_from_slice(&pk_n);
+                    // The display's (docs/PUCK-LAYERS.md "The frames a square needs"): after the two bytes, every square its tables map with the resize count and the place they were made from (ferros_squares `mapped_write`); a deck job is no call and carries no stamp, so this is what its jobs read until the display's next call.
+                    Some((c, true, mapped)) => {
+                        let mut r = alloc::vec![0u8, c as u8];
+                        ferros_sys::squares::mapped_write(&mapped, &mut r);
                         ferros_sys::reply(&token, &r)
                     }
                     Some((c, false, _)) => ferros_sys::reply(&token, &[0, c as u8]),

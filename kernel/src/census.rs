@@ -140,8 +140,8 @@ fn take() -> Census {
         own[fr as usize] = (Class::Gpu, None);
     }
     // The pucks' squares, and the frames of squares given back that the display's GPU view still names.
-    for s in unsafe { &*(&raw const PUCKS) }.iter().filter(|s| s.owner != 0) {
-        for &fr in &s.frames[..s.n] {
+    for s in unsafe { &*(&raw const SQUARES) }.iter() {
+        for &fr in &s.frames {
             own[fr as usize] = (Class::Puck, who(s.owner));
         }
     }

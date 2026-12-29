@@ -10,6 +10,10 @@ path = "src/main.rs"
 
 [dependencies]
 ferros_sys = { path = "../../crates/sys" }
+# The heap (2026-12-29: squares carved as asked): a request and a slot's squares are as long as the squares that live, so neither is a fixed array any more; grows from the kernel as it runs out (docs/NO-CEILINGS.md step 1).
+ferros_heap = { path = "../../crates/heap", features = ["process"] }
+# The squares' forms, with the writers: the answer to the display's view (`mapped_write`).
+ferros_squares = { path = "../../crates/squares", features = ["alloc"] }
 # The queue's layout and a job's command-stream words (docs/GPU-KISTS.md "The queue").
 ferros_gpuq = { path = "../../crates/gpuq" }
 libm = "0.2"

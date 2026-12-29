@@ -284,7 +284,7 @@ pub const MBOX_VA: (usize, usize) = (0x50_3000_0000, 0x50_3000_0000 + MBOXES * M
 pub const MBOX_VIEW_VA: (usize, usize) = (0x50_3200_0000, 0x50_3200_0000 + MBOXES * MIB2);
 /// How many mailboxes there are (ferros_mailbox `NAMES`).
 pub const MBOXES: usize = ferros_mailbox::NAMES.len();
-const _: () = assert!(MBOX_VA.0 >= SURF_VA.1 && MBOX_VA.1 <= MBOX_VIEW_VA.0 && MBOX_VIEW_VA.1 <= PUCK_VA.0 && MBOX_VA.0 / GIB == SURF_VA.0 / GIB && (MBOX_VIEW_VA.1 - 1) / GIB == SURF_VA.0 / GIB && MBOX_VA.0 % MIB2 == 0 && MBOX_VIEW_VA.0 % MIB2 == 0 && ferros_mailbox::BYTES == MIB2, "the mailboxes' windows: past the surfaces' slots in their GiB, a frame a mailbox");
+const _: () = assert!(MBOX_VA.0 >= SURF_VA.1 && MBOX_VA.1 <= MBOX_VIEW_VA.0 && MBOX_VA.0 / GIB == SURF_VA.0 / GIB && (MBOX_VIEW_VA.1 - 1) / GIB == SURF_VA.0 / GIB && MBOX_VA.0 % MIB2 == 0 && MBOX_VIEW_VA.0 % MIB2 == 0 && ferros_mailbox::BYTES == MIB2, "the mailboxes' windows: past the surfaces' slots in their GiB, a frame a mailbox");
 
 /// Mailbox k's frame at `pa` in both windows: read-write at the writer's, read-only at the readers'. Then `surface_unmapped` over both.
 pub fn mbox_map(k: usize, pa: usize) {
@@ -293,20 +293,112 @@ pub fn mbox_map(k: usize, pa: usize) {
     t[((MBOX_VIEW_VA.0 + k * MIB2) / MIB2) % 512] = pool(vhe(), pa, BLOCK) | UXN | AP_RO;
 }
 
-/// A puck's square (docs/PUCKS.md, 2026-11-18; owner: "supplying a diameter and having the kist return a square vector in sixteen bit that ferros will trim and place"): addresses for two squares the size of the panel's width side by side (the Pro's 1344² at 8 bytes a pixel is 13.8 MiB each), so a puck draws its next square while the display reads the last; a power of two, so a masked puck reaches its slot thru a handle.
-/// Addresses only: a slot maps as many frames as its puck asked for (process.rs `puck_size`), from none to all 32.
-pub const PUCK_SIZE: usize = 64 << 20;
-/// How many pucks may hold a square at once: slots of the pucks' window (the deck's pucks, display puck.rs `N`).
-pub const PUCK_SLOTS: usize = 16;
-/// The pucks' window: `PUCK_SLOTS` slots of `PUCK_SIZE`, slot j at `PUCK_VA.0 + j * PUCK_SIZE`, the whole of the GiB above the surfaces', one level-2 table; every block maps a frame of its puck's or the blank frame (process.rs `blank_frame`) once the first square is given, so the display's read of a square whose puck just ended or shrank lands on nothing anyone owns.
-pub const PUCK_VA: (usize, usize) = (0x50_4000_0000, 0x50_4000_0000 + PUCK_SLOTS * PUCK_SIZE);
-const _: () = assert!(PUCK_SIZE.is_power_of_two() && PUCK_VA.0 % GIB == 0 && PUCK_VA.1 - PUCK_VA.0 == GIB && PUCK_VA.0 >= SURF_VA.1 && PUCK_VA.1 <= CAM_GIB, "the pucks' window: one GiB of its own, between the surfaces' and the camera's");
-static mut L2_PUCK: Table = Table([0; 512]);
+/// A square's place in the squares' window (`ferros_carve`): its class and which place of it.
+pub type SquarePlace = ferros_carve::Place;
 
-/// Point the pucks' window's 2 MiB block at `va` (inside `PUCK_VA`, 2 MiB aligned) at the frame at `pa`, mapped as a surface's frame is (Normal write-back, EL0 read/write, never executable). Call `surface_unmapped` over the blocks once they are written.
-pub fn puck_map(va: usize, pa: usize) {
-    let e = unsafe { &mut (*(&raw mut L2_PUCK)).0[(va - PUCK_VA.0) / MIB2] };
-    *e = pool(vhe(), pa, BLOCK) | UXN;
+/// The squares' window (docs/PUCK-LAYERS.md; owner, 2026-12-29: "Need to make slots. fixed sizes is a no go"): one run of the arcs' address space where every puck's square lies in a place carved to the frames it holds, in place of sixteen slots of 64 MiB.
+/// Its size is reckoned from this device's frame pool by ferros_carve's proof (under `4P * (log2(P) + 2)` frames of addresses, 624 GiB for husky's pool), rounded up to the power of two the windows' buddy gives, so no place is ever missing for a square whose frames the pool could give.
+/// Every 2 MiB block of a place that was ever given maps a frame of its square's or the blank frame, as a slot's did: a read of a square that just ended or moved lands on nothing anyone owns.
+struct Squares {
+    base: usize,
+    bytes: usize,
+    carver: ferros_carve::Carver,
+}
+static mut SQUARES: Option<Squares> = None;
+
+/// The window, made at its first use: None when the windows' space has no block that large (never on a 48-bit space that holds only arcs), said by the caller. Under the kernel lock.
+fn squares() -> Option<&'static mut Squares> {
+    let s = unsafe { &mut *(&raw mut SQUARES) };
+    if s.is_none() {
+        let carver = ferros_carve::Carver::new(crate::frames::total() as u64);
+        let bytes = (carver.frames() as usize * MIB2).next_power_of_two();
+        let base = crate::process::window_take(bytes)?;
+        *s = Some(Squares { base, bytes, carver });
+    }
+    s.as_mut()
+}
+
+/// The squares' window as (base, bytes), None when it could not be made. Under the kernel lock.
+pub fn squares_window() -> Option<(usize, usize)> {
+    squares().map(|s| (s.base, s.bytes))
+}
+
+/// The first address of place `p`. Only after a `square_carve` answered, so the window is there.
+pub fn square_va(p: SquarePlace) -> usize {
+    let s = squares().unwrap();
+    s.base + s.carver.at(p) as usize * MIB2
+}
+
+/// The frames of addresses place `p` has.
+pub fn square_room(p: SquarePlace) -> usize {
+    ferros_carve::Carver::room(p) as usize
+}
+
+/// Place `p` made ready: the tables its blocks walk thru, and every block of it the blank frame at `blank`. False when the pool has no frame for a table.
+fn square_ready(p: SquarePlace, blank: usize) -> bool {
+    let (va, len) = (square_va(p), square_room(p) * MIB2);
+    if !tables_ready(va, va + len) {
+        return false;
+    }
+    let mut a = va;
+    while a < va + len {
+        square_blank(a, blank);
+        a += MIB2;
+    }
+    surface_unmapped(va, len);
+    true
+}
+
+/// A place for a square that held no frame and now holds `frames` (at least one), every block of it the blank frame at `blank`, read-only, until the caller maps its frames (`square_map`). None when the window or a table for it could not be made: the frame pool's refusal, none of the carver's. Under the kernel lock.
+pub fn square_carve(frames: usize, blank: usize) -> Option<SquarePlace> {
+    let p = squares()?.carver.carve(frames as u64);
+    if !square_ready(p, blank) {
+        squares()?.carver.give(p);
+        return None;
+    }
+    Some(p)
+}
+
+/// The place of the square at `p` once it holds `frames` (at least one): `p` itself, or a new place made ready as `square_carve`'s when it grew past `p` or shrank to a quarter of it; `p` is then the carver's again, its blocks left as they are for the caller to point at the blank frame (`square_blank`). None as `square_carve`, the square then still at `p`. Under the kernel lock.
+pub fn square_resize(p: SquarePlace, frames: usize, blank: usize) -> Option<SquarePlace> {
+    let q = squares()?.carver.resize(p, frames as u64);
+    if q != p && !square_ready(q, blank) {
+        square_back(Some(p), q);
+        return None;
+    }
+    Some(q)
+}
+
+/// Place `p` back to the carver: its square holds no frame any more. Its blocks stay the blank frame. Under the kernel lock.
+pub fn square_give(p: SquarePlace) {
+    squares().unwrap().carver.give(p);
+}
+
+/// Point the squares' window's 2 MiB block at `va` (2 MiB aligned, inside a place made ready) at the frame at `pa`, mapped as a surface's frame is (Normal write-back, EL0 read/write, never executable). Call `surface_unmapped` over the blocks once they are written.
+pub fn square_map(va: usize, pa: usize) {
+    // A place made ready has its tables (`square_ready`): none here is a caller mapping outside its place, and fails loud.
+    let l2 = slot_l2(va).unwrap();
+    unsafe { (*(l2 as *mut [u64; 512]))[(va >> 21) & 511] = pool(vhe(), pa, BLOCK) | UXN };
+}
+
+/// The block at `va` the blank frame at `blank`, read-only: a read past a square's frames, or of a place its square left, reads zeros of nobody's, and a write there faults in the writer instead of landing in the one frame every such block shares.
+pub fn square_blank(va: usize, blank: usize) {
+    let l2 = slot_l2(va).unwrap();
+    unsafe { (*(l2 as *mut [u64; 512]))[(va >> 21) & 511] = pool(vhe(), blank, BLOCK) | UXN | AP_RO };
+}
+
+/// A place's taking undone, for a caller that could not finish what it took it for: `new` back to the carver, and `old` (the place the square had, given back by `square_resize` when it moved) taken again. Under the kernel lock, with nothing carved between.
+pub fn square_back(old: Option<SquarePlace>, new: SquarePlace) {
+    if old == Some(new) {
+        return;
+    }
+    let c = &mut squares().unwrap().carver;
+    c.give(new);
+    if let Some(p) = old {
+        // The last place its class gave back is the next it gives.
+        let again = c.carve(square_room(p) as u64);
+        assert!(again == p, "a place given back and taken again at once is the same place");
+    }
 }
 
 /// The camera's GiB (2026-11-15, owner: "full frame 1:1 ... integrating into the buffer"; docs/CAMERA.md "Modes, the bench and the slit"): the driver's window in its first half, the view in its second, one level-2 table of 2 MiB blocks, every one invalid until the driver asks.
@@ -573,8 +665,8 @@ pub fn enable() -> bool {
         (*(&raw mut L0)).0[0] = &raw const L1 as u64 | TABLE_OR_PAGE;
         // The surfaces' window: its level-2 table in place, every block invalid until the first surface is given out (`surface_map`).
         l1.0[SURF_VA.0 / GIB] = &raw const L2_SURF as u64 | TABLE_OR_PAGE;
-        // The pucks' window: its level-2 table in place, every block invalid until the first square is given out (`puck_map`).
-        l1.0[PUCK_VA.0 / GIB] = &raw const L2_PUCK as u64 | TABLE_OR_PAGE;
+        // The GiB the pucks' sixteen slots had until 2026-12-29 (G#50_4000_0000): nothing lives there now, and nothing is mapped there; the squares lie in a window of the arcs' space (`squares`).
+        l1.0[0x50_4000_0000 / GIB] = 0;
         // The camera's GiB: its level-2 table in place, every block invalid until the driver asks for its region (`cam_map`).
         l1.0[CAM_GIB / GIB] = &raw const L2_CAM as u64 | TABLE_OR_PAGE;
         // The GPU blocks' window: its GiBs' level-2 tables in place, every block invalid until a block is given out there (`gpub_map`).

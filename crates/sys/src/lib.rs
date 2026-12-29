@@ -1416,6 +1416,33 @@ pub mod gpu {
                 r == 2 && reply[0] == 0
             }
 
+            /// The bytes `view_squares` needs in `msg` for `surfaces` windows and `squares` squares.
+            pub const fn view_len(surfaces: usize, squares: usize) -> usize {
+                3 + 2 * surfaces + 4 + 8 * squares
+            }
+
+            /// `view`, and the squares the display composes named by id (2026-12-29, squares carved as asked; in place of `view_pucks`): op 5 as `[5][1][n][n × (surface slot, generation)]` then `squares::wanted_write`'s bytes (`[q u32][q × id u64]`), as many squares as there are.
+            /// The kernel stamps each named square whose holder lives with its place and frames, read-only (`View::squares`), and the service maps them at `squares::GPU_BASE` plus each place.
+            /// The answer lands in `reply`: `[0][the camera mapped u8]` then `squares::mapped_write`'s bytes, every square the service's tables now map with the resize count and the place they were made from; `[1][0]` when the service refuses.
+            /// Returns the call's own answer: the reply's length, ERR with no server receiving, or `TOO_LONG` with the whole length (`too_long`) when `reply` is shorter than the answer, for a caller to grow it and call again.
+            /// `msg` is the caller's scratch for the request, `view_len(surfaces.len(), squares.len())` bytes or more; a shorter one panics, the caller's own mistake.
+            pub fn view_squares(&self, surfaces: &[(u8, u8)], squares: &[u64], msg: &mut [u8], reply: &mut [u8]) -> u64 {
+                // WHY the min: the surfaces' list is the caller's; past the slots there is nothing to name.
+                let n = surfaces.len().min(super::super::SURFACE_SLOTS);
+                msg[..3].copy_from_slice(&[5, 1, n as u8]);
+                for (j, &(k, g)) in surfaces[..n].iter().enumerate() {
+                    msg[3 + 2 * j] = k;
+                    msg[4 + 2 * j] = g;
+                }
+                let at = 3 + 2 * n;
+                msg[at..at + 4].copy_from_slice(&(squares.len() as u32).to_le_bytes());
+                for (j, id) in squares.iter().enumerate() {
+                    msg[at + 4 + 8 * j..at + 12 + 8 * j].copy_from_slice(&id.to_le_bytes());
+                }
+                let len = at + 4 + 8 * squares.len();
+                super::super::svc(super::super::nr::CALL, self.service, super::super::off(msg.as_ptr()), len as u64, super::super::off(reply.as_mut_ptr()), reply.len() as u64 | super::super::CALL_LIVE | super::super::CALL_LONG)
+            }
+
             /// This client's memory declared cached or coherent on the GPU from the next job on (op 8, `super::cached`), and whether the service took it.
             pub fn cached(&self, c: &super::Cached) -> bool {
                 super::cached(self.service, c)

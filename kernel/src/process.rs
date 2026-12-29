@@ -1229,8 +1229,10 @@ pub enum Object {
     NewRegion(u8),
     /// A second surface to be, for a kist's GPU mailbox (GPU-KISTS.md 1.4): a spawn turns it into a free surface when the child already got its window's and another stays free for the next app's window; an empty slot otherwise.
     SpareSurface,
-    /// A puck's square to be (docs/PUCKS.md, 2026-11-18): a spawn turns it into a free slot of the pucks' window with no frames yet, the child's own (`Dma` of a `puck`, `puck_take`); it asks for its frames by SYS_DMA x1 = 6. Handed to a kist that declares `puck` in its surface's place.
+    /// A puck's square to be (docs/PUCKS.md, 2026-11-18): a spawn turns it into a square of its own holding no frame yet (`Square`, `puck_take`); it asks for its frames by SYS_DMA x1 = 6. Handed to a kist that declares `puck` in its surface's place.
     NewPuck,
+    /// A puck's square (2026-12-29: squares carved as asked): its id in the kernel's table (`SQUARES`), never used again, the holder's own.
+    Square(u64),
     /// Served by the kernel: a RAW clip's extent of the `clips` window (index into `EXTENT_GRANTS`), given by the vault process to the process whose extent it opened (SYS_BLOCK x1 bit 3), written and read by that process alone by block number within it (docs/RAW-VIDEO.md "The recorder": the clip's bytes go straight to the flash, not thru the vault process).
     Extent(usize),
     /// Served by the kernel, through the vault process: the hold (docs/STORE.md, 2026-11-19): items kept for the person in their items domain, of the kinds the holder's right names (`Process::items`), every call stamped with who calls and those kinds (`items_forward`), so the vault never takes a kist's word for what it may open.
@@ -1292,6 +1294,7 @@ fn mint(object: Object, rights: u32, epoch: u64) -> [u8; 32] {
         Object::NewRegion(n) => (23, n as u64),
         Object::SpareSurface => (24, 0),
         Object::NewPuck => (25, 0),
+        Object::Square(id) => (28, id),
         Object::Extent(i) => (26, i as u64),
         Object::Items => (27, 0),
     };
@@ -2056,6 +2059,8 @@ impl Process {
             // Nor a mailbox's view, read-only at EL2 as well (cachemap `mbox_map`); a reader names its sequence word to SYS_WAIT alone (`mbox_wait_word`).
             Object::Dma(i) if mbox_of(i).is_some_and(|m| m.1) => None,
             Object::Dma(i) if region(i).1 > 0 && a >= region(i).0 && end <= region(i).0 + region(i).1 => Some(a),
+            // Its own square, as far as its frames reach.
+            Object::Square(id) if square_region(id).1 > 0 && a >= square_region(id).0 && end <= square_region(id).0 + square_region(id).1 => Some(a),
             _ => None,
         })
     }
@@ -3312,9 +3317,6 @@ pub static DMA: &[Dma] = &[
     Dma { name: "display-sprites", base: crate::cachemap::DISPLAY_SPRITES.0, size: crate::cachemap::DISPLAY_SPRITES.1 - crate::cachemap::DISPLAY_SPRITES.0 },
     // The display's 16-bit canvas (cachemap DISPLAY_CANVAS): its back buffer.
     Dma { name: "display-canvas", base: crate::cachemap::DISPLAY_CANVAS.0, size: crate::cachemap::DISPLAY_CANVAS.1 - crate::cachemap::DISPLAY_CANVAS.0 },
-    // The pucks' squares (cachemap PUCK_VA, docs/PUCKS.md): each slot alone, a puck's own, handed at its launch in its surface's place (`puck_take`), its frames as it asks (SYS_DMA x1 = 6, `puck_ask`). Must stay consecutive and in order: `puck0() + j` is slot j. Never granted by name, only given. The display reads them by address (it holds the surfaces' window and runs native).
-    puck_slot(0), puck_slot(1), puck_slot(2), puck_slot(3), puck_slot(4), puck_slot(5), puck_slot(6), puck_slot(7),
-    puck_slot(8), puck_slot(9), puck_slot(10), puck_slot(11), puck_slot(12), puck_slot(13), puck_slot(14), puck_slot(15),
     // The mailboxes (cachemap MBOX_VA and MBOX_VIEW_VA, docs/KERNEL.md "Mailboxes", 2026-11-19): each one's writer's region (`gps-mailbox`, read-write), then each one's readers' view (`gps-view`, read-only), in ferros_mailbox's order, a frame of the pool behind both from the first ask (`mbox_frame`). Granted by name, or a view opened with a proof (SYS_MAILBOX). Must stay consecutive and in order: `mbox0() + k` is mailbox k's writer's region, `mbox0() + MBOXES + k` its view.
     mbox_slot(0, false), mbox_slot(1, false), mbox_slot(2, false), mbox_slot(3, false), mbox_slot(4, false), mbox_slot(5, false), mbox_slot(6, false),
     mbox_slot(0, true), mbox_slot(1, true), mbox_slot(2, true), mbox_slot(3, true), mbox_slot(4, true), mbox_slot(5, true), mbox_slot(6, true),
@@ -3789,9 +3791,9 @@ pub fn gpu_refence() {
     for &f in unsafe { (*(&raw const GPU_OWN_DRAIN)).iter() } {
         crate::s2mpu::gpu_admit(crate::frames::pa(f as usize), true);
     }
-    // The squares GPU jobs write (`PuckSlot::gpu`), every frame each holds.
-    for s in unsafe { (*(&raw const PUCKS)).iter() }.filter(|s| s.gpu) {
-        for &f in &s.frames[..s.n] {
+    // The squares GPU jobs write (`Square::gpu`), every frame each holds.
+    for s in unsafe { (*(&raw const SQUARES)).iter() }.filter(|s| s.gpu) {
+        for &f in &s.frames {
             crate::s2mpu::gpu_admit(crate::frames::pa(f as usize), true);
         }
     }
@@ -4144,7 +4146,7 @@ fn gpu_cam_stamp(p: &Process) -> Option<((usize, usize), Vec<u64>)> {
 /// - The phases (`display-phases`, fixed memory), read-write, for the caller that holds them (the display alone): admitted to the GPU's fence from its first stamp until its view is let go (`dv_drop`), so no other space can reach them (none maps them: the service maps a space from its stamp alone).
 /// - The windows it composes, read-only: the surface slots its last op 5 named with their generations (`named`), stamped while each is still held under that generation by a live owner (`gpu_stamp`). The display reads every surface on the CPU already; its GPU view is less (read-only, only what it composes).
 /// - A surface given back while a stamp named it (`viewed`) keeps its frames held and admitted (`held`) until the GPU service says the display's installed tables, made from a stamp at or after the last that named it, map it no more (SYS_DMA x1 = 10, `dv_settled`): then it is wiped back into the pool. So no compose job reads a frame that is someone else's by then (the proof: GPU-COMPOSE.md 2.2).
-/// - The pucks' squares it composes, read-only (docs/PUCK-LAYERS.md, 2026-12-09): the puck slots op 5 named after its windows, with their generations, each stamped with the frames it holds while its puck lives under that generation, admitted thru the fence read-only from the first stamp that names them. A slot's frames change while its puck lives (`puck_size` grows and shrinks it), so a frame dropped while a stamp named its slot is held (`puck_held`, with the last stamp that named it) until a settle from a later stamp, whose tables were made without it (the service makes them again when a slot's frame count changes: its key carries it). The same rule as a surface's, frame by frame.
+/// - The pucks' squares it composes, read-only (docs/PUCK-LAYERS.md, 2026-12-09): the squares op 5 named by id after its windows, each stamped with its place and the frames it holds while its puck lives, admitted thru the fence read-only from the first stamp that names them. A square's frames change while its puck lives (`puck_size` grows and shrinks it), so a frame dropped while a stamp named its slot is held (`puck_held`, with the last stamp that named it) until a settle from a later stamp, whose tables were made without it (the service makes them again when a slot's frame count changes: its key carries it). The same rule as a surface's, frame by frame.
 /// Under the kernel lock.
 struct DispView {
     /// The display whose stamps carry the view (0: none since the last `dv_drop`).
@@ -4160,23 +4162,21 @@ struct DispView {
     /// The phases admitted to the GPU's fence.
     phases: bool,
     /// Each puck slot's generation as the last op 5 named it, 0 not named; the last stamp that named each; the slots some stamp named and no settle has said gone; the frames given back while viewed, each with the last stamp that named its slot, held and admitted until a settle from a later stamp.
-    pucks: [u8; PUCK_SLOTS],
-    puck_last: [u64; PUCK_SLOTS],
-    pucks_viewed: u32,
+    pucks: Vec<u64>,
     puck_held: Vec<(u32, u64)>,
     /// Its display ended (or the GPU service did) with GPU work that may still run: what stamps up to `end_seq` named goes at the service's next request (`gpu_drained`) once `end_epoch` holds no GPU work, or at the service's letting go of `end_epoch` (`gpu_released`; 0 for the service's own end).
     ending: bool,
     end_seq: u64,
     end_epoch: u64,
 }
-static mut DV: DispView = DispView { epoch: 0, named: [0; SURFACE_SLOTS], seq: 0, last: [0; SURFACE_SLOTS], viewed: 0, held: 0, phases: false, pucks: [0; PUCK_SLOTS], puck_last: [0; PUCK_SLOTS], pucks_viewed: 0, puck_held: Vec::new(), ending: false, end_seq: 0, end_epoch: 0 };
+static mut DV: DispView = DispView { epoch: 0, named: [0; SURFACE_SLOTS], seq: 0, last: [0; SURFACE_SLOTS], viewed: 0, held: 0, phases: false, pucks: Vec::new(), puck_held: Vec::new(), ending: false, end_seq: 0, end_epoch: 0 };
 
 /// The held puck frames no table of the display's maps any more (`dv_settled`: those whose last naming stamp is before `seq`; `dv_drop`: at or before `upto`, given as `seq = upto + 1`), each shut out of the GPU's fence and given back to the pool, and every slot last named before `seq` no longer viewed. How many went. Under the lock.
 fn dv_pucks_settle(seq: u64) -> usize {
     let dv = unsafe { &mut *(&raw mut DV) };
-    for j in 0..PUCK_SLOTS {
-        if dv.puck_last[j] < seq {
-            dv.pucks_viewed &= !(1 << j);
+    for s in unsafe { (*(&raw mut SQUARES)).iter_mut() } {
+        if s.last < seq {
+            s.viewed = false;
         }
     }
     let gone: Vec<u32> = dv.puck_held.iter().filter(|h| h.1 < seq).map(|h| h.0).collect();
@@ -4237,7 +4237,7 @@ fn dv_drop(why: &str, upto: u64) {
     if none_since {
         dv.epoch = 0;
         dv.named = [0; SURFACE_SLOTS];
-        dv.pucks = [0; PUCK_SLOTS];
+        dv.pucks.clear();
         if dv.phases {
             dv.phases = false;
             dv_phases(false);
@@ -4286,7 +4286,7 @@ fn dv_settled(seq: u64, mask: u64) -> u64 {
 }
 
 /// The display's view for its GPU stamp (`gpu_stamp`), when `p` holds the phases: [0][seq u64][the phases' base u64][bytes u64][m u8][m × (slot, generation)][m × 16 frames] (ferros_sys::gpu `View`), and when any puck slot it named is shown, [q u8][q × (puck slot, generation, frames u8)][each one's frames u64 in slot order] after it (the second value true: the stamp's bit 5). An op 5 with a list (`[5][cached][n][n × (slot u8, generation u8)]`, then optionally `[q][q × (puck slot u8, generation u8)]`, ferros_sys `Queue::view`) names the windows and the pucks anew; every other call carries what the last one named, less what has gone since. The phases admitted to the GPU's fence at the first, a puck slot's frames read-only at the first stamp that names them. None for any other caller. Under the lock.
-fn dv_stamp(p: &Process, msg: &[u8]) -> Option<(Vec<u8>, bool)> {
+fn dv_stamp(p: &Process, msg: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let phases = p.cspace.iter().find_map(|c| match c.object {
         Object::Dma(i) if DMA[i].name == "display-phases" => Some(region(i)),
         _ => None,
@@ -4312,15 +4312,10 @@ fn dv_stamp(p: &Process, msg: &[u8]) -> Option<(Vec<u8>, bool)> {
         }
         // The pucks after the windows, when the list carries them (a display from before names none).
         // WHY the checks: the list is the caller's bytes, as the windows' above.
-        dv.pucks = [0; PUCK_SLOTS];
+        dv.pucks.clear();
         let at = 3 + 2 * msg[2] as usize;
-        if msg.len() > at && msg.len() >= at + 1 + 2 * msg[at] as usize {
-            for j in 0..msg[at] as usize {
-                let (k, g) = (msg[at + 1 + 2 * j] as usize, msg[at + 2 + 2 * j]);
-                if k < PUCK_SLOTS {
-                    dv.pucks[k] = g;
-                }
-            }
+        if let Some((ids, _)) = ferros_squares::wanted_read(&msg[at..]) {
+            dv.pucks.extend(ids);
         }
     }
     if !dv.phases {
@@ -4346,38 +4341,31 @@ fn dv_stamp(p: &Process, msg: &[u8]) -> Option<(Vec<u8>, bool)> {
             out.extend_from_slice(&(crate::frames::pa(fr as usize) as u64).to_le_bytes());
         }
     }
-    // The pucks' squares named and live under the generation named: each slot's frames as it holds them now, admitted read-only from here on.
-    let squares = unsafe { &mut *(&raw mut PUCKS) };
+    // The squares named whose holders live: each one's frames as it holds them now, at its place, admitted read-only from here on (ferros_squares `View`, flags bit 6).
     let kk = k();
     let live = |o: u64| o != 0 && kk.procs.iter().flatten().any(|q| q.epoch == o && !q.dying);
-    let named: Vec<usize> = (0..PUCK_SLOTS).filter(|&j| dv.pucks[j] != 0 && squares[j].generation == dv.pucks[j] && squares[j].n > 0 && live(squares[j].owner)).collect();
-    if named.is_empty() {
-        return Some((out, false));
-    }
+    let Some((base, _)) = crate::cachemap::squares_window() else { return Some((out, None)) };
+    let mut named: Vec<(ferros_squares::Viewed, Vec<u64>)> = Vec::new();
     let mut admit = false;
-    for &j in &named {
-        let s = &mut squares[j];
-        for b in s.admitted..s.n {
+    for s in unsafe { (*(&raw mut SQUARES)).iter_mut() } {
+        let Some(place) = s.place.filter(|_| dv.pucks.contains(&s.id) && live(s.owner)) else { continue };
+        for b in s.admitted..s.frames.len() {
             crate::s2mpu::gpu_admit_ro(crate::frames::pa(s.frames[b] as usize));
             admit = true;
         }
-        s.admitted = s.n;
+        s.admitted = s.frames.len();
+        s.viewed = true;
+        s.last = dv.seq;
+        let v = ferros_squares::Viewed { id: s.id, at: (crate::cachemap::square_va(place) - base) as u64, frames: s.frames.len() as u32, resizes: s.resizes };
+        named.push((v, s.frames.iter().map(|&f| crate::frames::pa(f as usize) as u64).collect()));
     }
     if admit {
         crate::s2mpu::gpu_sync();
     }
-    out.push(named.len() as u8);
-    for &j in &named {
-        out.extend_from_slice(&[j as u8, squares[j].generation, squares[j].n as u8]);
-        dv.pucks_viewed |= 1 << j;
-        dv.puck_last[j] = dv.seq;
-    }
-    for &j in &named {
-        for &fr in &squares[j].frames[..squares[j].n] {
-            out.extend_from_slice(&(crate::frames::pa(fr as usize) as u64).to_le_bytes());
-        }
-    }
-    Some((out, true))
+    let refs: Vec<(ferros_squares::Viewed, &[u64])> = named.iter().map(|(v, f)| (*v, f.as_slice())).collect();
+    let mut section = Vec::new();
+    ferros_squares::View::write(&refs, &mut section);
+    Some((out, Some(square_section(p.epoch, false, section))))
 }
 
 /// The view taken back (the driver's close, SYS_DMA x1 = 5; either end of it ending, `cam_free`; a new view given): every block of it the blank frame (still read-only, so a reader in a frame as it goes reads zeros of nobody's, process.rs `blank_frame`), every TLB told, then the holder's capability gone, so SYS_DMA on its token answers ERR. Under the lock.
@@ -4715,92 +4703,110 @@ fn blocks_report(s: &mut alloc::string::String) {
     let _ = core::fmt::Write::write_fmt(s, format_args!("gpu blocks: A#{n} of A#{GPU_BLOCK_SLOTS} held, A#{} MiB, the most a block A#{} MiB\n", bytes >> 20, crate::cachemap::GPU_BLOCK_MOST >> 20));
 }
 
-/// The pucks' squares (docs/PUCKS.md, 2026-11-18): a slot of the pucks' window per puck, handed at its launch in its surface's place, its frames taken as the puck asks for them (SYS_DMA x1 = 6, `puck_ask`) and given back as it asks for fewer or ends.
-pub const PUCK_SLOTS: usize = crate::cachemap::PUCK_SLOTS;
-const _: () = assert!(PUCK_SLOTS == 16, "the DMA table lists sixteen puck slots");
-/// The most frames behind one square: its slot's addresses.
-const PUCK_FRAMES: usize = crate::cachemap::PUCK_SIZE / crate::frames::FRAME;
-fn puck0() -> usize {
-    DMA.iter().position(|r| r.name == "puck").unwrap()
-}
-/// Slot j of the pucks' window as a DMA region (`DMA`): its addresses whole, whatever frames are behind them, so a masked puck's handle spans the slot from its launch (`handle_of`); what it holds is `PuckSlot::n`.
-const fn puck_slot(j: usize) -> Dma {
-    Dma { name: "puck", base: crate::cachemap::PUCK_VA.0 + j * crate::cachemap::PUCK_SIZE, size: crate::cachemap::PUCK_SIZE }
-}
-
-/// A slot of the pucks' window: whose (a process epoch, 0 free), its generation (1 to 15, new at each hand-out, as a surface slot's), the frames it holds from its start, and how many of those from the start are admitted thru the GPU's fence read-only (`admitted`: a display's GPU view named them, `dv_stamp`; docs/PUCK-LAYERS.md "How the GPU reaches a kist's memory").
-#[derive(Clone, Copy)]
-struct PuckSlot {
+/// The pucks' squares (docs/PUCKS.md, 2026-11-18; carved as asked since 2026-12-29, owner: "Need to make slots. fixed sizes is a no go"): a square is a run of the pool's frames at a place of the squares' window (cachemap `square_carve`), given to a puck at its launch holding nothing, its frames taken as the puck asks for them (SYS_DMA x1 = 6, `puck_ask`) and given back as it asks for fewer or ends.
+/// There is no count of squares and no size of one: as many as the processes that ask, each as large as the pool can give.
+/// Its name is `id`, counted from 1 and never used again (ferros_squares): a relaunched puck's square is another id, so nothing read under an old id is ever another square's.
+struct Square {
+    id: u64,
+    /// Whose (a process epoch), 0 once its holder ended and only its GPU work keeps it (`drain`).
     owner: u64,
-    generation: u8,
-    n: usize,
-    frames: [u32; PUCK_FRAMES],
+    /// Where it lies, None while it holds no frame (a square holding nothing has no place).
+    place: Option<crate::cachemap::SquarePlace>,
+    /// The frames it holds, in order from its place's start.
+    frames: Vec<u32>,
+    /// How many of those from the start are admitted thru the GPU's fence (read-only for the display's view, `dv_stamp`; read-write for a holder whose GPU jobs write it, `gpu`).
     admitted: usize,
-    /// Its holder's GPU jobs write it (2026-12-29, an orb's square: docs/PUCK-LAYERS.md; set at its holder's first stamp on `gpu`, `gpu_stamp`): every frame it holds is admitted thru the GPU's fence read-write (`admitted == n`), it only grows while its holder lives (`puck_ask`), and its frames wait out its holder's GPU work at its end (`PUCK_DRAINING`), as a surface's do.
+    /// Its holder's GPU jobs write it (2026-12-29, an orb's square: docs/PUCK-LAYERS.md; set at its holder's first stamp on `gpu`, `gpu_stamp`): every frame it holds is admitted thru the GPU's fence read-write (`admitted == frames.len()`), it only grows while its holder lives (`puck_ask`), and its frames wait out its holder's GPU work at its end (`drain`).
     /// The reason for all three: the holder's GPU tables map the frames writable, and the kernel knows no moment they stop doing so before the GPU service has ended its work.
     gpu: bool,
-    /// Counts every change of its frames (`puck_resize`), wrapping, in the stamp on its puck's calls (`puck_stamp`): the display's GPU tables map a slot's frames as the kernel stamped them at the display's last call, so a square handed over after a change is read by the GPU only once a later stamp carried it (display puck.rs `due`).
-    resizes: u16,
+    /// Counts every change of its frames or its place (`puck_resize`), wrapping, in the stamp on its puck's calls (`puck_stamp`) and in the display's view: the display's GPU tables map a square as the kernel stamped it at the display's last call, so a square handed over after a change is read by the GPU only once a later stamp carried it.
+    resizes: u32,
+    /// The epoch of its ended holder while that holder's GPU work is on the GPU or held by the service (`gpu_drain`), 0 otherwise: its frames kept until that work is over (`puck_drained`), as `SURF_DRAINING` for a surface.
+    drain: u64,
+    /// Some stamp of the display's view named it and no settle has said its tables are gone (`dv_pucks_settle`); the last such stamp.
+    viewed: bool,
+    last: u64,
 }
-/// Every slot. Under the kernel lock.
-static mut PUCKS: [PuckSlot; PUCK_SLOTS] = [PuckSlot { owner: 0, generation: 0, n: 0, frames: [0; PUCK_FRAMES], admitted: 0, gpu: false, resizes: 0 }; PUCK_SLOTS];
-/// Squares (bit j) whose holder ended while its GPU work was on the GPU or held by the service (`gpu_drain`): their frames kept and the slot not given out again until that work is over (`gpu_drained`, `gpu_hold`'s letting go), as `SURF_DRAINING` for a surface. Under the kernel lock.
-static mut PUCK_DRAINING: u32 = 0;
-static mut PUCK_DRAIN_EPOCH: [u64; PUCK_SLOTS] = [0; PUCK_SLOTS];
-const _: () = assert!(PUCK_SLOTS <= 32, "a bit a puck slot in the draining word");
-/// A slot's frame count travels in the display's view as a byte (`dv_stamp`): the slot's own addresses bound it.
-const _: () = assert!(PUCK_FRAMES < 1 << 8, "a puck slot's frames fit the view's byte");
-/// The squares' bell word as last rung (`BELL_PUCKS`): bits 4j to 4j + 3 slot j's generation while its puck lives, 0 for a slot nobody holds.
-static PUCKS_LIVE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Every square. Under the kernel lock.
+static mut SQUARES: Vec<Square> = Vec::new();
+/// The next square's id. Under the kernel lock.
+static mut SQUARE_NEXT: u64 = 1;
+/// The squares' bell word (`BELL_PUCKS`): how many times the set of squares whose holders live has changed. The display reads the set itself when it rings (`squares_list`).
+static SQUARES_CHANGES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The ids of that set as last rung. Under the kernel lock.
+static mut SQUARES_RUNG: Vec<u64> = Vec::new();
 
-/// Give the process with `epoch` a square: the first free slot, no frames yet, every block of it mapping the blank frame (a read of the display's before the puck asks for frames, or after it gives them back, lands on nothing anyone owns). Under the lock.
-fn puck_take(epoch: u64) -> Result<usize, &'static str> {
-    let slots = unsafe { &mut *(&raw mut PUCKS) };
-    let draining = unsafe { PUCK_DRAINING };
-    let j = (0..PUCK_SLOTS).find(|&j| slots[j].owner == 0 && draining >> j & 1 == 0).ok_or("no free puck square (all sixteen are in use)")?;
-    let blank = crate::frames::pa(blank_frame().ok_or("the frame pool has no free frame")?);
-    let va = DMA[puck0() + j].base;
-    for b in 0..PUCK_FRAMES {
-        crate::cachemap::puck_map(va + b * crate::frames::FRAME, blank);
+/// The square named `id`. Under the lock.
+fn square(id: u64) -> Option<&'static mut Square> {
+    unsafe { (*(&raw mut SQUARES)).iter_mut().find(|s| s.id == id) }
+}
+
+/// A square's addresses as its holder has them: its place's first address and the bytes of frames it holds; (0, 0) while it holds none.
+fn square_region(id: u64) -> (usize, usize) {
+    match square(id) {
+        Some(Square { place: Some(p), frames, .. }) => (crate::cachemap::square_va(*p), frames.len() * crate::frames::FRAME),
+        _ => (0, 0),
     }
-    crate::cachemap::surface_unmapped(va, crate::cachemap::PUCK_SIZE);
-    let s = &mut slots[j];
-    s.generation = s.generation % 15 + 1;
-    s.owner = epoch;
-    s.n = 0;
-    s.admitted = 0;
-    s.gpu = false;
-    pucks_ring();
-    Ok(j)
 }
 
-/// Slot j's square resized to `want` frames: the frames it lacks from the top of the pool (zeroed as they are taken), or those past `want` back to the pool (the blank frame mapped where they were, every core told, then each wiped as it goes back). Under the lock.
-fn puck_resize(j: usize, want: usize) -> Result<(), &'static str> {
-    let s = unsafe { &mut (*(&raw mut PUCKS))[j] };
-    let va = DMA[puck0() + j].base;
-    if want > s.n {
+/// Give the process with `epoch` a square: a new id, no frame and no place yet. The blank frame is made here (every block of a place maps it until a frame of the square's does). Under the lock.
+fn puck_take(epoch: u64) -> Result<u64, &'static str> {
+    blank_frame().ok_or("the frame pool has no free frame")?;
+    let id = unsafe {
+        let id = SQUARE_NEXT;
+        SQUARE_NEXT += 1;
+        id
+    };
+    unsafe { (*(&raw mut SQUARES)).push(Square { id, owner: epoch, place: None, frames: Vec::new(), admitted: 0, gpu: false, resizes: 0, drain: 0, viewed: false, last: 0 }) };
+    pucks_ring();
+    Ok(id)
+}
+
+/// Square `id` resized to `want` frames: the frames it lacks from the top of the pool (zeroed as they are taken), or those past `want` back to the pool (each wiped as it goes back).
+/// Its place follows the frames it holds (cachemap `square_resize`): it stays while they are more than a quarter of the place and no more than the whole, else the square moves to a place of the least size that holds them, every frame it keeps mapped there in the same order, so its bytes stay; the place it left reads as the blank frame.
+/// A frame the display's GPU view may still map is held, admitted, until the GPU service's tables say no more (`dv_pucks_settle`). Under the lock.
+fn puck_resize(id: u64, want: usize) -> Result<(), &'static str> {
+    use crate::cachemap::{square_blank, square_map, square_va, surface_unmapped};
+    let frame = crate::frames::FRAME;
+    let blank = crate::frames::pa(blank_frame().ok_or("the frame pool has no free frame")?);
+    let s = square(id).ok_or("no such square")?;
+    let had = s.frames.len();
+    if want == had {
+        return Ok(());
+    }
+    let old = s.place;
+    if want > had {
+        // The place first: it may take a frame for its tables, and it is undone whole if the frames do not follow.
+        let place = match old {
+            Some(p) => crate::cachemap::square_resize(p, want, blank),
+            None => crate::cachemap::square_carve(want, blank),
+        }
+        .ok_or("the frame pool has no frame for the squares' tables")?;
         // The same floor a GPU block keeps: a square taken to the pool's last frames would leave the next process's first frame, or an arc's growth, with none.
-        if crate::frames::free() < want - s.n + BLOCK_RESERVE {
+        if crate::frames::free() < want - had + BLOCK_RESERVE {
+            crate::cachemap::square_back(old, place);
             return Err("the frame pool has too few free frames for that square");
         }
-        let had = s.n;
-        for b in had..want {
-            match crate::frames::take_top() {
-                Some(f) => s.frames[b] = f as u32,
-                // WHY: the count above was taken under the same lock, so this is a pool that lied about its free frames: given back whole, loud in the reason.
-                None => {
-                    for &f in &s.frames[had..b] {
-                        crate::frames::give(f as usize);
-                    }
-                    return Err("the frame pool ran out while giving a square");
-                }
+        for _ in had..want {
+            // The count above was taken under the same lock: a pool with no frame here lied about its free frames, and that fails loud.
+            s.frames.push(crate::frames::take_top().expect("the pool counted these frames free") as u32);
+        }
+        let va = square_va(place);
+        let moved = old != Some(place);
+        let from = if moved { 0 } else { had };
+        for b in from..want {
+            square_map(va + b * frame, crate::frames::pa(s.frames[b] as usize));
+        }
+        surface_unmapped(va + from * frame, (want - from) * frame);
+        if let Some(p) = old.filter(|_| moved) {
+            let was = square_va(p);
+            for b in 0..had {
+                square_blank(was + b * frame, blank);
             }
+            surface_unmapped(was, had * frame);
         }
-        for b in had..want {
-            crate::cachemap::puck_map(va + b * crate::frames::FRAME, crate::frames::pa(s.frames[b] as usize));
-        }
-        crate::cachemap::surface_unmapped(va + had * crate::frames::FRAME, (want - had) * crate::frames::FRAME);
-        // A square its holder's GPU jobs write: the new frames thru the fence read-write at once, so every frame it holds is admitted (`PuckSlot::gpu`).
+        s.place = Some(place);
+        // A square its holder's GPU jobs write: the new frames thru the fence read-write at once, so every frame it holds is admitted (`Square::gpu`).
         if s.gpu {
             for b in had..want {
                 crate::s2mpu::gpu_admit(crate::frames::pa(s.frames[b] as usize), true);
@@ -4808,20 +4814,40 @@ fn puck_resize(j: usize, want: usize) -> Result<(), &'static str> {
             crate::s2mpu::gpu_sync();
             s.admitted = want;
         }
-    } else if want < s.n {
-        let blank = crate::frames::pa(unsafe { SURFACE_BLANK }.unwrap());
-        for b in want..s.n {
-            crate::cachemap::puck_map(va + b * crate::frames::FRAME, blank);
+    } else {
+        // Fewer frames. A square holding frames has a place.
+        let p = old.unwrap();
+        let place = if want == 0 { None } else { Some(crate::cachemap::square_resize(p, want, blank).ok_or("the frame pool has no frame for the squares' tables")?) };
+        let was = square_va(p);
+        if place == old {
+            for b in want..had {
+                square_blank(was + b * frame, blank);
+            }
+            surface_unmapped(was + want * frame, (had - want) * frame);
+        } else {
+            if let Some(q) = place {
+                let va = square_va(q);
+                for b in 0..want {
+                    square_map(va + b * frame, crate::frames::pa(s.frames[b] as usize));
+                }
+                surface_unmapped(va, want * frame);
+            }
+            for b in 0..had {
+                square_blank(was + b * frame, blank);
+            }
+            surface_unmapped(was, had * frame);
+            if place.is_none() {
+                crate::cachemap::square_give(p);
+            }
         }
-        crate::cachemap::surface_unmapped(va + want * crate::frames::FRAME, (s.n - want) * crate::frames::FRAME);
-        // A frame the display's GPU view may still map is held, admitted, until the GPU service's tables say no more (`dv_settled`); one admitted and no longer viewed is shut out of the fence first; the rest go back now.
+        s.place = place;
+        // No address reaches the frames past `want` now. One the display's GPU view may still map is held, admitted, until the GPU service's tables say no more; one admitted and no longer viewed is shut out of the fence first; the rest go back now.
         let dv = unsafe { &mut *(&raw mut DV) };
-        let viewed = dv.pucks_viewed >> j & 1 == 1;
         let mut shut = false;
-        for b in want..s.n {
+        for b in want..had {
             let f = s.frames[b];
-            if viewed && b < s.admitted {
-                dv.puck_held.push((f, dv.puck_last[j]));
+            if s.viewed && b < s.admitted {
+                dv.puck_held.push((f, s.last));
             } else {
                 if b < s.admitted {
                     crate::s2mpu::gpu_admit(crate::frames::pa(f as usize), false);
@@ -4833,17 +4859,16 @@ fn puck_resize(j: usize, want: usize) -> Result<(), &'static str> {
         if shut {
             crate::s2mpu::gpu_sync();
         }
-        if viewed && s.admitted > want {
-            let line = alloc::format!("puck square A#{j}: A#{} frames given back while the display's GPU view names them, held until the GPU service unmaps them\n", s.admitted - want);
+        if s.viewed && s.admitted > want {
+            let line = alloc::format!("puck square A#{id}: A#{} frames given back while the display's GPU view names them, held until the GPU service unmaps them\n", s.admitted - want);
             k().console.extend_from_slice(line.as_bytes());
         }
+        s.frames.truncate(want);
+        // WHY the min: `admitted` counts frames from the start, and no more are held now than `want`.
         s.admitted = s.admitted.min(want);
     }
-    if want != s.n {
-        // WHY wrapping: a count, never a size; the display compares two of them by their difference, which stays far under 2^15 (a square past the display's last stamp is held until its next, and a held puck waits in its call and resizes nothing).
-        s.resizes = s.resizes.wrapping_add(1);
-    }
-    s.n = want;
+    // WHY wrapping: a count, never a size; the display compares two of them by their difference (a square past the display's last stamp is held until its next).
+    s.resizes = s.resizes.wrapping_add(1);
     Ok(())
 }
 
@@ -4852,23 +4877,43 @@ fn square_bytes(n: usize) -> usize {
     if n == 0 { 0 } else { n * crate::frames::FRAME - crate::cachemap::SURFACE_PORCH }
 }
 
-/// SYS_DMA x1 = 6 (2026-11-18): the caller's own square (DMA region `i`) resized to hold `bytes` past its porch, in whole frames, larger or smaller. Its bytes held after (frames, less the porch), or ERR with why on the console.
-fn puck_ask(p: &Process, i: usize, bytes: u64) -> u64 {
-    let j = i - puck0();
-    let owner = unsafe { (*(&raw const PUCKS))[j].owner };
-    // WHY the bound: `bytes` is the caller's word; past the slot's addresses no frame could be mapped.
-    let r = if owner != p.epoch {
-        Err("not the caller's square")
-    } else if bytes > (crate::cachemap::PUCK_SIZE - crate::cachemap::SURFACE_PORCH) as u64 {
-        Err("past the square's addresses")
-    } else {
-        let want = (bytes as usize + crate::cachemap::SURFACE_PORCH).div_ceil(crate::frames::FRAME);
-        let (gpu, n) = unsafe { ((*(&raw const PUCKS))[j].gpu, (*(&raw const PUCKS))[j].n) };
-        // A square its holder's GPU jobs write only grows while its holder lives: its GPU tables may map every frame it holds, so none goes back to the pool before its end (`PuckSlot::gpu`). An ask for fewer answers what it holds.
-        if gpu && want < n { Ok(()) } else { puck_resize(j, want) }
+/// The handle of square `id` in its holder's grants page written again (SANDBOX.md "Handles"): masked code reaches its square as `base + (offset & mask)`, and a square that took its first place or moved has another base and mask.
+/// The pair's place is the capability's place among the grants the build wrote, as the build wrote it (`build_from`); past the table's 32 pairs there is none.
+fn square_handle(p: &Process, id: u64) {
+    let Some(i) = p.cspace.iter().position(|c| c.object == Object::Square(id)) else { return };
+    // WHY the bound: the table holds the first 32 grants' pairs and no more (`build_from`).
+    if i >= 32 {
+        return;
+    }
+    let (base, mask) = handle_of(Object::Square(id));
+    // The grants page is read-only at every level: opened for the write, closed after, as a preference's (`write_pref_all`).
+    crate::cachemap::grants_page(p.arc.base, true);
+    p.write_grants((HANDLES + 16 * i) as u64, &base.to_le_bytes());
+    p.write_grants((HANDLES + 16 * i + 8) as u64, &mask.to_le_bytes());
+    crate::cachemap::grants_page(p.arc.base, false);
+}
+
+/// SYS_DMA x1 = 6 (2026-11-18): the caller's own square resized to hold `bytes` past its porch, in whole frames, larger or smaller. Its bytes held after (frames, less the porch), or ERR with why on the console.
+/// The square may lie at another base after (`puck_resize`): the caller reads it again (x1 = 13, or the base itself by x1 = 0).
+fn puck_ask(p: &Process, id: u64, bytes: u64) -> u64 {
+    let state = square(id).map(|s| (s.owner, s.gpu, s.frames.len(), s.place));
+    let r = match state {
+        Some((owner, _, _, _)) if owner != p.epoch => Err("not the caller's square"),
+        None => Err("not the caller's square"),
+        // WHY the bound: `bytes` is the caller's word, and the sum below must not wrap; no square holds more than the device's frames.
+        Some(_) if bytes > (crate::frames::total() * crate::frames::FRAME) as u64 => Err("more than the device holds"),
+        Some((_, gpu, n, was)) => {
+            let want = (bytes as usize + crate::cachemap::SURFACE_PORCH).div_ceil(crate::frames::FRAME);
+            // A square its holder's GPU jobs write only grows while its holder lives: its GPU tables may map every frame it holds, so none goes back to the pool before its end (`Square::gpu`). An ask for fewer answers what it holds.
+            let r = if gpu && want < n { Ok(()) } else { puck_resize(id, want) };
+            if r.is_ok() && square(id).is_some_and(|s| s.place != was) {
+                square_handle(p, id);
+            }
+            r
+        }
     };
     match r {
-        Ok(()) => square_bytes(unsafe { (*(&raw const PUCKS))[j].n }) as u64,
+        Ok(()) => square_bytes(square(id).map_or(0, |s| s.frames.len())) as u64,
         Err(why) => {
             let line = alloc::format!("puck square: {} asked for A#{bytes} bytes: {why}, A#{} MiB of the pool free: refused\n", core::str::from_utf8(&p.name).unwrap_or("?"), (crate::frames::free() * crate::frames::FRAME) >> 20);
             k().console.extend_from_slice(line.as_bytes());
@@ -4877,75 +4922,195 @@ fn puck_ask(p: &Process, i: usize, bytes: u64) -> u64 {
     }
 }
 
-/// The squares of the process with `epoch` back to free, their frames to the pool, and the display rung (`pucks_ring`). Under the lock.
+/// SYS_DMA x1 = 13 (2026-12-29): the caller's own square as it lies now, written at `out` as three u64: its base past the porch, its place as bytes from the squares' window's base (a GPU job of the holder's finds the square at ferros_squares `GPU_BASE` plus it), and the bytes it holds past the porch. 0, or ERR while it holds no frame or is not the caller's.
+fn square_mine(p: &Process, id: u64, out: u64) -> u64 {
+    let Some(s) = square(id).filter(|s| s.owner == p.epoch) else { return ERR };
+    let (Some(place), Some((base, _))) = (s.place, crate::cachemap::squares_window()) else { return ERR };
+    let va = crate::cachemap::square_va(place);
+    let mut b = [0u8; 24];
+    b[..8].copy_from_slice(&((va + crate::cachemap::SURFACE_PORCH) as u64).to_le_bytes());
+    b[8..16].copy_from_slice(&((va - base) as u64).to_le_bytes());
+    b[16..].copy_from_slice(&(square_bytes(s.frames.len()) as u64).to_le_bytes());
+    p.write(out, &b);
+    0
+}
+
+/// A call on a square's own grant (SYS_DMA): x1 = 0 its base past the porch (0 while it holds no frame), 1 the bytes of frames it holds, 6 `puck_ask`, 13 `square_mine`.
+fn square_call(p: &Process, id: u64, op: u64, x2: u64) -> u64 {
+    match op {
+        0 => match square_region(id) {
+            (0, _) => 0,
+            (base, _) => (base + crate::cachemap::SURFACE_PORCH) as u64,
+        },
+        1 => square_region(id).1 as u64,
+        6 => puck_ask(p, id, x2),
+        13 => square_mine(p, id, x2),
+        _ => ERR,
+    }
+}
+
+/// The squares of the process with `epoch` gone, their frames to the pool, and the display rung (`pucks_ring`). Under the lock.
 fn pucks_free(epoch: u64) {
-    let slots = unsafe { &mut *(&raw mut PUCKS) };
-    let mut any = false;
-    for j in 0..PUCK_SLOTS {
-        if slots[j].owner == epoch {
-            slots[j].owner = 0;
-            any = true;
-            // Its holder's GPU work not yet over (`gpu_drain`): the frames stay, admitted, until it is (`puck_drained`).
-            if unsafe { PUCK_DRAINING } >> j & 1 == 0 {
-                // A slot held means a square was given, and giving it made the blank, so the resize to none cannot fail.
-                let _ = puck_resize(j, 0);
-            }
+    let ids: Vec<(u64, u64)> = unsafe { (*(&raw const SQUARES)).iter().filter(|s| s.owner == epoch).map(|s| (s.id, s.drain)).collect() };
+    for &(id, drain) in &ids {
+        // Its holder's GPU work not yet over (`gpu_drain`): the frames stay, admitted, until it is (`puck_drained`).
+        if drain != 0 {
+            square(id).unwrap().owner = 0;
+        } else {
+            square_end(id);
         }
     }
-    if any {
+    // The numbers its squares' sections went under in its GPU stamps (`square_section`).
+    unsafe { (*(&raw mut SQUARE_SECTIONS)).retain(|e| e.0 != epoch) };
+    if !ids.is_empty() {
         pucks_ring();
     }
 }
 
-/// Slot j's wait for its ended holder's GPU work is over: its frames back to the pool (those the display's view still names held for its settle, `puck_resize`), the slot free again. Under the lock.
-fn puck_drained(j: usize) {
-    unsafe {
-        PUCK_DRAINING &= !(1 << j);
-        PUCK_DRAIN_EPOCH[j] = 0;
-    }
-    if unsafe { (*(&raw const PUCKS))[j].owner } == 0 {
-        let _ = puck_resize(j, 0);
+/// Square `id` over: every frame back to the pool (those the display's view still names held for its settle, `puck_resize`), its place the carver's, the square out of the table. Under the lock.
+fn square_end(id: u64) {
+    // A square that exists was given, and giving it made the blank; a resize to none takes no table and no frame, so it cannot fail.
+    puck_resize(id, 0).expect("a square gives its frames back");
+    unsafe { (*(&raw mut SQUARES)).retain(|s| s.id != id) };
+}
+
+/// Square `id`'s wait for its ended holder's GPU work is over: gone with its frames if its holder is (`square_end`). Under the lock.
+fn puck_drained(id: u64) {
+    let Some(s) = square(id) else { return };
+    s.drain = 0;
+    if s.owner == 0 {
+        square_end(id);
     }
 }
 
-/// The squares' owners for the display (`BELL_PUCKS`), from the kernel's own table: slot j's generation while its owner lives and is not ending, so the display reads a square only under the generation the puck's own call named (display puck.rs).
+/// The squares whose holders live and are not ending, for the display (`BELL_PUCKS`): the bell rings with a count when that set changes, and the display reads the set (`squares_list`).
 fn pucks_ring() {
+    let live = squares_live();
+    let rung = unsafe { &mut *(&raw mut SQUARES_RUNG) };
+    if *rung != live {
+        *rung = live;
+        let n = SQUARES_CHANGES.fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
+        bell_ring(BELL_PUCKS, n);
+    }
+}
+
+/// The ids of the squares whose holders live and are not ending, in the table's order.
+fn squares_live() -> Vec<u64> {
     let kk = k();
-    let slots = unsafe { &*(&raw const PUCKS) };
-    let mut live = 0u64;
-    for (j, s) in slots.iter().enumerate() {
-        if s.owner != 0 && kk.procs.iter().flatten().any(|p| p.epoch == s.owner && !p.dying) {
-            live |= (s.generation as u64) << (4 * j);
-        }
-    }
-    if PUCKS_LIVE.swap(live, core::sync::atomic::Ordering::AcqRel) != live {
-        bell_ring(BELL_PUCKS, live);
-    }
+    unsafe { (*(&raw const SQUARES)).iter() }.filter(|s| s.owner != 0 && kk.procs.iter().flatten().any(|p| p.epoch == s.owner && !p.dying)).map(|s| s.id).collect()
 }
 
-/// The square process `p` holds, for the stamp on its `puck` calls (`puck_stamp`): its slot, generation, the bytes it holds past the porch and its frames' changes (`PuckSlot::resizes`); None when it holds none.
-fn puck_held(p: &Process) -> Option<(u8, u8, u32, u16)> {
-    let p0 = puck0();
-    p.cspace.iter().find_map(|c| match c.object {
-        Object::Dma(i) if i >= p0 && i < p0 + PUCK_SLOTS => {
-            let s = unsafe { &(*(&raw const PUCKS))[i - p0] };
-            (s.owner == p.epoch).then(|| ((i - p0) as u8, s.generation, square_bytes(s.n) as u32, s.resizes))
-        }
-        _ => None,
-    })
+/// SYS_DMA x1 = 14 on the display's `surfaces` grant (2026-12-29): the squares that live, as ferros_squares `List`, written at `out` when its `len` bytes hold it. The list's length either way, so a caller with too short a buffer asks again.
+/// Each square with its holder's kist identity as the gate found it at launch (the puck stamp's), so the display keys a square to its circle from the kernel's word alone.
+fn squares_list(p: &Process, out: u64, len: u64) -> u64 {
+    let kk = k();
+    let (base, bytes) = crate::cachemap::squares_window().unwrap_or((0, 0));
+    let live = squares_live();
+    let all: Vec<ferros_squares::Square> = live
+        .iter()
+        .filter_map(|&id| {
+            let s = square(id)?;
+            let holder = kk.procs.iter().flatten().find(|q| q.epoch == s.owner)?;
+            let (developer, option) = holder.gate.filter(|_| holder.kist).unwrap_or(([0; 32], [0; 32]));
+            let at = s.place.map_or(0, |pl| crate::cachemap::square_va(pl) - base);
+            Some(ferros_squares::Square { id, at: at as u64, frames: s.frames.len() as u32, resizes: s.resizes, developer, option })
+        })
+        .collect();
+    let mut b = Vec::with_capacity(ferros_squares::List::HEAD + ferros_squares::Square::BYTES * all.len());
+    ferros_squares::List::write(base as u64, bytes as u64, SQUARES_CHANGES.load(core::sync::atomic::Ordering::Acquire), &all, &mut b);
+    if b.len() as u64 <= len {
+        p.write(out, &b);
+    }
+    b.len() as u64
 }
 
-/// `diag arcs`'s squares: each held, its owner, generation and size.
+/// The square process `p` holds, for the stamp on its `puck` calls (`puck_stamp`): its id, its frames' and place's changes and the bytes it holds past the porch; the id of none when it holds none.
+fn puck_held(p: &Process) -> ferros_squares::Held {
+    p.cspace
+        .iter()
+        .find_map(|c| match c.object {
+            Object::Square(id) => square(id).filter(|s| s.owner == p.epoch).map(|s| ferros_squares::Held { id, resizes: s.resizes, bytes: square_bytes(s.frames.len()) as u64 }),
+            _ => None,
+        })
+        .unwrap_or(ferros_squares::Held { id: ferros_squares::NONE, resizes: 0, bytes: 0 })
+}
+
+/// The squares' sections of the GPU stamps as last written, each under a number that changes when the section does: (the caller's epoch, its own squares' or the display's view's, the section, its number). The GPU service keys a client's tables by the number (ferros_sys::gpu `Key`), so the same number is the same squares at the same places with the same frames. Under the kernel lock.
+static mut SQUARE_SECTIONS: Vec<(u64, bool, Vec<u8>, u64)> = Vec::new();
+static mut SQUARE_SECTION_NEXT: u64 = 1;
+
+/// `[number u64][section]` for `epoch`'s stamp: the number its last stamp carried when the section is the same bytes, a new one when it is not.
+fn square_section(epoch: u64, own: bool, section: Vec<u8>) -> Vec<u8> {
+    let all = unsafe { &mut *(&raw mut SQUARE_SECTIONS) };
+    let fresh = || unsafe {
+        let n = SQUARE_SECTION_NEXT;
+        SQUARE_SECTION_NEXT += 1;
+        n
+    };
+    let number = match all.iter_mut().find(|e| e.0 == epoch && e.1 == own) {
+        Some(e) if e.2 == section => e.3,
+        Some(e) => {
+            (e.2, e.3) = (section.clone(), fresh());
+            e.3
+        }
+        None => {
+            let n = fresh();
+            all.push((epoch, own, section.clone(), n));
+            n
+        }
+    };
+    let mut out = Vec::with_capacity(8 + section.len());
+    out.extend_from_slice(&number.to_le_bytes());
+    out.extend_from_slice(&section);
+    out
+}
+
+/// The caller's own squares for its stamp on `gpu` (flags bit 7; 2026-12-29, an orb drawn by its holder's GPU job and sampled by the display where it lies): from its first call here its GPU jobs write them (`Square::gpu`), so every frame they hold goes thru the fence read-write, those the display's view had admitted read-only too.
+/// Listed only while they hold frames. None for a caller that holds no square.
+fn gpu_own_squares(p: &Process) -> Option<Vec<u8>> {
+    let base = crate::cachemap::squares_window()?.0;
+    let mut mine: Vec<(ferros_squares::Viewed, Vec<u64>)> = Vec::new();
+    let mut any = false;
+    for c in &p.cspace {
+        let Object::Square(id) = c.object else { continue };
+        let Some(s) = square(id).filter(|s| s.owner == p.epoch) else { continue };
+        any = true;
+        if !s.gpu {
+            s.gpu = true;
+            for &f in &s.frames {
+                crate::s2mpu::gpu_admit(crate::frames::pa(f as usize), true);
+            }
+            if !s.frames.is_empty() {
+                crate::s2mpu::gpu_sync();
+            }
+            s.admitted = s.frames.len();
+        }
+        if let Some(pl) = s.place {
+            let v = ferros_squares::Viewed { id, at: (crate::cachemap::square_va(pl) - base) as u64, frames: s.frames.len() as u32, resizes: s.resizes };
+            mine.push((v, s.frames.iter().map(|&f| crate::frames::pa(f as usize) as u64).collect()));
+        }
+    }
+    if !any {
+        return None;
+    }
+    let refs: Vec<(ferros_squares::Viewed, &[u64])> = mine.iter().map(|(v, f)| (*v, f.as_slice())).collect();
+    let mut section = Vec::new();
+    ferros_squares::View::write(&refs, &mut section);
+    Some(square_section(p.epoch, true, section))
+}
+
+/// `diag arcs`'s squares: each one, its holder, its frames and where it lies.
 fn pucks_report(s: &mut alloc::string::String) {
     let kk = k();
-    let slots = unsafe { &*(&raw const PUCKS) };
-    let mut n = 0;
-    for (j, x) in slots.iter().enumerate().filter(|(_, x)| x.owner != 0) {
-        n += 1;
+    let all = unsafe { &*(&raw const SQUARES) };
+    for x in all.iter() {
         let name = kk.procs.iter().flatten().find(|p| p.epoch == x.owner).map(|p| core::str::from_utf8(&p.name).unwrap_or("?")).unwrap_or("(ended)");
-        let _ = core::fmt::Write::write_fmt(s, format_args!("puck square A#{j} {name} generation A#{} A#{} MiB at G#{:X}\n", x.generation, (x.n * crate::frames::FRAME) >> 20, DMA[puck0() + j].base));
+        let at = x.place.map_or(0, crate::cachemap::square_va);
+        let room = x.place.map_or(0, crate::cachemap::square_room);
+        let _ = core::fmt::Write::write_fmt(s, format_args!("puck square A#{} {name} A#{} MiB in a place of A#{} MiB at G#{at:X}, A#{} changes{}\n", x.id, (x.frames.len() * crate::frames::FRAME) >> 20, (room * crate::frames::FRAME) >> 20, x.resizes, if x.gpu { ", written by its holder's GPU jobs" } else { "" }));
     }
-    let _ = core::fmt::Write::write_fmt(s, format_args!("puck squares: A#{n} of A#{PUCK_SLOTS} held\n"));
+    let (base, bytes) = crate::cachemap::squares_window().unwrap_or((0, 0));
+    let _ = core::fmt::Write::write_fmt(s, format_args!("puck squares: A#{} held, in a window of A#{} GiB at G#{base:X}\n", all.len(), bytes >> 30));
 }
 
 /// Whether a thread of process `pi` has a call on the `gpu` endpoint that its server has taken and not answered: a job of its may be on the GPU now. Looked at before the process's reply tokens are dropped (`end_process`, `kill_locked`). Under the lock.
@@ -4977,12 +5142,9 @@ fn gpu_drain(epoch: u64) {
         }
     }
     // A square its GPU jobs write, the same.
-    for (j, s) in unsafe { (*(&raw const PUCKS)).iter().enumerate() } {
+    for s in unsafe { (*(&raw mut SQUARES)).iter_mut() } {
         if s.owner == epoch && s.gpu {
-            unsafe {
-                PUCK_DRAINING |= 1 << j;
-                PUCK_DRAIN_EPOCH[j] = epoch;
-            }
+            s.drain = epoch;
         }
     }
 }
@@ -5126,10 +5288,9 @@ fn gpu_released(epoch: u64) {
             }
         }
     }
-    for j in 0..PUCK_SLOTS {
-        if unsafe { PUCK_DRAINING } >> j & 1 == 1 && unsafe { PUCK_DRAIN_EPOCH[j] } == epoch {
-            puck_drained(j);
-        }
+    let over: Vec<u64> = unsafe { (*(&raw const SQUARES)).iter() }.filter(|s| s.drain == epoch).map(|s| s.id).collect();
+    for id in over {
+        puck_drained(id);
     }
 }
 
@@ -5165,16 +5326,13 @@ fn puck_stamp(p: &Process, msg: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(PUCK_STAMP + msg.len());
     out.extend_from_slice(&developer);
     out.extend_from_slice(&option);
-    // Its square as the kernel holds it (2026-11-18): slot, generation, its frames' changes u16 (2026-12-09; zeros before), then the bytes past the porch, u32; slot G#FF when it holds none.
-    let (slot, generation, bytes, resizes) = puck_held(p).unwrap_or((0xFF, 0, 0, 0));
-    out.extend_from_slice(&[slot, generation]);
-    out.extend_from_slice(&resizes.to_le_bytes());
-    out.extend_from_slice(&bytes.to_le_bytes());
+    // Its square as the kernel holds it (ferros_squares `Held`): its id, its changes and the bytes past the porch; the id of none when it holds none.
+    puck_held(p).write(&mut out);
     out.extend_from_slice(&msg);
     out
 }
-/// The stamp's length: identity 64, square 8.
-const PUCK_STAMP: usize = 72;
+/// The stamp's length: identity 64, then the square's part.
+const PUCK_STAMP: usize = 64 + ferros_squares::Held::BYTES;
 
 /// The kernel's stamp ahead of every call on the `gpu` endpoint (GPU-KISTS.md plan step 1, 2026-11-12; ferros_sys::gpu `Stamp` reads it): [the caller's epoch u64][flags u8: bit 0 a kist, bit 1 a production build, bit 2 frames follow, bit 3 the display's view follows (2026-11-21, `dv_stamp`)][n u8][n × (base u64, size u64)][then, for each region in order, its frames' physical addresses, u64 each, its size over 2 MiB of them], the regions of every GPU-reachable DMA grant it holds: its GPU block (its slot's address in the blocks' window and the bytes of frames it holds, since 2026-11-13; a block of the fixed layer arena at its physical address until then), each surface it holds (one slot, at its address in the surfaces' window). Written here, in front of the caller's bytes, for every call, so no caller can write one: the service maps a client's address space from these regions and frames and from nothing a client says. A holder of a whole window (the display, init, the GPU service) is stamped with none of it: no client's memory is its to have the GPU write. Under the lock.
 /// A block's frames change only as it grows (`block_grow` appends; nothing takes one back while it is held), and a surface's never while it is held, so the regions alone name the frames for a caller: the service keys a client's address space by them.
@@ -5196,26 +5354,6 @@ fn gpu_stamp(p: &Process, msg: Vec<u8>) -> Vec<u8> {
             } else if DMA[i].name == "surface" && slots[i - s0].held {
                 regions.push((b, n));
                 frames.extend(slots[i - s0].frames.iter().map(|&f| crate::frames::pa(f as usize) as u64));
-            } else if DMA[i].name == "puck" {
-                // The caller's own square (2026-12-29, an orb drawn by its holder's GPU job and sampled by the display where it lies): from its first call here its GPU jobs write it (`PuckSlot::gpu`), so every frame it holds goes thru the fence read-write, those the display's view had admitted read-only too.
-                // Listed only while it holds frames, at the size of the frames held, so a growth changes the region and the service makes the caller's tables again.
-                let s = unsafe { &mut (*(&raw mut PUCKS))[i - puck0()] };
-                if s.owner == p.epoch {
-                    if !s.gpu {
-                        s.gpu = true;
-                        for &f in &s.frames[..s.n] {
-                            crate::s2mpu::gpu_admit(crate::frames::pa(f as usize), true);
-                        }
-                        if s.n > 0 {
-                            crate::s2mpu::gpu_sync();
-                        }
-                        s.admitted = s.n;
-                    }
-                    if s.n > 0 {
-                        regions.push((b, s.n * crate::frames::FRAME));
-                        frames.extend(s.frames[..s.n].iter().map(|&f| crate::frames::pa(f as usize) as u64));
-                    }
-                }
             }
         }
     }
@@ -5229,7 +5367,9 @@ fn gpu_stamp(p: &Process, msg: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(10 + 16 * regions.len() + 8 * frames.len() + msg.len());
     out.extend_from_slice(&p.epoch.to_le_bytes());
     // Bit 4 (2026-12-08): the kist's native code launched by the ferros key's rule, so the service runs its jobs on a production build.
-    out.push(p.kist as u8 | (cfg!(ferros_production) as u8) << 1 | 1 << 2 | (view.is_some() as u8) << 3 | (p.warranted as u8) << 4 | (view.as_ref().is_some_and(|v| v.1) as u8) << 5);
+    // Bit 6: the display's squares after its view; bit 7: the caller's own squares, last (each `[number u64][ferros_squares View]`, `square_section`). Bit 5 named puck slots until 2026-12-29 and is never set.
+    let own = gpu_own_squares(p);
+    out.push(p.kist as u8 | (cfg!(ferros_production) as u8) << 1 | 1 << 2 | (view.is_some() as u8) << 3 | (p.warranted as u8) << 4 | (view.as_ref().is_some_and(|v| v.1.is_some()) as u8) << 6 | (own.is_some() as u8) << 7);
     // WHY no check: a process holds a handful of DMA grants (init, the most, about a dozen), far under the byte's 255.
     out.push(regions.len() as u8);
     for (b, n) in regions {
@@ -5239,8 +5379,14 @@ fn gpu_stamp(p: &Process, msg: Vec<u8>) -> Vec<u8> {
     for f in frames {
         out.extend_from_slice(&f.to_le_bytes());
     }
-    if let Some((v, _)) = view {
+    if let Some((v, squares)) = view {
         out.extend_from_slice(&v);
+        if let Some(sq) = squares {
+            out.extend_from_slice(&sq);
+        }
+    }
+    if let Some(sq) = own {
+        out.extend_from_slice(&sq);
     }
     out.extend_from_slice(&msg);
     out
@@ -5282,10 +5428,9 @@ fn gpu_drained() {
         }
     }
     // The squares GPU jobs wrote, by the same rule: a held epoch's stay.
-    for j in 0..PUCK_SLOTS {
-        if unsafe { PUCK_DRAINING } >> j & 1 == 1 && !kept(unsafe { PUCK_DRAIN_EPOCH[j] }) {
-            puck_drained(j);
-        }
+    let over: Vec<u64> = unsafe { (*(&raw const SQUARES)).iter() }.filter(|s| s.drain != 0 && !kept(s.drain)).map(|s| s.id).collect();
+    for id in over {
+        puck_drained(id);
     }
 }
 
@@ -8711,7 +8856,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
             } else if source == BELL_IDENTITY {
                 bell_register(p, pi, source, f.x[1], LOCK_EPOCH.load(core::sync::atomic::Ordering::Acquire) as u64)
             } else if source == BELL_PUCKS && holds_surfaces(p) {
-                bell_register(p, pi, source, f.x[1], PUCKS_LIVE.load(core::sync::atomic::Ordering::Acquire))
+                bell_register(p, pi, source, f.x[1], SQUARES_CHANGES.load(core::sync::atomic::Ordering::Acquire))
             } else if source == BELL_GPU_CAMERA && p.cspace.iter().any(|c| matches!(c.object, Object::Dma(i) if DMA[i].name == "arena")) {
                 bell_register(p, pi, source, f.x[1], BELL_COUNT[source].load(core::sync::atomic::Ordering::Acquire))
             } else if source == BELL_CONSOLE && !p.kist && caller_holds(p) & CALLER_SETTINGS != 0 {
@@ -9480,6 +9625,11 @@ fn el0_trap(f: &mut Frame) -> u64 {
                         bad = true;
                         bad_at = bad_at.min(j);
                     }
+                    // A square is its holder's alone as well: gone when that holder ends (`pucks_free`).
+                    Some((Object::Square(_), _)) => {
+                        bad = true;
+                        bad_at = bad_at.min(j);
+                    }
                     Some(o) => objects.push(o),
                 }
             }
@@ -9786,8 +9936,10 @@ fn el0_trap(f: &mut Frame) -> u64 {
                 Some(Object::Dma(i)) if DMA[i].name == "gpu-block" && f.x[1] == 2 => block_ask(p, cur, i, f.x[2]),
                 // x1 = 10 (2026-11-20, docs/GPU-KISTS.md "Layers"): on a surface the caller holds, another surface of its own, its token written at arc offset x2 (`surface_ask`).
                 Some(Object::Dma(i)) if DMA[i].name == "surface" && f.x[1] == 10 => surface_ask(p, f.x[2]),
-                // x1 = 6 (2026-11-18, docs/PUCKS.md): the caller's puck square resized to hold x2 bytes past its porch (`puck_ask`), answered the bytes it holds after; ERR, said on the console, when it is not the caller's, past the slot, or more than the pool can give.
-                Some(Object::Dma(i)) if DMA[i].name == "puck" && f.x[1] == 6 => puck_ask(p, i, f.x[2]),
+                // x1 = 6 (2026-11-18, docs/PUCKS.md): the caller's puck square resized to hold x2 bytes past its porch (`puck_ask`), answered the bytes it holds after; ERR, said on the console, when it is not the caller's or more than the pool can give; and its other calls (`square_call`).
+                Some(Object::Square(id)) => square_call(p, id, f.x[1], f.x[2]),
+                // x1 = 14 (2026-12-29): the squares that live, for the display (`squares_list`).
+                Some(Object::Dma(i)) if DMA[i].name == "surfaces" && f.x[1] == 14 => squares_list(p, f.x[2], f.x[3]),
                 // x1 = 3 (2026-11-14): the camera driver's run of x2 frames side by side (`cam_ask`; x3 bit 0: under 4 GiB), answered its physical start, which its job's addresses are moved to; the region's base (x1 = 0) is where the driver reads it.
                 Some(Object::Dma(i)) if DMA[i].name == "camera" && f.x[1] == 3 => cam_ask(p, cur, f.x[2], f.x[3] & 1 == 1),
                 // x1 = 4 (2026-11-15, docs/CAMERA.md "The view"): the driver gives the caller of the OPEN it is answering (its reply token at arc offset x2) a read-only view of x3's frames of its run (low half the first, high half how many), the holder's token written at arc offset x4; answered the view's base (`cam_view_give`). x1 = 5: the view taken back, at the driver's close (`cam_view_drop`) → 0.
@@ -9812,7 +9964,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
                 // A mailbox's region (2026-11-19): its frame taken and mapped at the first ask, the writer's region making the caller its writer (`mbox_dma`).
                 Some(Object::Dma(i)) if f.x[1] == 0 && mbox_of(i).is_some() => mbox_dma(p, i),
                 // A surface is answered past its porch (cachemap SURFACE_PORCH); every other region at its base.
-                Some(Object::Dma(i)) if region(i).1 > 0 => (region(i).0 + if DMA[i].name == "surface" || DMA[i].name == "puck" { crate::cachemap::SURFACE_PORCH } else { 0 }) as u64,
+                Some(Object::Dma(i)) if region(i).1 > 0 => (region(i).0 + if DMA[i].name == "surface" { crate::cachemap::SURFACE_PORCH } else { 0 }) as u64,
                 _ => ERR,
             };
             0
@@ -10101,7 +10253,7 @@ const BELL_SLOTS: usize = 12;
 /// The identity service wipes the roots, the person key and the fleet key it holds when it moves (payloads/fgtw `locked_out`).
 /// No capability: whether a person is present is fact 83 (and whether a request waits on the approve's screen over them, fact 91), anyone's to read, and the epoch says no more than when that changed.
 pub const BELL_IDENTITY: usize = 13;
-/// The pucks' squares' (2026-11-18, docs/PUCKS.md), for the holder of the `surfaces` region (the display): its word is `PUCKS_LIVE`, four bits a slot, no count.
+/// The pucks' squares' (2026-11-18, docs/PUCKS.md), for the holder of the `surfaces` region (the display): its word is `SQUARES_CHANGES`, a count of the changes to the set of squares whose holders live; the set itself is read by SYS_DMA x1 = 14 (`squares_list`).
 const BELL_PUCKS: usize = 14;
 /// The camera on the GPU (2026-11-20, docs/GPU-KISTS.md "The camera ring on the GPU"), for the GPU service (the holder of `arena`): counted each time a camera view its holder's GPU calls carried is taken back, so the service unmaps it from that client's address space and says so (`gpu_cam_settled`).
 const BELL_GPU_CAMERA: usize = 15;
@@ -12731,18 +12883,12 @@ fn launch(built: Result<(usize, Arc, usize), &'static str>, input_len: usize) ->
     Ok(out)
 }
 
-/// The grants' kernel objects and rights.
-/// The map's square for its orbs, at init's spawn of it (SYS_SPAWN) and at a keeper's restart (`Grant::Dma(b"orb-square")`) alike: a square of the pucks' window, or an empty slot when every square is in use.
-/// Empty, said on the console, and never a spawn refused (`NewPuck`'s rule, right for a puck): a map that does not start leaves the device with no map. Under the lock.
+/// The map's square for its orbs, at init's spawn of it (SYS_SPAWN) and at a keeper's restart (`Grant::Dma(b"orb-square")`) alike: a square as a puck's, holding no frame until the map asks.
 fn orb_square() -> (Object, u32) {
-    let free = unsafe { (0..PUCK_SLOTS).any(|j| (*(&raw const PUCKS))[j].owner == 0 && PUCK_DRAINING >> j & 1 == 0) };
-    if !free {
-        k().console.extend_from_slice(b"spawn: no free puck square for the map's orbs (all sixteen are in use): an empty slot in its place\n");
-        return (Object::Empty, 0);
-    }
     (Object::NewPuck, RIGHT_SEND | RIGHT_RECV)
 }
 
+/// The grants' kernel objects and rights.
 fn resolve(grants: &[Grant]) -> Result<Vec<(Object, u32)>, &'static str> {
     let mut v = Vec::new();
     for g in grants {
@@ -12941,9 +13087,9 @@ fn build_from(name: &[u8], mut arc: Arc, code_len: usize, input: &[u8], objects:
                     }
                 }
             }
-            // A puck's square: a free slot of the pucks' window, no frames until it asks. None free: the spawn is refused, as for a surface.
+            // A puck's square: a new one, no frames until it asks. Refused only when the pool has no frame for the blank frame every empty block reads as.
             Object::NewPuck => match puck_take(epoch) {
-                Ok(j) => Object::Dma(puck0() + j),
+                Ok(id) => Object::Square(id),
                 Err(why) => {
                     surfaces_free(epoch);
                     regions_free(epoch);
@@ -13290,6 +13436,11 @@ fn spawn_build(name: &[u8], g: &crate::oracle::Gated, ihi: [u8; 32], objects: &[
 fn handle_of(object: Object) -> (u64, u64) {
     let (base, size) = match object {
         Object::Dma(i) => region(i),
+        // A square's handle spans its place (a power of two at a base aligned to it, ferros_carve), whatever frames are behind it: past them the blocks are the blank frame, read-only.
+        Object::Square(id) => match square(id).and_then(|s| s.place) {
+            Some(pl) => (crate::cachemap::square_va(pl), crate::cachemap::square_room(pl) * crate::frames::FRAME),
+            None => (0, 0),
+        },
         Object::Hardware(h) if !HARDWARE[h].via_el3 => (HARDWARE[h].base, HARDWARE[h].size),
         _ => return (0, 0),
     };
