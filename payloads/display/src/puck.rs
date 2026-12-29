@@ -124,6 +124,13 @@ fn orbs() -> &'static mut alloc::vec::Vec<Orb> {
     unsafe { &mut *(&raw mut ORBS) }
 }
 
+/// What `table` last said of the open page's orbs (a line a change): how many the page placed, how many it composed, and the first one's cause when it was left out (G#FF nothing said yet).
+static mut ORB_SAID: (usize, usize, u8) = (0, 0, 0xFF);
+/// Whether the last table left out an orb the page placed: a stamp or a naming that comes has the page drawn again (`due`).
+static ORB_LEFT: AtomicBool = AtomicBool::new(false);
+/// How many orbs the GPU could read at the render thread's last look (`due`).
+static mut ORB_READY: usize = 0;
+
 /// The open page's orbs this frame, none with no page's ring up (main.rs `ring_frame`, each frame).
 pub fn orbs_at(at: impl Iterator<Item = (u32, i64, i64, i64)>) {
     let list = unsafe { &mut *(&raw mut ORB_AT) };
@@ -802,13 +809,33 @@ pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS a
     let mut orbs_n = 0;
     // The open page's orbs first: each from its newest square where the GPU may read it (its holder lives, the square lies in what its slot holds, the view names the slot and the tables map it); one it may not read yet is left out, and the page is drawn again when it can (`due`, the naming's own redraw).
     if front.is_none() {
+        let (mut placed, mut why) = (0usize, 0u8);
         for &(token, cx, cy, r) in unsafe { &*(&raw const ORB_AT) } {
+            placed += 1;
             let _es = lock();
-            let sq = orbs().iter().find(|o| o.token == token).and_then(|o| o.cur.filter(|sq| live(sq) && sq.off as u64 + ferros_puck::square_bytes(sq.d as u64) <= o.bytes));
+            let held = orbs().iter().find(|o| o.token == token).map(|o| (o.cur, o.bytes));
             unlock();
-            let Some(sq) = sq.filter(|sq| crate::gpu::puck_named(sq.slot as usize, sq.generation) && mapped(sq)) else { continue };
+            // The cause an orb is left out for, the first one's kept for the line: 1 no orb of that token, 2 no square taken yet, 3 its holder's slot not live, 4 the square past what its slot holds, 5 the view does not name its slot, 6 the tables do not map it, 7 no room in the table or for the kernel's test.
+            let cause = match held {
+                None => 1,
+                Some((None, _)) => 2,
+                Some((Some(sq), _)) if !live(&sq) => 3,
+                Some((Some(sq), bytes)) if sq.off as u64 + ferros_puck::square_bytes(sq.d as u64) > bytes => 4,
+                Some((Some(sq), _)) if !crate::gpu::puck_named(sq.slot as usize, sq.generation) => 5,
+                Some((Some(sq), _)) if !mapped(&sq) => 6,
+                _ => 0,
+            };
+            let Some(sq) = held.and_then(|h| h.0).filter(|_| cause == 0) else {
+                if why == 0 {
+                    why = cause;
+                }
+                continue;
+            };
             // WHY the tests: the table's room is `ITEMS_MAX` entries, and a page's op may name any count of orbs; a radius under a pixel or a circle the kernel's 32-bit test has no room for has no entry (`item_place` panics on one). PROOF: a 257th entry would be written over the first fill's words.
             if k >= ITEMS_MAX as usize || r < 256 || crate::gpu_layout::item_room(width as i64, height as i64, cx, cy, r).is_none() {
+                if why == 0 {
+                    why = 7;
+                }
                 continue;
             }
             let w = &mut out[k * ITEM_WORDS as usize..(k + 1) * ITEM_WORDS as usize];
@@ -822,6 +849,15 @@ pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS a
             k += 1;
         }
         orbs_n = k;
+        // Waiting on the view or the tables (causes 5 and 6) is drawn again when they come (`due`); the other causes wait on the holder or the page.
+        ORB_LEFT.store(matches!(why, 5 | 6), Ordering::Release);
+        if unsafe { ORB_SAID } != (placed, k, why) {
+            unsafe { ORB_SAID = (placed, k, why) };
+            let _es = lock();
+            let slot0 = orbs().first().map_or(0xFF, |o| o.slot);
+            unlock();
+            ferros_sys::console(unsafe { super::PANIC_GRANTS }, alloc::format!("display: the page placed A#{placed} orbs, A#{k} composed{}; the view names G#{:X}, slot A#{slot0}'s tables map A#{} frames\n", ["", "; the first left out: no orb of its token", "; the first left out: no square taken yet", "; the first left out: its holder's slot is not live", "; the first left out: its square lies past what its slot holds", "; the first left out: the view does not name its slot", "; the first left out: the GPU's tables do not map its square", "; the first left out: no room for its circle"][why as usize], crate::gpu::pucks_named(), if slot0 == 0xFF { 0 } else { crate::gpu::puck_mapped(slot0 as usize) }).as_bytes());
+        }
         // WHY the min: the orbs took `k` of the table's `ITEMS_MAX` entries, and a scene may hold that many circles by itself; the largest of such a scene (the farthest behind) are left out while the page's orbs show, as one is for a flight's page below.
         n = n.min(ITEMS_MAX as usize - k);
     }
@@ -1076,10 +1112,12 @@ pub fn due(whole: bool) -> bool {
                 ferros_sys::reply(&tok, &out);
                 any = true;
                 ASKED.fetch_or(1 << 14, Ordering::AcqRel);
+                ferros_sys::console(unsafe { super::PANIC_GRANTS }, alloc::format!("display: orb A#{}'s square taken: slot A#{}, generation A#{}, A#{} pixels a side at G#{:X}, resizes A#{}, its slot holding G#{:X} bytes\n", o.token, sq.slot, sq.generation, sq.d, sq.off, sq.resizes, o.bytes).as_bytes());
             }
         }
         let gone = o.cur.or(o.pending.map(|p| p.0)).is_some_and(|sq| !live(&sq));
         if gone {
+            ferros_sys::console(unsafe { super::PANIC_GRANTS }, alloc::format!("display: orb A#{} dropped: slot A#{} no longer holds generation A#{} (the squares' word G#{:X})\n", o.token, o.slot, o.generation, LIVE.load(Ordering::Acquire)).as_bytes());
             if let Some((_, tok)) = o.pending.take() {
                 ferros_sys::reply(&tok, &[call::REFUSED, 0, 0, 0, 0]);
             }
@@ -1090,8 +1128,18 @@ pub fn due(whole: bool) -> bool {
         }
         !gone
     });
+    let ready = os.iter().filter(|o| o.cur.is_some_and(|sq| live(&sq) && crate::gpu::puck_named(sq.slot as usize, sq.generation) && mapped(&sq))).count();
     unlock();
     orbs_want(want);
+    // An orb the last table left out (not named or not mapped yet) and readable now: the page drawn again, since it is at rest and nothing else draws it.
+    // Asked when the count of orbs the GPU may read changed, not every pass: an orb that never becomes readable must not have the page drawn again forever.
+    if unsafe { ORB_READY } != ready {
+        unsafe { ORB_READY = ready };
+        if ORB_LEFT.load(Ordering::Acquire) {
+            any = true;
+            ASKED.fetch_or(1 << 14, Ordering::AcqRel);
+        }
+    }
     // A circle the last scene left on its icon for want of a readable square (`arrow`'s cause 4), whose puck has one now: the deck drawn again, so that scene asks the GPU for it. Measured on the Pro (2026-12-13, target/farm/kept-pucks-2.txt, the display at af491db9): after a display restart basecalc's circle said "its puck has no readable square" in the first whole frame and nothing more for thirty seconds while its square lay ready, until a move drew a scene; the Clock's went over 120 ms later, a square of its own coming each second. A square can become readable with no square taken after it (taken before the first frame, or said live by the kernel after it), and until 2026-12-13 the CPU's box at each flip showed it meanwhile.
     // A stamp came (`stamped`): a circle on its icon for want of it is the scene's to hand over, so the deck is drawn again; with none, the squares taken above are their circles' flips'.
     if STAMPED.swap(false, Ordering::AcqRel) {

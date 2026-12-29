@@ -244,6 +244,11 @@ pub fn pucks_want(set: u64) {
     }
 }
 
+/// The squares the view names now, a nibble a slot (a console line's).
+pub fn pucks_named() -> u64 {
+    PUCK_NAMED.load(Ordering::Acquire)
+}
+
 /// Whether the view names puck slot `slot` under generation `g`, so a job may read its square.
 pub fn puck_named(slot: usize, g: u8) -> bool {
     g != 0 && (PUCK_NAMED.load(Ordering::Acquire) >> (4 * slot)) & 15 == g as u64
