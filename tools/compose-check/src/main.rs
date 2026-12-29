@@ -1687,7 +1687,9 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
         // With circles, once whole and once as a flip of the largest in the table (`dslot::ONLY`): that circle alone written.
         // And each of those with no circle lifted and with one lifted (`dslot::ONLY_D`'s second word: composed in front of the text layer, in no tile's list): the second smallest of the table, or its one circle.
         let lifted = (nit.max(1) - 1).min(1);
-        for (only, lift) in if nit > 0 { vec![(None, None), (Some(nit - 1), None), (None, Some(lifted)), (Some(nit - 1), Some(lifted))] } else { vec![(None, None)] } {
+        // And, with none lifted, with the table's first entry or its first two as a page's orbs (`dslot::FRONTN`): in front of the ring on the ring's rows and nowhere else, whole and as a flip.
+        let fores = (nit.max(1)).min(2);
+        for (only, lift, fore) in if nit > 0 { vec![(None, None, 0), (Some(nit - 1), None, 0), (None, Some(lifted), 0), (Some(nit - 1), Some(lifted), 0), (None, None, 1), (None, None, fores), (Some(nit - 1), None, fores)] } else { vec![(None, None, 0usize)] } {
         let marker = 0x5A5A_5A5Au32;
         // The scene alone (`dslot::LAYERS` bit 4, the capture's job): a canvas pixel of eight bytes a pixel at `PHASE`, so twice the words are marked and read.
         let cap = layers & 16 != 0;
@@ -1751,6 +1753,7 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
         if let Some(l) = lift {
             u[ds::ONLY_D as usize] |= (l as u64 + 1) << 32;
         }
+        u[ds::FRONTN as usize] = fore as u64;
         u[ds::PLIGHT as usize] = VA + plight_at as u64;
         u[ds::PCODE as usize] = VA + pcode_at as u64;
         let ns = gpu_layout::SET_SLOTS as usize;
@@ -1814,6 +1817,15 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
                     if layers & 1 != 0 && tb.iter().any(|&(a, b)| y >= a && y < b) && open(p) {
                         p = under16(p, text[i]);
                     }
+                    // A page's orbs, in front of the ring on its rows.
+                    if layers & 4 != 0 && y >= ry0 && y < ry1 {
+                        for it in &items[..fore] {
+                            if !open(p) {
+                                break;
+                            }
+                            p = put(p, it);
+                        }
+                    }
                     if layers & 4 != 0 && y >= ry0 && y < ry1 && open(p) {
                         let row = ry0 + (y - ry0 + ro) % (ry1 - ry0);
                         p = under16(p, ring[row * W + x]);
@@ -1822,7 +1834,7 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
                         if !open(p) {
                             break;
                         }
-                        if lift != Some(n) {
+                        if lift != Some(n) && n >= fore {
                             p = put(p, it);
                         }
                     }
