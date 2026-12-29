@@ -4,7 +4,7 @@
 //! The session rides the attest this computer already holds (the owner, 2026-12-08: "have it ride on the local auth/attest"; "bridge asks for your handle when you're already attested? That seems top priority."; "No photon, no bridge, unless ferros").
 //! The holder of that attest is the Photon running here as the same user: this program makes a fresh X25519 half, names the far device, and asks Photon's control socket for a hello signed over that half (fgtw `bridge::sign_request`); Photon answers only while its person is attested and has the bridge on, and the session's secret never leaves this process.
 //! On that path this program holds no handle, no seed, no fleet key and no device key.
-//! UNTIL PHOTON ANSWERS THAT REQUEST (its side is not built as this is written), a Photon that gives no answer leaves the older path below, which goes the day Photon's is in: the computer a device of the fleet with a key of its own (`session join`), the person typing their handle at each start.
+//! Photon answers that request since its `bridge::sign_asked` (run against husky 2026-12-29); a Photon that gives no answer at all (not running, or one from before) still leaves the older path below: the computer a device of the fleet with a key of its own (`session join`), the person typing their handle at each start.
 //! What it holds while it runs, in memory only and overwritten when it ends: the identity seed, and the fleet's current key, opened from the fan-out with its own device key.
 //! That key is what it proves to the far device (fgtw BRIDGE.md); no cable, no press on the far device, and a production build answers it as a development build does.
 //!
@@ -12,6 +12,7 @@
 //!   session <verb> [--at ADDRESS[:PORT]] [OUT]
 //!                                        attest, open a session over the first carrier that answers (the cable, then the network), ask, write the answer, end
 //!   verbs: offers, log, console, facts, sources, screen, restart (ferros_session `verbs::table`)
+//!   FERROS_AT=ADDRESS[:PORT] | cable    before any other bridge command: that command's cable commands carried by a session to the device named (`Carried`; docs/FLEET-SESSION.md "The cable's commands over a session")
 //!   session stow CAPSULE [--at ADDRESS[:PORT]]
 //!                                        the same, the kist's capsule carried as the request's blob: the device's stower checks it as any capsule and stows it with no tap (docs/FLEET-SESSION.md "The stow verb")
 //!
@@ -462,16 +463,37 @@ fn write_out(out: &str, doc: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// `session <verb>`: attest, open, ask, write the answer, end.
-async fn run(name: &str, at: Option<std::net::SocketAddr>, out: Option<&str>) -> Result<(), String> {
-    let (verb, what) = verbs::named(name).ok_or_else(|| format!("`{name}` is not a verb of the session: {}", verbs::table().iter().map(|(v, _)| v.name).collect::<Vec<_>>().join(", ")))?;
+/// A session open to one device: its carrier, the origin's end, and the older path's keys when that path was taken.
+struct Opened {
+    carrier: Carrier,
+    op: OperatorEnd,
+    held: Option<Typed>,
+}
+
+impl Opened {
+    /// One request and what came of it.
+    async fn ask(&mut self, verb: &fgtw::bridge::Verb, argument: Option<&[u8]>) -> Result<Got, String> {
+        let docs = self.op.ask(verb, argument).ok_or("the request could not be made")?;
+        exchange(&mut self.carrier, &mut self.op, docs).await
+    }
+
+    /// The session's end: its keys are overwritten.
+    fn end(&mut self) {
+        self.op.lock();
+        self.held = None;
+    }
+}
+
+/// Attest and open a session over the first carrier that answers (the cable, then the network), or at the address named.
+/// `cable`: the device on the cable and no other.
+async fn open(at: Option<std::net::SocketAddr>) -> Result<Opened, String> {
     // The older path's keys, once it has been taken.
     let mut held: Option<Typed> = None;
 
     // The carriers in their order: the cable when a device is on it, then the network. A device named with --at is asked there.
     let (mut carrier, known) = match at {
         Some(peer) => (net(peer)?, None),
-        None => match crate::usb::UsbLink::open().await {
+        None => match crate::usb::UsbLink::open_usb().await {
             Ok(link) => (Carrier::Cable(link), None),
             // With a Photon here the fleet's devices are Photon's to list, and its listing is not built: the device is named.
             // (Photon holds the beacon port while it runs, so the listening below never worked beside it.)
@@ -532,17 +554,72 @@ async fn run(name: &str, at: Option<std::net::SocketAddr>, out: Option<&str>) ->
         Got::Broken(why) => return Err(why.to_string()),
         other => return Err(format!("the session did not open: {other:?}")),
     }
+    Ok(Opened { carrier, op, held })
+}
+
+/// THE CABLE'S COMMANDS OVER A SESSION (docs/FLEET-SESSION.md; ferros_session `verbs::CABLE`): the carrier `ferros_link` hands every command to when `FERROS_AT` names where the device is.
+/// One session for the whole run, opened at the first `UsbLink::open` and ended with the process; each command is one request, its blob the command as the cable carries it, and the answer's blob the device's reply.
+struct Carried(tokio::sync::Mutex<Opened>);
+
+impl ferros_link::usb::Carried for Carried {
+    fn call<'a>(&'a self, command: &'a [u8]) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Vec<u8>>, String>> + 'a>> {
+        Box::pin(async move {
+            let mut s = self.0.lock().await;
+            match s.ask(&verbs::CABLE, Some(command)).await? {
+                Got::Answer { verdict: Verdict::Done, blob: Some(doc), .. } => ferros_session::cable::read(&doc).map_err(|e| format!("the answer is not a whole reply document: {e}")),
+                Got::Answer { verdict: Verdict::Failed, .. } => Err("the device took the command over the session and could not hand it to its kernel (nobody present, device remote control off, more than its link takes in one command, or one already with it); its console has the words".into()),
+                Got::Answer { verdict: Verdict::Nothing, .. } => Err("the device does not carry the cable's commands over a session (a build from before 2026-12-29)".into()),
+                Got::Refused(why) => Err(format!("refused: {}", why.words())),
+                Got::Broken(why) => Err(why.to_string()),
+                other => Err(format!("no answer: {other:?}")),
+            }
+        })
+    }
+}
+
+/// Where `FERROS_AT` says the device is: `cable` for the device on the cable (its session, not its raw commands), else an address, or an address and a port.
+/// None when it is not set; the process ends on a value that is neither.
+static AT: std::sync::OnceLock<Option<std::net::SocketAddr>> = std::sync::OnceLock::new();
+
+/// `ferros_link`'s opener: the session to the device `FERROS_AT` names.
+fn carried() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Box<dyn ferros_link::usb::Carried>, String>>>> {
+    Box::pin(async {
+        let at = AT.get().copied().flatten();
+        let opened = open(at).await?;
+        Ok(Box::new(Carried(tokio::sync::Mutex::new(opened))) as Box<dyn ferros_link::usb::Carried>)
+    })
+}
+
+/// `FERROS_AT` read, once, at the bridge's start: when it is set, every command that would go to the USB device is carried by a fleet session to the device it names.
+pub fn carry_from_env() {
+    let Ok(v) = std::env::var("FERROS_AT") else { return };
+    let at = if v == "cable" { None } else { Some(address(&v).unwrap_or_else(|| {
+            eprintln!("FERROS_AT={v}: not `cable`, an address, or an address and a port");
+            std::process::exit(1)
+        })) };
+    let _ = AT.set(at);
+    ferros_link::usb::carry(carried);
+}
+
+/// An address, or an address and a port; a bare address is asked on the fleet's frame port.
+fn address(a: &str) -> Option<std::net::SocketAddr> {
+    a.parse::<std::net::SocketAddr>().ok().or_else(|| a.parse::<std::net::IpAddr>().ok().map(|ip| std::net::SocketAddr::new(ip, photon_core::join::PORT)))
+}
+
+/// `session <verb>`: attest, open, ask, write the answer, end.
+async fn run(name: &str, at: Option<std::net::SocketAddr>, out: Option<&str>) -> Result<(), String> {
+    let (verb, what) = verbs::named(name).filter(|(_, w)| *w != What::Cable).ok_or_else(|| format!("`{name}` is not a verb of the session a person asks by name: {}", verbs::table().iter().filter(|(_, w)| *w != What::Cable).map(|(v, _)| v.name).collect::<Vec<_>>().join(", ")))?;
+    let mut session = open(at).await?;
     // A verb that takes a blob (stow: a kist's capsule) reads it from the file named; the others take nothing.
     let argument = match (verb.takes, out) {
         (fgtw::bridge::Takes::Blob, Some(path)) => Some(std::fs::read(path).map_err(|e| format!("{path}: {e}"))?),
         (fgtw::bridge::Takes::Blob, None) => return Err(format!("`{name}` takes a file: ferros-bridge session {name} FILE")),
         _ => None,
     };
-    let docs = op.ask(&verb, argument.as_deref()).ok_or("the request could not be made")?;
-    let got = exchange(&mut carrier, &mut op, docs).await?;
+    let got = session.ask(&verb, argument.as_deref()).await;
     // The session ends here, whatever came: its keys are overwritten before the answer is shown.
-    op.lock();
-    drop(held);
+    session.end();
+    let got = got?;
     let blob = match got {
         Got::Answer { verdict: Verdict::Done, blob, .. } => blob,
         Got::Answer { verdict: Verdict::Failed, .. } => return Err(format!("the device has `{name}` and it did not succeed there (its console says why: `ferros-bridge session console`)")),
@@ -592,6 +669,8 @@ async fn run(name: &str, at: Option<std::net::SocketAddr>, out: Option<&str>) ->
             write_out(&path, &doc)?;
             println!("{path}: {}x{}, {} bytes, the frame before the panel's present stage", plane.width, plane.height, doc.len());
         }
+        // Never asked by name here: the cable's commands go through `Carried`.
+        (What::Cable, _) => {}
         (_, None) => return Err("the answer came without its document".into()),
     }
     Ok(())
@@ -608,7 +687,7 @@ pub async fn cmd(args: &[String]) {
                 std::process::exit(1);
             };
             // A bare address is asked on the fleet's frame port.
-            at = a.parse::<std::net::SocketAddr>().ok().or_else(|| a.parse::<std::net::IpAddr>().ok().map(|ip| std::net::SocketAddr::new(ip, photon_core::join::PORT)));
+            at = address(a);
             if at.is_none() {
                 eprintln!("--at {a}: not an address");
                 std::process::exit(1);

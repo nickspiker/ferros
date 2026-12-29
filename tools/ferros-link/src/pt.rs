@@ -41,8 +41,14 @@ pub async fn call_held(link: &UsbLink, cmd: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Send data to the device via PT and wait for COMPLETE.
+/// Over another carrier (`crate::usb::carry`) the command goes whole and its reply is kept for `recv`: the COMPLETE said here is that carrier's word that the device took the command.
 pub async fn send(link: &UsbLink, data: &[u8]) -> Result<Complete, String> {
     let sid = StreamId::FIRST;
+    if let Some((carried, reply)) = link.carried() {
+        let r = carried.call(data).await?;
+        *reply.lock().map_err(|_| "the carried link's reply is poisoned".to_string())? = r;
+        return Ok(Complete { sid, success: true, data_hash: [0; 32] });
+    }
 
     // The kernel takes at most 6 MiB in one transfer (its PT_BIG receive region, service.rs) and refuses more, answering COMPLETE-failed: said here first.
     if data.len() > 6 << 20 {
@@ -162,6 +168,9 @@ pub async fn send(link: &UsbLink, data: &[u8]) -> Result<Complete, String> {
 
 /// Receive a PT transfer from the device (blast mode). Device sends SPEC + DATA blast + FIN. Bridge sends SPEC ACK, then responds with COMPLETE or NAK after all data received.
 pub async fn recv(link: &UsbLink) -> Result<Vec<u8>, String> {
+    if let Some((_, reply)) = link.carried() {
+        return reply.lock().map_err(|_| "the carried link's reply is poisoned".to_string())?.take().ok_or_else(|| "the device gave the command no reply".to_string());
+    }
     // Read SPEC from device
     let resp = link
         .recv()

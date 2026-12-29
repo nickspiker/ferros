@@ -4698,7 +4698,8 @@ pub fn run(mut b: Boot) -> ! {
             st.last_cmd = u32::from_le_bytes([cmd.cap[0], cmd.cap[1], cmd.cap[2], cmd.cap[3]]) as u64 | (cmd.op as u64) << 56;
             platform::crumb(0xD5 | (st.last_cmd & 0xFFFF_FFFF) << 8 | (cmd.op as u64) << 40);
             // The end of a long command is the answer to the host's next command only when that is its held read: a host that moved on to anything else has let it go.
-            if cmd.cap != cap_held {
+            // Nor has one whose session carries its commands over the cable moved on by the session's own documents going by (`ferros.fleet.session`): the carried command's held read comes inside them.
+            if cmd.cap != cap_held && cmd.cap != cap_session {
                 job_end = None;
             }
             // Production builds (FERROS_PRODUCTION=1) close the development doors over USB, for the locked bootloader (BOOT.md): a cable must not be able to reload the kernel, run code, read or write memory or the vault, read the screen, spawn, or drive a diagnostic, since ABL checks only what it boots. Open: a reboot, and DIAG with no parameters (status, no secrets). The portal will grant the rest to the owner's identity (STATUS.md 7); until then they are closed outright.

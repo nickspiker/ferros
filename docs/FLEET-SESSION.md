@@ -1,10 +1,12 @@
-# The fleet session (the first slice built; not run on a device)
+# The fleet session (the first slice built; `facts` and `stow` run on a device 2026-12-29)
 
 Status, 2026-12-08: the first slice is in code and tested on the host only ("The first slice" below): a computer as an origin, a ferros device with its person attested as the far device, the cable and the LAN as carriers, the verbs offers, log, console, facts, screen and restart.
 Sections 0 to 6 are the design as proposed on 2026-12-07, kept; where the owner's answers or the build changed something, the section says so.
 The screen followed the same day ("The screen").
 The `sources` verb followed the same day too (docs/KOHI.md section 8: what each entropy source the kernel reads is worth, as measured; it measures and feeds nothing).
 Device remote control, the switch that is off on a new device, followed the same day on ferros's answering side ("Device remote control, the switch").
+Run on a device, 2026-12-29 (husky, riding the attest Photon holds on the computer): `session facts` over the cable and over the LAN, and `session stow` over the LAN, which stowed a kist with no tap in 21 s. Nothing else of this document has run on one.
+The cable's own commands carried by a session followed that day ("The cable's commands over a session"; built, host tested, not run on a device).
 Not built: the anchor, the locked mode, the WAN, updates and settings as session ops (a stow is one since 2026-12-27, "The stow verb"), the person's sealed things, and any closing of what a bare cable does today.
 It is the first slice of PORTAL.md ("a request signed by a device ... the portal replays the chain"), with one rule added: the asker must be attested now.
 Its precedent is AUTH.md "Locate (plan)": a locked device keeps the fleet's public keys from its bind and acts on a request only when it carries the fleet's signature.
@@ -412,6 +414,43 @@ It is the first verb with an argument, so the far device's end now takes pieces 
 **Tested on the host** (crates/session, three tests): a capsule in many pieces arrives whole in either order and is answered done only after the last piece; a refusal by the stower is the verb's failure and the session goes on; a stow asked with no capsule is no request; a capsule altered on the wire is answered failed and never handed over; a piece from a peer with no session or going the answer's way is dropped; a lock drops a stow waiting on its capsule.
 **Not tested anywhere:** the kernel's ops 8 and 9 and its carry step, the session's offer and the stower's handling of it, the identity service's part pump, the cable's held Write, the bridge's one-at-a-time send.
 **To look at on a device:** `ferros-bridge session stow some.capsule` over the cable and with `--at` over the LAN: the kist on the Deck with its note, the flash log's lines ("carried in by a verified session", "stowed with no tap, asked by a verified fleet session"); the same with device remote control turned off halfway, which must fail; a capsule with a bad signature, which must fail with the stower's reason on the console.
+
+## The cable's commands over a session (built 2026-12-29; host tested; not run on a device)
+
+The owner, 2026-12-29, asked whether the bridge's commands work over the LAN and whether that is symmetric with the cable: "well, yes. that kind of symmetric too, I meant USB, LAN, WAN"; and to one verb that carries a cable command: "Sounds good!"
+
+Every command the bridge has (a store put, a reload, `diag`, `deaths`, a kist's list) is a command of the cable: [cap 32][op][params] (ferros_cable `command`), sent to the kernel and answered by it.
+`cable` is one verb that carries one such command: the request's blob is the command as the cable carries it, the answer's blob a `cable_reply` document holding the device's reply (ferros_session `cable`), or holding none when the device gave the command no reply at all.
+It is the first verb of ferros's own list, under the domain `ferros` (fgtw BRIDGE.md law 4); it is no line of the fleet's list.
+
+**The session only carries.** Nothing of the command is read on the way.
+- The identity service hands the opened blob to the kernel (SYS_SESSION op 10) and reads the reply back (op 11); it parses neither.
+- The kernel puts the command into the same command link the USB process feeds (ptlink.rs "A second way in"), so the service loop runs it through the same dispatch and the same checks. A production build answers over a session exactly what it answers over USB, and refuses the rest in the same words.
+- The kernel's gate for the hand-over is the session's: a person present and device remote control on.
+- So the session is strictly the narrower door: the cable needs a hand on the device, and the session needs a device of the person's fleet attested now, with the far device's switch on.
+
+**One command at a time, two owners.** The link takes one command; each has its owner, the USB process or the identity service, and its reply goes to that owner alone.
+- A session's command that comes while the link is busy is told so, and handed over again when the kernel rings (it rings when the link is free). No poll.
+- A cable command that comes while a session's is in waits in the kernel, since the USB process takes a refusal as the kernel's failure and ends.
+- An identity service that ended with a command in: its reply is dropped at its next hand-over. A USB process that ended leaves a session's command alone.
+
+**Reply, then act.** A reload, a reboot and `diag android` answer first and act when handed over again. Over a session the identity service hands the command over the second time once Photon Transport says the answer's last frame was taken or given up on (the network), or once the answer is in the kernel's hands for the cable's reader (the cable). A lock or the switch going off in between: nothing acts.
+
+**A long command's end** (`ferros.pt.held`) is read by carried commands as it is on the cable. The session's own documents going by on the cable no longer count as the host having moved on.
+
+**From a computer.** `FERROS_AT=<address>` (or `FERROS_AT=cable`, the device on the cable reached by its session) before any bridge command: `FERROS_AT=192.168.1.222 ferros-bridge diag arcs`.
+The bridge opens one session for the run at its first use of the device and every command goes through it (tools/ferros-link `carry`, tools/ferros-bridge session.rs `Carried`). The commands themselves are unchanged.
+- `reload` over a session asks the device again at the same address after the restart, a new session, where the cable's waits for the attach.
+- A command that speaks to the USB port itself (the raw packet tests, the vendor requests) says it needs the cable and ends.
+
+**Not kept in the flash log:** a carried command leaves a console line only when it fails or acts. A session's stow, log and screen each leave a kept line; a run of carried commands is hundreds, each a flash write under the kernel's lock. What the person should be able to read afterwards of a session that carried commands is open.
+
+**What must go on a device together.** The kernel and the identity service (`fgtw`). A new identity service on a kernel from before is refused the hand-over and answers failed; a new bridge to a device from before is answered that the verb names nothing.
+
+**Not built:** the WAN as a carrier; picking a device by name, not address.
+**Tested on the host** (crates/session, two tests): a command longer than a piece arrives whole and its reply comes back as the device gave it; a command the device could not hand over is the verb's failure and the session goes on; a reply document says "no reply" apart from an empty one; the verb's identity is no fleet verb's.
+**Not tested anywhere:** the kernel's ops 10 and 11 and the link's two owners, the identity service's hand-over and act, the bridge's carrier, a reload over a session.
+**To look at on a device:** `diag arcs`, a payload's `store put` and restart, `deaths 1` and a kernel `reload`, each with `FERROS_AT=cable` and then with the LAN address; a cable command sent from a second terminal while a carried store put runs; the same commands with device remote control off, which must all fail.
 
 ## Beside the session: a computer admitted to stow with no tap (built 2026-12-09; host tested; not run on a device)
 

@@ -2368,6 +2368,42 @@ pub mod session {
         svc(nr::SESSION, 7, 0, 0, 0, 0) == 0
     }
 
+    /// What `command` came to.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Handed {
+        Taken,
+        /// Another command is in the kernel's command link: again when the session's bell rings.
+        Busy,
+        /// Nobody present, device remote control off, too large for the link, or a kernel from before 2026-12-29.
+        Refused,
+    }
+    /// A cable command a verified session carried ([cap 32][op][params], ferros_cable `command`; docs/FLEET-SESSION.md "The cable's commands over a session"), handed to the kernel's command link: the kernel runs it as it runs the cable's, through the same checks, and rings `BELL_SESSION` when its reply is there (`reply`).
+    /// `act` is the second hand-over of a command whose reply said it waits to act (a reload, a reboot), once its answer has gone to the origin.
+    pub fn command(cmd: &[u8], act: bool) -> Handed {
+        match svc(nr::SESSION, 10, off(cmd.as_ptr()), cmd.len() as u64, act as u64, 0) {
+            0 => Handed::Taken,
+            1 => Handed::Busy,
+            _ => Handed::Refused,
+        }
+    }
+    /// The carried command's reply.
+    pub enum Reply {
+        /// Still running.
+        Running,
+        /// Done: the reply's whole length (`buf` holds its bytes from the place asked), whether there is a reply at all, and whether the command waits to act.
+        Done(usize, bool, bool),
+        /// No command was handed over.
+        None,
+    }
+    /// The carried command's reply from byte `from` into `buf`; the kernel drops it once a read reaches its end.
+    pub fn reply(buf: &mut [u8], from: usize) -> Reply {
+        match svc(nr::SESSION, 11, off(buf.as_mut_ptr()), buf.len() as u64, from as u64, 0) {
+            NOTHING => Reply::Running,
+            ERR => Reply::None,
+            r => Reply::Done((r & 0xFFFF_FFFF) as usize, r >> 33 & 1 == 0, r >> 32 & 1 == 1),
+        }
+    }
+
     /// A stow's stages as the kernel keeps them for the session (`stow_state`'s low byte).
     pub mod stow {
         /// A part is with the kernel, on its way into `capsules.`.

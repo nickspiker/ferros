@@ -209,6 +209,26 @@ async fn returned(mut watch: nusb::hotplug::HotplugWatch, seconds: u64) -> Resul
     tokio::time::timeout(std::time::Duration::from_secs(seconds), attached).await.map_err(|_| format!("the device did not attach again in A#{seconds} s"))
 }
 
+/// The device after its restart, over a fleet session (FERROS_AT): a new session to where it was, once it answers there with its person attested again.
+/// Each try waits on Photon Transport's own deadlines for an answer from that address; tries are made until `seconds` have gone.
+async fn returned_carried(seconds: u64) -> Result<usb::UsbLink, String> {
+    let began = std::time::Instant::now();
+    loop {
+        let tried = std::time::Instant::now();
+        let why = match usb::UsbLink::open().await {
+            Ok(link) => return Ok(link),
+            Err(e) => e,
+        };
+        if began.elapsed().as_secs() >= seconds {
+            return Err(format!("the device did not answer a session again in A#{seconds} s ({why})"));
+        }
+        // WHY a wait: a try that fails at once (no route yet, Photon not answering) would be made again in a loop with no pause. A real deadline: 2^9 ms, then the next try, inside the `seconds` above.
+        if tried.elapsed().as_millis() < 1 << 9 {
+            tokio::time::sleep(std::time::Duration::from_millis(1 << 9)).await;
+        }
+    }
+}
+
 /// The image sent and staged (RELOAD's Write), then stored (KERNEL's Exec): the device's words, and whether it answered done.
 async fn send_and_store(link: &usb::UsbLink, flat: &[u8], signature: &[u8; 64], signer: &[u8; 32]) -> bool {
     // The staging slot takes a kernel by its ARM64 image header, as `ram-reload` checks before it sends.
@@ -302,7 +322,8 @@ pub async fn reload(args: &[String]) {
     eprintln!("1, 2 sent and stored in A#{} ms", step.elapsed().as_millis());
 
     // 3: the restart. The watch is begun first, so the attach that follows is not missed.
-    let watch = nusb::watch_devices().unwrap_or_else(|e| fail(format!("reload: the kernel is stored and the device not restarted: the host gives no attach events ({e}); `ferros-bridge reboot`, then `ferros-bridge kernel status`")));
+    // Over a fleet session (FERROS_AT) there is no attach to watch: the device is asked again where it was, once it has restarted.
+    let watch = if link.is_carried() { None } else { Some(nusb::watch_devices().unwrap_or_else(|e| fail(format!("reload: the kernel is stored and the device not restarted: the host gives no attach events ({e}); `ferros-bridge reboot`, then `ferros-bridge kernel status`")))) };
     let step = std::time::Instant::now();
     // The device restarts as it takes the command, so the transfer's own end is often never heard.
     let _ = pt_send(&link, &build_cmd(caps::REBOOT, ferros_cable::Op::Exec, &[0])).await;
@@ -310,8 +331,12 @@ pub async fn reload(args: &[String]) {
     eprintln!("3 restart asked");
 
     // 4: the device again.
-    let link = returned(watch, RETURN_SECONDS).await.unwrap_or_else(|e| fail(format!("reload: the kernel is stored and the restart was asked, and {e}. A panel in fastboot means the seed halted and the hv's gate sent that boot there (docs/SEED.md, the halt words): the vault still holds the kernel before, and the next kernel's `diag boot` has the seed's stage word.")));
-    eprintln!("4 the device attached again A#{} ms after the restart was asked", step.elapsed().as_millis());
+    let link = match watch {
+        Some(watch) => returned(watch, RETURN_SECONDS).await,
+        None => returned_carried(RETURN_SECONDS).await,
+    }
+    .unwrap_or_else(|e| fail(format!("reload: the kernel is stored and the restart was asked, and {e}. A panel in fastboot means the seed halted and the hv's gate sent that boot there (docs/SEED.md, the halt words): the vault still holds the kernel before, and the next kernel's `diag boot` has the seed's stage word.")));
+    eprintln!("4 the device answered again A#{} ms after the restart was asked", step.elapsed().as_millis());
 
     // 5: which kernel runs, typed, then the status, which is also the host's proof the new kernel waits for.
     let step = std::time::Instant::now();

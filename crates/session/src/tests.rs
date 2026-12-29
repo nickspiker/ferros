@@ -114,6 +114,8 @@ struct Far {
     shown: Option<Vec<u8>>,
     /// The capsules a stow handed over, opened.
     stowed: Vec<Vec<u8>>,
+    /// The cable commands a session carried, opened.
+    carried: Vec<Vec<u8>>,
 }
 
 impl Far {
@@ -121,7 +123,7 @@ impl Far {
         let mut end = HostEnd::new(piece, key.public.to_bytes());
         // Device remote control on, as its person turned it on behind an approve: a far device of these tests answers sessions unless a test turns it off.
         end.control(true);
-        Self { end, key, chain: chain.clone(), epoch: fleet_key.map(|k| pq::epoch_bundle(&k).public()), did: Vec::new(), screen: true, shown: None, stowed: Vec::new() }
+        Self { end, key, chain: chain.clone(), epoch: fleet_key.map(|k| pq::epoch_bundle(&k).public()), did: Vec::new(), screen: true, shown: None, stowed: Vec::new(), carried: Vec::new() }
     }
 
     /// One document from carrier peer `from`: what goes back.
@@ -145,6 +147,14 @@ impl Far {
                         let done = !capsule.is_empty();
                         self.stowed.push(capsule);
                         self.end.answer(&job, done)
+                    }
+                    What::Cable => {
+                        // A kernel that answers a command with its own bytes turned round, gives no reply to an empty one, and refuses one that begins with G#FF.
+                        let cmd = job.argument.clone().expect("a carried command is the request's blob");
+                        self.carried.push(cmd.clone());
+                        let reply: Vec<u8> = cmd.iter().rev().copied().collect();
+                        let doc = (cmd.first() != Some(&0xFF)).then(|| crate::cable::document((!cmd.is_empty()).then_some(&reply[..]), Some(fgtw::now_oscillations())).unwrap());
+                        self.end.answer_blob(&job, doc.as_deref())
                     }
                     What::Offers => unreachable!("the session answers offers itself"),
                 }
@@ -625,9 +635,9 @@ fn every_verb_of_the_table_has_its_own_identity() {
             assert_ne!(a.id(), b.id(), "{} and {}", a.name, b.name);
         }
     }
-    // Every row is a line of the fleet's list.
-    assert!(table.iter().all(|(v, _)| bridge::verb(v.name).map(|f| f.id()) == Some(v.id())));
-    assert_eq!(table.len(), 8);
+    // Every row is a line of the fleet's list, but ferros's one own under its own domain.
+    assert!(table.iter().all(|(v, _)| bridge::verb(v.name).map(|f| f.id()) == Some(v.id()) || (*v == verbs::CABLE && v.domain == verbs::DOMAIN)));
+    assert_eq!(table.len(), 9);
 }
 
 /// A network of two homes for the wide-area test: each device behind its own address-translating router, which lets a datagram in only from an address its device has sent to (a punched hole).
@@ -908,4 +918,37 @@ fn the_far_devices_lock_drops_a_stow_waiting_on_its_capsule() {
         assert!(far.take(0, p).is_empty());
     }
     assert!(far.stowed.is_empty());
+}
+
+#[test]
+fn a_cable_command_is_carried_whole_and_its_reply_comes_back_as_the_device_gave_it() {
+    let piece = 1 << 8;
+    let (a, fleet_key, chain, mut far, _) = two_attested(piece);
+    let mut op = opened(&a, &fleet_key, &chain, &mut far, piece);
+    // The verb is ferros's own, under its own domain, and no line of the fleet's list.
+    assert_eq!(verbs::CABLE.domain, "ferros");
+    assert!(fgtw::bridge::VERBS.iter().all(|v| v.id() != verbs::CABLE.id()));
+    // A command longer than a piece, and its reply longer than one.
+    let command = a_capsule(3 << 8);
+    let docs = op.ask(&verbs::CABLE, Some(&command)).unwrap();
+    let reply = crate::cable::read(&blob_of(carry(&mut op, &mut far, docs))).unwrap();
+    assert_eq!(far.carried, [command.clone()]);
+    assert_eq!(reply, Some(command.iter().rev().copied().collect::<Vec<u8>>()));
+    // A short one, in one piece.
+    let docs = op.ask(&verbs::CABLE, Some(&[1, 2, 3])).unwrap();
+    assert_eq!(crate::cable::read(&blob_of(carry(&mut op, &mut far, docs))).unwrap(), Some(alloc::vec![3, 2, 1]));
+    // A command the device handed to nothing is the verb's failure, and the session goes on.
+    let docs = op.ask(&verbs::CABLE, Some(&[0xFF, 1])).unwrap();
+    assert_eq!(carry(&mut op, &mut far, docs), Got::Answer { verdict: Verdict::Failed, value: [0; 32], blob: None });
+    assert_eq!(facts::read(&blob_of(ask(&mut op, &mut far, "facts"))).unwrap(), the_facts());
+}
+
+#[test]
+fn a_reply_document_says_no_reply_apart_from_an_empty_one() {
+    let none = crate::cable::document(None, None).unwrap();
+    let empty = crate::cable::document(Some(&[]), None).unwrap();
+    assert_eq!(crate::cable::read(&none).unwrap(), None);
+    assert_eq!(crate::cable::read(&empty).unwrap(), Some(Vec::new()));
+    // Another document is not a reply.
+    assert!(crate::cable::read(&facts::document(&the_facts(), None).unwrap()).is_err());
 }

@@ -8,6 +8,7 @@
 //! - [`host`]: the far device's end, the identity service's on a device.
 //! - [`operator`]: the origin's end, the bridge on a computer today.
 //! - [`facts`]: the document the `facts` verb answers.
+//! - [`cable`]: the document the `cable` verb answers.
 //!
 //! Every end is a machine: documents in, documents out, no socket, no clock, no thread.
 //! A carrier (USB, a LAN, a WAN path, a relay) delivers whole documents and is told nothing else.
@@ -15,6 +16,7 @@
 
 extern crate alloc;
 
+pub mod cable;
 pub mod facts;
 pub mod host;
 pub mod operator;

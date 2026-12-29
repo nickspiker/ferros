@@ -117,6 +117,11 @@ async fn main() {
     // Calibrate in the background: nothing on the device path reads the session clock yet, and a slow or failing nunc query (seconds to a minute when sources don't answer) must never delay a USB command.
     let _clock = tokio::spawn(SessionClock::calibrate());
 
+    // `FERROS_AT=<address>` (or `cable`): the device is reached over a fleet session, and every command below that would go to the USB device is carried by it (session.rs `Carried`). `session` itself names its own carrier.
+    if args[1] != "session" {
+        session::carry_from_env();
+    }
+
     match args[1].as_str() {
         "status" => cmd_status().await,
         // `diag ufs` runs the cold boot's UFS link-startup probe (long report).

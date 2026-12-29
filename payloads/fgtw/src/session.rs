@@ -51,6 +51,26 @@ struct Stowing {
     at: usize,
 }
 
+/// A cable command a session carried (ferros_session `verbs::CABLE`; docs/FLEET-SESSION.md "The cable's commands over a session"), on its way through the kernel's command link (`session_carry_pump`).
+struct Carrying {
+    job: Job<Peer>,
+    /// The command as the cable carries one: [cap 32][op][params].
+    command: Vec<u8>,
+    /// The kernel has it: its reply is what is waited for. Until then the link was busy, and it is handed over again at the bell.
+    handed: bool,
+}
+
+/// When a carried command that answered first is handed over again to act.
+#[derive(PartialEq)]
+enum After {
+    /// Once Photon Transport says the answer's last frame was taken or given up on.
+    Net([u8; 32]),
+    /// Once the answer is in the kernel's hands for the cable's reader.
+    Cable,
+    /// Now, or at the next bell while the kernel's link is busy.
+    Now,
+}
+
 /// The ledger entries the `log` verb asks the kernel for: every one it holds, which the kernel answers within the room its device log has (install.rs `LOG_ROOM`).
 const LOG_ENTRIES: u64 = u32::MAX as u64;
 
@@ -90,13 +110,17 @@ pub(crate) struct Sessions {
     restart_cable: bool,
     /// The kist being stowed for a session: one at a time, as the kernel offers one at a time.
     stowing: Option<Stowing>,
+    /// The cable command being carried for a session: one at a time, as the kernel's command link takes one.
+    carrying: Option<Carrying>,
+    /// A carried command whose reply said it waits to act (a reload, a reboot): handed over again once its answer has gone.
+    acting: Option<(Vec<u8>, After)>,
     /// The session bell's count as `session_pass` last saw it: device remote control is asked for again only when the kernel has rung since (it rings as the switch goes off), never each pass.
     bell_seen: u64,
 }
 
 impl Sessions {
     pub(crate) fn new(me: [u8; 32]) -> Self {
-        Self { end: HostEnd::new(PIECE, me), epoch: None, waiting: None, restart_after: None, gate: false, net_queue: VecDeque::new(), net_wait: None, cable_queue: VecDeque::new(), restart_cable: false, stowing: None, bell_seen: 0 }
+        Self { end: HostEnd::new(PIECE, me), epoch: None, waiting: None, restart_after: None, gate: false, net_queue: VecDeque::new(), net_wait: None, cable_queue: VecDeque::new(), restart_cable: false, stowing: None, carrying: None, acting: None, bell_seen: 0 }
     }
 }
 
@@ -139,6 +163,9 @@ impl Client {
         self.sessions.waiting = None;
         // A stow under way is answered to nobody: what the kernel already holds it ends itself (its gate is the same switch and the same person).
         self.sessions.stowing = None;
+        // A carried command the kernel already has runs to its end there; its reply answers nobody and is dropped when it comes (`session_carry_pump`). One that waited to act does not act.
+        self.sessions.carrying = None;
+        self.sessions.acting = None;
         self.sessions.restart_after = None;
         // What was queued was sealed to sessions that are gone: nothing of it is sent.
         self.sessions.net_queue.clear();
@@ -230,6 +257,12 @@ impl Client {
             }
             self.sessions.cable_queue.pop_front();
             put = true;
+        }
+        if self.sessions.cable_queue.is_empty() {
+            if let Some((_, after @ After::Cable)) = self.sessions.acting.as_mut() {
+                *after = After::Now;
+                self.session_act();
+            }
         }
         if self.sessions.restart_cable && self.sessions.cable_queue.is_empty() {
             self.sessions.restart_cable = false;
@@ -372,8 +405,113 @@ impl Client {
                     }
                 }
             }
+            What::Cable => {
+                // One command of the cable, the request's blob: the kernel runs it as it runs the cable's, through the cable's own checks, and its reply is the answer. This service reads neither.
+                let command = job.argument.take().unwrap_or_default();
+                if self.sessions.carrying.is_some() || !self.sessions.gate {
+                    self.session_said(&job, b"carried a cable command: failed (one is already with the kernel, or the kernel has no gate)");
+                    let docs = self.sessions.end.answer_blob(&job, None);
+                    self.session_out(job.peer(), docs);
+                    return;
+                }
+                self.sessions.carrying = Some(Carrying { job, command, handed: false });
+                self.session_carry_pump();
+            }
             // Answered by the session itself, never a job.
             What::Offers => {}
+        }
+    }
+
+    /// The carried command's end as a failure: the session answered, a line said.
+    fn session_carry_fail(&mut self, words: &[u8]) {
+        let Some(c) = self.sessions.carrying.take() else { return };
+        self.session_said(&c.job, words);
+        let docs = self.sessions.end.answer_blob(&c.job, None);
+        self.session_out(c.job.peer(), docs);
+    }
+
+    /// The cable command being carried, moved on: handed to the kernel when its link is free, and its reply read and answered when it is there. Whether anything was done.
+    /// Called when the command comes and at each of the kernel's bells (it rings when the link is free and when the reply is there): a doorbell, never a poll.
+    fn session_carry_pump(&mut self) -> bool {
+        use ferros_sys::session::{Handed, Reply};
+        let mut moved = self.session_act();
+        let Some(c) = self.sessions.carrying.as_mut() else {
+            // A reply with nobody to answer (its session was dropped, or it is the reply of an act): read to its end, which is what drops it in the kernel.
+            if let Reply::Done(total, ..) = ferros_sys::session::reply(&mut [], 0) {
+                if total > 0 {
+                    ferros_sys::session::reply(&mut [], total);
+                }
+                moved = true;
+            }
+            return moved;
+        };
+        if !c.handed {
+            match ferros_sys::session::command(&c.command, false) {
+                Handed::Taken => {
+                    c.handed = true;
+                    moved = true;
+                }
+                Handed::Busy => return moved,
+                Handed::Refused => {
+                    self.session_carry_fail(b"carried a cable command: failed (the kernel refused it: nobody present, device remote control off, more than its link takes, or a kernel from before 2026-12-29)");
+                    return true;
+                }
+            }
+        }
+        // The reply's length first, then its bytes in pieces: it is held until a read reaches its end, so the length cannot change between these reads.
+        let (total, replied, wants_act) = match ferros_sys::session::reply(&mut [], 0) {
+            Reply::Done(total, replied, wants_act) => (total, replied, wants_act),
+            // Not there yet: the bell rings when it is.
+            Reply::Running => return moved,
+            Reply::None => {
+                self.session_carry_fail(b"carried a cable command: failed (the kernel holds no command of this service)");
+                return true;
+            }
+        };
+        let mut reply = alloc::vec![0u8; total];
+        let mut at = 0;
+        while at < total {
+            let end = if total - at > PIECE { at + PIECE } else { total };
+            if !matches!(ferros_sys::session::reply(&mut reply[at..end], at), Reply::Done(..)) {
+                self.session_carry_fail(b"carried a cable command: failed (its reply came short)");
+                return true;
+            }
+            at = end;
+        }
+        let Some(c) = self.sessions.carrying.take() else { return true };
+        let doc = ferros_session::cable::document(replied.then_some(&reply[..]), Some(eagle())).ok();
+        let docs = self.sessions.end.answer_blob(&c.job, doc.as_deref());
+        let sent = self.session_out(c.job.peer(), docs);
+        if wants_act {
+            // Reply, then act, as on the cable: the command again once its answer has gone.
+            self.session_said(&c.job, b"carried a cable command that answers first and then acts (a reload, a reboot)");
+            let after = match (c.job.peer(), sent) {
+                (Peer::Net(_), Some(hash)) => After::Net(hash),
+                (Peer::Cable, Some(_)) => After::Cable,
+                // The session is gone and nothing was sent: nobody was answered, and nothing acts.
+                (_, None) => return true,
+            };
+            self.sessions.acting = Some((c.command, after));
+            self.session_cable_pump();
+        }
+        true
+    }
+
+    /// A carried command that waits to act, handed to the kernel again once its time has come (`After::Now`). Whether it was.
+    fn session_act(&mut self) -> bool {
+        let Some((command, After::Now)) = self.sessions.acting.as_ref() else { return false };
+        match ferros_sys::session::command(command, true) {
+            ferros_sys::session::Handed::Busy => false,
+            ferros_sys::session::Handed::Taken => {
+                self.sessions.acting = None;
+                true
+            }
+            ferros_sys::session::Handed::Refused => {
+                self.sessions.acting = None;
+                self.log.put(b"fgtw: session: the kernel refused a carried command's act (nobody present any more, or device remote control off)");
+                self.log.line();
+                true
+            }
         }
     }
 
@@ -451,6 +589,12 @@ impl Client {
             }
             self.session_net_pump();
         }
+        if self.sessions.acting.as_ref().is_some_and(|(_, after)| *after == After::Net(*hash)) {
+            if let Some((_, after)) = self.sessions.acting.as_mut() {
+                *after = After::Now;
+            }
+            self.session_act();
+        }
         if self.sessions.restart_after.as_ref() == Some(hash) {
             self.sessions.restart_after = None;
             if !ferros_sys::session::restart() {
@@ -499,6 +643,7 @@ impl Client {
         // A stow under way follows the kernel's bell: the next part, or its end.
         if rang {
             busy |= self.session_stow_pump();
+            busy |= self.session_carry_pump();
         }
         // The cable: each document as the kernel holds it, the buffer grown to the length the kernel says when one does not fit.
         let mut buf = alloc::vec![0u8; 1 << 12];

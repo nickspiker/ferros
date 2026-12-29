@@ -8420,7 +8420,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
                             Some(Some(a)) => unsafe { core::ptr::copy_nonoverlapping(a as *const u8, dst.as_mut_ptr(), dst.len()) },
                             _ => p.read_into(at, dst),
                         };
-                        if crate::ptlink::submit(len, op == 3, fill) { 0 } else { ERR }
+                        if crate::ptlink::submit(len, op == 3, crate::ptlink::Owner::Usb, fill) == crate::ptlink::Taken::Yes { 0 } else { ERR }
                     }
                     // A transfer is moving: the clock policy's activity (ptlink.rs MOVING_AT).
                     2 => {
@@ -8433,9 +8433,9 @@ fn el0_trap(f: &mut Frame) -> u64 {
                             Some(Some(a)) => unsafe { core::ptr::copy_nonoverlapping(piece.as_ptr(), a as *mut u8, piece.len()) },
                             _ => p.write(at, piece),
                         };
-                        match crate::ptlink::take(f.x[4] as usize, len, put) {
+                        match crate::ptlink::take(crate::ptlink::Owner::Usb, f.x[4] as usize, len, put) {
                             Some((total, replied, act)) => total as u64 | (act as u64) << 32 | (!replied as u64) << 33,
-                            None if crate::ptlink::busy() => NOTHING,
+                            None if crate::ptlink::busy(crate::ptlink::Owner::Usb) => NOTHING,
                             None => ERR,
                         }
                     }
@@ -9481,6 +9481,25 @@ fn el0_trap(f: &mut Frame) -> u64 {
                                 }
                                 None => ERR,
                             }
+                        }
+                    }
+                    // A cable command a verified session carried (ptlink.rs "A second way in"; docs/FLEET-SESSION.md "The cable's commands over a session"), x3 set for the act of one that answered first: into the command link as the session's, where the service loop runs it through the cable's own dispatch and checks → 0 taken, 1 the link is busy (the bell rings when it is free), ERR refused.
+                    // The same gate as the log: a person present and device remote control on.
+                    10 if present => {
+                        let fill = |dst: &mut [u8]| p.read_into(f.x[1], dst);
+                        match crate::ptlink::submit(f.x[2] as usize, f.x[3] != 0, crate::ptlink::Owner::Session, fill) {
+                            crate::ptlink::Taken::Yes => 0,
+                            crate::ptlink::Taken::Busy => 1,
+                            crate::ptlink::Taken::No => ERR,
+                        }
+                    }
+                    // That command's reply from x3 on, as SYS_PT's op 1 answers the USB process: [total length | wants its act << 32 | no reply at all << 33], NOTHING while it runs, ERR with none handed over.
+                    11 => {
+                        let put = |piece: &[u8]| p.write(f.x[1], piece);
+                        match crate::ptlink::take(crate::ptlink::Owner::Session, f.x[3] as usize, f.x[2] as usize, put) {
+                            Some((total, replied, act)) => total as u64 | (act as u64) << 32 | (!replied as u64) << 33,
+                            None if crate::ptlink::busy(crate::ptlink::Owner::Session) => NOTHING,
+                            None => ERR,
                         }
                     }
                     // Where the stow of the capsule at x1 stands: its stage, and once offered the offer's state, why and flags as the stower last told them (gone when another offer replaced it).
