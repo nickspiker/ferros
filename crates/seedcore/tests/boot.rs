@@ -581,11 +581,11 @@ fn the_fill_is_announced_before_the_first_byte_and_only_for_a_kernel_that_fits()
 fn the_seed_reads_a_woven_vaults_entry_as_any_other() {
     let (v, a, _b, _kp, _k0, _k1) = two_kernels(4096);
     let plain = SpineEntry::decode(&a.peek(head_block(&v))).unwrap();
-    assert!(!plain.woven);
-    let woven = SpineEntry { woven: true, tract_blocks: plain.tract_blocks & !(manifestus::parity::SPAN - 1), ..plain.clone() };
+    assert!(plain.woven == 0);
+    let woven = SpineEntry { woven: 2, tract_blocks: plain.tract_blocks & !(manifestus::parity::SPAN - 1), ..plain.clone() };
     let plain = SpineEntry { tract_blocks: woven.tract_blocks, ..plain };
     let (p, w) = (plain.encode(), woven.encode());
-    assert!(p != w && SpineEntry::decode(&w).unwrap().woven);
+    assert!(p != w && SpineEntry::decode(&w).unwrap().woven == 2);
     let (sp, sw) = (ferros_seedcore::spine(&p).unwrap(), ferros_seedcore::spine(&w).unwrap());
     assert_eq!(sp, sw);
     assert!(sw.active.is_some() && sw.before.is_some());
