@@ -227,6 +227,7 @@ The answers are in his words, dated; a reading that is not his is marked as one.
   A computer with no Photon running opens no session.
   On ferros the holder of the attest is the identity service, which is there with or without the Photon kist; `pt` carries the frames in both cases and holds no attest.
 - Any process of the same user can open a session as the person while Photon is attested, and he accepts it: "Yes, quite aware. If I'm attested, it should be able to control my entire fleet, hence why it's off by default for a new device."
+- The switch is on the Security page of Settings since 2026-12-29 (the owner: "Device remote control is enabled but under people, that should prolly be under security."); it stood on the Fleet page until then, and wherever this document says the Fleet page's checkbox it is that one. Built, not run on a device.
 - Device remote control is off on a new device until its person turns it on, and the switch gates both sides: "Gate both.", turned on "behind approve."
   A device answers no session until it is on there, and no hello is signed for a session opened from a device or computer until it is on there.
   It is the same switch as the remote terminal's: "I thought we built a gate in for remote terminal, which would probably fall under the same umbrella."

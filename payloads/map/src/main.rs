@@ -1580,7 +1580,7 @@ enum Choice {
     FleetDeny,
     /// The Fleet page's "this device's deck": follows the person's fleet, or keeps its own (payloads/fgtw op 18; docs/IDENTITY-SPACE.md).
     DeckSync,
-    /// The Fleet page's device remote control checkbox (docs/FLEET-SESSION.md "Device remote control, the switch"): the value it would have after the tap. Either way is an approve on the attest screen.
+    /// The Security page's device remote control checkbox (the Fleet page's until 2026-12-29) (docs/FLEET-SESSION.md "Device remote control, the switch"): the value it would have after the tap. Either way is an approve on the attest screen.
     RemoteControl(bool),
     /// The Fleet page's "admit none" under the computers admitted to stow with no tap (docs/KISTS.md "A signed offer"): an approve on the attest screen (ahau_core::approve::HOST_OFF), which forgets them all.
     HostOff,
@@ -5675,6 +5675,16 @@ impl Map {
                 // A checkbox; its words say attest, as the attest screen does (owner, 2026-11-10: "always attest").
                 mark(self, b, &mut y, 50, tr(Msg::AttestAtBoot), on, Some(Choice::UnlockAtBoot));
                 notes(b, &mut y, tr(Msg::AttestAtBootNote));
+                // Device remote control (the owner, 2026-12-08: "If I'm attested, it should be able to control my entire fleet, hence why it's off by default for a new device."; turned on "behind approve."): whether this device answers a fleet session from the person's other attested devices, the kernel's word read as the page is drawn (SYS_UNLOCK op 32; it is no preference byte).
+                // On the Security page since 2026-12-29 (the owner: "Device remote control is enabled but under people, that should prolly be under security."); until then it stood on the Fleet page.
+                // A tap asks for the approve on the attest screen with the other value (ahau_core::approve::REMOTE_CONTROL_ON or _OFF), and the kernel applies it once the attest settles: no plain write either way.
+                // Shown to a member of a fleet, and whenever it is on, so it can always be turned off.
+                let control = ferros_sys::approve::remote_control(cap(self.grants, S_SETTINGS));
+                if control || self.fleet.state == Some(3) {
+                    split(b, &mut y);
+                    mark(self, b, &mut y, 50, tr(Msg::RemoteControl), control, Some(Choice::RemoteControl(!control)));
+                    notes(b, &mut y, tr(Msg::RemoteControlNote));
+                }
                 // "Allow unlocking" (docs/FLASHER.md "Updating while locked" (b), docs/SETTINGS.md): the OEM-unlocking flag the bootloader reads, as the kernel last read it from frp's last byte (SYS_UNLOCK op 23).
                 // A tap asks for the approve on the attest screen with the other value (ahau_core::approve::ALLOW_UNLOCK), either way; the kernel writes it once the attest settles and the main loop draws the page again when op 23 reads the new value.
                 // Not read yet (the first seconds of a boot, no frp): said so, with nothing to tap.
@@ -5852,15 +5862,6 @@ impl Map {
                         name
                     };
                     row(self, b, &mut y, small, if f.me[i] { white() } else { grey() }, l.as_str(), None);
-                }
-                // Device remote control (the owner, 2026-12-08: "If I'm attested, it should be able to control my entire fleet, hence why it's off by default for a new device."; turned on "behind approve."): whether this device answers a fleet session from the person's other attested devices, the kernel's word read as the page is drawn (SYS_UNLOCK op 32; it is no preference byte).
-                // A tap asks for the approve on the attest screen with the other value (ahau_core::approve::REMOTE_CONTROL_ON or _OFF), and the kernel applies it once the attest settles: no plain write either way.
-                // Shown to a member of a fleet, and whenever it is on, so it can always be turned off.
-                let control = ferros_sys::approve::remote_control(cap(self.grants, S_SETTINGS));
-                if control || f.state == Some(3) {
-                    split(b, &mut y);
-                    mark(self, b, &mut y, 50, tr(Msg::RemoteControl), control, Some(Choice::RemoteControl(!control)));
-                    notes(b, &mut y, tr(Msg::RemoteControlNote));
                 }
                 // The computers admitted to stow with no tap (docs/KISTS.md "A signed offer"; the owner, 2026-12-09: "get that tap to stow thing gone so you can do it without me"): each by its name, its number (the one the attest screen showed when it was admitted) and when.
                 // Nothing here admits one: that is asked from the computer itself and approved on the attest screen. The row under them asks for the approve that forgets them all (ahau_core::approve::HOST_OFF), and the kernel applies it once the attest settles.
@@ -9840,7 +9841,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut android_seen = u64::MAX;
     // "Allow unlocking" as the Security page was last drawn with it.
     let mut unlocking_seen: Option<bool> = None;
-    // Device remote control as the Fleet page last drew it (the kernel changes it after an approve's attest, and turns it off when the device is newly bound).
+    // Device remote control as the Security page last drew it (the kernel changes it after an approve's attest, and turns it off when the device is newly bound).
     let mut control_seen = false;
     // The About page's update rows as last drawn: the phase and the MiB taken (`update_seen` below).
     let mut update_seen: (u8, u64) = (0, 0);
@@ -10142,8 +10143,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             }
         }
 
-        // The Fleet page follows device remote control while it shows (the kernel changes it once an approve's attest settles, while the attest screen has the glass, and wakes every waiter as it does): read at a wake, never on a timer.
-        if matches!(map.view, View::Open(_)) && PAGES[map.page] == "fleet" && !map.settling {
+        // The Security page follows device remote control while it shows (the kernel changes it once an approve's attest settles, while the attest screen has the glass, and wakes every waiter as it does): read at a wake, never on a timer.
+        if matches!(map.view, View::Open(_)) && PAGES[map.page] == "security" && !map.settling {
             let c = ferros_sys::approve::remote_control(cap(map.grants, S_SETTINGS));
             if c != control_seen {
                 control_seen = c;
