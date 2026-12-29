@@ -248,27 +248,44 @@ impl<'a> View<'a> {
     }
 }
 
-/// The GPU service's answer to a view, for each square its tables now map: `[q u32][q × (id u64, resizes u32)]`, the resize count the tables were made from.
-/// The display uses a square's new place exactly when this count reaches the move's.
-pub fn mapped_write(squares: &[(u64, u32)], out: &mut Vec<u8>) {
+/// One square as the GPU service's tables map it, in its answer to a view: `[id u64][resizes u32][at u64]`, the resize count and the place the tables were made from.
+/// The display writes a square's GPU address from this place and no other: it is the one in the tables of the job it is about to send, so it keeps no history of places.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mapped {
+    pub id: u64,
+    pub resizes: u32,
+    pub at: u64,
+}
+
+impl Mapped {
+    pub const BYTES: usize = 20;
+    /// Where the GPU reads it.
+    pub const fn gpu_va(&self) -> u64 {
+        GPU_BASE + self.at
+    }
+}
+
+/// The GPU service's answer to a view, every square its tables now map: `[q u32][q × Mapped]`.
+pub fn mapped_write(squares: &[Mapped], out: &mut Vec<u8>) {
     out.extend_from_slice(&(squares.len() as u32).to_le_bytes());
-    for (id, resizes) in squares {
-        out.extend_from_slice(&id.to_le_bytes());
-        out.extend_from_slice(&resizes.to_le_bytes());
+    for s in squares {
+        out.extend_from_slice(&s.id.to_le_bytes());
+        out.extend_from_slice(&s.resizes.to_le_bytes());
+        out.extend_from_slice(&s.at.to_le_bytes());
     }
 }
 
 /// The answer off the front of `m`, and what follows it.
-pub fn mapped_read(m: &[u8]) -> Option<(impl Iterator<Item = (u64, u32)> + '_, &[u8])> {
-    // WHY the length checks: the count is the service's word, and the pairs it promises must be there.
+pub fn mapped_read(m: &[u8]) -> Option<(impl Iterator<Item = Mapped> + '_, &[u8])> {
+    // WHY the length checks: the count is the service's word, and the squares it promises must be there.
     if m.len() < 4 {
         return None;
     }
     let q = u32_at(m, 0) as usize;
-    if (m.len() - 4) / 12 < q {
+    if (m.len() - 4) / Mapped::BYTES < q {
         return None;
     }
-    Some((m[4..4 + 12 * q].chunks_exact(12).map(|c| (u64_at(c, 0), u32_at(c, 8))), &m[4 + 12 * q..]))
+    Some((m[4..4 + Mapped::BYTES * q].chunks_exact(Mapped::BYTES).map(|c| Mapped { id: u64_at(c, 0), resizes: u32_at(c, 8), at: u64_at(c, 12) }), &m[4 + Mapped::BYTES * q..]))
 }
 
 #[cfg(test)]
@@ -334,9 +351,11 @@ mod tests {
         assert_eq!(rest, &[9]);
         assert!(wanted_read(&b[..10]).is_none());
         let mut m = Vec::new();
-        mapped_write(&[(5, 1), (6, u32::MAX)], &mut m);
+        let both = [Mapped { id: 5, resizes: 1, at: 0 }, Mapped { id: 6, resizes: u32::MAX, at: 6 * FRAME }];
+        mapped_write(&both, &mut m);
         let (got, rest) = mapped_read(&m).unwrap();
-        assert_eq!(got.collect::<Vec<_>>(), vec![(5, 1), (6, u32::MAX)]);
+        assert_eq!(got.collect::<Vec<_>>(), both);
+        assert_eq!(both[1].gpu_va(), GPU_BASE + 6 * FRAME);
         assert!(rest.is_empty());
         assert!(mapped_read(&m[..m.len() - 1]).is_none());
     }
