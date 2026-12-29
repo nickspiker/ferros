@@ -224,18 +224,21 @@ fn fetcher(base: &'static str, asks: std::sync::mpsc::Receiver<Ask>, answers: st
         let began = std::time::Instant::now();
         let (mut asked, mut bytes) = (0usize, 0usize);
         // From the vault what is held there, from the source what is not (`kept`).
+        // The count and the bytes are the network's alone: what the vault gave is in its own line (`kept::tally`).
         let mut net = source(base);
-        let mut get = |want: &Want| kept::get(want, &mut net);
+        let mut get = |want: &Want| {
+            kept::get(want, &mut |want: &Want| {
+                let b = net(want);
+                asked += 1;
+                bytes += b.as_ref().map_or(0, Vec::len);
+                b
+            })
+        };
         STILL_SHARE.store(0f32.to_bits(), std::sync::atomic::Ordering::Release);
         let got = match a.view {
             // No bird sees the place well: no view, and nothing is asked of the source.
             None => Err(Refused::OutOfCoverage),
-            Some(view) => gather(&view, a.which, a.d, a.unless.as_ref(), |want| {
-                let b = get(want);
-                asked += 1;
-                bytes += b.as_ref().map_or(0, Vec::len);
-                b
-            }, |done, of| {
+            Some(view) => gather(&view, a.which, a.d, a.unless.as_ref(), &mut get, |done, of| {
                 // The share of the cells asked for. A fetch of no cells says nothing, so nothing is divided by 0.
                 if of > 0 {
                     STILL_SHARE.store((done as f32 / of as f32).to_bits(), std::sync::atomic::Ordering::Release);
@@ -296,8 +299,16 @@ fn loader(base: &'static str) {
         }
         (job_done, fresh_done, shown_done) = (job, fresh, Some(p));
         let began = std::time::Instant::now();
+        // The bytes counted are the network's alone, as the stills'.
+        let mut bytes = 0usize;
         let mut net = source(base);
-        let mut get = |want: &Want| kept::get(want, &mut net);
+        let mut get = |want: &Want| {
+            kept::get(want, &mut |want: &Want| {
+                let b = net(want);
+                bytes += b.as_ref().map_or(0, Vec::len);
+                b
+            })
+        };
         let Some(view) = widest(lat, lon) else { continue };
         // The picture's blocks, and its entries still to fetch, oldest first: the newest is taken from the end.
         let mut blocks = Blocks::of(&view, p);
@@ -308,7 +319,7 @@ fn loader(base: &'static str) {
         let newest = starts.last().map(ferros_sat::seconds);
         let mut todo: Vec<VsfType> = starts.into_iter().filter(|s| !had[p as usize].contains(s) && newest.is_some_and(|n| ferros_sat::seconds(s) >= n - DAY_S - SPAN_S)).collect();
         println!("sat: the day: A#{} entries to fetch of the {p:?} picture", todo.len());
-        let (mut held, mut failed, mut bytes, mut cut_ms) = (0usize, 0usize, 0usize, 0u128);
+        let (mut held, mut failed, mut cut_ms) = (0usize, 0usize, 0u128);
         let given_up = loop {
             {
                 let mut reels = REELS.lock().unwrap();
@@ -322,11 +333,7 @@ fn loader(base: &'static str) {
                 }
             }
             let (Some(blocks), Some(start)) = (blocks.as_mut(), todo.pop()) else { break false };
-            let got = gather_span(&view, d, &start, blocks, |want| {
-                let b = get(want);
-                bytes += b.as_ref().map_or(0, Vec::len);
-                b
-            }, |_, _| {});
+            let got = gather_span(&view, d, &start, blocks, &mut get, |_, _| {});
             // The vault level with this entry's blocks: a puck stopped now has them at its next start.
             kept::settle();
             // An entry at another depth than the stills' would not lie pixel on pixel with the others, and one short of a block would show a hole: left out, and asked again at the next look.
@@ -361,13 +368,15 @@ fn loader(base: &'static str) {
             had[p as usize].push(start);
             rt::ring();
         };
+        // The look is over: its count of the network's bytes is read below.
+        drop(get);
         let mut reels = REELS.lock().unwrap();
         // This picture's day is all in: its frames of the job before have nothing left to stand in for.
         if !given_up && reels.job == job {
             reels.prev[p as usize] = Vec::new();
         }
         let of = |p: usize| (reels.frames[p].len(), reels.frames[p].iter().map(|(_, f)| f.codes.len()).sum::<usize>());
-        println!("sat: the day: A#{held} frames cut, A#{failed} entries left out, A#{bytes} bytes had, in A#{} ms, A#{cut_ms} of them the map and the frames' cut; held now A#{} frames of A#{} bytes, A#{} of A#{}, A#{} of A#{}{}", began.elapsed().as_millis(), of(0).0, of(0).1, of(1).0, of(1).1, of(2).0, of(2).1, if given_up { "; given up for another look" } else { "" });
+        println!("sat: the day: A#{held} frames cut, A#{failed} entries left out, A#{bytes} bytes fetched, in A#{} ms, A#{cut_ms} of them the map and the frames' cut; held now A#{} frames of A#{} bytes, A#{} of A#{}, A#{} of A#{}{}", began.elapsed().as_millis(), of(0).0, of(0).1, of(1).0, of(1).1, of(2).0, of(2).1, if given_up { "; given up for another look" } else { "" });
         println!("sat: the vault: {}", kept::tally());
     }
 }
