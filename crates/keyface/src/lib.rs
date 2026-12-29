@@ -1,7 +1,7 @@
 //! A signing key as a person can tell it from another at a glance (owner, 2026-12-29, of a development kist beside its release: "signature words from our wordlist or something, picture fractal thing", then "show the words and the fractal representation").
 //!
 //! - [`words`]: six words of the voca list, the key's first bits written in the list's base. Two keys share all six by chance once in about 2^70.
-//! - The picture is the attest mark's own renderer, tapuwae, with the key as its salt and no text (owner, shown a Julia set of this crate's own: "yeahnah, use the real mandelbrot GPU code we have for the attest screen when it's bound, altho I'm down with making it have a different appearance to avoid confusion"). That first picture is gone. The look is [`look`], the owner's choice from a sheet of five (`examples/marks.rs` draws it on the host). The map draws it by tapuwae's CPU shading for now (payloads/map/src/keymark.rs); the GPU service's path is not built.
+//! - The picture is the attest mark's own renderer, tapuwae, with the key as its salt and no text (owner, shown a Julia set of this crate's own: "yeahnah, use the real mandelbrot GPU code we have for the attest screen when it's bound, altho I'm down with making it have a different appearance to avoid confusion"). That first picture is gone. The look is [`look`], the owner's choice from a sheet of five (`examples/marks.rs` draws it on the host). The map draws it on the GPU, by tapuwae's disc kernels (payloads/map/src/keymark.rs).
 //!
 //! Neither is a proof: a signature is checked by the stower, against the whole key. These are so a person sees that two kists of one name are two makers' (or one maker's two keys), and that an update is from the same key as before.
 #![no_std]

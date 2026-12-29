@@ -20,8 +20,8 @@ ferros_heap = { path = "../../crates/heap", features = ["process"] }
 ferros_kept = { path = "../../crates/kept" }
 # A signing key as words and a picture, on a kist's card.
 ferros_keyface = { path = "../../crates/keyface" }
-# The attest mark's own renderer, with no std: a signing key's picture on a kist's card (keymark.rs).
-tapuwae = { path = "../../../tapuwae", default-features = false }
+# The attest mark's own renderer, with no std, as GPU kernels (its `gpu` feature: valhall's recorder): a signing key's picture on a kist's card (keymark.rs), the map's only way to draw it.
+tapuwae = { path = "../../../tapuwae", default-features = false, features = ["gpu"] }
 # The Device page (docs/DEVICE-PAGE.md): the kernel's census document, the curve its frames are drawn on.
 ferros_census = { path = "../../crates/census" }
 # Each circle as a thing (`ht`) and its icon by content (`hp`).
@@ -41,3 +41,7 @@ fgtw = { path = "../../../fgtw", default-features = false, features = ["security
 # The Sound page's kist dials (2026-11-29): the pucks' rotary face, written as a ferros_puck list the display draws (op 92).
 ferros_puck = { path = "../../crates/puck" }
 ferros_faces = { path = "../../crates/faces" }
+
+# A page's build alone (docs/TOKA.md): the recorder tapuwae records the key picture's kernels thru, named here to ask for their page form with the constants apart (src/keymark.rs `valhall_loose`), as ahau does.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+valhall = { path = "../../crates/valhall", features = ["ssa"] }

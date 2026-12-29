@@ -9896,8 +9896,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     // Its stack holds a VSF document's parse and BLAKE3 over the picture's texels, whose depth grows with the logarithm of their length; the texels and the documents themselves are on the heap.
     static mut DEVICE_STACK: [u8; 1 << 16] = [0; 1 << 16];
     ferros_sys::thread_spawn(device::worker, unsafe { &mut *(&raw mut DEVICE_STACK) }, grants);
-    // A signing key's picture for a kist's card (keymark.rs `worker`): the attest mark's renderer over a few hundred pixels a side, asleep until a card asks.
-    // Its stack holds the renderer's frames and BLAKE3 over the texels, as the Device page's does; the pixels and the texels are on the heap.
+    // A signing key's picture for a kist's card (keymark.rs `worker`): the attest mark's kernels recorded and run on the GPU, asleep until a card asks.
+    // Its stack holds the kernels' recording (as ahau's mark thread's, the same size) and BLAKE3 over the texels; the kernels' words, the stage and the texels are on the heap.
     static mut KEYMARK_STACK: [u8; 1 << 16] = [0; 1 << 16];
     ferros_sys::thread_spawn(keymark::worker, unsafe { &mut *(&raw mut KEYMARK_STACK) }, grants);
     // The Sound page's tests (devtest.rs): their calls, and the microphones' meter, each on a thread of its own.
