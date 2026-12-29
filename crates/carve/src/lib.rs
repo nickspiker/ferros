@@ -17,7 +17,7 @@
 //! The frames regions hold are frames of the pool, each held by one region, so the regions of class k together hold at most `P` frames, and there are fewer than `4P / 2^k` of them (at most `P` in classes 0 and 1).
 //! Class k is therefore given `4P / 2^k` places (`P` in classes 0 and 1), which is `4P` frames of addresses a class (`P` and `2P` for the first two), and a place is always free for a region whose frames the pool could give.
 //! The classes run to the least power of two that holds `P`, since no region holds more than the pool.
-//! So the window is under `4P * (log2(P) + 2)` frames of addresses, reckoned from the device's own pool at boot and from no constant: for a pool of 6144 frames of 2 MiB (12 GiB, about husky's), 14 classes and 313344 frames of addresses, 612 GiB of the kernel's 256 TiB (48-bit addresses since docs/NO-CEILINGS.md step 2).
+//! So the window is under `4P * (log2(P) + 2)` frames of addresses, reckoned from the device's own pool at boot and from no constant: for a pool of 6144 frames of 2 MiB (12 GiB, about husky's), 14 classes and 319488 frames of addresses (each class begun on a multiple of its own place), 624 GiB of the kernel's 256 TiB (48-bit addresses since docs/NO-CEILINGS.md step 2).
 //! `carve` and `resize` therefore refuse nothing: the only refusal is the frame pool's, before either is called. A full class is this file's own mistake or a caller holding frames the pool did not give, and panics.
 
 #![no_std]
@@ -64,14 +64,17 @@ impl Carver {
         if k < 2 { self.pool } else { (4 * self.pool).div_ceil(1 << k) }
     }
 
-    /// Class `k`'s first frame in the window: the classes lie one after another, each a whole number of its places.
+    /// Class `k`'s first frame in the window: the classes lie one after another, each a whole number of its places, and each begins on a multiple of its own place.
+    /// So every place lies at a multiple of its length from the window's start, and a window that itself starts on a multiple of its largest place gives every region a base aligned to its place: what a masked holder's handle needs (a power of two at a base aligned to it).
+    /// The gaps this leaves are under one place a class, under twice the pool in all.
     pub fn class_base(&self, k: u8) -> u64 {
-        (0..k).map(|j| self.places(j) << j).sum()
+        (0..k).fold(0, |base, j| (base + (self.places(j) << j)).next_multiple_of(1 << (j + 1)))
     }
 
     /// The window's length in frames of addresses.
     pub fn frames(&self) -> u64 {
-        self.class_base(self.classes.len() as u8)
+        let last = self.classes.len() as u8 - 1;
+        self.class_base(last) + (self.places(last) << last)
     }
 
     /// A place's first frame in the window.
@@ -134,10 +137,17 @@ mod tests {
     fn the_window_for_a_pool_is_reckoned_from_the_pool() {
         let c = Carver::new(6144);
         assert_eq!(c.classes.len(), 14);
-        assert_eq!(c.frames(), 313344);
+        assert_eq!(c.frames(), 319488);
         assert!(c.frames() <= 4 * 6144 * 15);
+        for k in 0..14u8 {
+            // Each class begins past the one before and on a multiple of its own place.
+            assert!(c.class_base(k + 1) >= c.class_base(k) + (c.places(k) << k));
+            assert_eq!(c.class_base(k) % (1 << k), 0);
+        }
+        let odd = Carver::new(6143);
         for k in 0..13u8 {
-            assert_eq!(c.class_base(k + 1), c.class_base(k) + (c.places(k) << k));
+            assert_eq!(odd.class_base(k) % (1 << k), 0);
+            assert!(odd.class_base(k + 1) >= odd.class_base(k) + (odd.places(k) << k));
         }
         let small = Carver::new(1);
         assert_eq!((small.classes.len(), small.frames()), (1, 1));
