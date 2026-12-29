@@ -111,6 +111,14 @@ fn bake(args: &[String]) {
         ferros_sat::Picture::Emitted => EMITTED.iter().map(|c| channel(c)).collect(),
         ferros_sat::Picture::Crossover => CROSSOVER.iter().map(|c| channel(c)).collect(),
     };
+    // A trial's channels in place of the picture's own, three with commas between: for a look before the picture's constants change.
+    let channels: Vec<Channel> = match arg(args, "--channels") {
+        Some(typed) if !channels.is_empty() => typed.split(',').map(channel).collect(),
+        _ => channels,
+    };
+    if !channels.is_empty() && channels.len() != 3 {
+        die("--channels: three channels, red, green and blue, with commas between");
+    }
     // The bands read: daylight's three, or every band the picture's channels name.
     let mut numbers: Vec<u8> = channels.iter().flat_map(|c| c.terms.iter().flat_map(Term::bands)).collect();
     numbers.sort();
@@ -150,13 +158,19 @@ fn bake(args: &[String]) {
                     // A band's value at the sample, no value where it holds none: the sum of the parts is then no value either, and the channel has none.
                     // A ratio reads the widened bands: every band a ratio names has one (`wide`).
                     let of = |b: u8| if ratio { wide[at(b)].as_ref().unwrap().values()[i] } else { bands[at(b)].values()[i] };
-                    (value(&ch.terms, of, |b| bands[at(b)].um as f32) - ch.dark) / (ch.bright - ch.dark) * ch.gain
+                    ch.light(value(&ch.terms, of, |b| bands[at(b)].um as f32))
                 })
                 .collect();
             bands[0].with(light)
         })
     };
     println!("the lights of {} samples in {} ms", lights[0].values().len(), t1.elapsed().as_millis());
+    // Each light's mean over the samples that hold a value: what a gain is worked out from.
+    let mean = |l: &goes::Band| {
+        let (sum, n) = l.values().iter().filter(|v| v.is_finite()).fold((0f64, 0u64), |(s, n), &v| (s + v as f64, n + 1));
+        sum / n as f64
+    };
+    println!("the lights' means: red {:.4}, green {:.4}, blue {:.4}", mean(&lights[0]), mean(&lights[1]), mean(&lights[2]));
     let t1 = std::time::Instant::now();
     let base: Vec<(CellKey, ImgCell)> = keys.par_iter().map(|&key| (key, bake_cell(key, &lights))).filter(|(_, c)| !c.is_empty()).collect();
     println!("{} cells hold the disc, baked in {} ms", base.len(), t1.elapsed().as_millis());
@@ -432,16 +446,29 @@ struct Channel {
     bright: f32,
     /// What the light between the two ends is multiplied by: 1 unless typed.
     gain: f32,
+    /// The power the share between the two ends is raised to before the gain: 1 unless typed (owner, 2026-12-29, of the crossover picture: "it's like the values need squared ... it's very pastel").
+    /// At 2 the share is read as a gamma 2 code and its square is the light, so a value midway between the ends is a quarter of full light and not half.
+    power: f32,
+}
+
+impl Channel {
+    /// The channel's light for `value`: its share of the way from `dark` to `bright`, to `power`, times `gain`.
+    /// A value on the dark side of `dark` is no light (WHY: a negative share has no real power but a whole one, and an even one would fold it back up as light; the test is false for no value, which stays no value).
+    fn light(&self, value: f32) -> f32 {
+        let share = (value - self.dark) / (self.bright - self.dark);
+        if self.power == 1. { share * self.gain } else if share <= 0. { 0. } else { share.powf(self.power) * self.gain }
+    }
 }
 
 /// A channel as typed: `13:320:180` is band 13 with 320 as no light and 180 as full light; `15-13:-4:2` is band 15 less band 13.
 fn channel(spec: &str) -> Channel {
-    let bad = || -> ! { die(format!("{spec}: a channel is VALUE:DARK:BRIGHT or VALUE:DARK:BRIGHT:GAIN, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART")) };
+    let bad = || -> ! { die(format!("{spec}: a channel is VALUE:DARK:BRIGHT, VALUE:DARK:BRIGHT:GAIN or VALUE:DARK:BRIGHT:GAIN:POWER, the value a band, A-B, A/B, ~A/B, or weighted parts W*PART+W*PART")) };
     let parts: Vec<&str> = spec.split(':').collect();
     let number = |t: &str| t.parse().unwrap_or_else(|_| bad());
     match parts[..] {
-        [value, dark, bright] => Channel { terms: terms(value).unwrap_or_else(|| bad()), dark: number(dark), bright: number(bright), gain: 1. },
-        [value, dark, bright, gain] => Channel { terms: terms(value).unwrap_or_else(|| bad()), dark: number(dark), bright: number(bright), gain: number(gain) },
+        [value, dark, bright] => Channel { terms: terms(value).unwrap_or_else(|| bad()), dark: number(dark), bright: number(bright), gain: 1., power: 1. },
+        [value, dark, bright, gain] => Channel { terms: terms(value).unwrap_or_else(|| bad()), dark: number(dark), bright: number(bright), gain: number(gain), power: 1. },
+        [value, dark, bright, gain, power] => Channel { terms: terms(value).unwrap_or_else(|| bad()), dark: number(dark), bright: number(bright), gain: number(gain), power: number(power) },
         _ => bad(),
     }
 }
@@ -519,7 +546,7 @@ fn mix(args: &[String]) {
                 let v = value(&ch.terms, |b| of(b)[i].0, um);
                 let share: f32 = read.iter().map(|&b| of(b)[i].1).product();
                 // Where nothing is held the mean has no value and the share is nothing: no light, said outright, since nothing times no value is no value.
-                let part = (v - ch.dark) / (ch.bright - ch.dark) * ch.gain;
+                let part = ch.light(v);
                 // A code's light is its square; a share below nothing stays below nothing (its square would not).
                 let light = if share > 0. { if code { part * part.abs() * share } else { part * share } } else { 0. };
                 samples[c * px * px + i] = vsf::colour::convert::delinearize_gamma2tanh_u16_f32(light);
