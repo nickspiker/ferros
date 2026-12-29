@@ -46,8 +46,9 @@ while true; do
     fi
     # A bake is read again only while its span fills and at the one scan after it is over: 260 minutes covers both, two spans and the scan after.
     find "$work/bakes" -mindepth 1 -maxdepth 1 -mmin +260 -exec rm -rf {} +
-    # A block is named by a span for a day and two hours at most; three days on, no span names it.
-    find "$work/root/blocks" -type f -mtime +3 -delete
+    # A block is kept 6144 minutes, a little over four days (owner, 2026-12-29, of a clip longer than a day: "add the extra time for cache"): the spans name a day and two hours of them today, and a window of two or three days finds its blocks still here.
+    # Keeping costs disk alone, about 11 GB a day; nothing is baked or coded again.
+    find "$work/root/blocks" -type f -mmin +6144 -delete
     last=$scan
     echo "$scan" > "$work/last"
     echo "scan $scan: baked in $((baked - began)) s, coded in $((coded - baked)) s, copied in $(($(date +%s) - coded)) s; $(du -sh "$work/root" | cut -f1) served, $(du -sh "$work/bakes" | cut -f1) of bakes"
