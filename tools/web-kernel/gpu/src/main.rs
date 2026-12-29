@@ -19,8 +19,9 @@ unsafe extern "C" {
 const S_GPU: u64 = 6;
 /// A request's longest message, as the device's service receives (serve.rs).
 const MESSAGE: usize = 1 << 13;
-/// A reply's room: the longest the page writes is the view's (18 bytes).
-const REPLY: usize = 1 << 6;
+/// A reply's room: the longest the page writes is the view's, six bytes and twenty a square the request named (crates/squares `mapped_write`).
+/// WHY a size and PROOF it never binds: a request names a square in eight bytes and is at most `MESSAGE` long, so no view names more than 2^10 squares, whose answer is under 2^15 bytes.
+const REPLY: usize = 1 << 15;
 /// The queues watched at once, a thread each: as many as the kernel has GPU blocks.
 const SLOTS: usize = 1 << 4;
 /// A queue's submit word marked: its client ended or the queue was closed (crates/gpuq `GONE`).
