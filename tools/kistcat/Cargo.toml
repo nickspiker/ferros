@@ -15,7 +15,7 @@ ferros_kist = { path = "../../crates/kist", features = ["directory", "native"] }
 # text-encode: Photon's manifest writes `platform` and `arch` as `x` (Huffman text), which vsf decodes only with its tables.
 vsf = { path = "../../../vsf", features = ["crypto", "text-encode"] }
 # The project key's every-scheme bundle, and the release key's pinned bundle for Photon's manifest (the bridge's signing machinery for a kist).
-fgtw = { path = "../../../fgtw", default-features = false, features = ["std", "sign"] }
+fgtw = { path = "../../../fgtw", default-features = false, features = ["std", "protocol"] }
 # The project's kinds of the hold by their first phrasing, for a capsule's `--makes` and `--opens` (its `items` section).
 ferros_items = { path = "../../crates/items" }
 blake3 = "1"
