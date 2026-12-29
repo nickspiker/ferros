@@ -26,7 +26,7 @@ icon=assets/pucks/satellite.vsf
 icon_arg=()
 if [ -f "$icon" ]; then icon_arg=(--icon "$icon"); else echo "sat-kist: no icon at $icon: slate grey until its square" >&2; fi
 FERROS_DEV_KEY="${FERROS_DEV_KEY:-/mnt/Harbor/Code/keys/developer-nick.key.vsf}" "$B" capsule "$bin" "$out" --kist Satellite --option 7864f9cc375237c5b5988daa743e367abae4281de3657c116d99557c48438e92 --version "$version" \
-    --want puck "its circle on the deck" --want gps "the ground around where you are, to 10 km" --want udp "to fetch the satellite's picture of your region" "${icon_arg[@]}"
+    --want puck "its circle on the deck" --want gps "the ground around where you are, to 10 km" --want udp "to fetch the satellite's picture of your region" --asked-at-launch gps --asked-at-launch udp "${icon_arg[@]}"
 [ "$stow" = 1 ] || exit 0
 # Not -q: a build, or a wait on another build's lock, says so instead of looking like a silent device.
 cargo run -p ferros-send -- send "$out"

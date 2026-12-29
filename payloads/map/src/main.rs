@@ -4085,7 +4085,7 @@ impl Map {
     }
 
     /// Circle `i`'s state as its glow (ferros_glow, display op 57; owner, 2026-11-11, on the Pro: "glow is good! you can nix the test circles and use those colours for realzies"), with the count of things waiting on the person. The settings circle is the system's own, 703 nm (owner: "For the ferros settings specifically, I think 703nm"). A kist circle, from what the kernel last said (`kists_rang`), first that matches:
-    /// - for you (400 nm): something waits on the person for it (`waiting`; nothing adds to it yet, there are no notifications).
+    /// - for you (400 nm): something waits on the person for it: a note of its (`waiting`), or a question due before it starts (`Kist::unanswered`).
     /// - running (500 nm): a live process of it, in front or behind (deck leaves it alive behind).
     /// - stopped (600 nm): the kernel keeps a record for it (ferros_sys::not_started): its last process ended by a fault, a panic or a kill from outside, or its last launch did not start; gone once it starts again.
     /// - not running (a ring of darkness): stowed and none of those (not launched since boot, or ended by its own exit or the person's relaunch).
@@ -4099,6 +4099,10 @@ impl Map {
         }
         if let Some(w) = self.waiting.iter().find(|w| w.0 == k.capsule).filter(|w| w.1 > 0) {
             return (Glow::ForYou, w.1);
+        }
+        // A question due before it starts (a want marked asked at launch, never answered) waits on the person: its tap opens the question, not the kist (owner, 2026-12-29, of the satellite puck sitting on its icon with no place: "if it's asking for a permission and not granted, shouldn't it be 400nm colour?").
+        if k.unanswered() {
+            return (Glow::ForYou, 1);
         }
         // Its restore failed (not fetched, or refused by its checks): stopped, as a launch that did not start is, with its pie where the restore stood (`pie_of`) and the reason on its card (owner, 2026-12-06: never a silent grey).
         if self.stower.restore_failed(&k.capsule).is_some() {
