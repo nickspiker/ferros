@@ -24,8 +24,8 @@ const DRAG_MOVE: u8 = 1;
 const DRAG_UP: u8 = 2;
 /// WATCH's `wants`: a finger's landing said at once (ferros_puck `call::PRESS`).
 const PRESS: u8 = 1 << 2;
-/// The most pixels a side of a square has (ferros_puck `SIDE_MAX`).
-const SIDE_MAX: u16 = (1 << 11) - 1;
+/// The most pixels a side of a square has (ferros_puck `SIDE_MOST`): what a side's 16 bits hold, no room's limit.
+const SIDE_MOST: u16 = 0xFFFE;
 
 /// What the display last said: the view's count, on the glass, its diameter; and the taps not yet taken (Q14 of the radius, the face's frame).
 #[derive(Default)]
@@ -94,24 +94,34 @@ fn watcher(heard: Arc<(Mutex<Heard>, Condvar)>) {
     }
 }
 
-/// The bytes a puck's slot holds past its porch (ferros_sys `PUCK_BYTES`, 64 MiB, less the 64-byte porch).
-const ROOM: u64 = (64 << 20) - 64;
-
-/// Where the next square of `bytes` goes, clear of the one the display has (the two never overlap, so the display reads a whole square while the next is drawn); None when neither side of that one has the room. ferros_puck::rt's rule, the same function.
-/// At the slot's start when the shown one lies past that many bytes. With the shown one at the start: past it, and farther out when the slot has the room, as far as twice the new square's bytes, so that the square after this one, up to twice this one's bytes, fits at the start again. Until 2026-12-15 it went straight after the shown one, and a circle pinched larger step by step needed a third place past both (the Pro: basecalc asked for 78 MB at 2014 pixels, 31 times, and showed no square at those sizes).
-/// WHY the two limits: `far` is a place, the lesser of the headroom wanted and the last place the square still ends inside the slot; the greater of it and `after` keeps the square clear of the shown one. PROOF it fits: a square is at most half the slot (`SIDE_MAX`), so `after` + bytes and `far` + bytes are each at most the slot.
-fn next_offset(shown: Option<(u64, u64)>, bytes: u64) -> Option<u64> {
-    let Some((off, len)) = shown else { return Some(0) };
+/// Where the next square of `bytes` goes, clear of the one the display has (the two never overlap, so the display reads a whole square while the next is drawn). ferros_puck::rt's rule, the same function.
+/// At the square's start when the shown one lies past that many bytes. With the shown one at the start: past it, and farther out, at twice the new square's bytes, so that the square after this one, up to twice this one's bytes, fits at the start again.
+/// No place is past the square's room: there is no slot, the kernel gives what is asked while the pool has it, and its refusal is taken in `paint`.
+fn next_offset(shown: Option<(u64, u64)>, bytes: u64) -> u64 {
+    let Some((off, len)) = shown else { return 0 };
     if bytes <= off {
-        return Some(0);
+        return 0;
     }
     let after = (off + len + 63) & !63;
     if off == 0 {
-        let far = (2 * bytes).min(ROOM - bytes) & !63;
-        return Some(after.max(far));
+        // WHY the max: `far` is the place wanted and `after` the first one clear of the shown square; the greater is clear of it too.
+        return after.max((2 * bytes) & !63);
     }
-    // The shown one is not at the start and the new one is larger than what lies before it: past the shown one, if the slot reaches (WHY: the slot's addresses end there, and a square past them is refused by the kernel).
-    (after + bytes <= ROOM).then_some(after)
+    after
+}
+
+/// The largest square, of `d` a side at most, that lies in the `held` bytes clear of the shown one, and where: before the shown one or after it, whichever has the more room. None when not one pixel fits. ferros_puck::rt's `fit`.
+fn fit(shown: Option<(u64, u64)>, held: u64, d: usize, size: impl Fn(usize) -> u64) -> Option<(usize, u64)> {
+    let (before, after) = shown.map_or((0, 0), |(off, len)| (off, (off + len + 63) & !63));
+    // WHY the test: `after` is past `held` when the shown square ends in its last 64 bytes; no room lies there then.
+    let behind = if held > after { held - after } else { 0 };
+    let (room, off) = if shown.is_some() && before >= behind { (before, 0) } else { (behind, after) };
+    let mut less = d;
+    // Ends: a side of 0 takes no bytes.
+    while size(less) > room {
+        less -= 1;
+    }
+    (less > 0).then_some((less, off))
 }
 
 pub fn main() {
@@ -165,8 +175,8 @@ pub fn main() {
             (h.count, h.shown, h.d, std::mem::take(&mut h.taps), std::mem::take(&mut h.drags))
         };
         seen = count;
-        // WHY the bound: the side is the display's word; past `SIDE_MAX` two squares would not fit the slot.
-        let d = d.min(SIDE_MAX) as usize;
+        // WHY the bound: the side is the display's word, and a side travels as 16 bits less one value (ferros_puck `SIDE_MOST`).
+        let d = d.min(SIDE_MOST) as usize;
         if !on || d == 0 {
             continue;
         }
@@ -332,34 +342,37 @@ impl Face {
     fn paint(&mut self, d: usize, calc: &basecalc_kist::calc::Calc, dial: &Dial, layer: usize, copied: bool, pressed: Option<usize>) -> Option<Staged> {
         // The square's rows a multiple of 8 pixels apart in the slot (ferros_puck `row`, `call::SHOW`: the GPU's sampler reads the square where it lies, and its rows must be a multiple of 64 bytes).
         let size = |d: usize| (((d + 7) & !7) * d * 8) as u64;
-        // No place for a square this size (the circle more than doubled its pixels in one step while large, the shown square not at the slot's start): the largest that fits before the shown one now, which the display shows at the circle's size, and the square at the circle's own size straight after it (`owed`), when the shown one is at the start and the place past it is free.
-        let (d, off) = match next_offset(self.shown, size(d)) {
-            Some(off) => (d, off),
-            None => {
-                let before = self.shown.map_or(0, |s| s.0);
-                let mut less = d;
-                // Ends above 0: `before` is past 0 here and a multiple of 64 (`next_offset`), and a square of one pixel is 64 bytes.
-                while size(less) > before {
-                    less -= 1;
+        let (mut d, mut off) = (d, next_offset(self.shown, size(d)));
+        if off + size(d) > self.held {
+            // The room asked of the kernel, which gives it while the pool has it. Refused: straight after the shown square, which asks less; refused again: the largest square that fits what is held, which the display shows at the circle's size until the next view asks again.
+            let after = self.shown.map_or(0, |(o, len)| (o + len + 63) & !63);
+            let want = size(d);
+            let got = sys::square_size(SQUARE, off + want).map(|n| (n, off)).or_else(|| (after < off).then(|| sys::square_size(SQUARE, after + want)).flatten().map(|n| (n, after)));
+            match got {
+                Some((n, at)) => {
+                    // The squares painted before are where they were (a move keeps the bytes), but the base is the kernel's answer after the resize.
+                    (self.held, off) = (n, at);
+                    self.base = sys::dma(SQUARE);
+                    self.squares.clear();
                 }
-                self.owed = true;
-                (less, 0)
-            }
-        };
-        let row = (d + 7) & !7;
-        let bytes = size(d);
-        if off + bytes > self.held {
-            self.squares.clear();
-            match sys::puck_size(SQUARE, off + bytes) {
-                Some(n) => self.held = n,
-                None => {
-                    println!("basecalc: no room for a {d} pixel square");
-                    // Nothing was drawn, so nothing is owed: the next view asks again.
-                    self.owed = false;
-                    return None;
-                }
+                None => match fit(self.shown, self.held, d, size) {
+                    Some((less, at)) => {
+                        println!("basecalc: no room for a {d} pixel square: drawn at {less}");
+                        (d, off) = (less, at);
+                        // Not owed again: the pool's refusal stands until something gives memory back, and asking at once would ask without end; the next view asks.
+                        self.owed = false;
+                    }
+                    None => {
+                        println!("basecalc: no room for a {d} pixel square");
+                        // Nothing was drawn, so nothing is owed: the next view asks again.
+                        self.owed = false;
+                        return None;
+                    }
+                },
             }
         }
+        let row = (d + 7) & !7;
+        let bytes = size(d);
         // SAFETY: [base + off, base + off + bytes) lies inside the frames this puck's slot holds (`held`, the kernel's answer), which nothing else writes; the display reads only the square it was last handed, which `next_offset` keeps clear of.
         let px = unsafe { std::slice::from_raw_parts_mut((self.base + off) as *mut u64, row * d) };
         // The expression and the value with their digits in ferros's glyphs (digit runs only: a function's name keeps its letters), each unit's label in the face's characters.
@@ -399,8 +412,9 @@ impl Face {
             self.shown = Some((s.off, s.bytes));
             // The slot back down once the display holds a square at its start and the slot is more than four times what two of this size need.
             if s.off == 0 && self.held > 8 * s.bytes {
-                if let Some(n) = sys::puck_size(SQUARE, 2 * s.bytes) {
+                if let Some(n) = sys::square_size(SQUARE, 2 * s.bytes) {
                     self.held = n;
+                    self.base = sys::dma(SQUARE);
                     self.squares.retain(|q| q.0 == s.off);
                 }
             }

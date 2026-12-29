@@ -11,6 +11,8 @@ path = "src/main.rs"
 [dependencies]
 tatau = { path = "../../../tatau" }
 ferros_sys = { path = "../../crates/sys" }
+# The squares' forms with their writers (the ids of the view request); the forms themselves come thru ferros_sys.
+ferros_squares = { path = "../../crates/squares", features = ["alloc"] }
 # The quick row's words in the person's language (QUICK.md), read at draw time as the map reads its pages' words.
 ferros_lang = { path = "../../crates/lang", features = ["process"] }
 # The radio circles' orbs, the maths tools/tune's orbs page tunes (console_draw).

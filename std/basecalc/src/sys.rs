@@ -55,10 +55,10 @@ pub fn dma(slot: u64) -> u64 {
     svc(7, cap(slot), 0, 0, 0, 0)
 }
 
-/// This puck's square resized to hold `bytes` past its porch (SYS_DMA x1 = 6, ferros_sys `puck_size`): the bytes it holds after, or None.
-pub fn puck_size(slot: u64, bytes: u64) -> Option<u64> {
+/// This puck's square resized to hold `bytes` past its porch (SYS_DMA x1 = 6, ferros_sys `square_size`): the bytes it holds after, or None when the pool has no more. No slot bounds it (2026-12-29, squares carved as asked), and the kernel may have moved it, its bytes kept: `dma` is read again after.
+pub fn square_size(slot: u64, bytes: u64) -> Option<u64> {
     let n = svc(7, cap(slot), 6, bytes, 0, 0);
-    (n != ERR && n < 64 << 20).then_some(n)
+    (n != ERR).then_some(n)
 }
 
 /// The device's number base (Settings, Units: ferros_sys `device_base`, the preferences block's byte 0 at arc offset G#FC0): 10 arabic, 12 dozenal (DMS), 16 hex; 0 when the kernel has set none.

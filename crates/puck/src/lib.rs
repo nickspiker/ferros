@@ -643,12 +643,6 @@ pub const fn square_bytes(d: u64) -> u64 {
     row(d) * d * 8
 }
 
-/// The most pixels a side of a square has: two of them must fit the slot's 64 MiB at 8 bytes a pixel past its 64-byte porch (ferros_sys PUCK_BYTES), so a circle shown larger than this is drawn from its square scaled.
-/// At the most, 2047 rows of 2048 pixels (`row`): two are 67076096 bytes, 32704 under the slot past its porch.
-#[cfg(not(target_arch = "wasm32"))]
-pub const SIDE_MAX: u16 = (1 << 11) - 1;
-/// On a page a slot is 32 MiB (ferros_sys `PUCK_BYTES`): 1448 rows of 1448 pixels, two of them 33547264 bytes, 7104 under the slot past its porch.
-#[cfg(target_arch = "wasm32")]
-pub const SIDE_MAX: u16 = 1448;
-#[cfg(feature = "sys")]
-const _: () = assert!(2 * square_bytes(SIDE_MAX as u64) + 64 <= ferros_sys::PUCK_BYTES as u64, "two squares of the largest side fit a slot past its porch");
+/// The most pixels a side of a square has: what its forms hold, no room's limit (until 2026-12-29 a square lay in a slot of 64 MiB and its side ended at 2047; squares are carved as asked since, and what bounds one is the pool's refusal).
+/// WHY a number at all: a side travels as 16 bits (a view's `d`, a SHOW's) and the stripes' claim word counts rows in 16 bits less one value (`rt::stripes`). PROOF it does not bind before the pool does: two squares of 65534 a side are 68 GiB, past the memory of every device ferros runs on.
+pub const SIDE_MOST: u16 = 0xFFFE;

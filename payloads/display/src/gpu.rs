@@ -34,20 +34,34 @@ static BELL: AtomicU64 = AtomicU64::new(0);
 /// The windows' surfaces the view should name and does name: a nibble a surface slot, its generation (0 not named).
 static VIEW_WANT: AtomicU64 = AtomicU64::new(0);
 static VIEW_NAMED: AtomicU64 = AtomicU64::new(0);
-/// The pucks' squares the view should name and does name (docs/PUCK-LAYERS.md "How the GPU reaches a kist's memory"): a nibble a puck slot, the generation its square was taken under (0 not named). Wanted from each whole scene's circles the GPU composes (`pucks_want`), sent with the windows when either changes, never a frame.
-static PUCK_WANT: AtomicU64 = AtomicU64::new(0);
-static PUCK_NAMED: AtomicU64 = AtomicU64::new(0);
-/// The frames a square may lie in (docs/PUCK-LAYERS.md "A square's frames"): a deck job goes in thru the queue, no call, so it carries no stamp of the kernel's and reads the tables the display's last call to the service made, from that call's stamp. A puck's slot grows and shrinks as its circle does (`puck_size`), and its stamp counts each change (process.rs `PuckSlot::resizes`).
-/// Per puck slot: the count its puck's last call carried (`puck_seen`), the count read just before the last op 5 (what that op's stamp carried at least), and the count a square waits on (`puck_wait`): op 5 is sent again while a wait passes the last.
-static PUCK_SEEN: [AtomicU16; ferros_sys::PUCK_SLOTS] = [const { AtomicU16::new(0) }; ferros_sys::PUCK_SLOTS];
-static PUCK_STAMPED: [AtomicU16; ferros_sys::PUCK_SLOTS] = [const { AtomicU16::new(0) }; ferros_sys::PUCK_SLOTS];
-static PUCK_WAIT: [AtomicU16; ferros_sys::PUCK_SLOTS] = [const { AtomicU16::new(0) }; ferros_sys::PUCK_SLOTS];
-/// Each puck slot's frames the tables map, as the service answered the last op 5: what a square must lie inside, checked as well (`puck_mapped`), and said in a kept line if one ever does not.
-static PUCK_MAPPED: [AtomicU8; ferros_sys::PUCK_SLOTS] = [const { AtomicU8::new(0) }; ferros_sys::PUCK_SLOTS];
+/// The pucks' squares and the orbs' in the GPU's view (docs/PUCK-LAYERS.md "How the GPU reaches a kist's memory"; by id since 2026-12-29, squares carved as asked: no slots, so no table of sixteen).
+/// `want`: the ids the view should name, in order, from each whole scene's circles the GPU composes and the orbs (`pucks_want`). `named`: the ids the last answered op 5 named. `mapped`: what the service said its tables hold then, each square's id, the count of its frames' changes the tables were made from, and its place (`ferros_sys::squares::Mapped`). `waits`: a square handed over under a count the tables are not made from yet (`puck_wait`): op 5 is sent again while one stands.
+/// A deck job goes in thru the queue, no call, so it reads the tables the display's last op 5 made: a square is read only where `mapped` says they hold it, at the place `mapped` says.
+struct Squares {
+    want: alloc::vec::Vec<u64>,
+    named: alloc::vec::Vec<u64>,
+    mapped: alloc::vec::Vec<ferros_sys::squares::Mapped>,
+    waits: alloc::vec::Vec<(u64, u32)>,
+}
+static mut SQUARES: Squares = Squares { want: alloc::vec::Vec::new(), named: alloc::vec::Vec::new(), mapped: alloc::vec::Vec::new(), waits: alloc::vec::Vec::new() };
+static SQUARES_LOCK: AtomicBool = AtomicBool::new(false);
+/// The room op 5's answer lands in, the GPU thread's alone: as long as the last answer was, grown when the service says an answer is longer.
+static mut VIEW_REPLY: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
 
-/// Whether count `a` is past count `b`: the counts wrap (u16), and two compared are never 2^15 apart (process.rs `PuckSlot::resizes`).
-fn past(a: u16, b: u16) -> bool {
-    (a.wrapping_sub(b) as i16) > 0
+/// The squares' state, for the few words a caller reads or writes: the render thread and the GPU thread both come here, never for longer than a list's walk.
+fn squares<R>(f: impl FnOnce(&mut Squares) -> R) -> R {
+    while SQUARES_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    // SAFETY: the lock is held; no other reference to the state lives.
+    let r = f(unsafe { &mut *(&raw mut SQUARES) });
+    SQUARES_LOCK.store(false, Ordering::Release);
+    r
+}
+
+/// Whether count `a` is past count `b`: the counts wrap (u32), and two compared are never 2^31 apart (a square's `resizes`, ferros_squares).
+fn past(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
 }
 /// The phases on the GPU (docs/GPU.md "GPU-cached buffers (2026-12-03)"): wanted GPU-cached (1, the default) or coherent (0, op 86's 6, the measure against it), and what the GPU service was last told (`UNSAID` before the first).
 /// They qualify for the cached mapping because no CPU cache ever holds a line of them: the CPU maps them non-cacheable (the kernel's cachemap `DISPLAY_PHASES`), so NEON's writes, the check's reads and the glass console's spans all go to DRAM, and the GPU's land there at each job's end flush, before its `DONE`, where the panel's engine reads them.
@@ -209,7 +223,7 @@ pub fn op(what: u8) -> [u8; 3] {
         if !on {
             // Off: the view named empty, so every window's surface may go back to the pool as its owner gives it, and every puck's frames as it drops them.
             VIEW_WANT.store(0, Ordering::Release);
-            PUCK_WANT.store(0, Ordering::Release);
+            squares(|q| q.want.clear());
         }
         ring();
     }
@@ -237,41 +251,56 @@ pub fn windows_changed() {
     }
 }
 
-/// The pucks' squares a whole scene composes on the GPU (puck.rs `scene_end`): a nibble a puck slot, its generation; the GPU thread names them when they differ from what the view names.
-pub fn pucks_want(set: u64) {
-    if PUCK_WANT.swap(set, Ordering::AcqRel) != set {
+/// The squares the GPU composes (puck.rs `scene_end`, `orbs_want`): their ids, in any order; the GPU thread names them when they differ from what the view names.
+pub fn pucks_want(ids: &[u64]) {
+    let changed = squares(|q| {
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        let changed = q.want != ids;
+        q.want = ids;
+        changed
+    });
+    if changed {
         ring();
     }
 }
 
-/// The squares the view names now, a nibble a slot (a console line's).
-pub fn pucks_named() -> u64 {
-    PUCK_NAMED.load(Ordering::Acquire)
+/// How many squares the view names and how many the service said its tables hold (a console line's).
+pub fn pucks_named() -> (usize, usize) {
+    squares(|q| (q.named.len(), q.mapped.len()))
 }
 
-/// Whether the view names puck slot `slot` under generation `g`, so a job may read its square.
-pub fn puck_named(slot: usize, g: u8) -> bool {
-    g != 0 && (PUCK_NAMED.load(Ordering::Acquire) >> (4 * slot)) & 15 == g as u64
+/// Whether the view names square `id` and the service's tables hold it, so a job may read it.
+pub fn puck_named(id: u64) -> bool {
+    squares(|q| q.named.contains(&id) && q.mapped.iter().any(|m| m.id == id))
 }
 
-/// The frames of puck slot `slot` the display's GPU tables map, as the last op 5 was answered (`PUCK_MAPPED`).
-pub fn puck_mapped(slot: usize) -> u8 {
-    PUCK_MAPPED[slot].load(Ordering::Acquire)
+/// Where the GPU reads square `id` (its place's start, the porch first), as the service's tables hold it now; None while they hold none of it.
+/// The place is the answer's own, not the kernel's list's: a square the kernel moved since lies at its old place in these tables until the next op 5 (docs/PUCK-LAYERS.md).
+pub fn puck_place(id: u64) -> Option<u64> {
+    squares(|q| q.mapped.iter().find(|m| m.id == id).map(|m| m.gpu_va()))
 }
 
-/// A call from the puck in slot `slot` carried its frames' change count `c` (puck.rs, every call's stamp). Kept only when past the last: a puck's two threads call at once (its watch and its squares), and a count that went back would let the next op 5 say less than it carried, and a square wait on a stamp none would ever give.
-pub fn puck_seen(slot: usize, c: u16) {
-    let _ = PUCK_SEEN[slot].try_update(Ordering::AcqRel, Ordering::Acquire, |o| past(c, o).then_some(c));
+/// Whether a square handed over under count `c` lies in frames the GPU's tables map: they were made from a stamp no older than it. A change after the square was handed over leaves it whole: growing appends frames, a move keeps its bytes, and a square shrinks only past the one its holder was last answered for (ferros_puck rt.rs `show_filled`).
+pub fn puck_stamped(id: u64, c: u32) -> bool {
+    squares(|q| q.mapped.iter().any(|m| m.id == id && !past(c, m.resizes)))
 }
 
-/// Whether a square handed over under count `c` lies in frames the GPU's tables map: no change of the slot's frames since the stamp they were made from. A change after the square was handed over leaves it whole: growing appends frames, and a slot shrinks only past the square its puck was last answered for (ferros_puck rt.rs `show_with`), which is the newest the display holds.
-pub fn puck_stamped(slot: usize, c: u16) -> bool {
-    !past(c, PUCK_STAMPED[slot].load(Ordering::Acquire))
-}
-
-/// A square handed over under count `c` waits for a stamp that carries it (puck.rs `due`): op 5 sent again, so the kernel stamps the slot's frames as they are now.
-pub fn puck_wait(slot: usize, c: u16) {
-    if PUCK_WAIT[slot].swap(c, Ordering::AcqRel) != c {
+/// A square handed over under count `c` waits for tables made from a stamp that carries it (puck.rs `due`): op 5 sent again, so the kernel stamps the square's frames as they are now.
+pub fn puck_wait(id: u64, c: u32) {
+    let new = squares(|q| match q.waits.iter_mut().find(|w| w.0 == id) {
+        Some(w) if w.1 == c => false,
+        Some(w) => {
+            w.1 = c;
+            true
+        }
+        None => {
+            q.waits.push((id, c));
+            true
+        }
+    });
+    if new {
         ring();
     }
 }
@@ -295,11 +324,11 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
             // What the service was told is forgotten with the service (`service_ended`: a new one holds no view, no puck's frames and no word on the phases), so each is told again once the setup is done; at the display's start these are their first values already.
             // Here and not where the end is seen: this thread is the one writer of what was named, and a view it was naming as the service ended is stored before it comes round to this.
             VIEW_NAMED.store(0, Ordering::Release);
-            PUCK_NAMED.store(0, Ordering::Release);
+            squares(|q| {
+                q.named.clear();
+                q.mapped.clear();
+            });
             PHASES_SAID.store(UNSAID, Ordering::Release);
-            for m in &PUCK_MAPPED {
-                m.store(0, Ordering::Release);
-            }
             let ok = setup(grants);
             STATE.store(if ok { READY } else { FAILED }, Ordering::Release);
             // Ready: the deck drawn again, so the frames held until now go out (main.rs `publish10x4`: none is composed before this) and its pucks' circles go to the GPU (puck.rs `arrow`). Failed: `setup` kept its line, and no deck frame is ever composed.
@@ -309,12 +338,15 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
         }
         if STATE.load(Ordering::Acquire) == READY {
             let want = VIEW_WANT.load(Ordering::Acquire);
-            let pwant = PUCK_WANT.load(Ordering::Acquire);
-            // A square waiting on a stamp that carries its slot's frames as they are now (`puck_wait`): op 5 again.
-            let short = (0..ferros_sys::PUCK_SLOTS).any(|j| past(PUCK_WAIT[j].load(Ordering::Acquire), PUCK_STAMPED[j].load(Ordering::Acquire)));
-            if want != VIEW_NAMED.load(Ordering::Acquire) || pwant != PUCK_NAMED.load(Ordering::Acquire) || short {
-                // [5][1][n][n × (surface slot, generation)], then the pucks' [q][q × (puck slot, generation)] when there are any (ferros_sys::gpu `Queue::view_pucks`).
-                let mut msg = [0u8; 4 + 2 * (SURFACES + ferros_sys::PUCK_SLOTS)];
+            // The squares wanted, and whether one waits on tables made from a newer stamp (`puck_wait`): op 5 again. A wait whose square the tables hold at its count or past it is done, and goes.
+            let (pwant, renamed, short) = squares(|q| {
+                let mapped = &q.mapped;
+                q.waits.retain(|w| !mapped.iter().any(|m| m.id == w.0 && !past(w.1, m.resizes)));
+                (q.want.clone(), q.want != q.named, !q.waits.is_empty())
+            });
+            if want != VIEW_NAMED.load(Ordering::Acquire) || renamed || short {
+                // [5][1][n][n × (surface slot, generation)], then the squares' ids (ferros_sys::gpu `Queue::view_squares`, whose form this is; the queue is the render thread's, so the bytes are laid here).
+                let mut msg = alloc::vec![0u8; 3 + 2 * SURFACES];
                 let mut n = 0;
                 for j in 0..SURFACES {
                     let g = (want >> (4 * j)) & 15;
@@ -325,46 +357,35 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
                     }
                 }
                 msg[..3].copy_from_slice(&[5, 1, n as u8]);
-                let mut len = 3 + 2 * n;
-                if pwant != 0 {
-                    let at = len;
-                    let mut q = 0;
-                    for j in 0..ferros_sys::PUCK_SLOTS {
-                        let g = (pwant >> (4 * j)) & 15;
-                        if g != 0 {
-                            msg[at + 1 + 2 * q] = j as u8;
-                            msg[at + 2 + 2 * q] = g as u8;
-                            q += 1;
-                        }
-                    }
-                    msg[at] = q as u8;
-                    len = at + 1 + 2 * q;
+                msg.truncate(3 + 2 * n);
+                ferros_sys::squares::wanted_write(&pwant, &mut msg);
+                // [0][camera], then every square the tables now map (`squares::mapped_write`), as long as there are squares: the reply's room grows to what the service says it needs, and the call is made again (another stamp, which is fine).
+                let reply = unsafe { &mut *(&raw mut VIEW_REPLY) };
+                if reply.len() < 2 {
+                    reply.resize(2 + 4 + ferros_sys::squares::Mapped::BYTES * pwant.len(), 1);
                 }
-                // The counts the pucks' calls carried so far, read before this call: the kernel stamps each named slot's frames as they are when the call goes in, so at least these changes.
-                let mut seen = [0u16; ferros_sys::PUCK_SLOTS];
-                for j in 0..ferros_sys::PUCK_SLOTS {
-                    seen[j] = PUCK_SEEN[j].load(Ordering::Acquire);
+                let mut got = ferros_sys::svc(ferros_sys::nr::CALL, ferros_sys::cap(grants, S_GPU), ferros_sys::off(msg.as_ptr()), msg.len() as u64, ferros_sys::off(reply.as_mut_ptr()), reply.len() as u64 | ferros_sys::CALL_LIVE | ferros_sys::CALL_LONG);
+                while let Some(whole) = ferros_sys::too_long(got) {
+                    reply.resize(whole, 1);
+                    got = ferros_sys::svc(ferros_sys::nr::CALL, ferros_sys::cap(grants, S_GPU), ferros_sys::off(msg.as_ptr()), msg.len() as u64, ferros_sys::off(reply.as_mut_ptr()), reply.len() as u64 | ferros_sys::CALL_LIVE | ferros_sys::CALL_LONG);
                 }
-                // [0][camera], then each puck slot's frames its tables map (a service from before answers the two bytes alone).
-                let mut r = [1u8; 2 + ferros_sys::PUCK_SLOTS];
-                let got = ferros_sys::call(ferros_sys::cap(grants, S_GPU), &msg[..len], &mut r);
-                if got >= 2 && got != ferros_sys::ERR && r[0] == 0 {
-                    for j in 0..ferros_sys::PUCK_SLOTS {
-                        PUCK_STAMPED[j].store(seen[j], Ordering::Release);
-                    }
-                    if got == 2 + ferros_sys::PUCK_SLOTS as u64 {
-                        for j in 0..ferros_sys::PUCK_SLOTS {
-                            PUCK_MAPPED[j].store(r[2 + j], Ordering::Release);
-                        }
-                    } else if pwant != 0 && !ARROWS_FAILED.swap(true, Ordering::AcqRel) {
-                        // A service from before: no word of which frames it maps, so no square is known to be readable.
-                        ferros_sys::console_flash(grants, b"display: the GPU service does not say which puck frames it maps (a service from before): the pucks' circles show their icons for the display's life\n");
-                    }
+                // WHY the length test: the reply is the service's, and one cut short is no answer.
+                let answer = (got != ferros_sys::ERR && got >= 2 && got as usize <= reply.len() && reply[0] == 0).then(|| ferros_sys::squares::mapped_read(&reply[2..got as usize])).flatten();
+                if let Some((mapped, _)) = answer {
+                    let mapped: alloc::vec::Vec<ferros_sys::squares::Mapped> = mapped.collect();
+                    // A wait for a square the answer does not hold at all (its holder ended, or holds no frame) is dropped: puck.rs asks again while its square still waits.
+                    let newly = squares(|q| {
+                        let newly = q.named != pwant;
+                        q.named = pwant;
+                        q.waits.retain(|w| mapped.iter().any(|m| m.id == w.0));
+                        q.mapped = mapped;
+                        newly
+                    });
                     VIEW_NAMED.store(want, Ordering::Release);
                     // A window's frame owed for its surface's naming (`compose`, `Held::View`) is asked again by the pass this starts.
                     crate::ring_bell();
                     // A puck's square newly named: the deck drawn again, so its circle goes to the GPU (puck.rs `arrow`).
-                    if PUCK_NAMED.swap(pwant, Ordering::AcqRel) != pwant {
+                    if newly {
                         crate::puck::redraw(1);
                     }
                     // A square held for its stamp (puck.rs `due`) is taken at the next pass, and a circle left on its icon for want of one (`arrow`) goes to the GPU at the next scene.
@@ -1357,8 +1378,8 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
             let page = e[item::RESAMPLE as usize] & item::PAGE != 0;
             let (tw, th, row) = if page { (e[item::SIDE as usize] & 0xFFFF, e[item::SIDE as usize] >> 16, (e[item::SIDE as usize] & 0xFFFF) * 8) } else { (e[item::SIDE as usize], e[item::SIDE as usize], ferros_puck::row(e[item::SIDE as usize] as u64) as u32 * 8) };
             let plane = va + (TEX_PLANES_AT + tex::DESC * n) as u64;
-            // A puck's square lies in the pucks' slots; one of the display's own buffers (sized.rs, `item::OWN`) in this block, its place reckoned from the arrow table's start as the kernel's load reckons it.
-            let base = if e[item::RESAMPLE as usize] & item::OWN != 0 { va + ITEMS_AT as u64 } else { ferros_sys::gpu::PUCKS_VA };
+            // A puck's square lies at its place in the squares' window, which `puck::table` read from the service's answer for this entry (`puck::base_of`); one of the display's own buffers (sized.rs, `item::OWN`) in this block, its place reckoned from the arrow table's start as the kernel's load reckons it.
+            let base = if e[item::RESAMPLE as usize] & item::OWN != 0 { va + ITEMS_AT as u64 } else { crate::puck::base_of(n) };
             put(TEX_PLANES_AT + tex::DESC * n, &tex::Plane { format: tex::Format::Rgba16, width: tw, height: th, row_bytes: row, texels: base + e[item::SQUARE as usize] as u64 * 8 }.words());
             put(TEX_DESCS_AT + tex::DESC * (TEX_FIRST as usize + n), &tex::Texture { format: tex::Format::Rgba16, width: tw, height: th, plane }.words());
         }
@@ -1513,10 +1534,11 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
                 // Each square the job could read (ordinal 15, 2026-12-09: a fault past a slot's first frame, which no line placed): its slot, where in it, its side, the frames it lies in and the frames the tables map.
                 for n in 0..ni {
                     let e = &table[n * ITEM_WORDS as usize..];
-                    let at = e[item::SQUARE as usize] as u64 * 8;
-                    let (slot, within, side) = (at / ferros_sys::PUCK_BYTES as u64, at % ferros_sys::PUCK_BYTES as u64, e[item::SIDE as usize] as u64);
-                    let needs = (within + ferros_puck::square_bytes(side)).div_ceil(ferros_sys::gpu::FRAME);
-                    let _ = core::fmt::Write::write_fmt(&mut circles, format_args!(" slot A#{slot} at G#{within:X} side A#{side} in A#{needs} frames, A#{} mapped;", puck_mapped(slot as usize)));
+                    if e[item::RESAMPLE as usize] & item::OWN != 0 {
+                        continue;
+                    }
+                    let (base, within, side) = (crate::puck::base_of(n), e[item::SQUARE as usize] as u64 * 8, e[item::SIDE as usize] as u64);
+                    let _ = core::fmt::Write::write_fmt(&mut circles, format_args!(" at G#{base:X} + G#{within:X} side A#{side}, ending G#{:X} past its place's start;", within + ferros_puck::square_bytes(side)));
                 }
             }
             alloc::format!("{} ({why}) over A#{} by A#{} pixels of A#{} phases; the queue opened again: {}{circles}", Held::Job.words(), r.x1 - r.x0, r.y1 - r.y0, (mask & 15).count_ones(), if reopened { "yes" } else { "no" })

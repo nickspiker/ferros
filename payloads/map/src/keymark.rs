@@ -20,6 +20,8 @@ use ferros_sys::{now, us_since};
 const S_GPU: u64 = 14;
 const S_BLOCK: u64 = 15;
 const S_SQUARE: u64 = 16;
+/// The porch a square's memory starts with: its place's first 64 bytes, before the first byte a holder draws in (ferros_puck's and the display's offsets are past it).
+const PORCH: u64 = 64;
 const S_PUCK: u64 = 17;
 /// The block through its handle: every access `base + (offset & mask)`, offsets into the block.
 type Block = ferros_sys::Handle<S_BLOCK>;
@@ -120,29 +122,37 @@ fn run(grants: u64, what: &str, addrs: &[u64], groups: u32, make: impl FnOnce() 
     (n != ferros_sys::ERR && reply[0] == 0).then(|| (compile, u32::from_le_bytes([reply[1], reply[2], reply[3], reply[4]]) as u64))
 }
 
-/// The map's puck slot as the worker keeps it: its base (the CPU's address of its first byte past the porch), the bytes it holds, the square the display reads (offset and bytes), and the orb's token there.
+/// The map's square as the worker keeps it: its base (the CPU's address of its first byte past the porch) and its place in the squares' window (`ferros_sys::square`, both read again after every resize: the kernel moves a square that outgrows its place, its bytes kept), the bytes it holds, the square the display reads (offset and bytes), and the orb's token there.
 struct Slot {
     base: u64,
+    at: u64,
     held: u64,
     shown: Option<(u64, u64)>,
     token: u32,
 }
 
 impl Slot {
-    /// A place for a square of `bytes` clear of the one the display reads: the slot's start when it ends before that one begins, else straight after that one. The slot grown to hold it; None when the kernel gives no more.
+    /// A place for a square of `bytes` clear of the one the display reads: the start when it ends before that one begins, else straight after that one. The map's square grown to hold it; None when the kernel gives no more (the pool is out, said on its console) or the map was granted no square.
     fn place(&mut self, grants: u64, bytes: u64) -> Option<u64> {
         let off = match self.shown {
             Some((at, len)) if bytes > at => at + len,
             _ => 0,
         };
         if off + bytes > self.held {
-            // The kernel's rule for a square its holder's GPU jobs write: it only grows, and the service makes the map's tables again at its next call, which the job that follows is.
-            self.held = ferros_sys::puck_size(cap(grants, S_SQUARE), off + bytes)?;
+            // The service makes the map's tables again at its next call, which the job that follows is; the square's base and place are the kernel's answer after the resize, never the ones from before it.
+            ferros_sys::square_size(cap(grants, S_SQUARE), off + bytes)?;
+            (self.base, self.at, self.held) = ferros_sys::square(cap(grants, S_SQUARE))?;
+            // WHY the test: the bytes held are the kernel's answer; fewer than asked is no room for this square.
             if off + bytes > self.held {
                 return None;
             }
         }
         Some(off)
+    }
+
+    /// Where the map's GPU jobs find byte `off` of the square past its porch: the squares' window in a GPU view, the square's place, its porch.
+    fn gpu(&self, off: u64) -> u64 {
+        ferros_sys::squares::GPU_BASE + self.at + PORCH + off
     }
 
     /// The square at `off`, `d` a side, filled with opaque black (all ones: what the disc has tapered to at its rim, and the passes write only the staged pixels).
@@ -184,8 +194,8 @@ impl Slot {
 
 /// The picture's making and its hand-over, on a thread of its own: asleep on `ASK` until a card asks.
 pub(super) extern "C" fn worker(grants: u64) -> ! {
-    let base = ferros_sys::dma(cap(grants, S_SQUARE));
-    let mut slot = Slot { base, held: 0, shown: None, token: 0 };
+    // No base and no place until the first resize gives the square its first frames (`place`).
+    let mut slot = Slot { base: 0, at: 0, held: 0, shown: None, token: 0 };
     loop {
         let n = ASK.load(Ordering::Acquire);
         let Some(of) = WANT.lock().take() else {
@@ -209,11 +219,8 @@ pub(super) extern "C" fn worker(grants: u64) -> ! {
 /// One picture drawn and handed over: the quick pass's square first, then the 16 fine passes' in a second square in its place. An error's words when nothing of it reached the display.
 fn make(grants: u64, slot: &mut Slot, of: Of) -> Result<(), alloc::string::String> {
     let (key, d) = of;
-    // WHY the tests: a slot not granted has no base (0, or the kernel's refusal), and a side past a square's 16 bits or under a pixel pair is no square the display takes.
-    if slot.base == 0 || slot.base == ferros_sys::ERR {
-        return Err("the kernel gave the map no puck square (none granted, or all sixteen held)".into());
-    }
-    if d < 2 || d > ferros_puck::SIDE_MAX as u32 {
+    // WHY the test: a side past a square's 16 bits or under a pixel pair is no square the display takes.
+    if d < 2 || d > ferros_puck::SIDE_MOST as u32 {
         return Err(alloc::format!("a side of A#{d} pixels is no square"));
     }
     let row = ferros_puck::row(d as u64) as u32;
@@ -236,9 +243,9 @@ fn make(grants: u64, slot: &mut Slot, of: Of) -> Result<(), alloc::string::Strin
     let groups = (stage.len() / 16) as u32;
     let gone = || WANT.lock().is_some();
     // The quick pass, into a square the display does not read, and shown.
-    let Some(q) = slot.place(grants, bytes) else { return Err(alloc::format!("the puck square holds G#{:X} bytes and the kernel gave no more for a square of G#{bytes:X}", slot.held)) };
+    let Some(q) = slot.place(grants, bytes) else { return Err(alloc::format!("the map's square holds G#{:X} bytes and the kernel gave no more for a square of G#{bytes:X} (the pool is out, or the map was granted no square)", slot.held)) };
     slot.black(q, d);
-    let Some(quick) = run(grants, "key quick", &[ferros_sys::gpu::puck_va(slot.base + q), BLOCK_VA + STAGE], groups, || tapuwae::gpu::disc_square_quick_kernel(d, row, &p, &look)) else { return Err("the GPU service did not run the quick pass".into()) };
+    let Some(quick) = run(grants, "key quick", &[slot.gpu(q), BLOCK_VA + STAGE], groups, || tapuwae::gpu::disc_square_quick_kernel(d, row, &p, &look)) else { return Err("the GPU service did not run the quick pass".into()) };
     let t1 = now();
     if !slot.hand(grants, q, d) {
         return Err("the display did not take the square".into());
@@ -257,7 +264,7 @@ fn make(grants: u64, slot: &mut Slot, of: Of) -> Result<(), alloc::string::Strin
         if gone() {
             return Ok(());
         }
-        let Some((c, j)) = run(grants, "key fine", &[ferros_sys::gpu::puck_va(slot.base + f), BLOCK_VA + STAGE, BLOCK_VA + at_sums], groups, || tapuwae::gpu::disc_square_fine_kernel(d, row, &p, &look, m)) else {
+        let Some((c, j)) = run(grants, "key fine", &[slot.gpu(f), BLOCK_VA + STAGE, BLOCK_VA + at_sums], groups, || tapuwae::gpu::disc_square_fine_kernel(d, row, &p, &look, m)) else {
             console(grants, alloc::format!("map: a key's picture stays at its quick pass: the GPU service did not run fine pass A#{m}\n").as_bytes());
             return Ok(());
         };
