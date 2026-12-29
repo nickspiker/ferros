@@ -21,6 +21,7 @@ members = [
     "crates/heap",
     "crates/pieces",
     "crates/carve",
+    "crates/squares",
     "crates/seedcore",
     "crates/onevault",
     "seed",
