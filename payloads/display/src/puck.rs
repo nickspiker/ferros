@@ -144,6 +144,20 @@ pub fn orbs_at(rows: Option<(i32, i32)>, at: impl Iterator<Item = (u32, i64, i64
     unsafe { ORB_ROWS = rows };
 }
 
+/// An orb's square was taken, let go, or became readable since the last look (`orbs_owed`): the places the page puts its orbs at are owed to every phase.
+static ORB_OWED: AtomicBool = AtomicBool::new(false);
+
+/// The glass's rectangle that holds every orb the open page places, when one of them changed since the last look (a newer square taken, an orb let go or dropped, one newly readable); empty otherwise. The render thread's, each pass.
+/// WHY this and not the deck's last frame drawn again (`due`'s answer, which it was until 2026-12-29): with a page open the frame kept for that is the deck's, a plain frame with no page in it, and drawing it again took the page's orbs off the glass until the map next drew the page (the Pro that day: "the page placed A#0 orbs" 3 ms after each fine square was taken, for a quarter second, for 1.7 s, or for good).
+/// The page is at rest in its ring and the table is written anew for every job, so the orbs' own rectangle composed again is the whole of what changed.
+pub fn orbs_owed() -> crate::draw::Rect {
+    if !ORB_OWED.swap(false, Ordering::AcqRel) {
+        return crate::draw::Rect::EMPTY;
+    }
+    // A pixel past the circle each way, for its edge's ramp.
+    unsafe { (*(&raw const ORB_AT)).iter() }.fold(crate::draw::Rect::EMPTY, |all, &(_, cx, cy, r)| all.union(crate::draw::Rect { x0: ((cx - r) >> 8) as i32 - 1, y0: ((cy - r) >> 8) as i32 - 1, x1: ((cx + r) >> 8) as i32 + 2, y1: ((cy + r) >> 8) as i32 + 2 }))
+}
+
 /// The rows of a canvas page's orbs (`orbs_at`), for the deck's job (the render thread's, as the list is).
 pub fn orb_rows() -> Option<(i32, i32)> {
     unsafe { ORB_ROWS }
@@ -552,7 +566,8 @@ extern "C" fn receive(grants: u64) -> ! {
                 unlock();
                 ferros_sys::reply(&tok, &[if found.is_some() { call::OK } else { call::REFUSED }]);
                 if found.is_some() {
-                    redraw(14);
+                    ORB_OWED.store(true, Ordering::Release);
+                    ring_bell();
                 }
             }
             _ => {
@@ -1147,8 +1162,7 @@ pub fn due(whole: bool) -> bool {
                 let mut out = [call::OK, 0, 0, 0, 0];
                 out[1..5].copy_from_slice(&o.token.to_le_bytes());
                 ferros_sys::reply(&tok, &out);
-                any = true;
-                ASKED.fetch_or(1 << 14, Ordering::AcqRel);
+                ORB_OWED.store(true, Ordering::Release);
                 ferros_sys::console(unsafe { super::PANIC_GRANTS }, alloc::format!("display: orb A#{}'s square taken: square A#{}, A#{} pixels a side at G#{:X}, resizes A#{}, holding G#{:X} bytes\n", o.token, sq.id, sq.d, sq.off, sq.resizes, o.bytes).as_bytes());
             }
         }
@@ -1158,8 +1172,7 @@ pub fn due(whole: bool) -> bool {
             if let Some((_, tok)) = o.pending.take() {
                 ferros_sys::reply(&tok, &[call::REFUSED, 0, 0, 0, 0]);
             }
-            any = true;
-            ASKED.fetch_or(1 << 14, Ordering::AcqRel);
+            ORB_OWED.store(true, Ordering::Release);
         } else {
             want.push(o.id);
         }
@@ -1168,13 +1181,12 @@ pub fn due(whole: bool) -> bool {
     let ready = os.iter().filter(|o| o.cur.is_some_and(|sq| live(&sq) && crate::gpu::puck_named(sq.id) && mapped(&sq))).count();
     unlock();
     orbs_want(want);
-    // An orb the last table left out (not named or not mapped yet) and readable now: the page drawn again, since it is at rest and nothing else draws it.
-    // Asked when the count of orbs the GPU may read changed, not every pass: an orb that never becomes readable must not have the page drawn again forever.
+    // An orb the last table left out (not named or not mapped yet) and readable now: its place composed again (`orbs_owed`), since the page is at rest and nothing else draws it.
+    // Owed when the count of orbs the GPU may read changed, not every pass: an orb that never becomes readable must not have its place composed again forever.
     if unsafe { ORB_READY } != ready {
         unsafe { ORB_READY = ready };
         if ORB_LEFT.load(Ordering::Acquire) {
-            any = true;
-            ASKED.fetch_or(1 << 14, Ordering::AcqRel);
+            ORB_OWED.store(true, Ordering::Release);
         }
     }
     // A circle the last scene left on its icon for want of a readable square (`arrow`'s cause 4), whose puck has one now: the deck drawn again, so that scene asks the GPU for it. Measured on the Pro (2026-12-13, target/farm/kept-pucks-2.txt, the display at af491db9): after a display restart basecalc's circle said "its puck has no readable square" in the first whole frame and nothing more for thirty seconds while its square lay ready, until a move drew a scene; the Clock's went over 120 ms later, a square of its own coming each second. A square can become readable with no square taken after it (taken before the first frame, or said live by the kernel after it), and until 2026-12-13 the CPU's box at each flip showed it meanwhile.

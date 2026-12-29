@@ -12763,6 +12763,13 @@ fn server(grants: u64) -> ! {
         // With the temporal flips a new square is drawn into each phase at its flip, the puck's box alone (below, `puck::phase_due`); without them only a whole redraw carries it.
         let flips = unsafe { TEMPORAL } && ferros_sys::pref(ferros_sys::PREF_DITHER) == 0;
         let puck_due = puck::due(!flips);
+        // The open page's orbs changed (a newer square, one gone): their rectangle owed to every phase, composed again by the fill below from the table as it now stands. Cut to the glass, as every owed rectangle is.
+        let orbs_owed = puck::orbs_owed().clip(width, height);
+        if !orbs_owed.is_empty() {
+            for d in unsafe { (*(&raw mut PHASE_DIRTY)).iter_mut() } {
+                *d = d.union(orbs_owed);
+            }
+        }
         // A puck drag measured, down to lift (owner, 2026-12-09: "when the finger is down, it should run at 120, not 10"): one line kept in the flash log at the lift, so a production device, which keeps no console, says what rate a drag ran at (read with `ferros-bridge log kept`). A line a gesture, never a line a frame.
         let fingered = puck::fingered();
         match (drag_measure, fingered) {
