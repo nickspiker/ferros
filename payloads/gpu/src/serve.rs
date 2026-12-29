@@ -1158,6 +1158,9 @@ fn tables(s: &Svc, sl: &mut Slot, root: usize, camera: bool) -> bool {
                     ok = ok && put(CAMERA_VA + off, pa, 0, BLOCK_RO | if sl.camera_cached { 0 } else { NC } | NX);
                     sl.camera = true;
                 }
+            } else if ferros_sys::gpu::is_puck(b, sz) {
+                // Its own puck slot's square (2026-12-29, an orb its job draws and the display samples where it lies): read-write and never executable, at the address the display's view reads the slot at, in 2 MiB blocks from the slot's start; coherent, as the display's view of it is.
+                ok = ok && put(ferros_sys::gpu::PUCKS_VA + (b - ferros_sys::PUCKS_WINDOW) + off, pa, 0, BLOCK_RW | COHERENT | NX);
             } else if s.surfaces_ok {
                 // Its surface slot: the region lies in the surfaces' window (`in_window`, neither a block nor the camera), so under `SURFACE_SLOTS`.
                 let k = ((b - ferros_sys::SURFACES_WINDOW) / ferros_sys::SURFACE_BYTES as u64) as usize;

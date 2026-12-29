@@ -842,8 +842,8 @@ pub mod gpu {
 
     /// The most regions a stamp names that the service maps (a client holds a block and a surface or two).
     pub const REGIONS: usize = 8;
-    /// The most frames a stamp carries: four surfaces of 16 frames and a block at the ceiling (`super::GPU_BLOCK_MOST`).
-    pub const FRAMES: usize = 64 + super::GPU_BLOCK_MOST / FRAME as usize + CAMERA_VIEW_BYTES as usize / FRAME as usize;
+    /// The most frames a stamp carries: four surfaces of 16 frames, a block at the ceiling (`super::GPU_BLOCK_MOST`), the camera's view, and the caller's own puck slot whole.
+    pub const FRAMES: usize = 64 + super::GPU_BLOCK_MOST / FRAME as usize + CAMERA_VIEW_BYTES as usize / FRAME as usize + super::PUCK_BYTES / FRAME as usize;
     /// A frame: what a surface's and a GPU block's physical memory comes in (the kernel's frames.rs FRAME), 16 to a surface.
     pub const FRAME: u64 = 1 << 21;
 
@@ -1038,7 +1038,18 @@ pub mod gpu {
 
     /// Whether a region lies in a window of frames: a surface (the surfaces' window) or a GPU block (the blocks' window, since 2026-11-13), whose frames the stamp carries.
     pub const fn in_window(b: u64, size: u64) -> bool {
-        (b >= super::SURFACES_WINDOW && b + size <= super::SURFACES_WINDOW + (super::SURFACE_SLOTS * super::SURFACE_BYTES) as u64) || (b >= super::GPU_BLOCKS_WINDOW && b + size <= super::GPU_BLOCKS_WINDOW + (super::GPU_BLOCK_SLOTS as u64 * super::GPU_BLOCK_MOST as u64)) || is_camera(b, size)
+        (b >= super::SURFACES_WINDOW && b + size <= super::SURFACES_WINDOW + (super::SURFACE_SLOTS * super::SURFACE_BYTES) as u64) || (b >= super::GPU_BLOCKS_WINDOW && b + size <= super::GPU_BLOCKS_WINDOW + (super::GPU_BLOCK_SLOTS as u64 * super::GPU_BLOCK_MOST as u64)) || is_camera(b, size) || is_puck(b, size)
+    }
+
+    /// Whether a region is a puck slot's square, in the pucks' window: the caller's own, which its GPU jobs write (2026-12-29; the kernel's `gpu_stamp` lists it while it holds frames, at the size of the frames held).
+    /// The service maps it read-write at the address the display's view reads it at, `PUCKS_VA` plus its distance from `PUCKS_WINDOW` (`puck_va`).
+    pub const fn is_puck(b: u64, size: u64) -> bool {
+        b >= super::PUCKS_WINDOW && b + size <= super::PUCKS_WINDOW + (super::PUCK_SLOTS * super::PUCK_BYTES) as u64
+    }
+
+    /// Where a program's GPU jobs find a place of its own square: the address its CPU has it at (its slot's base from SYS_DMA, plus any offset), moved from the pucks' window to the GPU's view of it.
+    pub const fn puck_va(cpu: u64) -> u64 {
+        cpu - super::PUCKS_WINDOW + PUCKS_VA
     }
 
     /// The camera's view window (the kernel's cachemap CAM_VIEW_VA): a stamp names the camera view there for its holder alone, with its frames (2026-11-20, docs/GPU-KISTS.md "The camera ring on the GPU"); the service maps them read-only at `CAMERA_VA`.

@@ -3789,6 +3789,12 @@ pub fn gpu_refence() {
     for &f in unsafe { (*(&raw const GPU_OWN_DRAIN)).iter() } {
         crate::s2mpu::gpu_admit(crate::frames::pa(f as usize), true);
     }
+    // The squares GPU jobs write (`PuckSlot::gpu`), every frame each holds.
+    for s in unsafe { (*(&raw const PUCKS)).iter() }.filter(|s| s.gpu) {
+        for &f in &s.frames[..s.n] {
+            crate::s2mpu::gpu_admit(crate::frames::pa(f as usize), true);
+        }
+    }
     // The display's phases while its view holds them (`dv_phases`).
     if unsafe { (*(&raw const DV)).phases } {
         let (a, b) = crate::cachemap::DISPLAY_PHASES;
@@ -4730,11 +4736,18 @@ struct PuckSlot {
     n: usize,
     frames: [u32; PUCK_FRAMES],
     admitted: usize,
+    /// Its holder's GPU jobs write it (2026-12-29, an orb's square: docs/PUCK-LAYERS.md; set at its holder's first stamp on `gpu`, `gpu_stamp`): every frame it holds is admitted thru the GPU's fence read-write (`admitted == n`), it only grows while its holder lives (`puck_ask`), and its frames wait out its holder's GPU work at its end (`PUCK_DRAINING`), as a surface's do.
+    /// The reason for all three: the holder's GPU tables map the frames writable, and the kernel knows no moment they stop doing so before the GPU service has ended its work.
+    gpu: bool,
     /// Counts every change of its frames (`puck_resize`), wrapping, in the stamp on its puck's calls (`puck_stamp`): the display's GPU tables map a slot's frames as the kernel stamped them at the display's last call, so a square handed over after a change is read by the GPU only once a later stamp carried it (display puck.rs `due`).
     resizes: u16,
 }
 /// Every slot. Under the kernel lock.
-static mut PUCKS: [PuckSlot; PUCK_SLOTS] = [PuckSlot { owner: 0, generation: 0, n: 0, frames: [0; PUCK_FRAMES], admitted: 0, resizes: 0 }; PUCK_SLOTS];
+static mut PUCKS: [PuckSlot; PUCK_SLOTS] = [PuckSlot { owner: 0, generation: 0, n: 0, frames: [0; PUCK_FRAMES], admitted: 0, gpu: false, resizes: 0 }; PUCK_SLOTS];
+/// Squares (bit j) whose holder ended while its GPU work was on the GPU or held by the service (`gpu_drain`): their frames kept and the slot not given out again until that work is over (`gpu_drained`, `gpu_hold`'s letting go), as `SURF_DRAINING` for a surface. Under the kernel lock.
+static mut PUCK_DRAINING: u32 = 0;
+static mut PUCK_DRAIN_EPOCH: [u64; PUCK_SLOTS] = [0; PUCK_SLOTS];
+const _: () = assert!(PUCK_SLOTS <= 32, "a bit a puck slot in the draining word");
 /// A slot's frame count travels in the display's view as a byte (`dv_stamp`): the slot's own addresses bound it.
 const _: () = assert!(PUCK_FRAMES < 1 << 8, "a puck slot's frames fit the view's byte");
 /// The squares' bell word as last rung (`BELL_PUCKS`): bits 4j to 4j + 3 slot j's generation while its puck lives, 0 for a slot nobody holds.
@@ -4743,7 +4756,8 @@ static PUCKS_LIVE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 /// Give the process with `epoch` a square: the first free slot, no frames yet, every block of it mapping the blank frame (a read of the display's before the puck asks for frames, or after it gives them back, lands on nothing anyone owns). Under the lock.
 fn puck_take(epoch: u64) -> Result<usize, &'static str> {
     let slots = unsafe { &mut *(&raw mut PUCKS) };
-    let j = slots.iter().position(|s| s.owner == 0).ok_or("no free puck square (all sixteen are in use)")?;
+    let draining = unsafe { PUCK_DRAINING };
+    let j = (0..PUCK_SLOTS).find(|&j| slots[j].owner == 0 && draining >> j & 1 == 0).ok_or("no free puck square (all sixteen are in use)")?;
     let blank = crate::frames::pa(blank_frame().ok_or("the frame pool has no free frame")?);
     let va = DMA[puck0() + j].base;
     for b in 0..PUCK_FRAMES {
@@ -4755,6 +4769,7 @@ fn puck_take(epoch: u64) -> Result<usize, &'static str> {
     s.owner = epoch;
     s.n = 0;
     s.admitted = 0;
+    s.gpu = false;
     pucks_ring();
     Ok(j)
 }
@@ -4785,6 +4800,14 @@ fn puck_resize(j: usize, want: usize) -> Result<(), &'static str> {
             crate::cachemap::puck_map(va + b * crate::frames::FRAME, crate::frames::pa(s.frames[b] as usize));
         }
         crate::cachemap::surface_unmapped(va + had * crate::frames::FRAME, (want - had) * crate::frames::FRAME);
+        // A square its holder's GPU jobs write: the new frames thru the fence read-write at once, so every frame it holds is admitted (`PuckSlot::gpu`).
+        if s.gpu {
+            for b in had..want {
+                crate::s2mpu::gpu_admit(crate::frames::pa(s.frames[b] as usize), true);
+            }
+            crate::s2mpu::gpu_sync();
+            s.admitted = want;
+        }
     } else if want < s.n {
         let blank = crate::frames::pa(unsafe { SURFACE_BLANK }.unwrap());
         for b in want..s.n {
@@ -4839,7 +4862,10 @@ fn puck_ask(p: &Process, i: usize, bytes: u64) -> u64 {
     } else if bytes > (crate::cachemap::PUCK_SIZE - crate::cachemap::SURFACE_PORCH) as u64 {
         Err("past the square's addresses")
     } else {
-        puck_resize(j, (bytes as usize + crate::cachemap::SURFACE_PORCH).div_ceil(crate::frames::FRAME))
+        let want = (bytes as usize + crate::cachemap::SURFACE_PORCH).div_ceil(crate::frames::FRAME);
+        let (gpu, n) = unsafe { ((*(&raw const PUCKS))[j].gpu, (*(&raw const PUCKS))[j].n) };
+        // A square its holder's GPU jobs write only grows while its holder lives: its GPU tables may map every frame it holds, so none goes back to the pool before its end (`PuckSlot::gpu`). An ask for fewer answers what it holds.
+        if gpu && want < n { Ok(()) } else { puck_resize(j, want) }
     };
     match r {
         Ok(()) => square_bytes(unsafe { (*(&raw const PUCKS))[j].n }) as u64,
@@ -4857,14 +4883,28 @@ fn pucks_free(epoch: u64) {
     let mut any = false;
     for j in 0..PUCK_SLOTS {
         if slots[j].owner == epoch {
-            // A slot held means a square was given, and giving it made the blank, so the resize to none cannot fail.
-            let _ = puck_resize(j, 0);
             slots[j].owner = 0;
             any = true;
+            // Its holder's GPU work not yet over (`gpu_drain`): the frames stay, admitted, until it is (`puck_drained`).
+            if unsafe { PUCK_DRAINING } >> j & 1 == 0 {
+                // A slot held means a square was given, and giving it made the blank, so the resize to none cannot fail.
+                let _ = puck_resize(j, 0);
+            }
         }
     }
     if any {
         pucks_ring();
+    }
+}
+
+/// Slot j's wait for its ended holder's GPU work is over: its frames back to the pool (those the display's view still names held for its settle, `puck_resize`), the slot free again. Under the lock.
+fn puck_drained(j: usize) {
+    unsafe {
+        PUCK_DRAINING &= !(1 << j);
+        PUCK_DRAIN_EPOCH[j] = 0;
+    }
+    if unsafe { (*(&raw const PUCKS))[j].owner } == 0 {
+        let _ = puck_resize(j, 0);
     }
 }
 
@@ -4933,6 +4973,15 @@ fn gpu_drain(epoch: u64) {
             unsafe {
                 SURF_DRAINING |= 1 << k;
                 SURF_DRAIN_EPOCH[k] = epoch;
+            }
+        }
+    }
+    // A square its GPU jobs write, the same.
+    for (j, s) in unsafe { (*(&raw const PUCKS)).iter().enumerate() } {
+        if s.owner == epoch && s.gpu {
+            unsafe {
+                PUCK_DRAINING |= 1 << j;
+                PUCK_DRAIN_EPOCH[j] = epoch;
             }
         }
     }
@@ -5077,6 +5126,11 @@ fn gpu_released(epoch: u64) {
             }
         }
     }
+    for j in 0..PUCK_SLOTS {
+        if unsafe { PUCK_DRAINING } >> j & 1 == 1 && unsafe { PUCK_DRAIN_EPOCH[j] } == epoch {
+            puck_drained(j);
+        }
+    }
 }
 
 /// The kernel's stamp ahead of every call on the identity service's `facets` endpoint (docs/FACETS.md "To build" 2, 2026-11-13; ferros_sys::facets `Stamp` reads it): [flags u8: bit 0 a kist the kist job launched, bit 1 be you granted, bit 2 people granted, bit 3 the person present, bit 4 its alias held][the kist's developer key 32][its option 32][its alias's Ed25519 public key 32, zeros without bit 4]. Written here for every call, so no caller can write one: the service binds only the alias the kernel derives for the kist that calls, answers only what the person granted it, and only while they are present. The alias's public key only; the seed is wiped here. Under the lock.
@@ -5142,6 +5196,26 @@ fn gpu_stamp(p: &Process, msg: Vec<u8>) -> Vec<u8> {
             } else if DMA[i].name == "surface" && slots[i - s0].held {
                 regions.push((b, n));
                 frames.extend(slots[i - s0].frames.iter().map(|&f| crate::frames::pa(f as usize) as u64));
+            } else if DMA[i].name == "puck" {
+                // The caller's own square (2026-12-29, an orb drawn by its holder's GPU job and sampled by the display where it lies): from its first call here its GPU jobs write it (`PuckSlot::gpu`), so every frame it holds goes thru the fence read-write, those the display's view had admitted read-only too.
+                // Listed only while it holds frames, at the size of the frames held, so a growth changes the region and the service makes the caller's tables again.
+                let s = unsafe { &mut (*(&raw mut PUCKS))[i - puck0()] };
+                if s.owner == p.epoch {
+                    if !s.gpu {
+                        s.gpu = true;
+                        for &f in &s.frames[..s.n] {
+                            crate::s2mpu::gpu_admit(crate::frames::pa(f as usize), true);
+                        }
+                        if s.n > 0 {
+                            crate::s2mpu::gpu_sync();
+                        }
+                        s.admitted = s.n;
+                    }
+                    if s.n > 0 {
+                        regions.push((b, s.n * crate::frames::FRAME));
+                        frames.extend(s.frames[..s.n].iter().map(|&f| crate::frames::pa(f as usize) as u64));
+                    }
+                }
             }
         }
     }
@@ -5205,6 +5279,12 @@ fn gpu_drained() {
     for k in 0..SURFACE_SLOTS {
         if d >> k & 1 == 1 && slots[k].owner == 0 && slots[k].held {
             surface_give_back(k);
+        }
+    }
+    // The squares GPU jobs wrote, by the same rule: a held epoch's stay.
+    for j in 0..PUCK_SLOTS {
+        if unsafe { PUCK_DRAINING } >> j & 1 == 1 && !kept(unsafe { PUCK_DRAIN_EPOCH[j] }) {
+            puck_drained(j);
         }
     }
 }
@@ -9420,6 +9500,18 @@ fn el0_trap(f: &mut Frame) -> u64 {
                 // The same reasons as the torch's: init's page is full, so init cannot name a block to pass on.
                 objects.push((Object::Endpoint(endpoint(b"gpu")), RIGHT_SEND));
                 objects.push((Object::NewRegion(BLOCK_LEAST_LOG), RIGHT_SEND | RIGHT_RECV));
+                // And a square of the pucks' window with the `puck` endpoint, the two slots after the GPU's (2026-12-29, an orb as a deck item the display samples where it lies; the owner to the pucks session, relayed: "Go!", and of the route, "I'll take your reccomendation"): the map's GPU job writes a key's picture into the square and the display samples it, with no copy to the display.
+                // The square holds no frame until the map asks (`puck_ask`).
+                // The map alone, by the name init starts it under: the attest screen holds Settings too, and a square given to it was one of the sixteen held for nothing (found on husky at the first boot of this: all sixteen in use, none left for the next puck).
+                if name == b"map" {
+                    // With every square in use the slot is empty and the map starts without one, said here: a spawn refused for want of a square (`NewPuck`'s rule, right for a puck) would leave the device with no map.
+                    let free = unsafe { (0..PUCK_SLOTS).any(|j| (*(&raw const PUCKS))[j].owner == 0 && PUCK_DRAINING >> j & 1 == 0) };
+                    if !free {
+                        k().console.extend_from_slice(b"spawn: no free puck square for the map's orbs (all sixteen are in use): an empty slot in its place\n");
+                    }
+                    objects.push(if free { (Object::NewPuck, RIGHT_SEND | RIGHT_RECV) } else { (Object::Empty, 0) });
+                    objects.push((Object::Endpoint(endpoint(b"puck")), RIGHT_SEND));
+                }
             }
             // The server of `fgtw`, the identity service, gets the receive right on `facets` the same way, as the slot after its last (docs/FACETS.md, 2026-11-13): init's page is full, and the facets are its to serve, to every kist the person granted be you or people.
             if !bad && objects.iter().any(|o| matches!(o, (Object::Endpoint(e), r) if *e == endpoint(b"fgtw") && r & RIGHT_RECV != 0)) {
