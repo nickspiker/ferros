@@ -7151,16 +7151,25 @@ impl Map {
                     y -= uu(3, 4);
                     row(self, b, &mut y, note, grey(), tr(if puck.is_some() { Msg::KindPuck } else { Msg::KindKist }), None);
                     let st = self.kist_state(&k.capsule);
-                    if puck.is_some() {
-                        // A puck: its rights and its remove. It is never opened, so it has no state to stop.
-                    } else {
-                        // Who made it: the developer's name as their first kist here gave it (the person's pin), and always their key's first bytes, which is who they are.
+                    // Who made it, a kist or a puck: the developer's name as their first kist here gave it (the person's pin), and always their key's first bytes, which is who they are.
+                    {
                         let mut d = Line::new();
                         if let Some(n) = self.kists.pins.iter().find(|q| q.developer == k.developer).and_then(|q| q.name.as_ref()) {
                             let _ = write!(d, "{n} ");
                         }
                         short_key(&mut d, &k.developer);
                         fact_wrap(b, &mut y, tr(Msg::MadeBy), d.as_str());
+                        // The key again as six words of the voca list (ferros_keyface; owner, 2026-12-29, of a development build stowed beside its release: "signature words from our wordlist"): two kists of one name signed by two keys read differently here.
+                        let mut w = Line::new();
+                        for (i, word) in ferros_keyface::words(&k.developer).iter().enumerate() {
+                            let _ = write!(w, "{}{word}", if i == 0 { "" } else { " " });
+                        }
+                        y -= uu(3, 4);
+                        row(self, b, &mut y, note, dim(), w.as_str(), None);
+                    }
+                    if puck.is_some() {
+                        // A puck: its rights and its remove. It is never opened, so it has no state to stop.
+                    } else {
                         // Its version as its signed declaration writes it, in the person's base, leading zero parts left out.
                         let mut v = Line::new();
                         match k.version.as_ref() {

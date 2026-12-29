@@ -110,6 +110,7 @@ members = [
     "crates/glass",
     "crates/space",
     "crates/kept",
+    "crates/keyface",
     "crates/session",
     "crates/sources",
     "crates/thing",
