@@ -131,11 +131,21 @@ static ORB_LEFT: AtomicBool = AtomicBool::new(false);
 /// How many orbs the GPU could read at the render thread's last look (`due`).
 static mut ORB_READY: usize = 0;
 
-/// The open page's orbs this frame, none with no page's ring up (main.rs `ring_frame`, each frame).
-pub fn orbs_at(at: impl Iterator<Item = (u32, i64, i64, i64)>) {
+/// The rows the orbs are composed on in a frame whose page is no ring (the page drawn into the canvas while its circle moves): the page's band within the glass. None in a frame with a ring, whose rows are the ring's, and in one with no page.
+static mut ORB_ROWS: Option<(i32, i32)> = None;
+
+/// The open page's orbs this frame, none with no page up (main.rs `ring_frame` for a page that is a ring, the camera op for one drawn into the canvas; each frame).
+/// `rows`: the band of a page drawn into the canvas, None for a ring's (the ring's own rows are the deck job's).
+pub fn orbs_at(rows: Option<(i32, i32)>, at: impl Iterator<Item = (u32, i64, i64, i64)>) {
     let list = unsafe { &mut *(&raw mut ORB_AT) };
     list.clear();
     list.extend(at);
+    unsafe { ORB_ROWS = rows };
+}
+
+/// The rows of a canvas page's orbs (`orbs_at`), for the deck's job (the render thread's, as the list is).
+pub fn orb_rows() -> Option<(i32, i32)> {
+    unsafe { ORB_ROWS }
 }
 
 /// The view's squares said again when the orbs' slots changed (`due`): the pucks' as the last scene named them and the orbs'.

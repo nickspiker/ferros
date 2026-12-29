@@ -351,7 +351,7 @@ pub mod dslot {
     pub const TILE_LISTS: u8 = TILES + 1;
     /// [the tiles across the glass][a tile's side, log 2].
     pub const TILES_W: u8 = TILE_LISTS + 1;
-    /// [how many of the arrow table's first entries stand in front of a scrolled page's ring (a page's orbs, puck.rs `table`; docs/PUCK-LAYERS.md "An orb")][0]: those are composed on the ring's rows alone, before the ring is read, and the walk behind the ring passes them by.
+    /// [how many of the arrow table's first entries stand in front of a scrolled page's ring (a page's orbs, puck.rs `table`; docs/PUCK-LAYERS.md "An orb")][the rows they are composed on, y0 | y1 << 16]: the ring's rows while the page is a ring, or the page's band while the page is drawn into the canvas (its circle moving: main.rs `ORB_PLAIN`), and no row with neither. They go under the accumulator before the ring is read, and the walk behind passes them by.
     pub const FRONTN: u8 = TILES_W + 1;
     pub const RESERVED: u8 = FRONTN + 1;
 }

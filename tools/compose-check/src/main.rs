@@ -1753,7 +1753,7 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
         if let Some(l) = lift {
             u[ds::ONLY_D as usize] |= (l as u64 + 1) << 32;
         }
-        u[ds::FRONTN as usize] = fore as u64;
+        u[ds::FRONTN as usize] = fore as u64 | (ry0 as u64 | (ry1 as u64) << 16) << 32;
         u[ds::PLIGHT as usize] = VA + plight_at as u64;
         u[ds::PCODE as usize] = VA + pcode_at as u64;
         let ns = gpu_layout::SET_SLOTS as usize;
@@ -1817,8 +1817,8 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
                     if layers & 1 != 0 && tb.iter().any(|&(a, b)| y >= a && y < b) && open(p) {
                         p = under16(p, text[i]);
                     }
-                    // A page's orbs, in front of the ring on its rows.
-                    if layers & 4 != 0 && y >= ry0 && y < ry1 {
+                    // A page's orbs, on the rows `FRONTN` names: in front of the ring where there is one, and of the circles and the canvas in the runs without it (a page drawn into the canvas while its circle moves).
+                    if y >= ry0 && y < ry1 {
                         for it in &items[..fore] {
                             if !open(p) {
                                 break;

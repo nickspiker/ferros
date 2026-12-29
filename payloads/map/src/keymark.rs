@@ -44,7 +44,7 @@ static SHOWN: ferros_heap::SpinLock<Option<(Of, u32)>> = ferros_heap::SpinLock::
 static REFUSED: ferros_heap::SpinLock<Option<Of>> = ferros_heap::SpinLock::new(None);
 /// Moved at each picture asked for: the worker sleeps on it.
 static ASK: AtomicU64 = AtomicU64::new(0);
-/// Moved at each key's first square handed over: the main loop draws the card again (`done`), now with its orb's op.
+/// Moved when the orb the display holds becomes another (a key's first square, a new token after the display started again, none after a refusal): the main loop draws the card again (`done`) with that orb's op, or with none.
 static DONE: AtomicU32 = AtomicU32::new(0);
 /// Whether the console has been told why no picture is drawn.
 static SAID: AtomicBool = AtomicBool::new(false);
@@ -71,9 +71,28 @@ pub(super) fn show(b: &mut Batch, x: i64, y: i64, side: i64, key: &[u8; 32]) {
 
 /// The display started again: it holds no orb of the map's, and the next card shown asks for its picture anew.
 pub(super) fn forget() {
+    // The flag first: a worker that reads it under `SHOWN`'s lock (`told`) names no orb of the display that went.
+    FORGOT.store(true, Ordering::Release);
     *SHOWN.lock() = None;
     *REFUSED.lock() = None;
-    FORGOT.store(true, Ordering::Release);
+}
+
+/// The orb the display holds now, after a hand-over it took: the card drawn again (`DONE`) when it is another key's or another token's.
+/// A display that started again since that hand-over began (`FORGOT` still set: `hand` takes it at its start) holds nothing this worker knows of, so no orb is named and the card's next draw asks anew.
+fn told(of: Of, token: u32) {
+    let mut s = SHOWN.lock();
+    let changed = if FORGOT.load(Ordering::Acquire) { s.take().is_some() } else { s.replace((of, token)).is_none_or(|p| p.0 .0 != of.0 || p.1 != token) };
+    drop(s);
+    if changed {
+        DONE.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// No orb named: a hand-over the display refused leaves the card with a token the display does not hold (the Pro, 2026-12-29, after a display's restart: "the first left out: no orb of its token" for as long as the card stood).
+fn untold() {
+    if SHOWN.lock().take().is_some() {
+        DONE.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 /// The worker's count of first squares handed over, when it moved from `seen`: the main loop's cue to draw the card again.
@@ -205,6 +224,10 @@ pub(super) extern "C" fn worker(grants: u64) -> ! {
         *MAKING.lock() = Some(of);
         let made = make(grants, &mut slot, of);
         *MAKING.lock() = None;
+        // Made, and the display holds no orb of it (it started again meanwhile, `told`): the card drawn again, which asks anew now that this picture is no longer in hand.
+        if made.is_ok() && SHOWN.lock().map(|s| s.0) != Some(of) {
+            DONE.fetch_add(1, Ordering::AcqRel);
+        }
         if let Err(why) = made {
             if WANT.lock().is_none() {
                 *REFUSED.lock() = Some(of);
@@ -248,13 +271,11 @@ fn make(grants: u64, slot: &mut Slot, of: Of) -> Result<(), alloc::string::Strin
     let Some(quick) = run(grants, "key quick", &[slot.gpu(q), BLOCK_VA + STAGE], groups, || tapuwae::gpu::disc_square_quick_kernel(d, row, &p, &look)) else { return Err("the GPU service did not run the quick pass".into()) };
     let t1 = now();
     if !slot.hand(grants, q, d) {
+        untold();
         return Err("the display did not take the square".into());
     }
     let handed = us_since(t1);
-    let first = SHOWN.lock().replace((of, slot.token)).is_none_or(|s| s.0 .0 != key || s.1 != slot.token);
-    if first {
-        DONE.fetch_add(1, Ordering::AcqRel);
-    }
+    told(of, slot.token);
     // The fine passes, into the other square while the display shows the quick one, then that one shown; left at the quick pass when another picture is asked for meanwhile.
     let Some(f) = slot.place(grants, bytes) else { return Ok(()) };
     slot.black(f, d);
@@ -274,6 +295,15 @@ fn make(grants: u64, slot: &mut Slot, of: Of) -> Result<(), alloc::string::Strin
     let fine = us_since(t2);
     let t3 = now();
     let shown = slot.hand(grants, f, d);
+    // The fine square may be a new orb's (the display started again between the two hand-overs), and a refusal leaves none.
+    if shown {
+        told(of, slot.token);
+    } else {
+        untold();
+    }
     console(grants, alloc::format!("map: a key's orb A#{d} pixels a side, A#{} pixels staged: placed in A#{placed} us; quick pass compiled in A#{} us, run in A#{} us, taken by the display in A#{handed} us; 16 fine passes in A#{fine} us (compiles A#{compile} us, jobs A#{job} us), {} in A#{} us; the square holds G#{:X} bytes\n", stage.len(), quick.0, quick.1, if shown { "taken" } else { "not taken" }, us_since(t3), slot.held).as_bytes());
+    if !shown {
+        return Err("the display did not take the fine passes' square".into());
+    }
     Ok(())
 }

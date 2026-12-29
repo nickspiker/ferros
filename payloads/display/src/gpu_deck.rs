@@ -271,7 +271,7 @@ pub fn record(items: bool, fills: bool) -> Compiled {
                 acc
             } else {
                 let nf = ssa::uniform(slot::FRONTN, 0);
-                ssa::when(in_ring() & nf.ne(zero) & open(acc), acc, || {
+                ssa::when(rows_of(ssa::uniform(slot::FRONTN, 1)) & nf.ne(zero) & open(acc), acc, || {
                     let (first, counts) = tile();
                     let n_items = counts & low;
                     ssa::when(n_items.ne(zero), acc, || {

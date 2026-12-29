@@ -3015,6 +3015,16 @@ static mut RING_NEW: FrontOps = FrontOps::EMPTY;
 static mut RING_OLD: FrontOps = FrontOps::EMPTY;
 static mut SCROLL_REQ: Option<(i32, i32, i32)> = None;
 static mut SCROLLED: bool = false;
+/// The orbs (op 106) of a scroll band whose ops went into the canvas this frame (a page whose circle is moving, so no region and no ring): token, centre and radius on the glass in Q8, as `puck::orbs_at` takes them, and the band's rows within the glass.
+/// Emptied at a frame's start (op 1) and given to the arrow table at its camera op (`orbs_plain`), so the key's picture stays on its card while the card moves (the Pro, 2026-12-29: gone for as long as the circle took to settle after each change of the scale).
+static mut ORB_PLAIN: alloc::vec::Vec<(u32, i64, i64, i64)> = alloc::vec::Vec::new();
+static mut ORB_PLAIN_ROWS: Option<(i32, i32)> = None;
+
+/// This frame's canvas page's orbs to the arrow table (the camera op of a frame with no ring).
+fn orbs_plain() {
+    let list = unsafe { &*(&raw const ORB_PLAIN) };
+    puck::orbs_at(unsafe { ORB_PLAIN_ROWS }.filter(|_| !list.is_empty()), list.iter().copied());
+}
 /// The ring layer as drawn: its rows (the band on the glass) and the scroll it holds; None when it holds nothing to show.
 static mut PAGE_RING: Option<(i32, i32, i32)> = None;
 /// The ring layer's pixels (a deck layer in the GPU block, `gpu_layout::deck_layout`), 0 with no block: then the scroll band's ops go into the front layer at the scroll, as before.
@@ -3061,7 +3071,7 @@ fn ring_frame(width: usize, height: usize) -> draw::Rect {
     let Some((b0, b1, sc)) = (unsafe { SCROLL_REQ }) else {
         // No scroll band this frame: the ring shows nothing, and the band it showed is owed.
         unsafe { PAGE_RING = None };
-        puck::orbs_at(core::iter::empty());
+        puck::orbs_at(None, core::iter::empty());
         core::mem::swap(old, new);
         new.k = 0;
         new.n = 0;
@@ -3073,7 +3083,7 @@ fn ring_frame(width: usize, height: usize) -> draw::Rect {
     let band = draw::Rect { x0: 0, y0, x1: width as i32, y1 };
     if h <= 0 {
         unsafe { PAGE_RING = None };
-        puck::orbs_at(core::iter::empty());
+        puck::orbs_at(None, core::iter::empty());
         core::mem::swap(old, new);
         return was.map_or(draw::Rect::EMPTY, |(a, b, _)| draw::Rect { x0: 0, y0: a, x1: width as i32, y1: b });
     }
@@ -3087,7 +3097,7 @@ fn ring_frame(width: usize, height: usize) -> draw::Rect {
     if !rows.fit((old.k + new.k + 1) * pair) || !matched.fit(old.k) {
         // Refused by the arc: nothing drawn; the ring stays as it was and the next frame draws it whole.
         unsafe { PAGE_RING = None };
-        puck::orbs_at(core::iter::empty());
+        puck::orbs_at(None, core::iter::empty());
         core::mem::swap(old, new);
         return band;
     }
@@ -3188,7 +3198,7 @@ fn ring_frame(width: usize, height: usize) -> draw::Rect {
         PAGE_RING = Some((y0, y1, sc));
     }
     // The page's orbs (op 106) where they lie on the glass this frame: an op's rows are the page's, the scroll under the glass's (page row Y shows at glass row Y − scroll), the centre between pixels (d is across it), Q8.
-    puck::orbs_at((0..new.k).map(|k| new.op(k)).filter(|m| m.first() == Some(&106) && m.len() >= 11).map(|m| {
+    puck::orbs_at(None, (0..new.k).map(|k| new.op(k)).filter(|m| m.first() == Some(&106) && m.len() >= 11).map(|m| {
         let (x, y, d) = (i16::from_le_bytes([m[1], m[2]]) as i64, i16::from_le_bytes([m[3], m[4]]) as i64, u16::from_le_bytes([m[5], m[6]]) as i64);
         (u32::from_le_bytes([m[7], m[8], m[9], m[10]]), x << 8, (y - sc as i64) << 8, d << 7)
     }));
@@ -3200,7 +3210,7 @@ fn ring_frame(width: usize, height: usize) -> draw::Rect {
 fn ring_frame_off(width: usize) -> draw::Rect {
     unsafe {
         let was = core::mem::replace(&mut *(&raw mut PAGE_RING), None);
-        puck::orbs_at(core::iter::empty());
+        puck::orbs_at(None, core::iter::empty());
         RING_OLD.k = 0;
         RING_OLD.n = 0;
         was.map_or(draw::Rect::EMPTY, |(y0, y1, _)| draw::Rect { x0: 0, y0, x1: width as i32, y1 })
@@ -3231,7 +3241,7 @@ fn ring_into_front(width: usize) {
 fn region_off(width: usize, height: usize) {
     unsafe {
         PAGE_RING = None;
-        puck::orbs_at(core::iter::empty());
+        puck::orbs_at(None, core::iter::empty());
         RING_OLD.k = 0;
         RING_OLD.n = 0;
         REGION_ON = false;
@@ -10327,6 +10337,8 @@ fn server(grants: u64) -> ! {
                         } else {
                             // A frame begun: the canvas holds no finished plane frame until its camera op.
                             CANVAS_CAM = None;
+                            (*(&raw mut ORB_PLAIN)).clear();
+                            ORB_PLAIN_ROWS = None;
                             // Held until the frame shows whether it is a pan from the last (`PAN`, the camera op) or whole: a pan keeps what the canvas holds.
                             CLEAR_PENDING = true;
                             CUR_DMG = draw::Rect::EMPTY;
@@ -10427,6 +10439,14 @@ fn server(grants: u64) -> ! {
                                 (true, Some((_, _, sc))) => op_moved(m, -sc, (c.y0 + sc, c.y1 + sc), unsafe { &mut *(&raw mut RING_OP) }),
                                 _ => Some(m),
                             };
+                            // An orb of a scroll band drawn straight: nothing goes into the canvas for it, and its circle on the glass (the page's row less the scroll, the centre between pixels) is the arrow table's at the camera op, on the band's rows (`c`: from row 0 on by the clip, its end the band's own i16, so each fits its half of the kernel's word).
+                            if let (Some(&106), true, Some((_, _, sc)), true) = (m.first(), unsafe { SCROLLED }, unsafe { SCROLL_REQ }, m.len() >= 11) {
+                                let (x, y, d) = (i16::from_le_bytes([m[1], m[2]]) as i64, i16::from_le_bytes([m[3], m[4]]) as i64, u16::from_le_bytes([m[5], m[6]]) as i64);
+                                unsafe {
+                                    (*(&raw mut ORB_PLAIN)).push((u32::from_le_bytes([m[7], m[8], m[9], m[10]]), x << 8, (y - sc as i64) << 8, d << 7));
+                                    ORB_PLAIN_ROWS = Some((c.y0, c.y1));
+                                }
+                            }
                             if let Some(m) = moved {
                                 match page_op(m, Some(&mut *pixels), width, height) {
                                     Some(r) => unsafe { CUR_DMG = CUR_DMG.union(r.intersect(band).clip(width, height)) },
@@ -10922,6 +10942,7 @@ fn server(grants: u64) -> ! {
                             let (gx, gy, gr, gc) = ground(&q);
                             let r = draw::disc(pixels, width, height, gx, gy, gr, gc);
                             unsafe { CUR_DMG = CUR_DMG.union(r) };
+                            orbs_plain();
                         }
                         (None, _) => {
                             // Not a flight's frame (`FLY`): the page stays up under it, its text layer and its ground kept for the landing.
@@ -10929,6 +10950,10 @@ fn server(grants: u64) -> ! {
                                 region_off(width, height);
                                 log.s(b"display: region: ended\n");
                                 log.flush();
+                            }
+                            // A frame of its own on the glass (no box drawn again between frames, which sends no page; no page made ahead of a flight or flown, whose ops are drawn at another camera): its canvas page's orbs, none when it drew none.
+                            if clip_k.is_none() && pre == 0 && fly_alpha.is_none() {
+                                orbs_plain();
                             }
                         }
                     }

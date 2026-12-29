@@ -1450,7 +1450,9 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     u[dslot::ITEMN as usize] = ni as u64 | ((ferros_sys::pref(ferros_sys::PREF_EDGES) != 1) as u64) << 32;
     u[dslot::PUCKS as usize] = ferros_sys::gpu::PUCKS_VA;
     // The open page's orbs: the table's first entries, composed in front of its ring (puck.rs `table`).
-    u[dslot::FRONTN as usize] = orbs as u64;
+    // Their rows: the ring's, or with no ring the band of a page drawn into the canvas (puck.rs `orb_rows`), each within the glass by its maker.
+    let fore_rows = ring.map(|(_, y0, y1, _)| (y0, y1)).or(crate::puck::orb_rows()).map_or(0, |(y0, y1)| y0 as u64 | (y1 as u64) << 16);
+    u[dslot::FRONTN as usize] = orbs as u64 | fore_rows << 32;
     // The text layer's rows (`text_rows`, each within the glass by the caller): the kernel reads the layer on those alone.
     let band = |b: (i32, i32)| b.0 as u64 | (b.1 as u64) << 16;
     u[dslot::TEXTB as usize] = band(text_rows[0]) | band(text_rows[1]) << 32;
