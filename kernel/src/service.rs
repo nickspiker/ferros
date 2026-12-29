@@ -1822,6 +1822,15 @@ fn shell_grants(name: &[u8]) -> Option<alloc::vec::Vec<crate::process::Grant<'st
         crate::process::Grant::Dma(b"arena") => crate::process::Grant::Dma(b"layers-32"),
         g => g,
     }).collect();
+    // A holder of Settings (the map, the attest screen) gets, as the slots after its last, what SYS_SPAWN hands it at init's spawn, in the same order: the torch, the audio service and the microphones; and the map alone the GPU, a block of its own, its square for orbs and the `puck` endpoint.
+    // Until 2026-12-29 a restart handed none of them: the map restarted by hand on husky said "the kernel gave the map no puck square", which is how it was found.
+    if out.iter().any(|g| matches!(g, crate::process::Grant::Settings)) {
+        use crate::process::Grant::{Dma, Use};
+        out.extend_from_slice(&[Use(b"torch"), Use(b"audio"), Use(b"mic")]);
+        if name == b"map" {
+            out.extend_from_slice(&[Use(b"gpu"), Dma(b"layers-32"), Dma(b"orb-square"), Use(b"puck")]);
+        }
+    }
     // The identity service serves the facets as the slot after its last, as SYS_SPAWN hands it (docs/FACETS.md).
     if name == b"fgtw" {
         out.push(crate::process::Grant::Serve(b"facets"));

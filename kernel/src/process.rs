@@ -9498,18 +9498,15 @@ fn el0_trap(f: &mut Frame) -> u64 {
                 objects.push((Object::Endpoint(endpoint(b"mic")), RIGHT_SEND));
                 // And the GPU, the two slots after the microphones' (2026-12-29, the map's key pictures on a kist's card; owner: "I'd pull the CPU version and implement the GPU straight"): the `gpu` endpoint's send right and a block of its own, as the attest screen and every kist hold theirs (`NewRegion`).
                 // The same reasons as the torch's: init's page is full, so init cannot name a block to pass on.
-                objects.push((Object::Endpoint(endpoint(b"gpu")), RIGHT_SEND));
-                objects.push((Object::NewRegion(BLOCK_LEAST_LOG), RIGHT_SEND | RIGHT_RECV));
+                // The map alone, by the name init starts it under (2026-12-29, later the same day): the attest screen holds Settings too and has a block of its own among its slots, so until this it held a second block and, for one boot, one of the sixteen squares.
+                if name == b"map" {
+                    objects.push((Object::Endpoint(endpoint(b"gpu")), RIGHT_SEND));
+                    objects.push((Object::NewRegion(BLOCK_LEAST_LOG), RIGHT_SEND | RIGHT_RECV));
+                }
                 // And a square of the pucks' window with the `puck` endpoint, the two slots after the GPU's (2026-12-29, an orb as a deck item the display samples where it lies; the owner to the pucks session, relayed: "Go!", and of the route, "I'll take your reccomendation"): the map's GPU job writes a key's picture into the square and the display samples it, with no copy to the display.
                 // The square holds no frame until the map asks (`puck_ask`).
-                // The map alone, by the name init starts it under: the attest screen holds Settings too, and a square given to it was one of the sixteen held for nothing (found on husky at the first boot of this: all sixteen in use, none left for the next puck).
                 if name == b"map" {
-                    // With every square in use the slot is empty and the map starts without one, said here: a spawn refused for want of a square (`NewPuck`'s rule, right for a puck) would leave the device with no map.
-                    let free = unsafe { (0..PUCK_SLOTS).any(|j| (*(&raw const PUCKS))[j].owner == 0 && PUCK_DRAINING >> j & 1 == 0) };
-                    if !free {
-                        k().console.extend_from_slice(b"spawn: no free puck square for the map's orbs (all sixteen are in use): an empty slot in its place\n");
-                    }
-                    objects.push(if free { (Object::NewPuck, RIGHT_SEND | RIGHT_RECV) } else { (Object::Empty, 0) });
+                    objects.push(orb_square());
                     objects.push((Object::Endpoint(endpoint(b"puck")), RIGHT_SEND));
                 }
             }
@@ -12735,6 +12732,17 @@ fn launch(built: Result<(usize, Arc, usize), &'static str>, input_len: usize) ->
 }
 
 /// The grants' kernel objects and rights.
+/// The map's square for its orbs, at init's spawn of it (SYS_SPAWN) and at a keeper's restart (`Grant::Dma(b"orb-square")`) alike: a square of the pucks' window, or an empty slot when every square is in use.
+/// Empty, said on the console, and never a spawn refused (`NewPuck`'s rule, right for a puck): a map that does not start leaves the device with no map. Under the lock.
+fn orb_square() -> (Object, u32) {
+    let free = unsafe { (0..PUCK_SLOTS).any(|j| (*(&raw const PUCKS))[j].owner == 0 && PUCK_DRAINING >> j & 1 == 0) };
+    if !free {
+        k().console.extend_from_slice(b"spawn: no free puck square for the map's orbs (all sixteen are in use): an empty slot in its place\n");
+        return (Object::Empty, 0);
+    }
+    (Object::NewPuck, RIGHT_SEND | RIGHT_RECV)
+}
+
 fn resolve(grants: &[Grant]) -> Result<Vec<(Object, u32)>, &'static str> {
     let mut v = Vec::new();
     for g in grants {
@@ -12758,6 +12766,8 @@ fn resolve(grants: &[Grant]) -> Result<Vec<(Object, u32)>, &'static str> {
             // A GPU block of its own (GPU-KISTS.md plan step 1, 2026-11-12; frames of the pool since 2026-11-13): `layers` 128 MiB (Mahere's development spawn; the largest block of the old arena), `layers-32` 32 MiB (wallgen's, gputest's), each grown by its holder's ask (SYS_DMA x1 = 2); a block is never granted by name, only given.
             Grant::Dma(b"layers") => (Object::NewRegion(27), RIGHT_SEND | RIGHT_RECV),
             Grant::Dma(b"layers-32") => (Object::NewRegion(BLOCK_LEAST_LOG), RIGHT_SEND | RIGHT_RECV),
+            // The map's square for its orbs at a keeper's restart, as SYS_SPAWN hands it at init's spawn (`orb_square`).
+            Grant::Dma(b"orb-square") => orb_square(),
             Grant::Dma(b"gpu-block") => return Err("a GPU block is given (`layers`, `layers-32`), never named"),
             Grant::Dma(b"camera-view") => return Err("the camera's view is given by the camera driver at an open, never named"),
             Grant::Dma(n) => match DMA.iter().position(|r| r.name.as_bytes() == *n) {
