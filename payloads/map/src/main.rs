@@ -1624,6 +1624,9 @@ enum Choice {
     /// The Deck page: a row's card opened (its place in the person's list), and back to the list.
     Card(u8),
     CardBack,
+    /// The Deck page: the pandok opened as a page of its own under the Deck, and back to the deck's list.
+    PandokOpen,
+    PandokBack,
     /// A kist's card: its running process stopped (init's `OP_STOP`).
     Stop(u8),
     /// A kist's card, in Developer mode: its "follow development builds" switch turned over (the kist by its place in the person's list).
@@ -2445,6 +2448,8 @@ struct Map {
     recovery_armed: bool,
     /// The Deck page's card open, by the capsule of the kist or puck it is for (owner, 2026-11-12: a row opens its card, the one way to see a kist's info); None on the list. Gone with it when that thing is unstowed.
     card: Option<[u8; 32]>,
+    /// The Deck page's pandok open as a page of its own (owner, 2026-12-29: "the pandok needs to be a sub page so it doesn't spew every available puck when I go to deck"); the deck's list shows one row that opens it.
+    pandok_open: bool,
     /// The unstow sheet open on a kist's card, in the card's place (docs/KISTS.md "The unstow sheet"): what is kept and from where, as the person has it so far. Gone with the card.
     sheet: Option<Sheet>,
     /// What the sheet's kist kept for itself, as the stower last told it (stower.rs `size_take`): its capsule, and its bytes and values, None when the vault did not say.
@@ -5196,7 +5201,7 @@ impl Map {
             } else {
                 sh.row(b, *y);
             }
-            let opens = !heading && matches!(what, Some(Choice::Card(_) | Choice::Link(_) | Choice::SoundAt(_)));
+            let opens = !heading && matches!(what, Some(Choice::Card(_) | Choice::Link(_) | Choice::SoundAt(_) | Choice::PandokOpen));
             let (x, align, width) = if heading { (cx, 1, 2 * half - uu(2, 1)) } else { (gut, 0, edge - gut - if opens { uu(2, 1) } else { 0 }) };
             let fits = (width * 8 / (px * 5)) as usize;
             let colour = if heading { colour } else { sh.ink(colour) };
@@ -7330,13 +7335,19 @@ impl Map {
                 // A card: its picture with its state's glow (the deck's: running, stopped, not running, for you) and its loading pie while a restore, an update or an unstow brings it; its name; its state in words and its version; and its actions, Stop (dim while it is not running), Update with its size when the pandok lists a newer one, and Unstow (a kist's asked on its card, a puck's two taps there). The card itself opens the thing's card (About).
                 // A job of its own under way: its stage in words in place of the pills, its pie on the picture; one that failed: its words in white over the pills' tier, the pills back.
                 let pucks_n = (0..ks.len()).filter(|&ki| puck_icon(&ks, ki).is_some()).count();
-                if ks.is_empty() {
+                // The pandok is a page of its own under the Deck (owner, 2026-12-29): open, it stands in the list's place under a Back; closed, the list ends in one row that opens it.
+                let pandok = self.pandok_open && inst.here;
+                if pandok {
+                    button(self, b, &mut y, tr(Msg::Back), false, Some(Choice::PandokBack));
+                    split(b, &mut y);
+                }
+                if ks.is_empty() && !pandok {
                     heading(b, &mut y, tr(Msg::DeckKists), None);
                     row(self, b, &mut y, small, grey(), tr(Msg::NothingStowed), None);
                 }
                 for puck in [false, true] {
                     let n = if puck { pucks_n } else { ks.len() - pucks_n };
-                    if n == 0 {
+                    if n == 0 || pandok {
                         continue;
                     }
                     heading(b, &mut y, tr(if puck { Msg::DeckPucks } else { Msg::DeckKists }), Some(n));
@@ -7395,7 +7406,12 @@ impl Map {
                 // The pandok (the directory, kists.fgtw.org; owner, 2026-11-11: "pandok is the place with the things"), under the deck: each kist it lists that is not on the deck, or is at an older version there, a card with Stow or Update and its size.
                 // A kist on the deck at the newest listed version is not listed again (owner, 2026-11-24: fold them); one line says so.
                 // Two listed under one name by different developers each show their developer's key's first bytes (`G#…`), so the two can be told apart.
-                if inst.here {
+                if inst.here && !pandok {
+                    sh.close(b, &mut y);
+                    y += uu(2, 1);
+                    row(self, b, &mut y, small, white(), tr(Msg::Pandok), Some(Choice::PandokOpen));
+                }
+                if pandok {
                     heading(b, &mut y, tr(Msg::Pandok), None);
                     match inst.dir_state {
                         0 | 1 => row(self, b, &mut y, note, grey(), tr(Msg::PandokReading), None),
@@ -8248,6 +8264,12 @@ impl Map {
             self.scroll = 0;
             self.draw();
             return "map: back: the kist's card closed";
+        }
+        if self.view == View::Open(0) && !self.picker && PAGES[self.page] == "deck" && self.pandok_open {
+            self.pandok_open = false;
+            self.scroll = 0;
+            self.draw();
+            return "map: back: the pandok closed";
         }
         if self.view == View::Open(0) && !self.picker {
             self.picker = true;
@@ -9281,6 +9303,14 @@ impl Map {
                         self.card = None;
                         self.scroll = 0;
                     }
+                    Some(Choice::PandokOpen) => {
+                        self.pandok_open = true;
+                        self.scroll = 0;
+                    }
+                    Some(Choice::PandokBack) => {
+                        self.pandok_open = false;
+                        self.scroll = 0;
+                    }
                     // A kist's Stop, its card's or its row's (targets.rs `stop`: init's OP_STOP at once); the kists' bell rings as it ends, and its state follows on the card and its circle (`kists_rang`).
                     Some(Choice::UnstowAsk(k)) => {
                         let said = self.unstow_ask(k as usize + 1);
@@ -9538,6 +9568,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         #[cfg(not(ferros_production))]
         recovery_armed: false,
         card: None,
+        pandok_open: false,
         sheet: None,
         sheet_size: None,
         asked: None,
