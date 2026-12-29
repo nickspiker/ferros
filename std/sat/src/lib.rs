@@ -464,6 +464,42 @@ impl Frame {
         core::array::from_fn(|b| 65535 - vsf::colour::convert::delinearize_gamma2tanh_u16_f32(table[b]))
     }
 
+    /// Rows `y0` to `y1` of this frame turning into `to`, `share` parts of 2^16 of the way there, drawn as `rows` draws one frame: the loop's wrap, its last scan into its first.
+    /// Front to back in the pixel's own α and darkness: this frame goes in first at α (2^16 - share) / 2^16, its darkness scaled by that, and `to` lands under it in what is left, `share` / 2^16; the two parts add, and the pixel is opaque.
+    /// Each part is a table read: a code's darkness times its frame's part, made once a call (`dark` and `dark_to`: each frame's own `darkness`).
+    /// The sum never carries from one channel into the next: each part is floored, and the two parts of 2^16 add to 2^16, so a channel's sum is 65535 at most.
+    /// A pixel with no value is `plane` in either frame, as `rows` draws it, in that frame's part.
+    pub fn rows_between(&self, to: &Frame, share: u32, dark: &[u16; 256], dark_to: &[u16; 256], plane: u64, rows: &mut [u64], d: usize, y0: usize, y1: usize, turn: (f32, f32)) {
+        // The frames of one reel are cut by one map, so of one side; two of different sides would read each other's texels at the wrong places.
+        assert_eq!(self.m, to.m, "the two frames of a blend are of one side");
+        let m = self.m;
+        let (wa, wb) = ((1u32 << 16) - share, share);
+        let ta: [u16; 256] = core::array::from_fn(|b| ((dark[b] as u32 * wa) >> 16) as u16);
+        let tb: [u16; 256] = core::array::from_fn(|b| ((dark_to[b] as u32 * wb) >> 16) as u16);
+        // The plane's three darknesses in each part.
+        let part = |w: u32| {
+            let ch = |s: u32| ((((plane >> s) & 0xFFFF) as u32 * w) >> 16) as u64;
+            ch(32) << 32 | ch(16) << 16 | ch(0)
+        };
+        let (pa, pb) = (part(wa), part(wb));
+        let of = |codes: &[u8], t: &[u16; 256], p: u64, i: usize| {
+            let (r, g, b) = (codes[i], codes[i + 1], codes[i + 2]);
+            if r == 0 { p } else { (t[r as usize] as u64) << 32 | (t[g as usize] as u64) << 16 | t[b as usize] as u64 }
+        };
+        turned_rows(
+            |x, y| {
+                let i = 3 * (y * m + x);
+                0xFFFF << 48 | (of(&self.codes, &ta, pa, i) + of(&to.codes, &tb, pb, i))
+            },
+            m,
+            rows,
+            d,
+            y0,
+            y1,
+            turn,
+        );
+    }
+
     /// Rows `y0` to `y1` of the frame drawn into a square `d` a side at `turn`, as `turned_rows` draws a picture; a pixel with no value is `plane`.
     pub fn rows(&self, dark: &[u16; 256], plane: u64, rows: &mut [u64], d: usize, y0: usize, y1: usize, turn: (f32, f32)) {
         let m = self.m;
@@ -521,6 +557,36 @@ pub fn dial_host() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The loop's blend at its two ends is each frame alone to the bit, and between them every channel lies between the two frames' and the pixel is opaque.
+    #[test]
+    fn a_blend_ends_on_each_frame() {
+        let m = 8;
+        let codes = |seed: u32| -> Vec<u8> { (0..3 * m * m).map(|i| ((i as u32).wrapping_mul(2654435761).wrapping_add(seed) >> 13) as u8).collect() };
+        let (a, b) = (Frame { m, tone: 0, codes: codes(1) }, Frame { m, tone: 0, codes: codes(77) });
+        let (da, db) = (a.darkness(), b.darkness());
+        let plane = 0xFFFF_1234_5678_9ABCu64;
+        let draw = |f: &dyn Fn(&mut [u64])| {
+            let mut px = vec![0u64; m * m];
+            f(&mut px);
+            px
+        };
+        let turn = (1., 0.);
+        let alone_a = draw(&|px| a.rows(&da, plane, px, m, 0, m, turn));
+        let alone_b = draw(&|px| b.rows(&db, plane, px, m, 0, m, turn));
+        assert_eq!(draw(&|px| a.rows_between(&b, 0, &da, &db, plane, px, m, 0, m, turn)), alone_a);
+        assert_eq!(draw(&|px| a.rows_between(&b, 1 << 16, &da, &db, plane, px, m, 0, m, turn)), alone_b);
+        let half = draw(&|px| a.rows_between(&b, 1 << 15, &da, &db, plane, px, m, 0, m, turn));
+        for i in 0..m * m {
+            assert_eq!(half[i] >> 48, 0xFFFF);
+            for s in [32, 16, 0] {
+                let ch = |p: u64| (p >> s) & 0xFFFF;
+                let (lo, hi) = (ch(alone_a[i]).min(ch(alone_b[i])), ch(alone_a[i]).max(ch(alone_b[i])));
+                // Each part is floored, so the sum may sit one under the lower of the two.
+                assert!(ch(half[i]) + 1 >= lo && ch(half[i]) <= hi, "{i} {s}: {} not in {lo}..{hi}", ch(half[i]));
+            }
+        }
+    }
 
     /// A picture turned by nothing at its own size is itself, and a quarter turn moves its right edge to the bottom.
     #[test]

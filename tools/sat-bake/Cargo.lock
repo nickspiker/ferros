@@ -557,7 +557,7 @@ version = "0.1.0"
 
 [[package]]
 name = "ferros-sat"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "blake3",
  "ferros-rt",

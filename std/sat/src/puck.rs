@@ -133,9 +133,11 @@ struct Reels {
     on: bool,
     /// Each picture's frames (by `Picture`'s number), each with its scan's start, Eagle seconds, in that order.
     frames: [Vec<(f64, Arc<Frame>)>; Picture::ALL.len()],
+    /// The frames of the job before, at the same place and another depth: played until this job's are all in, so a change of size does not drop the circle to a still (seen on the Husky, 2026-12-29: a zoom took the loop from 11 scans to 2 for half a minute).
+    prev: [Vec<(f64, Arc<Frame>)>; Picture::ALL.len()],
 }
 
-static REELS: Mutex<Reels> = Mutex::new(Reels { job: 0, of: None, first: Picture::Daylight, fresh: 0, on: false, frames: [Vec::new(), Vec::new(), Vec::new()] });
+static REELS: Mutex<Reels> = Mutex::new(Reels { job: 0, of: None, first: Picture::Daylight, fresh: 0, on: false, frames: [Vec::new(), Vec::new(), Vec::new()], prev: [Vec::new(), Vec::new(), Vec::new()] });
 /// Woken when `REELS.job`, `fresh` or `on` moves.
 static REEL_JOB: Condvar = Condvar::new();
 
@@ -185,6 +187,73 @@ fn net_watcher() {
             NET_CAME.fetch_add(1, std::sync::atomic::Ordering::Release);
             rt::ring();
         }
+    }
+}
+
+/// A still asked of the fetcher's thread: the picture, the place and its view (none where no bird sees it well), the side its depth is picked for, the entry held for this same view if one is, and the theme's plane for a pixel with no value.
+struct Ask {
+    which: Picture,
+    at: (f64, f64),
+    d: usize,
+    view: Option<ferros_sat::View>,
+    unless: Option<VsfType>,
+    plane: u64,
+}
+
+/// The fetcher's answer: the ask's picture, place and side, and what came, painted (the picture's side, what was gathered, its pixels), with the fetch's count, bytes and times for the console.
+struct Answer {
+    which: Picture,
+    at: (f64, f64),
+    d: usize,
+    got: Result<(usize, Gathered, Vec<u64>), Refused>,
+    asked: usize,
+    bytes: usize,
+    fetched_ms: u128,
+    painted_ms: u128,
+}
+
+/// The share of the still being fetched that has been asked for, an f32's bits: what the pie over the picture on the glass shows.
+static STILL_SHARE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The fetcher's thread: each still the loop asks for, fetched and painted here, so the loop goes on drawing while it comes.
+/// Seen on the Husky, 2026-12-29: a tap to the next picture held the loop for 9.9 s and 8.6 s, the still's fetch and paint running inside it.
+/// One ask at a time: the loop sends the next only when the last is answered.
+fn fetcher(base: &'static str, asks: std::sync::mpsc::Receiver<Ask>, answers: std::sync::mpsc::Sender<Answer>) {
+    for a in asks {
+        let began = std::time::Instant::now();
+        let (mut asked, mut bytes) = (0usize, 0usize);
+        let mut get = source(base);
+        STILL_SHARE.store(0f32.to_bits(), std::sync::atomic::Ordering::Release);
+        let got = match a.view {
+            // No bird sees the place well: no view, and nothing is asked of the source.
+            None => Err(Refused::OutOfCoverage),
+            Some(view) => gather(&view, a.which, a.d, a.unless.as_ref(), |path| {
+                let b = get(path);
+                asked += 1;
+                bytes += b.as_ref().map_or(0, Vec::len);
+                b
+            }, |done, of| {
+                // The share of the cells asked for. A fetch of no cells says nothing, so nothing is divided by 0.
+                if of > 0 {
+                    STILL_SHARE.store((done as f32 / of as f32).to_bits(), std::sync::atomic::Ordering::Release);
+                    rt::ring();
+                }
+            })
+            .map(|g| (view, g)),
+        };
+        let fetched_ms = began.elapsed().as_millis();
+        let got = got.map(|(view, g)| {
+            let m = view.full(g.depth);
+            // A pixel no cell has a value for is the theme's plane, as behind every puck's face.
+            let picture: Vec<u64> = view.paint(m, g.depth, &g.cells).into_iter().map(|l| l.map_or(a.plane, pixel)).collect();
+            (m, g, picture)
+        });
+        let painted_ms = began.elapsed().as_millis() - fetched_ms;
+        // The loop is gone only when the process is: nothing to answer then.
+        if answers.send(Answer { which: a.which, at: a.at, d: a.d, got, asked, bytes, fetched_ms, painted_ms }).is_err() {
+            return;
+        }
+        rt::ring();
     }
 }
 
@@ -284,7 +353,11 @@ fn loader(base: &'static str) {
             had[p as usize].push(start);
             rt::ring();
         };
-        let reels = REELS.lock().unwrap();
+        let mut reels = REELS.lock().unwrap();
+        // This job's day is all in: the frames of the job before have nothing left to stand in for.
+        if !given_up && reels.job == job {
+            reels.prev = Default::default();
+        }
         let of = |p: usize| (reels.frames[p].len(), reels.frames[p].iter().map(|(_, f)| f.codes.len()).sum::<usize>());
         println!("sat: the day: A#{held} frames cut, A#{failed} entries left out, A#{bytes} bytes fetched, in A#{} ms, A#{cut_ms} of them the map and the frames' cut; held now A#{} frames of A#{} bytes, A#{} of A#{}, A#{} of A#{}{}", began.elapsed().as_millis(), of(0).0, of(0).1, of(1).0, of(1).1, of(2).0, of(2).1, if given_up { "; given up for another job" } else { "" });
     }
@@ -359,9 +432,18 @@ pub fn main() {
     let mut deep: Option<((f64, f64), usize)> = None;
     // The loop's place while it plays, None while the circle is on a still.
     let mut play: Option<Play> = None;
+    // The stills go to the fetcher's thread and come back painted; `busy` is the picture it has now.
+    let (asks, asked_of) = std::sync::mpsc::channel::<Ask>();
+    let (answer, answers) = std::sync::mpsc::channel::<Answer>();
+    let mut busy: Option<Picture> = None;
+    // The share the pie last drawn showed, its bits.
+    let mut pie_drawn = 0u32;
     if let Some(base) = SOURCE {
         if std::thread::Builder::new().name("sat-day".into()).spawn(move || loader(base)).is_err() {
             println!("sat: no thread for the day's scans: the circle stays on its still");
+        }
+        if std::thread::Builder::new().name("sat-still".into()).spawn(move || fetcher(base, asked_of, answer)).is_err() {
+            println!("sat: no thread for the stills: the circle keeps its icon");
         }
     }
     // A view but for its count, which moves with every shown frame and changes nothing drawn.
@@ -409,12 +491,53 @@ pub fn main() {
         let net_came = net != net_seen;
         net_seen = net;
         on = true;
-        // The picture on the glass when it is another than the one wanted now, lent out of its place for the fetch to wear the pie over, and put back at the loop's end.
-        let lent = glass.filter(|&g| g != which).and_then(|g| pers[g as usize].held.take().map(|h| (g, h)));
-        let per = &mut pers[which as usize];
         let place = rt::place::current().map(|(cell, _)| cell.centre());
         let now = ferros_sys::now();
-        let before = (per.held.is_some(), per.says);
+        let before = (pers[which as usize].held.is_some(), pers[which as usize].says);
+        // What the fetcher has answered since the last look: each is its picture's, whichever is shown now.
+        while let Ok(a) = answers.try_recv() {
+            busy = None;
+            dirty = true;
+            let per = &mut pers[a.which as usize];
+            let (lat, lon) = a.at;
+            per.not_before = ferros_sys::now() + AGAIN_S * ferros_sys::freq();
+            match a.got {
+                Ok((m, g, picture)) => {
+                    println!("sat: GOES-{}, the {:?} picture: A#{} of A#{} cells, A#{} fetches, A#{} bytes in A#{} ms; painted in A#{} ms", g.bird.number, a.which, g.wanted - g.failed, g.wanted, a.asked, a.bytes, a.fetched_ms, a.painted_ms);
+                    // A newer scan than the one held: the loader looks for the entries it does not hold yet.
+                    if per.held.as_ref().is_some_and(|h| h.at == (lat, lon) && h.g.start != g.start) {
+                        REELS.lock().unwrap().fresh += 1;
+                        REEL_JOB.notify_all();
+                    }
+                    deep = Some(((lat, lon), a.d));
+                    per.held = Some(Held { at: (lat, lon), g, m, picture });
+                    per.says = None;
+                    per.refused = false;
+                }
+                Err(Refused::Same) => println!("sat: the scan held is still the newest (A#{} ms)", a.fetched_ms),
+                Err(Refused::OutOfCoverage) => {
+                    // No bird will see the place later either: nothing to ask again until the place changes, which rings.
+                    per.not_before = u64::MAX;
+                    per.refused = true;
+                    per.held = None;
+                    per.says = Some(["no satellite", "sees this place"]);
+                }
+                Err(Refused::NoList) => {
+                    println!("sat: no spans of the {:?} picture (A#{} fetches in A#{} ms); again in A#{} s", a.which, a.asked, a.fetched_ms, RETRY_S);
+                    per.not_before = ferros_sys::now() + RETRY_S * ferros_sys::freq();
+                    per.refused = true;
+                    *NET_ARMED.lock().unwrap() = true;
+                    NET_ARM.notify_all();
+                    // A picture held for this place stays up, whatever depth this size wants.
+                    // One for another place goes, and the face says why only where a square was shown before: over the icon nothing is written.
+                    if per.held.as_ref().is_some_and(|h| h.at != (lat, lon)) {
+                        per.held = None;
+                    }
+                    per.says = (per.held.is_none() && shown).then_some(["no picture", "the source did not answer"]);
+                }
+            }
+        }
+        let per = &mut pers[which as usize];
         // What the wait below is held to: the next fetch's tick when there is something to fetch, else nothing but the bell.
         let mut wake = u64::MAX;
         match (SOURCE, place) {
@@ -422,87 +545,35 @@ pub fn main() {
             (None, _) | (_, None) => {}
             // No network given: nothing is asked of the source, and the rights' bell wakes the loop when it is.
             (Some(_), Some(_)) if !given(S_UDP) => {}
-            (Some(base), Some((lat, lon))) => {
+            (Some(_), Some((lat, lon))) => {
                 let view = widest(lat, lon);
                 // WHY the larger of the two: it is the choice itself (the deepest depth asked for here so far), no bound on either.
                 let d = deep.filter(|(at, _)| *at == (lat, lon)).map_or(v.d as usize, |(_, px)| px.max(v.d as usize));
                 // Held for this place at the depth this size wants: the same scan costs one spans document.
                 let fits = view.is_some_and(|view| per.held.as_ref().is_some_and(|h| h.at == (lat, lon) && view.depth(d, h.g.deepest) == h.g.depth));
-                if now >= per.not_before || per.tried != Some((lat, lon)) || (!fits && !per.refused) || ((came || net_came) && per.refused) {
+                // One still at a time: while the fetcher has one, the next waits for its answer, which rings.
+                if busy.is_none() && (now >= per.not_before || per.tried != Some((lat, lon)) || (!fits && !per.refused) || ((came || net_came) && per.refused)) {
                     per.tried = Some((lat, lon));
-                    let began = std::time::Instant::now();
-                    let (mut asked, mut bytes) = (0usize, 0usize);
-                    let mut get = source(base);
-                    // No bird sees the place well: no view, and nothing is asked of the source.
-                    let got = match view {
-                        None => Err(Refused::OutOfCoverage),
-                        Some(view) => gather(&view, which, d, per.held.as_ref().filter(|_| fits).map(|h| &h.g.start), |path| {
-                            let b = get(path);
-                            asked += 1;
-                            bytes += b.as_ref().map_or(0, Vec::len);
-                            b
-                        }, |done, of| {
-                            // The pie over the picture on the glass: the share of the cells asked for. A fetch of no cells says nothing, so nothing is divided by 0.
-                            if let (Some((_, h)), true) = (&lent, of > 0) {
-                                let share = done as f32 / of as f32;
-                                rt::show_with(link, &rt::view(), |px, n, turn| loading(&look, &h.picture, h.m, px, n, turn, share));
-                            }
-                        })
-                        .map(|g| (view, g)),
-                    };
-                    // A fetch that brought no picture leaves the one on the glass as it was, its pie taken off.
-                    if let (Some((_, h)), false) = (&lent, matches!(got, Ok(_))) {
-                        rt::show_with(link, &rt::view(), |px, n, turn| turned(&h.picture, h.m, px, n, turn));
-                    }
-                    per.not_before = ferros_sys::now() + AGAIN_S * ferros_sys::freq();
-                    match got {
-                        Ok((view, g)) => {
-                            let fetched = began.elapsed().as_millis();
-                            let m = view.full(g.depth);
-                            let theme = rt::theme();
-                            let plane = square::solid(theme[theme::PLANE as usize] & 0xFF_FFFF);
-                            // A pixel no cell has a value for is the theme's plane, as behind every puck's face.
-                            let picture: Vec<u64> = view.paint(m, g.depth, &g.cells).into_iter().map(|l| l.map_or(plane, pixel)).collect();
-                            println!("sat: GOES-{}, the {which:?} picture: A#{} of A#{} cells, A#{} fetches, A#{} bytes in A#{} ms; painted in A#{} ms", g.bird.number, g.wanted - g.failed, g.wanted, asked, bytes, fetched, began.elapsed().as_millis() - fetched);
-                            // A newer scan than the one held: the loader looks for the entries it does not hold yet.
-                            if per.held.as_ref().is_some_and(|h| h.at == (lat, lon) && h.g.start != g.start) {
-                                REELS.lock().unwrap().fresh += 1;
-                                REEL_JOB.notify_all();
-                            }
-                            deep = Some(((lat, lon), d));
-                            per.held = Some(Held { at: (lat, lon), g, m, picture });
-                            per.says = None;
-                            per.refused = false;
-                            dirty = true;
-                        }
-                        Err(Refused::Same) => println!("sat: the scan held is still the newest (A#{} ms)", began.elapsed().as_millis()),
-                        Err(Refused::OutOfCoverage) => {
-                            // No bird will see the place later either: nothing to ask again until the place changes, which rings.
-                            per.not_before = u64::MAX;
-                            per.refused = true;
-                            per.held = None;
-                            per.says = Some(["no satellite", "sees this place"]);
-                        }
-                        Err(Refused::NoList) => {
-                            println!("sat: no spans of the {which:?} picture (A#{} fetches in A#{} ms); again in A#{} s", asked, began.elapsed().as_millis(), RETRY_S);
-                            per.not_before = ferros_sys::now() + RETRY_S * ferros_sys::freq();
-                            per.refused = true;
-                            *NET_ARMED.lock().unwrap() = true;
-                            NET_ARM.notify_all();
-                            // A picture held for this place stays up, whatever depth this size wants.
-                            // One for another place goes, and the face says why only where a square was shown before: over the icon nothing is written.
-                            if per.held.as_ref().is_some_and(|h| h.at != (lat, lon)) {
-                                per.held = None;
-                            }
-                            per.says = (per.held.is_none() && shown).then_some(["no picture", "the source did not answer"]);
-                        }
+                    let theme = rt::theme();
+                    let plane = square::solid(theme[theme::PLANE as usize] & 0xFF_FFFF);
+                    let unless = per.held.as_ref().filter(|_| fits).map(|h| h.g.start.clone());
+                    // The fetcher is gone only if its thread could not be made, said at the start: then no still comes and the circle keeps what it has.
+                    if asks.send(Ask { which, at: (lat, lon), d, view, unless, plane }).is_ok() {
+                        busy = Some(which);
+                    } else {
+                        // Asked no more: with no fetcher every pass would ask again at once.
+                        per.not_before = u64::MAX;
                     }
                 }
-                wake = per.not_before;
+                // While a still is being fetched its answer rings; else the next fetch's tick.
+                if busy.is_none() {
+                    wake = per.not_before;
+                }
             }
         }
         // What the face says changed, or a picture went: drawn again.
         dirty |= before != (per.held.is_some(), per.says);
+        let per = &pers[which as usize];
         // The view as it is now: a fetch takes seconds and the circle may have moved.
         let v = rt::view();
         // The day wanted: all three pictures about this place at the depth the still was drawn at, the shown one first. Another place or depth is another job, and the frames of the last go.
@@ -512,21 +583,25 @@ pub fn main() {
             reels.on = true;
             reels.first = which;
             if reels.of.map(|(at, depth, _)| (at, depth)) != Some((h.at, h.g.depth)) {
+                // Another depth at the same place: the frames held stand in until the new ones are in. Another place: they are of somewhere else, and go.
+                let same_place = reels.of.is_some_and(|(at, _, _)| at == h.at);
+                let old = core::mem::take(&mut reels.frames);
+                reels.prev = if same_place { old } else { Default::default() };
                 reels.of = Some((h.at, h.g.depth, deep.map_or(v.d as usize, |(_, px)| px)));
                 reels.job += 1;
-                reels.frames = Default::default();
                 moved = true;
             }
             if moved {
                 REEL_JOB.notify_all();
             }
         }
-        // The loop plays while the circle is on the glass and the shown picture's reel holds two frames or more of what is wanted.
+        // The loop plays while the circle is on the glass and the shown picture's reel holds two frames or more about this place: this job's, or until those are in the job before's.
+        // The picture's own still need not be held: a tap to a picture whose day is in plays it at once, its still coming behind.
         let frames: Vec<Arc<Frame>> = {
             let reels = REELS.lock().unwrap();
-            let wanted = per.held.as_ref().is_some_and(|h| reels.of.map(|(at, depth, _)| (at, depth)) == Some((h.at, h.g.depth)));
-            let reel = &reels.frames[which as usize];
-            if wanted && reel.len() >= 2 { reel.iter().map(|(_, f)| f.clone()).collect() } else { Vec::new() }
+            let here = place.is_some() && reels.of.map(|(at, _, _)| at) == place;
+            let reel = [&reels.frames[which as usize], &reels.prev[which as usize]].into_iter().find(|r| here && r.len() >= 2);
+            reel.map_or(Vec::new(), |r| r.iter().map(|(_, f)| f.clone()).collect())
         };
         if frames.is_empty() {
             if play.take().is_some() {
@@ -563,8 +638,19 @@ pub fn main() {
                     pl.scan += 1;
                     pl.gone = 0;
                 }
-                let frame = &frames[pl.scan % frames.len()];
+                // The clip is the day and then as long again of its last scan turning into its first (owner, 2026-12-29: "the last and first frame blended over the whole clip duration so it doubles in length", "sine style ramp, not linear").
+                // Step s of 2n: the scans in order for the first n, then the blend, the first scan's share (1 - cos(pi u)) / 2 at u = (s - n + 1) / (n + 1), so no step of it is the last scan or the first whole: those are the steps either side.
+                let n = frames.len();
+                let step = pl.scan % (2 * n);
+                let (frame, to) = if step < n {
+                    (&frames[step], None)
+                } else {
+                    let u = (step - n + 1) as f32 / (n + 1) as f32;
+                    // The share as a part of 2^16, floored: u is strictly between 0 and 1 by the steps' count, so the share is too.
+                    (&frames[n - 1], Some((&frames[0], ((0.5 - 0.5 * (core::f32::consts::PI * u).cos()) * (1u32 << 16) as f32) as u32)))
+                };
                 let dark = frame.darkness();
+                let dark_to = to.map(|(f, _)| f.darkness());
                 let theme = rt::theme();
                 let plane = square::solid(theme[theme::PLANE as usize] & 0xFF_FFFF);
                 let began = std::time::Instant::now();
@@ -573,7 +659,10 @@ pub fn main() {
                     rt::stripes(n, &|y0, y1| {
                         // SAFETY: rows y0 to y1 of the n by n square, which `stripes` hands to one call only; no other stripe touches them, and `px` outlives `stripes`, which returns once every stripe has run.
                         let rows = unsafe { core::slice::from_raw_parts_mut((base as *mut u64).add(y0 * n), (y1 - y0) * n) };
-                        frame.rows(&dark, plane, rows, n, y0, y1, turn);
+                        match (to, &dark_to) {
+                            (Some((first, share)), Some(dark_to)) => frame.rows_between(first, share, &dark, dark_to, plane, rows, n, y0, y1, turn),
+                            _ => frame.rows(&dark, plane, rows, n, y0, y1, turn),
+                        }
                     });
                 });
                 pl.draws = (pl.draws.0 + 1, pl.draws.1 + began.elapsed().as_micros() as u64);
@@ -591,13 +680,21 @@ pub fn main() {
                 }
             }
         }
+        // The picture on the glass wears a pie while the still of the one wanted now is fetched and nothing of that one is held: the share of its cells asked for.
+        let share = STILL_SHARE.load(std::sync::atomic::Ordering::Acquire);
+        let pie = if busy == Some(which) && per.held.is_none() { glass.filter(|&g| g != which).and_then(|g| pers[g as usize].held.as_ref()) } else { None };
+        dirty |= pie.is_some() && share != pie_drawn;
         if frames.is_empty() && (dirty || drawn != Some(still(v))) {
-            let status = match (&per.held, per.says) {
-                (Some(h), _) => {
+            let status = match (&per.held, pie, per.says) {
+                (Some(h), _, _) => {
                     glass = Some(which);
                     rt::show_with(link, &v, |px, n, turn| turned(&h.picture, h.m, px, n, turn))
                 }
-                (None, Some(lines)) => {
+                (None, Some(h), _) => {
+                    pie_drawn = share;
+                    rt::show_with(link, &v, |px, n, turn| loading(&look, &h.picture, h.m, px, n, turn, f32::from_bits(share)))
+                }
+                (None, None, Some(lines)) => {
                     let mut buf = [0u8; LIST_MAX];
                     let mut w = Writer::new(&mut buf);
                     let size = (ONE >> 3) as u16;
@@ -607,7 +704,7 @@ pub fn main() {
                     let _ = w.text(0, size as i16, size - (size >> 2), ink[1], lines[1]);
                     rt::show(link, &v, w.bytes(), &rt::theme(), &mut glyphs)
                 }
-                (None, None) => None,
+                (None, None, None) => None,
             };
             if let Some(status) = status {
                 if status != 0 {
@@ -617,9 +714,6 @@ pub fn main() {
                 dirty = false;
                 shown = true;
             }
-        }
-        if let Some((g, h)) = lent {
-            pers[g as usize].held = Some(h);
         }
         // Until the view changes, the place does, or the next fetch is due.
         rt::wait_ticks(seen, wake);
