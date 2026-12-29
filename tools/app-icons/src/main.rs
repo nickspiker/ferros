@@ -597,6 +597,9 @@ fn bundle_cmd(args: &[String]) {
         let doc = match bytes.starts_with("RÅ<".as_bytes()).then(|| read_vsf_source(&bytes)) {
             Some(Ok(VsfSource::Icon(_, Encoding::Gamma2Tanh))) => bytes,
             Some(Ok(VsfSource::Icon(..))) => fail(format!("{}: an icon not tagged g2t (the form before 2026-11-20): make it again with app-icons icon", path.display())),
+            // Photon's is made by the owner's steps for it, the ones tools/photon-capsule.sh names (2026-12-13: converted to gamma 2, those codes assigned `g2t`, and "Move the dot": the four pixels at the top code where the cross's arms meet).
+            // Until 2026-12-29 it was made here as the others are, with no dot, into the same photon.vsf the capsule script signs when it finds one: the owner, of the Husky, "photons icon seems to not have the bright white center dot".
+            _ if *name == "Photon" => make_icon(&path, &Mapping::ConvertAssigned, None, 0, false, Some(Peak::Cross)),
             _ => make_icon(&path, &Mapping::ConvertExtended, None, 0, false, None),
         };
         fs::write(out.join(format!("{}.vsf", name.to_ascii_lowercase())), &doc).unwrap_or_else(|e| fail(format!("{name}: {e}")));
