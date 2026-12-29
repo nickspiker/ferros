@@ -104,7 +104,10 @@ async fn append(env: &Env, body: &[u8]) -> std::result::Result<String, String> {
     };
     if let Some(held) = get(&bucket, &kist_key).await.map_err(fail)? {
         let h = entry::read(&held).map_err(|w| format!("the entry held does not read: {w}"))?;
-        if e.version == h.version {
+        // The same version of the same capsule, now naming its icon where the entry held names none (owner, 2026-12-29: the entry's `icon`): taken in the held one's place, so entries signed before the field can be signed again without a new version of every kist.
+        // It is the developer's own signed word about the same capsule, and it goes one way only: an entry that names an icon is never replaced by one of its version.
+        let names_icon = e.version == h.version && e.capsule == h.capsule && h.icon.is_none() && e.icon.is_some();
+        if e.version == h.version && !names_icon {
             return if e.capsule == h.capsule { Ok("taken already: the same entry is held".into()) } else { Err("the same version naming another capsule (the developer's own equivocation)".into()) };
         }
         if e.version < h.version {
