@@ -860,6 +860,9 @@ pub mod gpu {
         pub regions: [(u64, u64); REGIONS],
         /// The frames' bytes, 8 a frame, in the order of their regions (`frames_of`).
         frames: &'a [u8],
+        /// The caller's own squares, which its GPU jobs write (flags bit 7, 2026-12-29: squares carved as asked, `ferros_squares`): [gen u64][`squares::View`] after everything else of the stamp, each square mapped read-write at `squares::GPU_BASE` plus its place. `own_gen` changes when the section does (0 with no section): part of the key.
+        pub own_gen: u64,
+        pub own: super::squares::View<'a>,
         /// The display's view (flags bit 3, GPU-COMPOSE.md 2.1, 2026-11-21): only for the caller that holds the display's phases (the display), whose stamp the kernel writes with them and with the windows it composes, read-only.
         pub view: Option<View<'a>>,
     }
@@ -882,6 +885,9 @@ pub mod gpu {
         pub pk_gen: u64,
         pub pk_n: [u8; super::PUCK_SLOTS],
         pk_frames: &'a [u8],
+        /// The squares the display composes, read-only (flags bit 6, 2026-12-29, in place of bit 5's slots): [gen u64][`squares::View`] after the view, each at `squares::GPU_BASE` plus its place. `sq_gen` changes when the section does (0 with no section): part of the key.
+        pub sq_gen: u64,
+        pub squares: super::squares::View<'a>,
     }
 
     impl<'a> View<'a> {
@@ -1034,6 +1040,9 @@ pub mod gpu {
         pub pk: u32,
         pub pk_gen: u64,
         pub pk_n: [u8; super::PUCK_SLOTS],
+        /// The squares' sections as the kernel numbers them (`View::sq_gen`, `Stamp::own_gen`): the same number, the same squares at the same places with the same frames.
+        pub sq_gen: u64,
+        pub own_gen: u64,
     }
 
     /// Whether a region lies in a window of frames: a surface (the surfaces' window) or a GPU block (the blocks' window, since 2026-11-13), whose frames the stamp carries.
@@ -1071,6 +1080,31 @@ pub mod gpu {
     impl<'a> Stamp<'a> {
         /// The stamp and the caller's own bytes after it; None when the message is shorter than its stamp (only a kernel from before the stamp sends one so), names more than `REGIONS`, or carries more than `FRAMES`: the service then refuses the request. A kernel from before the frames (no bit 2) names its surfaces at their physical addresses, which lie outside the window, so none is a surface here.
         pub fn read(m: &'a [u8]) -> Option<(Stamp<'a>, &'a [u8])> {
+            let (mut s, mut rest) = Self::read_core(m)?;
+            // The squares, after everything else (2026-12-29): the display's (bit 6, only with its view), then the caller's own (bit 7), each [gen u64][`squares::View`].
+            // WHY each check: the sections are the kernel's, and a message cut short (at the service's buffer) is refused whole, never mapped in part.
+            let section = |rest: &'a [u8]| -> Option<(u64, super::squares::View<'a>, &'a [u8])> {
+                if rest.len() < 8 {
+                    return None;
+                }
+                let (v, after) = super::squares::View::read(&rest[8..])?;
+                Some((u64::from_le_bytes(rest[..8].try_into().unwrap()), v, after))
+            };
+            if m[8] & 64 != 0 {
+                let (g, v, after) = section(rest)?;
+                let view = s.view.as_mut()?;
+                (view.sq_gen, view.squares) = (g, v);
+                rest = after;
+            }
+            if m[8] & 128 != 0 {
+                let (g, v, after) = section(rest)?;
+                (s.own_gen, s.own) = (g, v);
+                rest = after;
+            }
+            Some((s, rest))
+        }
+
+        fn read_core(m: &'a [u8]) -> Option<(Stamp<'a>, &'a [u8])> {
             if m.len() < 10 {
                 return None;
             }
@@ -1080,7 +1114,7 @@ pub mod gpu {
             if m.len() < end || n > REGIONS {
                 return None;
             }
-            let mut s = Stamp { epoch: u64::from_le_bytes(m[0..8].try_into().unwrap()), kist: m[8] & 1 != 0, production: m[8] & 2 != 0, warranted: m[8] & 16 != 0, n, regions: [(0, 0); REGIONS], frames: &[], view: None };
+            let mut s = Stamp { epoch: u64::from_le_bytes(m[0..8].try_into().unwrap()), kist: m[8] & 1 != 0, production: m[8] & 2 != 0, warranted: m[8] & 16 != 0, n, regions: [(0, 0); REGIONS], frames: &[], own_gen: 0, own: super::squares::View::EMPTY, view: None };
             for k in 0..s.n {
                 let at = 10 + 16 * k;
                 s.regions[k] = (u64::from_le_bytes(m[at..at + 8].try_into().unwrap()), u64::from_le_bytes(m[at + 8..at + 16].try_into().unwrap()));
@@ -1121,7 +1155,7 @@ pub mod gpu {
                 ro |= 1 << k;
                 ro_gen |= (g & 15) << (4 * k);
             }
-            let mut v = View { seq, phases, ro, ro_gen, frames: &m[end + FIXED + 2 * n..after], pk: 0, pk_gen: 0, pk_n: [0; super::PUCK_SLOTS], pk_frames: &[] };
+            let mut v = View { seq, phases, ro, ro_gen, frames: &m[end + FIXED + 2 * n..after], pk: 0, pk_gen: 0, pk_n: [0; super::PUCK_SLOTS], pk_frames: &[], sq_gen: 0, squares: super::squares::View::EMPTY };
             if m[8] & 32 == 0 {
                 s.view = Some(v);
                 return Some((s, &m[after..]));
@@ -1163,7 +1197,7 @@ pub mod gpu {
         pub fn key(&self) -> Key {
             let (ro, ro_gen) = self.view.map_or((0, 0), |v| (v.ro, v.ro_gen));
             let (pk, pk_gen, pk_n) = self.view.map_or((0, 0, [0; super::PUCK_SLOTS]), |v| (v.pk, v.pk_gen, v.pk_n));
-            Key { epoch: self.epoch, kist: self.kist, n: self.n, regions: self.regions, display: self.view.is_some(), ro, ro_gen, pk, pk_gen, pk_n }
+            Key { epoch: self.epoch, kist: self.kist, n: self.n, regions: self.regions, display: self.view.is_some(), ro, ro_gen, pk, pk_gen, pk_n, sq_gen: self.view.map_or(0, |v| v.sq_gen), own_gen: self.own_gen }
         }
 
         /// The frames of region `i` when it is in a window (a surface, a GPU block), in order: its physical memory, 2 MiB a frame; none for any other region.
@@ -1439,6 +1473,8 @@ pub mod helm {
 /// `REPORT`, the amplifiers as the service last read them (it reads both each period while it plays, and stops everything at the first error bit): [left IRQ1_STATUS1 u32][left IRQ1_STATUS3 u32][right IRQ1_STATUS1 u32][right IRQ1_STATUS3 u32][stopped by an error u8]; `PUP_DONE`, `ERRORS` and `PLL_LOCK` pick the bits out. All zero before the amplifiers were first on.
 #[path = "audio.rs"]
 pub mod audio;
+/// The forms a puck's square is named by once squares are carved as asked (2026-12-29): `ferros_squares`, host-tested there.
+pub use ferros_squares as squares;
 
 /// A preference byte as this process's copy holds it now.
 pub fn pref(index: u64) -> u8 {
@@ -3750,6 +3786,31 @@ pub fn surface_ask(held: u64, out: &mut [u8; 32]) -> Option<u64> {
 pub fn puck_size(cap: u64, bytes: u64) -> Option<u64> {
     let n = svc(nr::DMA, cap, 6, bytes, 0, 0);
     (n != ERR && n < PUCK_BYTES as u64).then_some(n)
+}
+
+/// This process's own square as the kernel holds it now (the grant at `cap`; kernel SYS_DMA x1 = 13, 2026-12-29: squares carved as asked): its base past the porch in this process's addresses, its place (`squares::Mapped::at`'s offset: a GPU job of the holder's finds the square at `squares::GPU_BASE` plus it, plus the porch) and the bytes it holds past the porch. None while it holds no frame (a square holding nothing has no place).
+/// Read again after every `square_size`: a square that grew past its place, or shrank to a quarter of it, lies at another base, its bytes kept.
+pub fn square(cap: u64) -> Option<(u64, u64, u64)> {
+    let mut out = [0u8; 24];
+    if svc(nr::DMA, cap, 13, off(out.as_mut_ptr()), 0, 0) != 0 {
+        return None;
+    }
+    let w = |k: usize| u64::from_le_bytes(out[8 * k..8 * k + 8].try_into().unwrap());
+    Some((w(0), w(1), w(2)))
+}
+
+/// Ask the kernel to resize this process's square (the grant at `cap`) to hold `bytes` past its porch, larger or smaller, in whole frames of the pool (kernel SYS_DMA x1 = 6). The bytes it holds after, or None: not the caller's square, or more than the pool can give, said on the console.
+/// Its base may have moved: read `square` again.
+pub fn square_size(cap: u64, bytes: u64) -> Option<u64> {
+    let n = svc(nr::DMA, cap, 6, bytes, 0, 0);
+    (n != ERR).then_some(n)
+}
+
+/// The squares that live, for the display (the `surfaces` grant at `cap`; kernel SYS_DMA x1 = 14, 2026-12-29), read when `BELL_PUCKS` says the set changed: `squares::List`'s bytes into `buf`.
+/// The list's length, written only when it fits: a caller whose buffer is shorter makes it that long and asks again (the set can have grown between the two). None when the kernel refuses (not the display's grant).
+pub fn squares(cap: u64, buf: &mut [u8]) -> Option<usize> {
+    let need = svc(nr::DMA, cap, 14, off(buf.as_mut_ptr()), buf.len() as u64, 0);
+    (need != ERR).then_some(need as usize)
 }
 
 /// Copy spawn input into `buf`, starting at byte `off`; returns how many bytes (0 at the end). Large one-shot input (firmware) is streamed this way so the arc stays small.

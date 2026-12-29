@@ -9,3 +9,7 @@ description = "The forms a puck's square is named by once squares are carved as 
 path = "src/lib.rs"
 
 [dependencies]
+
+[features]
+# The writers (they append to a Vec): the kernel and the GPU service.
+alloc = []

@@ -6,10 +6,13 @@
 //! A square keeps its id when the kernel moves it to another place (it grew past its place, or shrank to a quarter of it): its bytes stay, `at` changes, and `resizes` counts the change as it counts every change of its frames.
 //! The window's base and size are the target's, read from the list's head; in a GPU view a square lies at `GPU_BASE + at`.
 //!
+//! A writer appends to a `Vec` and needs the `alloc` feature (the kernel and the GPU service); a reader borrows the message and needs nothing, so a payload with no allocator links it.
 //! Every form is little endian and has no fixed count of squares in it: a list is as long as the squares that live.
 //! A reader checks the whole message before it gives anything out, and a message cut short or with bytes left over is refused whole.
 #![no_std]
+#[cfg(any(feature = "alloc", test))]
 extern crate alloc;
+#[cfg(any(feature = "alloc", test))]
 use alloc::vec::Vec;
 
 /// A frame of the pool, the unit a square's memory comes in.
@@ -40,6 +43,7 @@ pub struct Held {
 impl Held {
     pub const BYTES: usize = 20;
 
+    #[cfg(any(feature = "alloc", test))]
     pub fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.id.to_le_bytes());
         out.extend_from_slice(&self.resizes.to_le_bytes());
@@ -73,6 +77,7 @@ pub struct Square {
 impl Square {
     pub const BYTES: usize = 88;
 
+    #[cfg(any(feature = "alloc", test))]
     fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.id.to_le_bytes());
         out.extend_from_slice(&self.at.to_le_bytes());
@@ -100,6 +105,7 @@ pub struct List<'a> {
 impl<'a> List<'a> {
     pub const HEAD: usize = 28;
 
+    #[cfg(any(feature = "alloc", test))]
     pub fn write(base: u64, bytes: u64, changes: u64, squares: &[Square], out: &mut Vec<u8>) {
         out.extend_from_slice(&base.to_le_bytes());
         out.extend_from_slice(&bytes.to_le_bytes());
@@ -140,6 +146,7 @@ impl<'a> List<'a> {
 }
 
 /// The squares the display composes, as its view request names them to the GPU service: `[q u32][q × id u64]`.
+#[cfg(any(feature = "alloc", test))]
 pub fn wanted_write(ids: &[u64], out: &mut Vec<u8>) {
     out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
     for id in ids {
@@ -189,6 +196,7 @@ impl<'a> View<'a> {
     pub const EMPTY: View<'static> = View { heads: &[], frames: &[] };
 
     /// `squares` with each one's frames (physical addresses), in the order given.
+    #[cfg(any(feature = "alloc", test))]
     pub fn write(squares: &[(Viewed, &[u64])], out: &mut Vec<u8>) {
         out.extend_from_slice(&(squares.len() as u32).to_le_bytes());
         for (v, _) in squares {
@@ -266,6 +274,7 @@ impl Mapped {
 }
 
 /// The GPU service's answer to a view, every square its tables now map: `[q u32][q × Mapped]`.
+#[cfg(any(feature = "alloc", test))]
 pub fn mapped_write(squares: &[Mapped], out: &mut Vec<u8>) {
     out.extend_from_slice(&(squares.len() as u32).to_le_bytes());
     for s in squares {
