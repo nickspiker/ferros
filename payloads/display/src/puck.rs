@@ -101,6 +101,7 @@ static LOCK: AtomicBool = AtomicBool::new(false);
 
 /// An orb (docs/PUCK-LAYERS.md "An orb"; owner, 2026-12-29, of a signing key's picture on a kist's card: "we just sampler it like a deck item"): a square in the slot of a program that is no puck, composed as a circle wherever a page op of the system's names its token (op 106).
 /// Kept by the slot and generation the kernel's stamp named when it was made, never by an identity: `cur` the square this server reads, `pending` one handed over that the render thread has not taken (with its reply token), `bytes` what the stamp last said the slot holds.
+#[derive(Clone, Copy)]
 struct Orb {
     token: u32,
     /// The square it lies in, by the id the kernel's stamp named when it was made.
@@ -110,17 +111,17 @@ struct Orb {
     bytes: u64,
 }
 /// The orbs, as many as were made and not let go; touched under `LOCK`, as the pucks' table is.
-static mut ORBS: alloc::vec::Vec<Orb> = alloc::vec::Vec::new();
+static mut ORBS: crate::Kept<Orb> = crate::Kept::NEW;
 /// The last token given: each orb the next number, 0 never (it asks for a new one).
 static mut ORB_SERIAL: u32 = 0;
 /// Where the open page puts its orbs this frame (main.rs `ring_frame`, from its op 106s): token, then the circle's centre and radius on the glass, Q8 pixels. The render thread's alone.
-static mut ORB_AT: alloc::vec::Vec<(u32, i64, i64, i64)> = alloc::vec::Vec::new();
+static mut ORB_AT: crate::Kept<(u32, i64, i64, i64)> = crate::Kept::NEW;
 /// The slots the orbs' squares lie in, as `WANT` names the pucks' (a nibble a slot, its generation), and the pucks' own set as the last scene left it: the view names both (`orbs_want`).
-static mut ORB_WANT: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-static mut PUCK_WANT_SAID: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+static mut ORB_WANT: crate::Kept<u64> = crate::Kept::NEW;
+static mut PUCK_WANT_SAID: crate::Kept<u64> = crate::Kept::NEW;
 
 /// The orbs' table, for a caller that holds `LOCK`.
-fn orbs() -> &'static mut alloc::vec::Vec<Orb> {
+fn orbs() -> &'static mut crate::Kept<Orb> {
     unsafe { &mut *(&raw mut ORBS) }
 }
 
@@ -151,9 +152,10 @@ pub fn orb_rows() -> Option<(i32, i32)> {
 /// The view's squares said again when the orbs' slots changed (`due`): the pucks' as the last scene named them and the orbs'.
 fn orbs_want(set: alloc::vec::Vec<u64>) {
     let (orbs, pucks) = unsafe { (&mut *(&raw mut ORB_WANT), &*(&raw const PUCK_WANT_SAID)) };
-    if *orbs != set {
-        *orbs = set;
-        let mut all = pucks.clone();
+    if orbs[..] != set[..] {
+        orbs.set(&set);
+        // This pass's scratch (the render thread's heap), read by `pucks_want` before the pass ends.
+        let mut all = pucks.to_vec();
         all.extend_from_slice(orbs);
         crate::gpu::pucks_want(&all);
     }
@@ -189,9 +191,9 @@ pub fn asked() -> u32 {
 /// The squares that live, from the kernel: `LIVE` is the bell's word (SYS_BELL `BELL_PUCKS`), a count of the set's changes; `LIVE_IDS` the ids of the set read at count `LIVE_AT` (`ferros_sys::squares`, the render thread's alone, read again when the word has moved: `live_read`).
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static LIVE_BELL: AtomicBool = AtomicBool::new(false);
-static mut LIVE_IDS: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+static mut LIVE_IDS: crate::Kept<u64> = crate::Kept::NEW;
 static mut LIVE_AT: u64 = u64::MAX;
-static mut LIVE_BUF: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+static mut LIVE_BUF: crate::Kept<u8> = crate::Kept::NEW;
 
 /// The living squares read again when the bell's count is not the one the list in hand was read at. The render thread's, outside the table's lock: a call to the kernel.
 fn live_read() {
@@ -613,7 +615,7 @@ pub fn serial(j: usize) -> u64 {
     unsafe { SERIAL[j] }
 }
 /// The squares the scene being drawn gives the GPU, by id (`gpu::pucks_want` at the scene's end).
-static mut WANT: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+static mut WANT: crate::Kept<u64> = crate::Kept::NEW;
 
 /// Whether the kernel says which squares live (`BELL_PUCKS`): the GPU's view names a square by its generation, which only that bell gives.
 pub fn bell() -> bool {
@@ -840,7 +842,7 @@ pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS a
     // The open page's orbs first: each from its newest square where the GPU may read it (its holder lives, the square lies in what its slot holds, the view names the slot and the tables map it); one it may not read yet is left out, and the page is drawn again when it can (`due`, the naming's own redraw).
     if front.is_none() {
         let (mut placed, mut why) = (0usize, 0u8);
-        for &(token, cx, cy, r) in unsafe { &*(&raw const ORB_AT) } {
+        for &(token, cx, cy, r) in unsafe { (*(&raw const ORB_AT)).iter() } {
             placed += 1;
             let _es = lock();
             let held = orbs().iter().find(|o| o.token == token).map(|o| (o.cur, o.bytes));
@@ -969,8 +971,8 @@ pub fn scene_end(deck: bool, moving: bool) {
             }
         }
         let (said, want, orbs) = unsafe { (&mut *(&raw mut PUCK_WANT_SAID), &*(&raw const WANT), &*(&raw const ORB_WANT)) };
-        said.clone_from(want);
-        let mut all = want.clone();
+        said.set(want);
+        let mut all = want.to_vec();
         all.extend_from_slice(orbs);
         crate::gpu::pucks_want(&all);
     }

@@ -38,15 +38,18 @@ static VIEW_NAMED: AtomicU64 = AtomicU64::new(0);
 /// `want`: the ids the view should name, in order, from each whole scene's circles the GPU composes and the orbs (`pucks_want`). `named`: the ids the last answered op 5 named. `mapped`: what the service said its tables hold then, each square's id, the count of its frames' changes the tables were made from, and its place (`ferros_sys::squares::Mapped`). `waits`: a square handed over under a count the tables are not made from yet (`puck_wait`): op 5 is sent again while one stands.
 /// A deck job goes in thru the queue, no call, so it reads the tables the display's last op 5 made: a square is read only where `mapped` says they hold it, at the place `mapped` says.
 struct Squares {
-    want: alloc::vec::Vec<u64>,
-    named: alloc::vec::Vec<u64>,
-    mapped: alloc::vec::Vec<ferros_sys::squares::Mapped>,
-    waits: alloc::vec::Vec<(u64, u32)>,
+    want: crate::Kept<u64>,
+    named: crate::Kept<u64>,
+    mapped: crate::Kept<ferros_sys::squares::Mapped>,
+    waits: crate::Kept<(u64, u32)>,
 }
-static mut SQUARES: Squares = Squares { want: alloc::vec::Vec::new(), named: alloc::vec::Vec::new(), mapped: alloc::vec::Vec::new(), waits: alloc::vec::Vec::new() };
+static mut SQUARES: Squares = Squares { want: crate::Kept::NEW, named: crate::Kept::NEW, mapped: crate::Kept::NEW, waits: crate::Kept::NEW };
 static SQUARES_LOCK: AtomicBool = AtomicBool::new(false);
 /// The room op 5's answer lands in, the GPU thread's alone: as long as the last answer was, grown when the service says an answer is longer.
-static mut VIEW_REPLY: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+static mut VIEW_REPLY: crate::Kept<u8> = crate::Kept::NEW;
+/// Op 5's request and the ids it names, the GPU thread's alone: kept lists, since that thread has no heap of its own (the global one is the render thread's).
+static mut VIEW_MSG: crate::Kept<u8> = crate::Kept::NEW;
+static mut VIEW_IDS: crate::Kept<u64> = crate::Kept::NEW;
 
 /// The squares' state, for the few words a caller reads or writes: the render thread and the GPU thread both come here, never for longer than a list's walk.
 fn squares<R>(f: impl FnOnce(&mut Squares) -> R) -> R {
@@ -254,11 +257,12 @@ pub fn windows_changed() {
 /// The squares the GPU composes (puck.rs `scene_end`, `orbs_want`): their ids, in any order; the GPU thread names them when they differ from what the view names.
 pub fn pucks_want(ids: &[u64]) {
     let changed = squares(|q| {
+        // Sorted and each once, in this pass's scratch (the render thread's heap), then kept.
         let mut ids = ids.to_vec();
         ids.sort_unstable();
         ids.dedup();
-        let changed = q.want != ids;
-        q.want = ids;
+        let changed = q.want[..] != ids[..];
+        q.want.set(&ids);
         changed
     });
     if changed {
@@ -339,14 +343,18 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
         if STATE.load(Ordering::Acquire) == READY {
             let want = VIEW_WANT.load(Ordering::Acquire);
             // The squares wanted, and whether one waits on tables made from a newer stamp (`puck_wait`): op 5 again. A wait whose square the tables hold at its count or past it is done, and goes.
-            let (pwant, renamed, short) = squares(|q| {
-                let mapped = &q.mapped;
-                q.waits.retain(|w| !mapped.iter().any(|m| m.id == w.0 && !past(w.1, m.resizes)));
-                (q.want.clone(), q.want != q.named, !q.waits.is_empty())
+            // SAFETY: this thread's alone.
+            let (pwant, msg) = unsafe { (&mut *(&raw mut VIEW_IDS), &mut *(&raw mut VIEW_MSG)) };
+            let (renamed, short) = squares(|q| {
+                let Squares { mapped, waits, want, named } = q;
+                waits.retain_mut(|w| !mapped.iter().any(|m| m.id == w.0 && !past(w.1, m.resizes)));
+                pwant.set(want);
+                (want[..] != named[..], !waits.is_empty())
             });
             if want != VIEW_NAMED.load(Ordering::Acquire) || renamed || short {
                 // [5][1][n][n × (surface slot, generation)], then the squares' ids (ferros_sys::gpu `Queue::view_squares`, whose form this is; the queue is the render thread's, so the bytes are laid here).
-                let mut msg = alloc::vec![0u8; 3 + 2 * SURFACES];
+                msg.clear();
+                msg.resize(3 + 2 * SURFACES, 0);
                 let mut n = 0;
                 for j in 0..SURFACES {
                     let g = (want >> (4 * j)) & 15;
@@ -357,8 +365,10 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
                     }
                 }
                 msg[..3].copy_from_slice(&[5, 1, n as u8]);
-                msg.truncate(3 + 2 * n);
-                ferros_sys::squares::wanted_write(&pwant, &mut msg);
+                let head = 3 + 2 * n;
+                msg.truncate(head);
+                msg.resize(head + ferros_sys::squares::wanted_bytes(pwant.len()), 0);
+                ferros_sys::squares::wanted_put(pwant, &mut msg[head..]);
                 // [0][camera], then every square the tables now map (`squares::mapped_write`), as long as there are squares: the reply's room grows to what the service says it needs, and the call is made again (another stamp, which is fine).
                 let reply = unsafe { &mut *(&raw mut VIEW_REPLY) };
                 if reply.len() < 2 {
@@ -372,13 +382,14 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
                 // WHY the length test: the reply is the service's, and one cut short is no answer.
                 let answer = (got != ferros_sys::ERR && got >= 2 && got as usize <= reply.len() && reply[0] == 0).then(|| ferros_sys::squares::mapped_read(&reply[2..got as usize])).flatten();
                 if let Some((mapped, _)) = answer {
-                    let mapped: alloc::vec::Vec<ferros_sys::squares::Mapped> = mapped.collect();
                     // A wait for a square the answer does not hold at all (its holder ended, or holds no frame) is dropped: puck.rs asks again while its square still waits.
                     let newly = squares(|q| {
-                        let newly = q.named != pwant;
-                        q.named = pwant;
-                        q.waits.retain(|w| mapped.iter().any(|m| m.id == w.0));
-                        q.mapped = mapped;
+                        let newly = q.named[..] != pwant[..];
+                        q.named.set(pwant);
+                        q.mapped.clear();
+                        q.mapped.extend(mapped);
+                        let Squares { mapped, waits, .. } = q;
+                        waits.retain_mut(|w| mapped.iter().any(|m| m.id == w.0));
                         newly
                     });
                     VIEW_NAMED.store(want, Ordering::Release);

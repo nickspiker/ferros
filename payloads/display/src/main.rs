@@ -3017,7 +3017,7 @@ static mut SCROLL_REQ: Option<(i32, i32, i32)> = None;
 static mut SCROLLED: bool = false;
 /// The orbs (op 106) of a scroll band whose ops went into the canvas this frame (a page whose circle is moving, so no region and no ring): token, centre and radius on the glass in Q8, as `puck::orbs_at` takes them, and the band's rows within the glass.
 /// Emptied at a frame's start (op 1) and given to the arrow table at its camera op (`orbs_plain`), so the key's picture stays on its card while the card moves (the Pro, 2026-12-29: gone for as long as the circle took to settle after each change of the scale).
-static mut ORB_PLAIN: alloc::vec::Vec<(u32, i64, i64, i64)> = alloc::vec::Vec::new();
+static mut ORB_PLAIN: Kept<(u32, i64, i64, i64)> = Kept::NEW;
 static mut ORB_PLAIN_ROWS: Option<(i32, i32)> = None;
 
 /// This frame's canvas page's orbs to the arrow table (the camera op of a frame with no ring).
@@ -9122,6 +9122,137 @@ impl Room {
         unsafe { core::slice::from_raw_parts_mut(self.at as *mut u8, n) }
     }
 }
+/// The heap of what is kept across frames and requests in lists that grow (`Kept`): a bump of its own that is never reset, grown by the arc, any thread's under `KEEP_LOCK`.
+/// WHY not the global heap: that is the render thread's bump, thrown away after every frame's scratch (`ALLOC.reset`) and moved by no other thread; a `Vec` in a static, or one pushed to on the pucks' receive thread, lies in bytes the next glyph is drawn into.
+/// On the Pro, 2026-12-29, that was an orb's entry read back as pixel words (token G#FEFFFE), dropped as soon as it was made, and no key picture on any card.
+static KEEP: Bump = BUMP_NONE;
+static KEEP_LOCK: AtomicBool = AtomicBool::new(false);
+
+/// `bytes` of the kept heap, aligned to 16, never given back. The device out of memory is a panic that says so, as a failed allocation is.
+fn keep(bytes: usize) -> usize {
+    while KEEP_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    // SAFETY: the bump's words are this lock's; set up at the first use, empty at the arc's top, as the receive thread's heap is.
+    let at = unsafe {
+        if *KEEP.base.get() <= 1 {
+            let (top, _) = ferros_sys::arc::size();
+            KEEP.init_at(ferros_sys::arc_base() as usize + top, 0);
+            *KEEP.least.get() = RECV_HEAP_GROW_MIN;
+            *KEEP.grows.get() = true;
+        }
+        KEEP.bump(Layout::from_size_align_unchecked(bytes, 16))
+    };
+    KEEP_LOCK.store(false, Ordering::Release);
+    if at.is_null() {
+        panic!("the device is out of memory: the display's kept lists asked for A#{bytes} bytes more");
+    }
+    at as usize
+}
+
+/// A list kept across frames in the kept heap (`KEEP`): as long as it needs to be, its room doubled when it fills and the old room left behind (so at most twice its longest, as a `Room`), read as a slice.
+/// One thread at a time, as whatever lock or thread its owner names.
+pub(crate) struct Kept<T: Copy> {
+    at: usize,
+    cap: usize,
+    n: usize,
+    t: core::marker::PhantomData<T>,
+}
+impl<T: Copy> Kept<T> {
+    pub(crate) const NEW: Kept<T> = Kept { at: 0, cap: 0, n: 0, t: core::marker::PhantomData };
+    const FITS: () = assert!(core::mem::align_of::<T>() <= 16 && core::mem::size_of::<T>() > 0, "a kept list's entries are aligned to 16 at most and are not empty");
+    /// Room for `n` entries, the ones it holds kept.
+    fn room(&mut self, n: usize) {
+        let () = Self::FITS;
+        if n <= self.cap {
+            return;
+        }
+        // The first room four entries: a list of one is the common one, and doubling from one costs four rooms to reach eight.
+        let cap = n.next_power_of_two().max(1 << 2);
+        let at = keep(cap * core::mem::size_of::<T>());
+        // SAFETY: both rooms hold `self.n` entries, and the new one is this list's alone.
+        unsafe { core::ptr::copy_nonoverlapping(self.at as *const T, at as *mut T, self.n) };
+        (self.at, self.cap) = (at, cap);
+    }
+    pub(crate) fn push(&mut self, v: T) {
+        self.room(self.n + 1);
+        // SAFETY: entry `n` lies in the room fitted above.
+        unsafe { (self.at as *mut T).add(self.n).write(v) };
+        self.n += 1;
+    }
+    pub(crate) fn clear(&mut self) {
+        self.n = 0;
+    }
+    /// Its first `n` entries alone, when it holds more.
+    pub(crate) fn truncate(&mut self, n: usize) {
+        if n < self.n {
+            self.n = n;
+        }
+    }
+    pub(crate) fn extend(&mut self, from: impl Iterator<Item = T>) {
+        for v in from {
+            self.push(v);
+        }
+    }
+    /// The list made `from`.
+    pub(crate) fn set(&mut self, from: &[T]) {
+        self.n = 0;
+        self.room(from.len());
+        // SAFETY: the room holds `from.len()` entries, and `from` is no part of it (it is borrowed apart from `self`).
+        unsafe { core::ptr::copy_nonoverlapping(from.as_ptr(), self.at as *mut T, from.len()) };
+        self.n = from.len();
+    }
+    /// `n` entries: the ones it holds, then `v`.
+    pub(crate) fn resize(&mut self, n: usize, v: T) {
+        self.room(n);
+        for k in self.n..n {
+            // SAFETY: entry `k` lies in the room fitted above.
+            unsafe { (self.at as *mut T).add(k).write(v) };
+        }
+        self.n = n;
+    }
+    /// Entry `k` taken out, the last put in its place.
+    pub(crate) fn swap_remove(&mut self, k: usize) -> T {
+        let last = self.n - 1;
+        let v = self[k];
+        self[k] = self[last];
+        self.n = last;
+        v
+    }
+    /// The entries `f` says to keep, in order; `f` may change one it keeps.
+    pub(crate) fn retain_mut(&mut self, mut f: impl FnMut(&mut T) -> bool) {
+        let mut w = 0;
+        for r in 0..self.n {
+            let mut v = self[r];
+            if f(&mut v) {
+                self[w] = v;
+                w += 1;
+            }
+        }
+        self.n = w;
+    }
+}
+impl<T: Copy> core::ops::Deref for Kept<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        // WHY: a list never pushed to has no room (`at` 0), and no slice is made from a null pointer.
+        if self.n == 0 {
+            return &[];
+        }
+        // SAFETY: `at` is the start of `cap` entries of the kept heap, this list's alone, the first `n` written.
+        unsafe { core::slice::from_raw_parts(self.at as *const T, self.n) }
+    }
+}
+impl<T: Copy> core::ops::DerefMut for Kept<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        if self.n == 0 {
+            return &mut [];
+        }
+        // SAFETY: as `deref`.
+        unsafe { core::slice::from_raw_parts_mut(self.at as *mut T, self.n) }
+    }
+}
+
 /// Each slot's message, grown by the arc as its messages need (docs/NO-CEILINGS.md decision 5), and its length.
 static mut RING_ROOM: [Room; RING] = [NO_ROOM; RING];
 static mut RING_LEN: [usize; RING] = [0; RING];

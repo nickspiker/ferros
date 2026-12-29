@@ -154,6 +154,19 @@ pub fn wanted_write(ids: &[u64], out: &mut Vec<u8>) {
     }
 }
 
+/// How many bytes `wanted_write` makes of `q` ids.
+pub const fn wanted_bytes(q: usize) -> usize {
+    4 + 8 * q
+}
+
+/// `wanted_write`'s bytes into `out`, for a writer that has no heap: `out` is `wanted_bytes(ids.len())` long, and a shorter one panics.
+pub fn wanted_put(ids: &[u64], out: &mut [u8]) {
+    out[..4].copy_from_slice(&(ids.len() as u32).to_le_bytes());
+    for (id, o) in ids.iter().zip(out[4..wanted_bytes(ids.len())].chunks_exact_mut(8)) {
+        o.copy_from_slice(&id.to_le_bytes());
+    }
+}
+
 /// The ids off the front of `m`, and what follows them.
 pub fn wanted_read(m: &[u8]) -> Option<(impl Iterator<Item = u64> + '_, &[u8])> {
     // WHY the length checks: the count is the caller's word, and the ids it promises must be there.
@@ -354,6 +367,10 @@ mod tests {
     fn wanted_and_mapped_round_trip() {
         let mut b = Vec::new();
         wanted_write(&[5, 6, 1 << 40], &mut b);
+        // The heapless writer makes the same bytes.
+        let mut put = vec![0xAAu8; wanted_bytes(3)];
+        wanted_put(&[5, 6, 1 << 40], &mut put);
+        assert_eq!(put, b);
         b.push(9);
         let (ids, rest) = wanted_read(&b).unwrap();
         assert_eq!(ids.collect::<Vec<_>>(), vec![5, 6, 1 << 40]);
