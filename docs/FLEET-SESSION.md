@@ -6,7 +6,7 @@ The screen followed the same day ("The screen").
 The `sources` verb followed the same day too (docs/KOHI.md section 8: what each entropy source the kernel reads is worth, as measured; it measures and feeds nothing).
 Device remote control, the switch that is off on a new device, followed the same day on ferros's answering side ("Device remote control, the switch").
 Run on a device, 2026-12-29 (husky, riding the attest Photon holds on the computer): `session facts` over the cable and over the LAN, and `session stow` over the LAN, which stowed a kist with no tap in 21 s. Nothing else of this document has run on one.
-The cable's own commands carried by a session followed that day ("The cable's commands over a session"; built, host tested, not run on a device).
+The cable's own commands carried by a session followed that day ("The cable's commands over a session"), and ran on husky over the cable and the LAN, a kernel reload among them.
 Not built: the anchor, the locked mode, the WAN, updates and settings as session ops (a stow is one since 2026-12-27, "The stow verb"), the person's sealed things, and any closing of what a bare cable does today.
 It is the first slice of PORTAL.md ("a request signed by a device ... the portal replays the chain"), with one rule added: the asker must be attested now.
 Its precedent is AUTH.md "Locate (plan)": a locked device keeps the fleet's public keys from its bind and acts on a request only when it carries the fleet's signature.
@@ -415,7 +415,7 @@ It is the first verb with an argument, so the far device's end now takes pieces 
 **Not tested anywhere:** the kernel's ops 8 and 9 and its carry step, the session's offer and the stower's handling of it, the identity service's part pump, the cable's held Write, the bridge's one-at-a-time send.
 **To look at on a device:** `ferros-bridge session stow some.capsule` over the cable and with `--at` over the LAN: the kist on the Deck with its note, the flash log's lines ("carried in by a verified session", "stowed with no tap, asked by a verified fleet session"); the same with device remote control turned off halfway, which must fail; a capsule with a bad signature, which must fail with the stower's reason on the console.
 
-## The cable's commands over a session (built 2026-12-29; host tested; not run on a device)
+## The cable's commands over a session (built 2026-12-29; host tested; run on husky that day)
 
 The owner, 2026-12-29, asked whether the bridge's commands work over the LAN and whether that is symmetric with the cable: "well, yes. that kind of symmetric too, I meant USB, LAN, WAN"; and to one verb that carries a cable command: "Sounds good!"
 
@@ -449,8 +449,12 @@ The bridge opens one session for the run at its first use of the device and ever
 
 **Not built:** the WAN as a carrier; picking a device by name, not address.
 **Tested on the host** (crates/session, two tests): a command longer than a piece arrives whole and its reply comes back as the device gave it; a command the device could not hand over is the verb's failure and the session goes on; a reply document says "no reply" apart from an empty one; the verb's identity is no fleet verb's.
-**Not tested anywhere:** the kernel's ops 10 and 11 and the link's two owners, the identity service's hand-over and act, the bridge's carrier, a reload over a session.
-**To look at on a device:** `diag arcs`, a payload's `store put` and restart, `deaths 1` and a kernel `reload`, each with `FERROS_AT=cable` and then with the LAN address; a cable command sent from a second terminal while a carried store put runs; the same commands with device remote control off, which must all fail.
+**Run on husky, 2026-12-29** (kernel 497AB5CE, the bridge riding Photon's attest):
+- `FERROS_AT=cable ferros-bridge diag arcs`: answered, 18.6 s. Each carried command over the cable waits behind the session's own held read for its lease; the cable carrier is a check, never the way to work.
+- Over the LAN: `diag arcs` four times, 1.0 to 4.6 s each (the session's opening included; one run soon after a boot took 50 s, not explained); `deaths 1`, 6.5 s; `store put` of a 1.7 MiB capsule, 34 s; a kernel `reload` of 7 MiB whole, 71 s (27 s to send and store, 26 s until the device answered a new session after the restart), ending "the seed started the kernel just sent, and it is marked proven".
+- The plain cable on the same kernel: `kernel status`, `diag arcs`, `store put`, `reload`, as before.
+**Slow, and why is not measured yet:** a large command moves at 50 to 200 kB a second over the LAN, against about 3 MB a second on the cable. The bridge sends one 64 KiB document at a time and looks at Photon Transport on a 64 ms tick.
+**Not tested anywhere:** a cable command sent while a carried one runs (the kernel's waiting slot), an identity service that ends with a command in, a lock between a reply and its act, the commands with device remote control off, which must all fail.
 
 ## Beside the session: a computer admitted to stow with no tap (built 2026-12-09; host tested; not run on a device)
 
