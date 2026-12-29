@@ -9,7 +9,7 @@ fn main() {
     let [r, cols] = a[..] else { panic!("R COLS") };
     let side = 2 * r + 8;
     let ball = |style: u8| Look { vignette: 2, material: Pick::Device, engrave: Pick::Device, mirror: Pick::Device, style: Pick::Force(style), ..Look::default() };
-    let looks = [(Look::attest(), true), (Look::avatar(), false), (ball(1), false), (ball(2), false), (ball(3), false)];
+    let looks = [(Look::attest(), true), (Look::avatar(), false), (ferros_keyface::look(), false), (ball(2), false), (ball(3), false)];
     let mut sheet = vec![0u8; side * cols * side * looks.len() * 3];
     for k in 0..cols {
         let key: [u8; 32] = core::array::from_fn(|i| { let v = (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(i as u32 * 7) ^ (i as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F); (v >> 32) as u8 });

@@ -20,6 +20,8 @@ ferros_heap = { path = "../../crates/heap", features = ["process"] }
 ferros_kept = { path = "../../crates/kept" }
 # A signing key as words and a picture, on a kist's card.
 ferros_keyface = { path = "../../crates/keyface" }
+# The attest mark's own renderer, with no std: a signing key's picture on a kist's card (keymark.rs).
+tapuwae = { path = "../../../tapuwae", default-features = false }
 # The Device page (docs/DEVICE-PAGE.md): the kernel's census document, the curve its frames are drawn on.
 ferros_census = { path = "../../crates/census" }
 # Each circle as a thing (`ht`) and its icon by content (`hp`).

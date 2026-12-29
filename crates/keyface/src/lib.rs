@@ -1,10 +1,17 @@
 //! A signing key as a person can tell it from another at a glance (owner, 2026-12-29, of a development kist beside its release: "signature words from our wordlist or something, picture fractal thing", then "show the words and the fractal representation").
 //!
 //! - [`words`]: six words of the voca list, the key's first bits written in the list's base. Two keys share all six by chance once in about 2^70.
-//! - The picture is the attest mark's own renderer, tapuwae, with the key as its salt and no text (owner, shown a Julia set of this crate's own: "yeahnah, use the real mandelbrot GPU code we have for the attest screen when it's bound, altho I'm down with making it have a different appearance to avoid confusion"). That first picture is gone. `examples/marks.rs` draws a sheet of keys in the candidate looks on the host; the look and the device's GPU path are not chosen or built yet.
+//! - The picture is the attest mark's own renderer, tapuwae, with the key as its salt and no text (owner, shown a Julia set of this crate's own: "yeahnah, use the real mandelbrot GPU code we have for the attest screen when it's bound, altho I'm down with making it have a different appearance to avoid confusion"). That first picture is gone. The look is [`look`], the owner's choice from a sheet of five (`examples/marks.rs` draws it on the host). The map draws it by tapuwae's CPU shading for now (payloads/map/src/keymark.rs); the GPU service's path is not built.
 //!
 //! Neither is a proof: a signature is checked by the stower, against the whole key. These are so a person sees that two kists of one name are two makers' (or one maker's two keys), and that an update is from the same key as before.
 #![no_std]
+
+/// The look a signing key's picture is drawn in by the attest mark's renderer (tapuwae), the key as its salt and no text.
+/// The owner's choice of five shown him (2026-12-29: "2", the medal), and not the bound button's, so a signer's picture is never taken for the attest mark: no button and no electricity, the key's own material, engraving and mirror.
+pub fn look() -> tapuwae::Look {
+    use tapuwae::{Look, Pick};
+    Look { vignette: 2, material: Pick::Device, engrave: Pick::Device, mirror: Pick::Device, style: Pick::Force(1), ..Look::default() }
+}
 
 /// The words a key is shown as.
 pub const WORDS: usize = 6;

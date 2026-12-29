@@ -213,6 +213,15 @@ pub(super) fn drop_picture(display: u64) {
 pub(super) fn display_new() {
     DISPLAYS.fetch_add(1, Ordering::AcqRel);
     HANDED.store(false, Ordering::Release);
+    super::keymark::forget();
+    if let Some(s) = SHOT.lock().as_mut() {
+        s.sent = None;
+    }
+}
+
+/// The display's one picture is a kist's card's now (keymark.rs handed a key's over): this page hands its own again when it is next shown.
+pub(super) fn forget() {
+    HANDED.store(false, Ordering::Release);
     if let Some(s) = SHOT.lock().as_mut() {
         s.sent = None;
     }
@@ -368,7 +377,7 @@ pub(super) extern "C" fn worker(grants: u64) -> ! {
                 });
                 // None: the snapshot went while its picture was on the way, and nothing is said of it.
                 let held = match &made {
-                    Some((name, t)) => hand(display, grants, turn, name, t),
+                    Some((name, t)) => hand(display, grants, &|| TURN.load(Ordering::Acquire) != turn, name, t),
                     None => {
                         console(grants, alloc::format!("map: device: no room for a picture A#{wide} by A#{high}\n").as_bytes());
                         Some(false)
@@ -386,6 +395,8 @@ pub(super) extern "C" fn worker(grants: u64) -> ! {
                         // Inside the snapshot's lock: `leave` empties the snapshot first and reads this after, so a picture handed over is let go by one of the two.
                         if h {
                             HANDED.store(true, Ordering::Release);
+                            // The display's one picture is this page's now: a kist's card asks for its own again.
+                            super::keymark::forget();
                         }
                     }
                 });
@@ -511,9 +522,8 @@ fn short(t: &mut String, k: &[u8; 32]) {
 
 /// A picture's texels to the display under their name: asked first whether it holds them (op 95), else handed over in pieces, in order (op 96).
 /// Whether the display holds them now; a refusal (no room in the display, or not the system's) is said on the console with the display's status.
-/// None when snapshot `turn` went meanwhile (the page left, or refreshed): the rest is not sent, and a piece the display refused after the page's own op 97 is no fault.
-fn hand(display: u64, grants: u64, turn: u64, name: &[u8; 32], t: &[u8]) -> Option<bool> {
-    let gone = || TURN.load(Ordering::Acquire) != turn;
+/// None when `gone` says the picture is wanted no more (the Device page's snapshot went: the page left, or refreshed; a kist's card asked for another key's, keymark.rs): the rest is not sent, and a piece the display refused after the page's own op 97 is no fault.
+pub(super) fn hand(display: u64, grants: u64, gone: &dyn Fn() -> bool, name: &[u8; 32], t: &[u8]) -> Option<bool> {
     let mut q = [0u8; 33];
     q[0] = OP_PICTURE_HAVE;
     q[1..].copy_from_slice(name);

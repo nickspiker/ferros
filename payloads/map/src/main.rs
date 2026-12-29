@@ -54,6 +54,7 @@ mod steps;
 mod gesture;
 // The Device page (owner, 2026-12-09; docs/DEVICE-PAGE.md): the RAM as a picture and who holds it, from the kernel's census.
 mod device;
+mod keymark;
 
 use alloc::vec::Vec;
 use camera::spring_at;
@@ -7165,7 +7166,14 @@ impl Map {
                             let _ = write!(w, "{}{word}", if i == 0 { "" } else { " " });
                         }
                         y -= uu(3, 4);
+                        let words_at = y;
                         row(self, b, &mut y, note, dim(), w.as_str(), None);
+                        // The key once more as its picture (keymark.rs: the attest mark's renderer in the signer's look, the owner's choice of 2026-12-29), under its words on the same card, whose colour stands around its disc; its place is the card's own until the worker has made it.
+                        let side = uu(6, 1);
+                        let top = words_at + uu(1, 1);
+                        keymark::show(b, cx - side / 2, top, side, &k.developer, sh.look.card);
+                        sh.at(top + side - uu(1, 2));
+                        y = top + side + uu(2, 1);
                     }
                     if puck.is_some() {
                         // A puck: its rights and its remove. It is never opened, so it has no state to stop.
@@ -9824,6 +9832,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut size_seen = 0u32;
     // The Device page's worker's count last taken (device.rs `done`).
     let mut device_seen = 0u32;
+    let mut keymark_seen = 0u32;
     // GPS's claims as the permissions and GPS pages were last drawn with them (CLAIMS_WORD, the kernel's doorbell): a change draws them again.
     let mut claims_seen = 0u64;
     // The Sound page's live levels as last drawn (sound.rs `pass`).
@@ -9887,6 +9896,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     // Its stack holds a VSF document's parse and BLAKE3 over the picture's texels, whose depth grows with the logarithm of their length; the texels and the documents themselves are on the heap.
     static mut DEVICE_STACK: [u8; 1 << 16] = [0; 1 << 16];
     ferros_sys::thread_spawn(device::worker, unsafe { &mut *(&raw mut DEVICE_STACK) }, grants);
+    // A signing key's picture for a kist's card (keymark.rs `worker`): the attest mark's renderer over a few hundred pixels a side, asleep until a card asks.
+    // Its stack holds the renderer's frames and BLAKE3 over the texels, as the Device page's does; the pixels and the texels are on the heap.
+    static mut KEYMARK_STACK: [u8; 1 << 16] = [0; 1 << 16];
+    ferros_sys::thread_spawn(keymark::worker, unsafe { &mut *(&raw mut KEYMARK_STACK) }, grants);
     // The Sound page's tests (devtest.rs): their calls, and the microphones' meter, each on a thread of its own.
     static mut TEST_STACK: [u8; 1 << 14] = [0; 1 << 14];
     ferros_sys::thread_spawn(devtest::worker, unsafe { &mut *(&raw mut TEST_STACK) }, grants);
@@ -10138,6 +10151,13 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         if let Some(n) = device::done(device_seen) {
             device_seen = n;
             if matches!(map.view, View::Open(_)) && PAGES[map.page] == "device" && !map.settling {
+                map.draw();
+            }
+        }
+        // A key's picture reached the display: the open card drawn again with it.
+        if let Some(n) = keymark::done(keymark_seen) {
+            keymark_seen = n;
+            if matches!(map.view, View::Open(_)) && PAGES[map.page] == "deck" && !map.settling {
                 map.draw();
             }
         }
