@@ -9883,7 +9883,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     static mut PEOPLE_STACK: [u8; 1 << 14] = [0; 1 << 14];
     ferros_sys::thread_spawn(people_thread, unsafe { &mut *(&raw mut PEOPLE_STACK) }, grants);
     // The stower's doorbell (payloads/kists), for the Deck page: on a thread of its own, never on a timer.
-    static mut STOWER_STACK: [u8; 1 << 14] = [0; 1 << 14];
+    // WHY 2^16 and not the 2^14 it had: the image's own frames, summed over direct calls (objdump of the map at 8aab6b73), put the stower's deepest chain at 24352 bytes (`watch` 9424, then a developer's document read and verified by vsf), which ran 8 KiB under a 2^14 stack into the people thread's stack below it.
+    // On the Pro, 2026-12-29, that ended the map: the people thread woke to a frame the stower had written over and read thru address 3.
+    // A measure, not a proof: calls thru a pointer are not in the sum, and a stack in .data has nothing unmapped under it to fault at the thread that overruns.
+    static mut STOWER_STACK: [u8; 1 << 16] = [0; 1 << 16];
     ferros_sys::thread_spawn(stower::watch, unsafe { &mut *(&raw mut STOWER_STACK) }, grants);
     // The unstow sheet's size of what a kist kept for itself (stower.rs `sizer`): asleep until a sheet opens.
     static mut SIZER_STACK: [u8; 1 << 14] = [0; 1 << 14];
