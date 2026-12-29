@@ -89,6 +89,26 @@ pub fn combine(sources: &[Circle]) -> Option<Verdict> {
     Some(Verdict { circle: c, tightest: order[0], agreed, contradicted })
 }
 
+/// THE LAST FIX AS THE CENTRE when every other source agrees with it: the device was measured there, and each other source is only a region (a zone's city is a label for some 2000 km, never a place the device was).
+/// `fix` is the last fix's circle at its age; it is the centre when its own centre lies inside every one of `others`, however wide its age has made it.
+/// The radius is the least that is still honest: the fix's own, or the nearest other circle's far edge seen from the fix (the distance between the centres plus that circle's radius), whichever is less.
+/// None when some other source does not hold the fix's centre (the person has travelled out of it, or it is wrong): [`combine`] decides then.
+/// WHY (measured on husky, 2026-12-29): `combine` starts from the tightest circle, and a fix more than 18 hours old is wider than a zone (DRIFT_M_S), so the chip was told it stood in the zone's city. With fresh ephemerides and that place it gave no fix; GPS.md "The last fix outlives its circle" has the runs.
+pub fn anchored(fix: &Circle, others: &[Circle]) -> Option<Circle> {
+    let mut radius = fix.radius;
+    for o in others {
+        let d = distance(fix, o);
+        if d > o.radius {
+            return None;
+        }
+        // WHY the comparison: the smaller of two honest bounds is the bound; no value is cut to a range.
+        if d + o.radius < radius {
+            radius = d + o.radius;
+        }
+    }
+    Some(Circle { lat: fix.lat, lon: fix.lon, radius })
+}
+
 /// The least a fix's circle is, m: the chip's own error estimate is seldom under a few metres, and a circle of 0 would refuse every other source.
 pub const FIX_FLOOR_M: f64 = (1 << 6) as f64;
 /// How fast a last fix's circle grows with its age, m/s: a car on a highway (some 115 km/h); a flight since outruns it, and the next source out widens it then.

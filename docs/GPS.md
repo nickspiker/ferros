@@ -439,6 +439,18 @@ Now that the chip fixes from BRDC-built windows (above, GPS and GLONASS 3 of 3),
 - **Until then the host keeps it:** `gps-trace eph <BRDC .rnx> gps.eph.vsf`, then `ferros-bridge store put gps.eph @gps.eph.vsf`. A set is good for about 2 hours either side of its toe; after that the driver falls back to the replay's LTO windows by itself.
 - **Google:** nothing of Google's is needed. Broadcom's LTO (glpals.com, licensed to Google) stays the fallback only.
 
+## The last fix outlives its circle (2026-12-29)
+
+Owner, 2026-12-29, the Satellite puck showing no feed on husky: "GPS we think?", then "Please. I have a few things that need location."
+Measured on husky that afternoon (kernel 497AB5CE, the console read over a fleet session):
+
+- **The puck has no place because no fix comes.** Satellite printed `no place kept`; its placer claims GPS when its circle is shown and gives up after 2^7 s (ferros_puck `gps_fix`); the driver's report said `0 fixes in all` at every 32 s. The last fix kept (`gps.last`) was two days old.
+- **The ephemerides were stale.** `gps.eph` is fed by a host and nobody had fed it: the driver said `no broadcast ephemerides within reach of now: the replay's own windows (the capture's LTO)`, forty days old. With the day's BRDC from BKG stored by hand it said `the windows from the broadcast ephemerides: 30 GPS and 21 GLONASS records (3 kept from the replay)`.
+- **The chip was told the zone's city.** A fix's circle grows at 32 m/s (`place::Circle` from a kept fix: 64 m + 32 m/s of its age), so after some 18 hours it is wider than the zone's 2^21 m, `combine` takes the tighter of the two, and the chip got the zone's principal place, far from where the device was. The driver said `position from the zone in effect's principal place (2 sources: 1 agreed…), the circle A#2097 km`.
+- **Built:** ferros_gnss `place::anchored`: while every other source's circle still holds the last fix's centre, the last fix is the centre, however old; its radius the lesser of its own grown circle and the reach of the circles that hold it. A device that crossed out of the zone has the zone's circle no longer holding the fix, and `combine` decides as before. The driver (`rough_place`) asks it first. On husky: `position from the last fix (…), the circle A#3626 km`, the place message acked by the chip. Host-tested (`an_old_fix_inside_the_zone_is_the_centre_and_one_outside_it_is_not`).
+- **Still no fix,** with the day's ephemerides, the last fix as the place and the time acked: two claimed runs, 2 min 37 s and the placer's 2^7 s, indoors, silent after the replay as the on-chip engine is before a fix. On 2026-11-19 the same three gave a fix indoors in 12 to 33 s. What differs is not known: the device was carried and not on the cable, so no run under the sky and no run in host mode (the measurement stream, which says whether any satellite is heard) was made.
+- **Not built:** the driver's own fetch of the ephemerides. The `fetch` process speaks TLS now, so the 2026-11-19 decision (BKG, ESA second, straight from the device) can be built; until it is, `gps.eph` goes stale two hours after a host feeds it.
+
 ## Next
 
 1. ~~Navigation~~ — done above.

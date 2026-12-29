@@ -925,6 +925,12 @@ fn rough_place(last: Option<(i32, i32, Option<i64>)>, zone: Option<(i32, i32)>) 
         c[n] = Circle { lat: lat as f64 * UNIT_RAD, lon: lon as f64 * UNIT_RAD, radius: ZONE_UNC_M as f64 };
         n += 1;
     }
+    // The last fix is the centre while the zone still holds it, however old it is (ferros_gnss `anchored`): the device was there, and the zone's city is nobody's place.
+    if last.is_some() && n == 2 {
+        if let Some(circle) = ferros_gnss::place::anchored(&c[0], &c[1..2]) {
+            return Some(ferros_gnss::place::Verdict { circle, tightest: 0, agreed: 1, contradicted: 0 });
+        }
+    }
     combine(&c[..n])
 }
 

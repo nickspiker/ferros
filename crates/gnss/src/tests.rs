@@ -416,3 +416,26 @@ fn glonass_vectors_carried_meet_the_next_and_the_kepler_fit_holds() {
     }
     assert!(worst_fit < 16., "A#{worst_fit} m");
 }
+
+#[test]
+fn an_old_fix_inside_the_zone_is_the_centre_and_one_outside_it_is_not() {
+    let rad = core::f64::consts::PI / 180.;
+    // A zone's city, and a fix 9 degrees of latitude north of it (some 1000 km), a month old: wider than the zone by its age.
+    let zone = Circle { lat: 34. * rad, lon: -118. * rad, radius: (1u64 << 21) as f64 };
+    let fix = last_fix(43. * rad, -118. * rad, None, Some(30. * 86400.));
+    assert!(fix.radius > zone.radius);
+    // `combine` alone stands on the zone's city.
+    assert_eq!(combine(&[fix, zone]).unwrap().tightest, 1);
+    // Anchored, the fix is the centre, and the circle is no wider than the zone seen from it.
+    let a = anchored(&fix, &[zone]).unwrap();
+    assert_eq!((a.lat, a.lon), (fix.lat, fix.lon));
+    assert!(a.radius <= distance(&fix, &zone) + zone.radius + 1. && a.radius > zone.radius);
+    // A fresh fix keeps its own tight circle.
+    let fresh = last_fix(43. * rad, -118. * rad, None, Some(60.));
+    assert_eq!(anchored(&fresh, &[zone]).unwrap().radius, fresh.radius);
+    // A fix outside the zone's circle (the person flew): not the centre.
+    let far = last_fix(34. * rad, 20. * rad, None, Some(30. * 86400.));
+    assert!(anchored(&far, &[zone]).is_none());
+    // With no other source the fix stands at its own width.
+    assert_eq!(anchored(&fix, &[]).unwrap().radius, fix.radius);
+}
