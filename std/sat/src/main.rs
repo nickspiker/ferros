@@ -3,6 +3,8 @@
 //! Built for ferros alone (tools/sat-build.sh); on another target the binary only says so, and the code it runs is this crate's library, which tools/sat-bake runs on the host.
 
 #[cfg(target_os = "ferros")]
+mod kept;
+#[cfg(target_os = "ferros")]
 mod net;
 #[cfg(target_os = "ferros")]
 mod puck;

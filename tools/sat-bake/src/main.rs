@@ -705,28 +705,26 @@ fn blocks(args: &[String]) {
         // A face's document: every span, each its start and then the cells of it that touch the face (as `list` sorts a cell onto its faces).
         for f in 0..mahere_coord::FACE_COUNT {
             let m = mahere_coord::face_map(f);
-            let mut values: Vec<VsfType> = Vec::new();
-            let mut any = false;
-            for (start, cells) in &made {
-                values.push(start.clone());
-                for (key, hash) in cells {
-                    let (n, (cu, cv)) = (1u64 << key.depth, key.grid());
-                    let (lower, upper) = (cu + cv < n, cu + cv + 2 > n);
-                    if m.diamond == key.diamond() && if m.upper { upper } else { lower } {
-                        values.extend([VsfType::u(key.depth as usize, false), VsfType::wm(vsf::types::WorldCell::from_raw(key.raw())), VsfType::hb(hash.to_vec())]);
-                        any = true;
-                    }
-                }
-            }
-            if !any {
+            // Each span with the cells of it that touch the face; a span none of whose cells do stays, with none.
+            let spans: Vec<ferros_sat::Span> = made
+                .iter()
+                .map(|(start, cells)| ferros_sat::Span {
+                    start: start.clone(),
+                    cells: cells
+                        .iter()
+                        .filter(|(key, _)| {
+                            let (n, (cu, cv)) = (1u64 << key.depth, key.grid());
+                            let (lower, upper) = (cu + cv < n, cu + cv + 2 > n);
+                            m.diamond == key.diamond() && if m.upper { upper } else { lower }
+                        })
+                        .cloned()
+                        .collect(),
+                })
+                .collect();
+            if spans.iter().all(|s| s.cells.is_empty()) {
                 continue;
             }
-            let mut s = vsf::VsfSection::new("sat_spans");
-            s.add_field("bird", VsfType::u(bird, false));
-            s.add_field("face", VsfType::u(f, false));
-            s.add_field("picture", VsfType::u(picture as usize, false));
-            s.add_field_multi("spans", values);
-            let doc = VsfBuilder::new().add_section_direct(s).build().unwrap_or_else(|e| die(format!("spans: {e:?}")));
+            let doc = ferros_sat::Spans { spans }.document(bird, f, picture).unwrap_or_else(|| die("spans: the document was not built"));
             std::fs::write(out.join("spans").join(ferros_sat::list_name(bird, f, picture)), &doc).unwrap_or_else(|e| die(format!("spans: {e}")));
             docs += 1;
         }
@@ -746,8 +744,8 @@ fn day(args: &[String]) {
     let view = ferros_sat::widest(need("--lat"), need("--lon")).unwrap_or_else(|| die("no bird sees the place well"));
     let mut blocks = ferros_sat::Blocks::of(&view, picture).unwrap_or_else(|| die("no bird sees the place well"));
     let (mut asked, mut bytes) = (0usize, 0usize);
-    let mut get = |path: &str| {
-        let b = std::fs::read(root.join(path)).ok();
+    let mut get = |want: &ferros_sat::Want| {
+        let b = std::fs::read(root.join(want.path())).ok();
         asked += 1;
         bytes += b.as_ref().map_or(0, Vec::len);
         b
@@ -903,10 +901,10 @@ fn view(args: &[String]) {
             ferros_sat::dial_host();
             ferros_sat::source(r)
         });
-        let g = ferros_sat::gather(&v, picture, px, None, |path| {
+        let g = ferros_sat::gather(&v, picture, px, None, |want| {
             let b = match web.as_mut() {
-                Some(get) => get(path),
-                None => std::fs::read(root.join(path)).ok(),
+                Some(get) => get(want),
+                None => std::fs::read(root.join(want.path())).ok(),
             };
             asked += 1;
             bytes += b.as_ref().map_or(0, Vec::len);

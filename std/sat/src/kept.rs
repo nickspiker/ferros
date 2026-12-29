@@ -1,0 +1,249 @@
+//! What the puck keeps in its own vault domain of what it fetched (owner, 2026-12-29: "we should keep those on disk. Killswitch ready and all.").
+//! Until then every block lived in memory alone, and each start of the puck fetched its whole day again.
+//!
+//! - **A block** is kept under its address, the BLAKE3 of its document (ferros_sys `store_set_addr_at`): the hash a face's spans name it by, so a block held is found with no name made of it. It is written as it is fetched, once its bytes are what the hash says, and read back the same way: a block that is not is removed and fetched again.
+//! - **A face's spans** are kept under `spans.` and the list's own name, as the library's document (`Spans::document`), cut to the cells whose blocks are held: what a start with no network plays from. The server's word comes first when it answers; what was kept from before its oldest span goes in front (`Spans::after`).
+//! - **Aging** (owner: "Aging out, yes, mark free"; "keep that 48h+"): a span older than `KEEP_S` before the newest span of any list goes from its list, and a block no list names any more is removed from the vault. So a picture not looked at ages out against the one that is.
+//! - Only what was fetched is kept, and only the shown picture's day is fetched (owner: "Just the single view, users rarely switch").
+//!
+//! Two threads fetch (the stills' and the day's): the lists and the addresses held are behind one lock, never held across a fetch.
+
+use ferros_sat::{seconds, Picture, Span, Spans, Want};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+/// How long before the newest span a span is kept, seconds: 2^18, a little over three days, the first power of two past the owner's "48h+".
+const KEEP_S: f64 = (1u32 << 18) as f64;
+/// What a kept list's key begins with, in front of the list's own name.
+const LIST: &[u8] = b"spans.";
+
+/// One face's spans as held: its key in the domain, what it is of, the spans (the server's whole word while this run has it, else what was kept), and whether the vault's copy is behind.
+struct List {
+    key: Vec<u8>,
+    bird: usize,
+    face: usize,
+    picture: Picture,
+    spans: Spans,
+    behind: bool,
+}
+
+/// The lists, the addresses of the blocks held (sorted), whether the vault has been read yet, and whether a look for blocks no list names is due.
+struct Kept {
+    lists: Vec<List>,
+    held: Vec<[u8; 32]>,
+    read: bool,
+    sweep: bool,
+}
+
+static KEPT: Mutex<Kept> = Mutex::new(Kept { lists: Vec::new(), held: Vec::new(), read: false, sweep: true });
+/// The puck's domain grant, set once at the start.
+static DOMAIN: AtomicU64 = AtomicU64::new(0);
+/// Counted since the last `tally`: blocks read from the vault and their bytes, blocks written and their bytes and microseconds, blocks removed, lists written and their bytes.
+static TALLY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// The domain everything here is kept in.
+pub fn start(domain: u64) {
+    DOMAIN.store(domain, Ordering::Release);
+}
+
+/// What was counted since the last call, as one line's worth for the console.
+pub fn tally() -> String {
+    let t: Vec<u64> = TALLY.iter().map(|c| c.swap(0, Ordering::AcqRel)).collect();
+    format!("A#{} blocks of A#{} bytes from the vault; A#{} of A#{} bytes written to it in A#{} ms; A#{} removed; A#{} lists of A#{} bytes written", t[0], t[1], t[2], t[3], t[4] / 1000, t[5], t[6], t[7])
+}
+
+/// A whole value from the vault, read a transfer at a time: `at(offset, buf)` is the vault's read, which answers the value's whole length whatever it copies.
+fn whole(at: impl Fn(usize, &mut [u8]) -> Option<usize>) -> Option<Vec<u8>> {
+    let mut probe = [0u8; 1];
+    let total = at(0, &mut probe)?;
+    let mut value = vec![0u8; total];
+    let mut offset = 0;
+    for piece in value.chunks_mut(ferros_sys::STORE_MAX) {
+        // The value changed between two reads (another writer): not read.
+        if at(offset, piece)? != total {
+            return None;
+        }
+        offset += piece.len();
+    }
+    Some(value)
+}
+
+/// A whole value to the vault in pieces of one transfer, the last one committing it: `put(offset, piece, more)` is the vault's write.
+fn pieces(value: &[u8], put: impl Fn(usize, &[u8], bool) -> bool) -> bool {
+    let n = value.len().div_ceil(ferros_sys::STORE_MAX);
+    value.chunks(ferros_sys::STORE_MAX).enumerate().all(|(i, piece)| put(i * ferros_sys::STORE_MAX, piece, i + 1 < n))
+}
+
+/// The vault's lists and addresses, read once: every key under `spans.` that is a spans document, and every address held.
+fn read(kept: &mut Kept, domain: u64) {
+    if kept.read {
+        return;
+    }
+    kept.read = true;
+    // The keys come one a line, as the kernel lists a scope (ferros_sys `store_keys`).
+    let mut listing = Vec::new();
+    let mut buf = [0u8; 1 << 12];
+    while let Some(total) = ferros_sys::store_keys(domain, listing.len(), &mut buf) {
+        // WHY the test: the listing's length is the kernel's word at each call, and one that is not past what is read ends the read (all of it is in, or keys went meanwhile); the subtraction below would otherwise pass nothing.
+        if total <= listing.len() {
+            break;
+        }
+        // WHY the lesser: the kernel answers the listing's whole length, and copies what of it is left from the offset into a buffer of 2^12 bytes.
+        let n = (total - listing.len()).min(buf.len());
+        listing.extend_from_slice(&buf[..n]);
+    }
+    for key in listing.split(|b| *b == b'\n').filter(|k| k.starts_with(LIST)) {
+        let Some((bird, face, picture, spans)) = whole(|at, buf| ferros_sys::store_get_at(domain, key, at, buf)).and_then(|doc| Spans::read(&doc)) else { continue };
+        kept.lists.push(List { key: key.to_vec(), bird, face, picture, spans, behind: false });
+    }
+    let mut addrs = Vec::new();
+    let mut buf = vec![0u8; 1 << 12];
+    while let Some(total) = ferros_sys::store_addrs(domain, addrs.len(), &mut buf) {
+        // WHY the test and the lesser: as the keys' listing above.
+        if total <= addrs.len() {
+            break;
+        }
+        let n = (total - addrs.len()).min(buf.len());
+        addrs.extend_from_slice(&buf[..n]);
+    }
+    kept.held = addrs.chunks_exact(32).map(|a| a.try_into().unwrap()).collect();
+    kept.held.sort();
+    println!("sat: kept in the vault: A#{} blocks, A#{} faces' spans", kept.held.len(), kept.lists.len());
+}
+
+/// What a fetch wants, from the vault where it is held and from `net` where it is not, kept as it comes.
+/// A block: the vault's when it is held and is what its hash says, else the network's, written once it is.
+/// A face's spans: the network's word, taken into the list held; with no answer, what is kept.
+pub fn get(want: &Want, net: &mut dyn FnMut(&Want) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let domain = DOMAIN.load(Ordering::Acquire);
+    match want {
+        Want::Block(hash) => {
+            let hash: &[u8; 32] = hash;
+            let held = {
+                let mut kept = KEPT.lock().unwrap();
+                read(&mut kept, domain);
+                kept.held.binary_search(hash).is_ok()
+            };
+            if held {
+                match whole(|at, buf| ferros_sys::store_get_addr_at(domain, hash, at, buf)) {
+                    Some(b) if blake3::hash(&b).as_bytes() == hash => {
+                        TALLY[0].fetch_add(1, Ordering::Relaxed);
+                        TALLY[1].fetch_add(b.len() as u64, Ordering::Relaxed);
+                        return Some(b);
+                    }
+                    // Not read, or not what was written: it goes, and the network is asked.
+                    _ => {
+                        println!("sat: a block held in the vault did not read back as itself: removed, and fetched again");
+                        let _ = ferros_sys::store_delete_addr(domain, hash);
+                        let mut kept = KEPT.lock().unwrap();
+                        if let Ok(i) = kept.held.binary_search(hash) {
+                            kept.held.remove(i);
+                        }
+                    }
+                }
+            }
+            let b = net(want)?;
+            // Only a block that is what the spans said is kept: anything else is the caller's to refuse, and is not written.
+            if blake3::hash(&b).as_bytes() == hash {
+                let began = std::time::Instant::now();
+                if pieces(&b, |at, piece, more| ferros_sys::store_set_addr_at(domain, hash, at, piece, more)) {
+                    TALLY[2].fetch_add(1, Ordering::Relaxed);
+                    TALLY[3].fetch_add(b.len() as u64, Ordering::Relaxed);
+                    TALLY[4].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    let mut kept = KEPT.lock().unwrap();
+                    if let Err(i) = kept.held.binary_search(hash) {
+                        kept.held.insert(i, *hash);
+                    }
+                    // Every list that names it now has a block more to say it holds.
+                    for list in kept.lists.iter_mut().filter(|l| l.spans.spans.iter().any(|s| s.cells.iter().any(|(_, h)| h == hash))) {
+                        list.behind = true;
+                    }
+                }
+            }
+            Some(b)
+        }
+        Want::List { bird, face, picture } => {
+            let got = net(want);
+            let server = got.as_ref().and_then(|doc| Spans::parse(doc, *bird, *face, *picture));
+            let mut kept = KEPT.lock().unwrap();
+            read(&mut kept, domain);
+            let at = kept.lists.iter().position(|l| (l.bird, l.face, l.picture) == (*bird, *face, *picture));
+            match (server, at) {
+                (Some(server), Some(at)) => {
+                    let list = &mut kept.lists[at];
+                    // Taken out to be merged and compared: the clone is of one face's spans, a few thousand cells.
+                    let before = core::mem::replace(&mut list.spans, Spans { spans: Vec::new() });
+                    let was = Spans { spans: before.spans.iter().map(|s| Span { start: s.start.clone(), cells: s.cells.clone() }).collect() };
+                    list.spans = server.after(before);
+                    // The same word as before changes nothing in the vault: no list written again, no look for blocks to remove.
+                    if list.spans != was {
+                        list.behind = true;
+                        kept.sweep = true;
+                    }
+                    got
+                }
+                (Some(server), None) => {
+                    let mut key = LIST.to_vec();
+                    key.extend_from_slice(ferros_sat::list_name(*bird, *face, *picture).as_bytes());
+                    kept.lists.push(List { key, bird: *bird, face: *face, picture: *picture, spans: server, behind: true });
+                    got
+                }
+                // No answer, or not this face's spans: what is kept, as its document.
+                (None, Some(at)) => kept.lists[at].spans.document(*bird, *face, *picture),
+                (None, None) => None,
+            }
+        }
+    }
+}
+
+/// The vault brought level with what is held: spans past `KEEP_S` dropped, each list that is behind written again (cut to the cells whose blocks are held), and the blocks no list names removed.
+/// Called after each entry gathered, so a puck stopped at any moment has lost one entry's blocks at most: a block written whose list was not is one no list names, and goes at the next look.
+pub fn settle() {
+    let domain = DOMAIN.load(Ordering::Acquire);
+    let mut kept = KEPT.lock().unwrap();
+    if !kept.read {
+        return;
+    }
+    let kept = &mut *kept;
+    // The newest span of any list: what every list ages against.
+    let newest = kept.lists.iter().filter_map(|l| l.spans.spans.last().map(|s| seconds(&s.start))).fold(f64::MIN, |a, t| if t > a { t } else { a });
+    for list in &mut kept.lists {
+        let before = list.spans.spans.len();
+        list.spans.spans.retain(|s| seconds(&s.start) >= newest - KEEP_S);
+        if list.spans.spans.len() != before {
+            list.behind = true;
+            kept.sweep = true;
+        }
+    }
+    for list in kept.lists.iter_mut().filter(|l| l.behind) {
+        let cut = Spans { spans: list.spans.spans.iter().map(|s| Span { start: s.start.clone(), cells: s.cells.iter().filter(|(_, h)| kept.held.binary_search(h).is_ok()).cloned().collect() }).filter(|s| !s.cells.is_empty()).collect() };
+        let ok = if cut.spans.is_empty() {
+            ferros_sys::store_delete(domain, &list.key).is_some()
+        } else {
+            cut.document(list.bird, list.face, list.picture).is_some_and(|doc| {
+                TALLY[6].fetch_add(1, Ordering::Relaxed);
+                TALLY[7].fetch_add(doc.len() as u64, Ordering::Relaxed);
+                pieces(&doc, |at, piece, more| ferros_sys::store_set_at(domain, &list.key, at, piece, more))
+            })
+        };
+        // A write the vault refused stays behind, and is tried at the next call.
+        list.behind = !ok;
+    }
+    // A list with no span left is of nothing: forgotten here too, its key removed above.
+    kept.lists.retain(|l| !l.spans.spans.is_empty() || l.behind);
+    if kept.sweep {
+        kept.sweep = false;
+        let mut named: Vec<&[u8; 32]> = kept.lists.iter().flat_map(|l| l.spans.spans.iter().flat_map(|s| s.cells.iter().map(|(_, h)| h))).collect();
+        named.sort();
+        let mut removed = 0u64;
+        kept.held.retain(|h| {
+            let stays = named.binary_search(&h).is_ok();
+            if !stays {
+                let _ = ferros_sys::store_delete_addr(domain, h);
+                removed += 1;
+            }
+            stays
+        });
+        TALLY[5].fetch_add(removed, Ordering::Relaxed);
+    }
+}

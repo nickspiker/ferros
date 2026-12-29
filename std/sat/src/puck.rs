@@ -9,13 +9,14 @@
 //! While a tap's picture is fetched the one on the glass stays up under the deck's loading pie (ferros_glow `pie`, `look`; owner, 2026-12-26: "no text, whatever makes sense for the pie load"): the share of its cells asked for is swept from the top in colour, the rest wears the not-loaded look. A newer scan of the picture shown is fetched with no pie.
 //! Until it has a picture it shows nothing, so its circle keeps the icon its capsule was signed with (owner, 2026-12-24: "icon if nothing has rendered on the puck yet, no text, no grey"): no source, no place yet and a source that does not answer are said on the console only.
 //! Words go on its face in two cases: no satellite sees the place (owner, 2026-12-19: an out-of-coverage message), and a picture already shown is for a place left behind while the source does not answer.
-//! While its circle is on the glass it plays the day (owner, 2026-12-26: "a real 60fps loop"; 2026-12-28: "fetch all and play at 10fps when unfocused and preferrably not do anything when not in view, when focused, 60fps", "All three views"): a thread fetches the day of all three pictures, the shown one first and each from its newest entry back (the library's `Blocks`, `gather_span`: each cell's two hours one AV1 block), each scan held as a frame of its cells' bytes, and the circle shows what is held of the shown picture oldest to newest and round again, stepped by the frames the deck shows: 60 scans a second focused, a scan at each of the deck's own flips otherwise, and nothing fetched or drawn off the glass (`Reels`, `Play`; docs/PUCKS.md "The day's loop").
+//! While its circle is on the glass it plays the day (owner, 2026-12-26: "a real 60fps loop"; 2026-12-28: "fetch all and play at 10fps when unfocused and preferrably not do anything when not in view, when focused, 60fps", "All three views"; 2026-12-29, of what is kept on disk: "Just the single view, users rarely switch"): a thread fetches the day of the shown picture from its newest entry back, each block from the vault where it is kept (`kept`) (the library's `Blocks`, `gather_span`: each cell's two hours one AV1 block), each scan held as a frame of its cells' bytes, and the circle shows what is held of the shown picture oldest to newest and round again, stepped by the frames the deck shows: 60 scans a second focused, a scan at each of the deck's own flips otherwise, and nothing fetched or drawn off the glass (`Reels`, `Play`; docs/PUCKS.md "The day's loop").
 
 use crate::net::Net;
 use ferros_puck::rt::{self, Link};
 use ferros_puck::{call, square, theme, Colour, Writer, LIST_MAX, ONE};
 use ferros_rt::tcp::Ip;
-use ferros_sat::{gather, gather_span, pixel, source, turned, widest, Blocks, Frame, Gathered, Picture, Refused};
+use crate::kept;
+use ferros_sat::{gather, gather_span, pixel, source, turned, widest, Blocks, Frame, Gathered, Picture, Refused, Want};
 use vsf::{VsfSection, VsfType};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -122,9 +123,9 @@ fn kept(domain: u64) -> Option<Picture> {
     }
 }
 
-/// The day's scans of all three pictures about one place, as frames (the library's `Frame`), oldest first: what the circle plays while it is on the glass (owner, 2026-12-26: "we load 24h of images every 10 min so we can loop it at 60fps"; 2026-12-28: "it should fetch all and play at 10fps when unfocused and preferrably not do anything when not in view, when focused, 60fps", "All three views").
+/// The day's scans of each picture looked at about one place, as frames (the library's `Frame`), oldest first: what the circle plays while it is on the glass (owner, 2026-12-26: "we load 24h of images every 10 min so we can loop it at 60fps"; 2026-12-28: "it should fetch all and play at 10fps when unfocused and preferrably not do anything when not in view, when focused, 60fps", "All three views"; since 2026-12-29 the shown picture's day alone is fetched, "Just the single view").
 /// `of` is what the loop below wants loaded (the place, the depth the stills are drawn at and the side that depth was picked for) and `job` counts each change of it; the loader works for the job it took and drops what it holds when the job has moved on.
-/// `first` is the picture shown, fetched before the two others; `fresh` counts the newer scans the stills have found, each a look for entries not yet held; `on` is whether the circle is on the glass, and nothing is fetched while it is not.
+/// `first` is the picture shown, the only one whose day is fetched (owner, 2026-12-29: "Just the single view"; the two others' reels hold what a tap to them brought); `fresh` counts the newer scans the stills have found, each a look for entries not yet held; `on` is whether the circle is on the glass, and nothing is fetched while it is not.
 struct Reels {
     job: u64,
     of: Option<((f64, f64), u8, usize)>,
@@ -222,13 +223,15 @@ fn fetcher(base: &'static str, asks: std::sync::mpsc::Receiver<Ask>, answers: st
     for a in asks {
         let began = std::time::Instant::now();
         let (mut asked, mut bytes) = (0usize, 0usize);
-        let mut get = source(base);
+        // From the vault what is held there, from the source what is not (`kept`).
+        let mut net = source(base);
+        let mut get = |want: &Want| kept::get(want, &mut net);
         STILL_SHARE.store(0f32.to_bits(), std::sync::atomic::Ordering::Release);
         let got = match a.view {
             // No bird sees the place well: no view, and nothing is asked of the source.
             None => Err(Refused::OutOfCoverage),
-            Some(view) => gather(&view, a.which, a.d, a.unless.as_ref(), |path| {
-                let b = get(path);
+            Some(view) => gather(&view, a.which, a.d, a.unless.as_ref(), |want| {
+                let b = get(want);
                 asked += 1;
                 bytes += b.as_ref().map_or(0, Vec::len);
                 b
@@ -242,6 +245,8 @@ fn fetcher(base: &'static str, asks: std::sync::mpsc::Receiver<Ask>, answers: st
             .map(|g| (view, g)),
         };
         let fetched_ms = began.elapsed().as_millis();
+        // The vault level with what this fetch brought, before anything is painted.
+        kept::settle();
         let got = got.map(|(view, g)| {
             let m = view.full(g.depth);
             // A pixel no cell has a value for is the theme's plane, as behind every puck's face.
@@ -262,20 +267,25 @@ const LOOP_HZ: u64 = 60;
 /// How far back from a picture's newest scan its frames are kept, seconds: a day, the bake's own rule for its entries.
 const DAY_S: f64 = 86400.;
 
-/// The loader's thread: for each job, each picture's entries the source names and the reels do not hold yet, the shown picture's first and each from its newest back, an entry's blocks fetched by their hashes and decoded (the library's `gather_span`), its scans cut to frames and put in that picture's reel, the loop rung for each entry.
+/// The longest span the baker makes, seconds (tools/sat-bake `SPAN_S`): a span that began this long before the day's start may still hold a scan inside the day.
+const SPAN_S: f64 = 7200.;
+
+/// The loader's thread: for each job, the shown picture's entries the source names and its reel does not hold yet, from its newest back, an entry's blocks had by their hashes (from the vault where they are kept, `kept`) and decoded (the library's `gather_span`), its scans cut to frames and put in the reel, the loop rung for each entry.
+/// Only the shown picture's day is fetched (owner, 2026-12-29: "Just the single view, users rarely switch"; until then all three were): a tap to another picture is another look, for that one, and the frames a picture had stay in its reel while the job stands.
 /// It looks again at each newer scan a still finds (`fresh`), and sleeps while the circle is off the glass.
-/// A day the source does not hold leaves the reels empty, and the circle stays on its still.
+/// A day the source does not hold leaves the reel empty, and the circle stays on its still.
 fn loader(base: &'static str) {
     let (mut job_done, mut fresh_done) = (0, 0);
+    let mut shown_done = None;
     // The entries held of each picture, by their starts; and which texel is under each pixel, the same for every scan of a job.
     let mut had: [Vec<VsfType>; Picture::ALL.len()] = Default::default();
     let mut map = None;
     loop {
-        let (job, fresh, (lat, lon), depth, d) = {
+        let (job, fresh, p, (lat, lon), depth, d) = {
             let mut reels = REELS.lock().unwrap();
             loop {
                 match reels.of {
-                    Some((at, depth, d)) if reels.on && (reels.job != job_done || reels.fresh != fresh_done) => break (reels.job, reels.fresh, at, depth, d),
+                    Some((at, depth, d)) if reels.on && (reels.job != job_done || reels.fresh != fresh_done || Some(reels.first) != shown_done) => break (reels.job, reels.fresh, reels.first, at, depth, d),
                     _ => reels = REEL_JOB.wait(reels).unwrap(),
                 }
             }
@@ -284,43 +294,41 @@ fn loader(base: &'static str) {
             had = Default::default();
             map = None;
         }
-        (job_done, fresh_done) = (job, fresh);
+        (job_done, fresh_done, shown_done) = (job, fresh, Some(p));
         let began = std::time::Instant::now();
-        let mut get = source(base);
+        let mut net = source(base);
+        let mut get = |want: &Want| kept::get(want, &mut net);
         let Some(view) = widest(lat, lon) else { continue };
-        // Each picture's blocks, and its entries still to fetch, oldest first: the newest is taken from the end.
-        let mut todo = Picture::ALL.map(|p| {
-            let mut blocks = Blocks::of(&view, p);
-            let starts = blocks.as_mut().map_or(Vec::new(), |b| b.starts(&view, &mut get));
-            // An entry the source no longer names is forgotten, so the record of what is held stays a day long.
-            had[p as usize].retain(|s| starts.contains(s));
-            let new: Vec<VsfType> = starts.into_iter().filter(|s| !had[p as usize].contains(s)).collect();
-            (blocks, new)
-        });
-        println!("sat: the day: A#{}, A#{} and A#{} entries to fetch of the Daylight, Emitted and Crossover pictures", todo[0].1.len(), todo[1].1.len(), todo[2].1.len());
+        // The picture's blocks, and its entries still to fetch, oldest first: the newest is taken from the end.
+        let mut blocks = Blocks::of(&view, p);
+        let starts = blocks.as_mut().map_or(Vec::new(), |b| b.starts(&view, &mut get));
+        // An entry the source no longer names is forgotten, so the record of what is held stays as long as the source's word.
+        had[p as usize].retain(|s| starts.contains(s));
+        // The day's entries only: with no network the spans are the vault's, kept longer than the day played, and an older one would be decoded and none of its frames kept.
+        let newest = starts.last().map(ferros_sat::seconds);
+        let mut todo: Vec<VsfType> = starts.into_iter().filter(|s| !had[p as usize].contains(s) && newest.is_some_and(|n| ferros_sat::seconds(s) >= n - DAY_S - SPAN_S)).collect();
+        println!("sat: the day: A#{} entries to fetch of the {p:?} picture", todo.len());
         let (mut held, mut failed, mut bytes, mut cut_ms) = (0usize, 0usize, 0usize, 0u128);
         let given_up = loop {
-            let next = {
+            {
                 let mut reels = REELS.lock().unwrap();
                 // Off the glass nothing is fetched: asleep until the circle is back or the job has moved on.
                 while !reels.on && reels.job == job {
                     reels = REEL_JOB.wait(reels).unwrap();
                 }
-                if reels.job != job {
+                // Another job, or a tap to another picture: this look ends, and the next is for what is wanted now.
+                if reels.job != job || reels.first != p {
                     break true;
                 }
-                // The picture shown now, then the one a tap goes to, then the last.
-                let first = reels.first;
-                [first, first.next(), first.next().next()].into_iter().find(|p| !todo[*p as usize].1.is_empty())
-            };
-            let Some(p) = next else { break false };
-            let (blocks, starts) = &mut todo[p as usize];
-            let (Some(blocks), Some(start)) = (blocks.as_mut(), starts.pop()) else { continue };
-            let got = gather_span(&view, d, &start, blocks, |path| {
-                let b = get(path);
+            }
+            let (Some(blocks), Some(start)) = (blocks.as_mut(), todo.pop()) else { break false };
+            let got = gather_span(&view, d, &start, blocks, |want| {
+                let b = get(want);
                 bytes += b.as_ref().map_or(0, Vec::len);
                 b
             }, |_, _| {});
+            // The vault level with this entry's blocks: a puck stopped now has them at its next start.
+            kept::settle();
             // An entry at another depth than the stills' would not lie pixel on pixel with the others, and one short of a block would show a hole: left out, and asked again at the next look.
             let Some(g) = got.ok().filter(|g| g.depth == depth && g.failed == 0) else {
                 failed += 1;
@@ -328,7 +336,7 @@ fn loader(base: &'static str) {
             };
             let cut = std::time::Instant::now();
             let map = map.get_or_insert_with(|| view.map(depth));
-            let frames: Vec<(f64, Arc<Frame>)> = g.scans.iter().map(|(start, cells)| (vsf::EagleTime::new_from_vsf(start.clone()).to_seconds_f64(), Arc::new(map.frame(cells)))).collect();
+            let frames: Vec<(f64, Arc<Frame>)> = g.scans.iter().map(|(start, cells)| (ferros_sat::seconds(start), Arc::new(map.frame(cells)))).collect();
             cut_ms += cut.elapsed().as_millis();
             let mut reels = REELS.lock().unwrap();
             if reels.job != job {
@@ -354,12 +362,13 @@ fn loader(base: &'static str) {
             rt::ring();
         };
         let mut reels = REELS.lock().unwrap();
-        // This job's day is all in: the frames of the job before have nothing left to stand in for.
+        // This picture's day is all in: its frames of the job before have nothing left to stand in for.
         if !given_up && reels.job == job {
-            reels.prev = Default::default();
+            reels.prev[p as usize] = Vec::new();
         }
         let of = |p: usize| (reels.frames[p].len(), reels.frames[p].iter().map(|(_, f)| f.codes.len()).sum::<usize>());
-        println!("sat: the day: A#{held} frames cut, A#{failed} entries left out, A#{bytes} bytes fetched, in A#{} ms, A#{cut_ms} of them the map and the frames' cut; held now A#{} frames of A#{} bytes, A#{} of A#{}, A#{} of A#{}{}", began.elapsed().as_millis(), of(0).0, of(0).1, of(1).0, of(1).1, of(2).0, of(2).1, if given_up { "; given up for another job" } else { "" });
+        println!("sat: the day: A#{held} frames cut, A#{failed} entries left out, A#{bytes} bytes had, in A#{} ms, A#{cut_ms} of them the map and the frames' cut; held now A#{} frames of A#{} bytes, A#{} of A#{}, A#{} of A#{}{}", began.elapsed().as_millis(), of(0).0, of(0).1, of(1).0, of(1).1, of(2).0, of(2).1, if given_up { "; given up for another look" } else { "" });
+        println!("sat: the vault: {}", kept::tally());
     }
 }
 
@@ -402,6 +411,7 @@ pub fn main() {
     } else {
         println!("sat: no rights' bell from this kernel: a right given at a tap relaunches the puck");
     }
+    kept::start(domain);
     rt::place::start(0, domain, Some(S_GPS));
     let Some(mut glyphs) = ferros_glyphs::Glyphs::with_arena(ferros_glyphs::FONT, 1 << 16) else {
         println!("sat: ferros's face does not load");
@@ -576,7 +586,7 @@ pub fn main() {
         let per = &pers[which as usize];
         // The view as it is now: a fetch takes seconds and the circle may have moved.
         let v = rt::view();
-        // The day wanted: all three pictures about this place at the depth the still was drawn at, the shown one first. Another place or depth is another job, and the frames of the last go.
+        // The day wanted: the shown picture's about this place at the depth the still was drawn at. Another place or depth is another job, and the frames of the last go.
         if let Some(h) = &per.held {
             let mut reels = REELS.lock().unwrap();
             let mut moved = !reels.on || reels.first != which;

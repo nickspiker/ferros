@@ -103,7 +103,30 @@ pub fn block_name(hash: &[u8; 32]) -> String {
     format!("{hex}.vsf")
 }
 
+/// What a fetch asks a source for: a face's spans, or a block by the BLAKE3 of its document.
+/// A source that is a server spells it as a path (`path`); one that keeps what it fetched (the puck's `kept`) finds a block by the hash itself.
+pub enum Want<'a> {
+    List { bird: usize, face: usize, picture: Picture },
+    Block(&'a [u8; 32]),
+}
+
+impl Want<'_> {
+    /// Where a server holds it, under its root: `spans/` and the list's name, or `blocks/` and the block's.
+    pub fn path(&self) -> String {
+        match self {
+            Want::List { bird, face, picture } => format!("spans/{}", list_name(*bird, *face, *picture)),
+            Want::Block(hash) => format!("blocks/{}", block_name(hash)),
+        }
+    }
+}
+
+/// A span's or a scan's start as Eagle seconds.
+pub fn seconds(start: &VsfType) -> f64 {
+    vsf::EagleTime::new_from_vsf(start.clone()).to_seconds_f64()
+}
+
 /// One span of a face's day: its start (Eagle time, the VSF value as held) and each cell that has a block for it, with the BLAKE3 of that block's document.
+#[derive(PartialEq)]
 pub struct Span {
     pub start: VsfType,
     pub cells: Vec<(CellKey, [u8; 32])>,
@@ -111,6 +134,7 @@ pub struct Span {
 
 /// A face's day as spans, oldest first: every block a server holds of one bird, face and picture.
 /// Its address under a server's `spans/` is the list's own name (`list_name`).
+#[derive(PartialEq)]
 pub struct Spans {
     pub spans: Vec<Span>,
 }
@@ -119,6 +143,12 @@ impl Spans {
     /// The spans from their document, checked to be the ones asked for; None for anything else.
     /// The values are told by their types: a time opens a span, and each cell after it is a depth, then a world cell, then a hash; an entry short of one of them, or a cell before any time, refuses the whole.
     pub fn parse(doc: &[u8], bird: usize, face: usize, picture: Picture) -> Option<Spans> {
+        let (b, f, p, spans) = Spans::read(doc)?;
+        (b == bird && f == face && p == picture).then_some(spans)
+    }
+
+    /// The spans from their document with the bird, face and picture it says it is of: what a keeper of several faces' spans reads each back by.
+    pub fn read(doc: &[u8]) -> Option<(usize, usize, Picture, Spans)> {
         let fields = mahere_tiles::section_fields(doc, "sat_spans")?;
         let number = |n: &str| match fields.get(n)?.first()? {
             VsfType::u(v, _) => Some(*v),
@@ -126,9 +156,7 @@ impl Spans {
             VsfType::u4(v) => Some(*v as usize),
             _ => None,
         };
-        if number("bird")? != bird || number("face")? != face || number("picture")? != picture as usize {
-            return None;
-        }
+        let (bird, face, picture) = (number("bird")?, number("face")?, Picture::from_number(number("picture")?)?);
         let mut spans: Vec<Span> = Vec::new();
         let mut values = fields.get("spans")?.iter();
         while let Some(first) = values.next() {
@@ -149,7 +177,35 @@ impl Spans {
             }
             spans.last_mut()?.cells.push((CellKey { depth, prefix: cell.raw() >> (60 - 2 * depth as u32) }, hash.as_slice().try_into().ok()?));
         }
-        Some(Spans { spans })
+        Some((bird, face, picture, Spans { spans }))
+    }
+
+    /// The spans as their document, the one `read` reads: section `sat_spans`, its bird, face and picture, and `spans`, each span's start then its cells, a depth, a world cell and a hash each.
+    /// The baker's (tools/sat-bake) and a keeper's (the puck's `kept`) are this one writer's.
+    pub fn document(&self, bird: usize, face: usize, picture: Picture) -> Option<Vec<u8>> {
+        let mut values: Vec<VsfType> = Vec::new();
+        for span in &self.spans {
+            values.push(span.start.clone());
+            for (key, hash) in &span.cells {
+                values.extend([VsfType::u(key.depth as usize, false), VsfType::wm(vsf::types::WorldCell::from_raw(key.raw())), VsfType::hb(hash.to_vec())]);
+            }
+        }
+        let mut s = vsf::VsfSection::new("sat_spans");
+        s.add_field("bird", VsfType::u(bird, false));
+        s.add_field("face", VsfType::u(face, false));
+        s.add_field("picture", VsfType::u(picture as usize, false));
+        s.add_field_multi("spans", values);
+        vsf::VsfBuilder::new().add_section_direct(s).build().ok()
+    }
+
+    /// These spans, a server's as they are now, with what was kept of the same face from before it: the kept spans older than the server's oldest go in front, and every kept span inside the server's own range gives way to the server's word for that time.
+    /// So a filling span's scans, kept one entry each, go when the server names the closed span in their place, and a server that baked its day again replaces what was kept of it.
+    /// A server that names nothing leaves the kept spans as they were.
+    pub fn after(self, kept: Spans) -> Spans {
+        let Some(oldest) = self.spans.first().map(|s| seconds(&s.start)) else { return kept };
+        let mut spans: Vec<Span> = kept.spans.into_iter().filter(|s| seconds(&s.start) < oldest).collect();
+        spans.extend(self.spans);
+        Spans { spans }
     }
 }
 
@@ -167,11 +223,11 @@ impl Blocks {
     }
 
     /// A face's spans, fetched the first time they are asked for; a face whose spans could not be had stays without.
-    fn face(&mut self, face: usize, get: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Option<&Spans> {
+    fn face(&mut self, face: usize, get: &mut dyn FnMut(&Want) -> Option<Vec<u8>>) -> Option<&Spans> {
         let at = match self.faces.iter().position(|(f, _)| *f == face) {
             Some(at) => at,
             None => {
-                let spans = get(&format!("spans/{}", list_name(self.bird.number, face, self.picture))).and_then(|d| Spans::parse(&d, self.bird.number, face, self.picture));
+                let spans = get(&Want::List { bird: self.bird.number, face, picture: self.picture }).and_then(|d| Spans::parse(&d, self.bird.number, face, self.picture));
                 self.faces.push((face, spans));
                 self.faces.len() - 1
             }
@@ -180,7 +236,7 @@ impl Blocks {
     }
 
     /// The starts of the spans of the face the view's middle is on, oldest first.
-    pub fn starts(&mut self, view: &View, get: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Vec<VsfType> {
+    pub fn starts(&mut self, view: &View, get: &mut dyn FnMut(&Want) -> Option<Vec<u8>>) -> Vec<VsfType> {
         self.face(face_for(view.lat, view.lon), get).map_or(Vec::new(), |s| s.spans.iter().map(|s| s.start.clone()).collect())
     }
 }
@@ -198,10 +254,10 @@ pub struct Spanned {
 
 /// Everything a square of `px` pixels needs of one span of the day, the one that began at `start`: each cell's block fetched by its hash, checked against it and decoded (`block::parse`), and the cells sorted into their scans.
 /// The depth is picked as `gather` picks it, from the deepest cell the span names. A scan is given only when every block fetched holds it, so every frame of a span is whole or absent.
-pub fn gather_span(view: &View, px: usize, start: &VsfType, blocks: &mut Blocks, mut get: impl FnMut(&str) -> Option<Vec<u8>>, mut progress: impl FnMut(usize, usize)) -> Result<Spanned, Refused> {
+pub fn gather_span(view: &View, px: usize, start: &VsfType, blocks: &mut Blocks, mut get: impl FnMut(&Want) -> Option<Vec<u8>>, mut progress: impl FnMut(usize, usize)) -> Result<Spanned, Refused> {
     let (bird, picture) = (blocks.bird, blocks.picture);
-    let get: &mut dyn FnMut(&str) -> Option<Vec<u8>> = &mut get;
-    let cells_of = |blocks: &mut Blocks, face: usize, get: &mut dyn FnMut(&str) -> Option<Vec<u8>>| blocks.face(face, get).and_then(|s| s.spans.iter().find(|s| s.start == *start)).map(|s| s.cells.clone());
+    let get: &mut dyn FnMut(&Want) -> Option<Vec<u8>> = &mut get;
+    let cells_of = |blocks: &mut Blocks, face: usize, get: &mut dyn FnMut(&Want) -> Option<Vec<u8>>| blocks.face(face, get).and_then(|s| s.spans.iter().find(|s| s.start == *start)).map(|s| s.cells.clone());
     let middle = face_for(view.lat, view.lon);
     let mut named = cells_of(blocks, middle, get).ok_or(Refused::NoList)?;
     let deepest = named.iter().map(|(k, _)| k.depth).fold(0, |a, d| if d > a { d } else { a });
@@ -217,7 +273,7 @@ pub fn gather_span(view: &View, px: usize, start: &VsfType, blocks: &mut Blocks,
     let mut held: Vec<block::Block> = Vec::new();
     for (key, hash) in &wanted {
         out.wanted += 1;
-        match get(&format!("blocks/{}", block_name(hash))).filter(|b| blake3::hash(b).as_bytes() == hash).and_then(|b| block::parse(&b, bird.number, picture, *key)) {
+        match get(&Want::Block(hash)).filter(|b| blake3::hash(b).as_bytes() == hash).and_then(|b| block::parse(&b, bird.number, picture, *key)) {
             Some(b) => held.push(b),
             None => out.failed += 1,
         }
@@ -519,9 +575,9 @@ impl Frame {
     }
 }
 
-/// The fetch a puck and the host's tool share: a GET of `base`/path thru Mahere's plain HTTP client (its kept connections, its one dial a platform), the body of a 200 or nothing.
-pub fn source(base: &str) -> impl FnMut(&str) -> Option<Vec<u8>> + '_ {
-    move |path| match mahere_engine::plain_http::get(&format!("{base}/{path}"), None) {
+/// The fetch a puck and the host's tool share: a GET of `base` and the want's path thru Mahere's plain HTTP client (its kept connections, its one dial a platform), the body of a 200 or nothing.
+pub fn source(base: &str) -> impl FnMut(&Want) -> Option<Vec<u8>> + '_ {
+    move |want| match mahere_engine::plain_http::get(&format!("{base}/{}", want.path()), None) {
         Ok(got) if got.status == 200 => Some(got.body),
         _ => None,
     }
@@ -648,6 +704,25 @@ mod tests {
 
     /// A tap goes round the three pictures, and a number that names none is none.
     #[test]
+    fn kept_spans_stand_before_the_server_s() {
+        let at = |s: f64| VsfType::e(vsf::EagleTime::from_seconds_f64(s).et_type().clone());
+        let cell = |n: u8| (CellKey { depth: 2, prefix: n as u64 }, [n; 32]);
+        let spans = |v: &[(f64, u8)]| Spans { spans: v.iter().map(|&(s, n)| Span { start: at(s), cells: vec![cell(n)] }).collect() };
+        // Kept: two old spans, and two scans of a span the server now names closed.
+        let kept = spans(&[(1000., 1), (8200., 2), (15400., 3), (16000., 4)]);
+        let server = spans(&[(15400., 5), (22600., 6)]);
+        let doc = server.after(kept).document(18, 7, Picture::Emitted).unwrap();
+        let (bird, face, picture, got) = Spans::read(&doc).unwrap();
+        assert_eq!((bird, face, picture), (18, 7, Picture::Emitted));
+        assert!(Spans::parse(&doc, 18, 7, Picture::Daylight).is_none());
+        let seen: Vec<(f64, u8)> = got.spans.iter().map(|s| (seconds(&s.start), s.cells[0].1[0])).collect();
+        assert_eq!(seen, vec![(1000., 1), (8200., 2), (15400., 5), (22600., 6)]);
+        assert_eq!(got.spans[0].cells[0].0, CellKey { depth: 2, prefix: 1 });
+        // A server with nothing leaves what was kept.
+        assert_eq!(Spans { spans: Vec::new() }.after(spans(&[(1000., 1)])).spans.len(), 1);
+    }
+
+    #[test]
     fn pictures_go_round() {
         assert_eq!(Picture::Daylight.next().next().next(), Picture::Daylight);
         assert_eq!(Picture::from_number(2), Some(Picture::Crossover));
@@ -688,11 +763,11 @@ pub struct Gathered {
     pub failed: usize,
 }
 
-/// Everything a square of `px` pixels needs of one picture as it is now, fetched: `get(path)` gives the bytes at a path under the server's root (`spans/...`, `blocks/...`) or None.
+/// Everything a square of `px` pixels needs of one picture as it is now, fetched: `get(want)` gives the bytes of a face's spans or of a block (`Want`), or None.
 /// The newest entry of the face's spans is gathered as any other (`gather_span`) and its newest scan given: while a span fills that entry is one scan, so the fetch is a picture a cell.
 /// `unless`: the start of the entry the caller holds for this same view; spans whose newest entry is that one end the fetch there (`Refused::Same`), at the cost of the one document.
 /// `progress(done, of)`: how many of the blocks the square needs have been asked for, said once the spans are read (0) and after each block, had or not.
-pub fn gather(view: &View, picture: Picture, px: usize, unless: Option<&VsfType>, mut get: impl FnMut(&str) -> Option<Vec<u8>>, progress: impl FnMut(usize, usize)) -> Result<Gathered, Refused> {
+pub fn gather(view: &View, picture: Picture, px: usize, unless: Option<&VsfType>, mut get: impl FnMut(&Want) -> Option<Vec<u8>>, progress: impl FnMut(usize, usize)) -> Result<Gathered, Refused> {
     let bird = bird_for(view.lat, view.lon).ok_or(Refused::OutOfCoverage)?;
     let mut blocks = Blocks { bird, picture, faces: Vec::new() };
     let start = blocks.starts(view, &mut get).pop().ok_or(Refused::NoList)?;
