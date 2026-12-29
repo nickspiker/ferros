@@ -9416,6 +9416,10 @@ fn el0_trap(f: &mut Frame) -> u64 {
                 objects.push((Object::Endpoint(endpoint(b"audio")), RIGHT_SEND));
                 // And the microphones', the slot after the audio service's (2026-11-26): the Developer page's microphone test, behind the mic right since the capture ops moved to `mic`.
                 objects.push((Object::Endpoint(endpoint(b"mic")), RIGHT_SEND));
+                // And the GPU, the two slots after the microphones' (2026-12-29, the map's key pictures on a kist's card; owner: "I'd pull the CPU version and implement the GPU straight"): the `gpu` endpoint's send right and a block of its own, as the attest screen and every kist hold theirs (`NewRegion`).
+                // The same reasons as the torch's: init's page is full, so init cannot name a block to pass on.
+                objects.push((Object::Endpoint(endpoint(b"gpu")), RIGHT_SEND));
+                objects.push((Object::NewRegion(BLOCK_LEAST_LOG), RIGHT_SEND | RIGHT_RECV));
             }
             // The server of `fgtw`, the identity service, gets the receive right on `facets` the same way, as the slot after its last (docs/FACETS.md, 2026-11-13): init's page is full, and the facets are its to serve, to every kist the person granted be you or people.
             if !bad && objects.iter().any(|o| matches!(o, (Object::Endpoint(e), r) if *e == endpoint(b"fgtw") && r & RIGHT_RECV != 0)) {
