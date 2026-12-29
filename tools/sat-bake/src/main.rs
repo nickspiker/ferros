@@ -305,8 +305,8 @@ fn read_bands(bird: &str, start: Option<&str>, numbers: &[u8], radiance: bool) -
 fn range(args: &[String]) {
     let bird = arg(args, "--bird").unwrap_or_else(|| die("--bird 18, 19 or h9"));
     let typed = arg(args, "--bands").unwrap_or_else(|| die("--bands N,N,..."));
-    // Each as `mix` reads a channel's value (`channel`), with ends that are not used here.
-    let wanted: Vec<(&str, Channel)> = typed.split(',').map(|b| (b, channel(&format!("{b}:0:1")))).collect();
+    // Each as `mix` reads a channel's value (`channel`), with ends that are not used here; or a whole channel as typed (VALUE:DARK:BRIGHT and on), whose mean light over the scans is then said too, what a gain is worked out from.
+    let wanted: Vec<(&str, Channel)> = typed.split(',').map(|b| (b, if b.contains(':') { channel(b) } else { channel(&format!("{b}:0:1")) })).collect();
     let mut numbers: Vec<u8> = wanted.iter().flat_map(|(_, c)| c.terms.iter().flat_map(Term::bands)).collect();
     numbers.sort();
     numbers.dedup();
@@ -369,6 +369,12 @@ fn range(args: &[String]) {
             }
         }
         println!("{name}: {total} samples, {out} outside the table; least {:.2}, most {:.2}; a ten-thousandth below {:.2} and above {:.2}; a thousandth below {:.2} and above {:.2}; a hundredth below {:.2} and above {:.2}; middle {:.2}; mean {:.4}, between the ten-thousandths {:.4}", below(0.), below(1. - 0.5 / total as f64), below(1e-4), below(1. - 1e-4), below(1e-3), below(1. - 1e-3), below(1e-2), below(1. - 1e-2), below(0.5), sum / (total + out) as f64, s / n as f64);
+        // A typed channel's mean light, from the same table between the same tails: each step's light at its middle.
+        if name.contains(':') {
+            let ch = &wanted.iter().find(|(n, _)| n == name).unwrap().1;
+            let light: f64 = count.iter().enumerate().map(|(i, &c)| (i as f64 / 100. + LOW as f64, c)).filter(|(v, _)| *v >= lo && *v <= hi).map(|(v, c)| c as f64 * ch.light((v + 0.005) as f32) as f64).sum();
+            println!("{name}: mean light {:.5}", light / n as f64);
+        }
     }
 }
 
