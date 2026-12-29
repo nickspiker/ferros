@@ -138,6 +138,12 @@ fn where_is(input: &[u8]) -> i32 {
     let of = (input[0] & 2 != 0).then(|| u64::from_le_bytes(input[65..73].try_into().unwrap()));
     let bundle = (input.len() > 73).then(|| &input[73..]);
     let mut failed = 0;
+    // Before the two asks, the last address of the set as kept is named as the one that answered, so the asks after show it first.
+    if let Ok(a) = service::ask(FGTW_SLOT, &service, &label, of, bundle, &[], false) {
+        if let Some(last) = a.written.last() {
+            service::answered(FGTW_SLOT, &service, &label, of, bundle, &a, last);
+        }
+    }
     for anew in [false, true] {
         let t = Instant::now();
         match service::ask(FGTW_SLOT, &service, &label, of, bundle, &[], anew) {
