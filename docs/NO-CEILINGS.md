@@ -85,6 +85,12 @@ The proposal, three steps, each on its own:
 1. **Each program's stacks measured, and the gate keeps them so.** The tool written for the map's fault (objdump of the image, every function's frame, the deepest chain of direct calls from each thread's entry) run over every payload at build, in Rust under tools/, failing the build when a chain is past its stack less the guard. Calls thru a pointer are outside the sum, which is why step 0 comes first.
 2. **Step 6 itself**, the kernel's: reaches for a no_std payload's threads too, `thread_spawn` taking no array, and every `*_STACK` static deleted. This is where the fixed sizes end.
 
+What the guard op holds step 0 to (read from process.rs and cachemap.rs by the ferros session, 2026-12-29):
+- The page is refused when it is already guarded, so a stack array used again after its thread ended keeps its guard and `thread_spawn` takes that refusal as done. Nothing unguards at a thread's end.
+- The op is refused whole where the kernel does not run VHE and in the page build, which has no such tables: the stack then runs unguarded, as today.
+- Only the thread's own stores fault. The kernel's own copy into a buffer that lies on a guard page still lands, so a guard is no wall against a syscall's answer.
+- The array's base is not page-aligned, so a stack's usable bottom moves up by as much as 8190 bytes: the gate of step 1 takes each array's own figure, not a flat page.
+
 Measured so far (direct calls, the images of 2026-12-29): the map's stower 24352 bytes against 2^14 (fixed, 2^16 now), every other map thread under its stack; the display's deepest are its console worker (73920 of 2^18), a publish worker (26000 of 2^15, 6.8 KiB to spare) and the wallpaper loader (19792 of 2^18).
 
 For the owner: whether step 0 goes in now (it touches every payload's threads at once, so it goes on a device as one build and is watched for a fault at a guard, each of which is a stack that was already overrunning or within a page of it); and whether step 6 moves up the order of "Steps" below.
