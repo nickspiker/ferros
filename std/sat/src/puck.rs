@@ -477,6 +477,8 @@ pub fn main() {
     }
     // A view but for its count, which moves with every shown frame and changes nothing drawn.
     let still = |v: rt::View| rt::View { count: 0, ..v };
+    // A tap not yet answered on the glass, with when it was seen and whether its first pass has been told (the owner, 2026-12-30: "it doesn't immediately go to the muted grey screen, there's a 1-2 second lag"): a measure, told on the console, of what the glass got after a tap and when.
+    let mut tap_at: Option<(std::time::Instant, bool)> = None;
     loop {
         let seen = rt::bell();
         let v = rt::view();
@@ -500,6 +502,7 @@ pub fn main() {
                 let saved = keep(domain, which);
                 println!("sat: tapped to the {which:?} picture{}", if saved { "" } else { ", which the store did not keep" });
                 dirty = true;
+                tap_at = Some((std::time::Instant::now(), false));
             }
         }
         if !v.shown || v.d == 0 {
@@ -714,6 +717,9 @@ pub fn main() {
                     drawn = Some(still(v));
                     dirty = false;
                     shown = true;
+                    if let Some((at, _)) = tap_at.take() {
+                        println!("sat: A#{} ms from the tap to a scan of the {which:?} loop on the glass", at.elapsed().as_millis());
+                    }
                 }
                 // Said when the scans held or the panel frames each is on for change, with what the draws since took.
                 if !first && pl.told != (frames.len(), each) {
@@ -756,10 +762,23 @@ pub fn main() {
                 if status != 0 {
                     println!("sat: the display answered its square with status A#{status}");
                 }
+                if let Some((at, _)) = tap_at.take() {
+                    let what = match (&per.held, pie, per.says) {
+                        (Some(_), _, _) => "its still",
+                        (None, Some(_), _) => "the picture before in the loading look",
+                        _ => "words",
+                    };
+                    println!("sat: A#{} ms from the tap to {what} on the glass", at.elapsed().as_millis());
+                }
                 drawn = Some(still(v));
                 dirty = false;
                 shown = true;
             }
+        }
+        // A tap whose first pass put nothing new on the glass: told once, with what stood in the way.
+        if let Some((at, false)) = tap_at {
+            tap_at = Some((at, true));
+            println!("sat: A#{} ms after the tap nothing new is on the glass: the fetcher has {busy:?}, the {which:?} still {}, A#{} scans of its loop, the glass has {glass:?}", at.elapsed().as_millis(), if per.held.is_some() { "held" } else { "not held" }, frames.len());
         }
         // Until the view changes, the place does, or the next fetch is due.
         rt::wait_ticks(seen, wake);
