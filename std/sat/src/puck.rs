@@ -113,6 +113,9 @@ struct Per {
     says: Option<[&'static str; 2]>,
 }
 
+/// A depth deeper than any bake's, to compare two sides' own depths unbounded: the lattice's 30 levels.
+const FINEST: u8 = 30;
+
 /// The domain key the shown picture is kept under.
 const KEY: &[u8] = b"picture";
 
@@ -650,6 +653,14 @@ pub fn main() {
             (Some(_), Some(_)) if !given(S_UDP) => {}
             (Some(_), Some((lat, lon))) => {
                 let view = widest(lat, lon);
+                // The side held on to is let go once the circle is two depths or more shallower than it: one depth is a circle centred and let go again (1510 and 1344 pixels on the Pro, either side of a depth's edge), which must not fetch twice; more is a circle that was made large for a look and is small again.
+                // Read on the Pro, 2026-12-30: with the side kept across starts and never let go, a start at 1344 pixels drew at the bake's deepest, 149 cells a still where its own depth has 15, 17 s to fetch and 7 s to paint, and each frame of its day sixteen times the bytes.
+                // The depths compared are the view's own for each side, before the bake's deepest bounds them (`FINEST`, deeper than any bake).
+                if let (Some(view), Some((at, px))) = (view.as_ref(), deep) {
+                    if at == (lat, lon) && view.depth(px, FINEST) > view.depth(v.d as usize, FINEST) + 1 {
+                        deep = None;
+                    }
+                }
                 // WHY the larger of the two: it is the choice itself (the deepest depth asked for here so far), no bound on either.
                 let d = deep.filter(|(at, _)| *at == (lat, lon)).map_or(v.d as usize, |(_, px)| px.max(v.d as usize));
                 // Held for this place at the depth this size wants: the same scan costs one spans document.
