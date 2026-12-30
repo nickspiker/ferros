@@ -496,6 +496,20 @@ pub fn main() {
     let still = |v: rt::View| rt::View { count: 0, ..v };
     // A tap not yet answered on the glass, with when it was seen and whether its first pass has been told (the owner, 2026-12-30: "it doesn't immediately go to the muted grey screen, there's a 1-2 second lag"): a measure, told on the console, of what the glass got after a tap and when.
     let mut tap_at: Option<(std::time::Instant, bool)> = None;
+    // The picture a tap landed on is kept by a thread of its own, in the taps' order, the last of several waiting alone written.
+    // Until 2026-12-30 the loop wrote it before it drew: read on the Pro that day, the one tap made while the day's blocks were being written to the vault was heard 532 ms after the finger lifted, the two made with the vault quiet 17 ms and 24 ms after.
+    let (keeps, to_keep) = std::sync::mpsc::channel::<Picture>();
+    let keeper = std::thread::Builder::new().name("sat-keep".into()).spawn(move || {
+        while let Ok(first) = to_keep.recv() {
+            let picture = to_keep.try_iter().last().unwrap_or(first);
+            let began = std::time::Instant::now();
+            let saved = keep(domain, picture);
+            println!("sat: the {picture:?} picture {} in A#{} ms", if saved { "kept as the one shown" } else { "not kept by the store" }, began.elapsed().as_millis());
+        }
+    });
+    if keeper.is_err() {
+        println!("sat: no thread to keep the shown picture: a start comes back to the last one kept");
+    }
     loop {
         let seen = rt::bell();
         let v = rt::view();
@@ -516,8 +530,9 @@ pub fn main() {
                 for _ in 0..tapped {
                     which = which.next();
                 }
-                let saved = keep(domain, which);
-                println!("sat: tapped to the {which:?} picture{}", if saved { "" } else { ", which the store did not keep" });
+                // The keeper is gone only if its thread could not be made, said at the start.
+                let _ = keeps.send(which);
+                println!("sat: tapped to the {which:?} picture");
                 dirty = true;
                 tap_at = Some((std::time::Instant::now(), false));
             }
