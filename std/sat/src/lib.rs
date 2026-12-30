@@ -252,6 +252,9 @@ pub struct Spanned {
     pub failed: usize,
 }
 
+/// How many blocks of a span are decoded at once: 2^2, each on a thread of its own for the span's length.
+const DECODES: usize = 1 << 2;
+
 /// Everything a square of `px` pixels needs of one span of the day, the one that began at `start`: each cell's block fetched by its hash, checked against it and decoded (`block::parse`), and the cells sorted into their scans.
 /// The depth is picked as `gather` picks it, from the deepest cell the span names. A scan is given only when every block fetched holds it, so every frame of a span is whole or absent.
 pub fn gather_span(view: &View, px: usize, start: &VsfType, blocks: &mut Blocks, mut get: impl FnMut(&Want) -> Option<Vec<u8>>, mut progress: impl FnMut(usize, usize)) -> Result<Spanned, Refused> {
@@ -260,14 +263,38 @@ pub fn gather_span(view: &View, px: usize, start: &VsfType, blocks: &mut Blocks,
     let (depth, deepest, wanted) = span_wanted(view, px, start, blocks, get)?;
     let mut out = Spanned { depth, deepest, scans: Vec::new(), wanted: 0, failed: 0 };
     progress(0, wanted.len());
+    // Each block's document first, one after another (the caller's `get` is one fetch at a time), then the decodes several at once: a block's decode is its own, of its bytes alone.
+    // Read on the Pro, 2026-12-30, a day of 16 entries all held in the vault: 1.4 s in the vault's reads and 29.75 s in the gathers, so the wait for a day was its decodes, one after another on one thread.
+    let docs: Vec<Option<Vec<u8>>> = wanted
+        .iter()
+        .map(|(_, hash)| {
+            out.wanted += 1;
+            let doc = get(&Want::Block(hash)).filter(|b| blake3::hash(b).as_bytes() == hash);
+            progress(out.wanted, wanted.len());
+            doc
+        })
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parsed: Vec<std::sync::Mutex<Option<block::Block>>> = docs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        // WHY the lesser: no more threads than blocks to decode.
+        for _ in 0..DECODES.min(docs.len()) {
+            s.spawn(|| loop {
+                // Each thread takes the next block nobody has taken, until none is left.
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                // WHY the `get`: the count runs past the end once for each thread, which is how each learns there is none left.
+                let Some(doc) = docs.get(i) else { break };
+                let block = doc.as_ref().and_then(|b| block::parse(b, bird.number, picture, wanted[i].0));
+                *parsed[i].lock().unwrap() = block;
+            });
+        }
+    });
     let mut held: Vec<block::Block> = Vec::new();
-    for (key, hash) in &wanted {
-        out.wanted += 1;
-        match get(&Want::Block(hash)).filter(|b| blake3::hash(b).as_bytes() == hash).and_then(|b| block::parse(&b, bird.number, picture, *key)) {
+    for slot in parsed {
+        match slot.into_inner().unwrap() {
             Some(b) => held.push(b),
             None => out.failed += 1,
         }
-        progress(out.wanted, wanted.len());
     }
     // The first block's scans, in its order, each kept when every other block holds a scan of the same start.
     let Some((first, rest)) = held.split_first_mut() else { return Ok(out) };
