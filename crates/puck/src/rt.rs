@@ -3,6 +3,7 @@
 //! The shape of every puck: while its circle is on the glass, build its face's list from its engine at now, draw it into its square at the size and turn the display asked for (`show`), hand the square over; then sleep in one wait until the earliest of its content's own next deadline, the next moment its time-anchored ops move half a pixel, and a change of its circle's view (`View`), never on an interval.
 //! The view comes from a held WATCH on the display (a thread of its own, `watch`): the display answers it when the circle is shown or hidden, changes size or turns, when a tap passes thru to it or a finger drags on it while it is centred, and, for a puck that asked for them, at every frame the deck shows.
 //! A puck whose circle is not on the glass draws nothing.
+//! While no fix comes the place is the device's last fix, from the GPS driver (`gps_fix_or_last`, 2026-12-29), at that fix's own time.
 //! The place: a GPS fix taken only when the person granted GPS (a claim, released at the first fix or after `FIX_GIVE_UP_S`), rounded to its coarse cell (ferros_weather's grid) before it is kept, and kept in the puck's own vault domain as a VSF document; the finer fix never leaves the process's memory.
 
 use crate::{call, OSC};
@@ -521,6 +522,14 @@ pub const FIX_GIVE_UP_S: u64 = 1 << 7;
 
 /// A GPS fix (latitude, longitude in radians, its error in metres) through the `gps` right in `gps_slot`: claimed, the driver's own doorbell held (its op 3 WATCH, answered as its fixes and messages move, about once a second while it tracks), its FIX read at each ring, released at the first valid fix or after `FIX_GIVE_UP_S`. None when refused (not granted, nobody present, GPS off) or nothing came.
 pub fn gps_fix(grants: u64, gps_slot: u64) -> Option<(f64, f64, u32)> {
+    gps_fix_or_last(grants, gps_slot, |_, _, _| {})
+}
+
+/// [`gps_fix`], and while no fix has come, the last fix the device has (the driver's op 5 LAST, 2026-12-29: this run's latest, else the one kept from an earlier run) handed to `last` once, as latitude and longitude in degrees and when that fix was (Eagle oscillations; 0 when the driver kept no time for it).
+/// The owner, 2026-12-29: "Can we implement the network location and all that so we don't just fail to nothing for ... satellite and weather and tides and" "calendar"; and 2026-11-11: "tides, weather, etc. can just use last cached location". Indoors the chip gives no fix for hours, and a puck stowed fresh has no kept place of its own.
+/// Asked once the driver answers FIX with no valid fix (it is past its replay then, and LAST answers); the wait for a live fix goes on after it.
+pub fn gps_fix_or_last(grants: u64, gps_slot: u64, mut last: impl FnMut(f64, f64, i64)) -> Option<(f64, f64, u32)> {
+    let mut last_asked = false;
     let proof = cap(grants, gps_slot);
     if !ferros_sys::claim::claim(ferros_sys::claim::GPS, proof) {
         return None;
@@ -536,6 +545,15 @@ pub fn gps_fix(grants: u64, gps_slot: u64) -> Option<(f64, f64, u32)> {
             let (lat, lon) = (deg(9), deg(13));
             got = Some((lat.to_radians(), lon.to_radians(), u32::from_le_bytes(f[21..25].try_into().unwrap())));
             break;
+        }
+        if n != ferros_sys::ERR && !last_asked {
+            last_asked = true;
+            let mut l = [0u8; 17];
+            // WHY the length test: the reply is the driver's; one from before op 5 answers nothing of this shape, and then there is no last fix to hand on.
+            if ferros_sys::call_live(proof, &[5], &mut l) == 17 && l[0] == 1 {
+                let deg = |at: usize| i32::from_le_bytes(l[at..at + 4].try_into().unwrap()) as f64 / (1u64 << 23) as f64;
+                last(deg(1), deg(5), i64::from_le_bytes(l[9..17].try_into().unwrap()));
+            }
         }
         // The driver's doorbell (a driver still replaying its session answers ERR at once: a breath, then ask again, bounded by the give-up).
         let mut w = [0u8; 5];
@@ -616,7 +634,18 @@ pub mod place {
             };
             let age_ok = fine_ok && current().is_some_and(|(_, when)| super::eagle_now().is_some_and(|now| now - when < STALE_S * crate::OSC));
             if v.shown && !age_ok {
-                if let Some((lat, lon, _err)) = super::gps_fix(grants, gps) {
+                // While no fix comes, the device's last fix is this puck's place when it has none, or an older one (`gps_fix_or_last`), kept at that fix's own time: the place is then as stale as it is, and the wait for a live fix goes on.
+                let had = current().map(|(_, when)| when);
+                let from_last = |lat: f64, lon: f64, when: i64| {
+                    if had.is_none_or(|w| when > w) {
+                        if let Some(cell) = Cell::of(lat, lon, depth()) {
+                            set(cell, when);
+                            keep(domain, cell, when);
+                            super::ring();
+                        }
+                    }
+                };
+                if let Some((lat, lon, _err)) = super::gps_fix_or_last(grants, gps, from_last) {
                     if let (Some(cell), Some(now)) = (Cell::of(lat.to_degrees(), lon.to_degrees(), depth()), super::eagle_now()) {
                         set(cell, now);
                         keep(domain, cell, now);

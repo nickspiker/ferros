@@ -6,6 +6,8 @@ Not built: the place service, the passive right, the refresh policy, any cell ta
 
 The owner, 2026-11-11: "Location permissions request, not sure if it looks the same to the user but tides, weather, etc. can just use last cached location, unless something is actively using it. Still a permission but passive? and maybe we at least lock once an hour? and can we use cellular for rough position without doing a full 2 minute bringup and almanac construction?"
 
+**A puck with no fix takes the device's last one (2026-12-29).** The owner: "Can we implement the network location and all that so we don't just fail to nothing for ... satellite and weather and tides and" "calendar". The network place is not built; this step needs none of it. The GPS driver serves the last fix there is (its op 5 LAST: this run's latest, else the one kept from an earlier run, with its time), and a puck's placer (ferros_puck `gps_fix_or_last`, `place`) asks it once per try, when the driver has answered with no valid fix: the puck's place becomes that fix's cell, at the person's chosen coarseness, when the puck has no place or an older one, kept at the fix's own time so its age is honest, and the wait for a live fix goes on. Under the same `gps` right and claim as a fix; a person who did not grant GPS to the puck gets no place from it. Every puck that takes a place does so thru the one placer (Tide, Weather, Sun, Moon, Calendar, Compass, Satellite). Built (payloads/pucks, std/sat); not run on a device.
+
 ## The short of it
 
 - **Two rights.** `place`, passive: the last place the device knew, with its age, its accuracy and where it came from; reading it never turns a radio on. `gps`, active: today's right, a claim that runs the GPS (GPS.md "Location is the person's").
