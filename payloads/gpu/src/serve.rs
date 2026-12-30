@@ -547,6 +547,9 @@ fn append(s: &Svc, sl: &mut Slot, k: usize, words: &[u64]) {
     unsafe { core::arch::asm!("dmb osh") };
     sl.insert = end;
     wr64(sl.mem.uio, end as u64);
+    // The insert is a store to Normal non-cacheable memory and the doorbell a store to Device memory: the two are not ordered for the firmware without a barrier between them (Linux's writel puts one before every register write for this).
+    // Without it the ring could reach the firmware before the insert, which then found the stream at its end and called the group idle with a job in it (husky, 2026-12-30: two guards in 190 s, each job run at once by a second ring).
+    unsafe { core::arch::asm!("dmb osh") };
     s.g.doorbell(k + 1);
 }
 
