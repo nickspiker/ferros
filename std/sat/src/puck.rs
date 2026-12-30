@@ -16,7 +16,7 @@ use ferros_puck::rt::{self, Link};
 use ferros_puck::{call, square, theme, Colour, Writer, LIST_MAX, ONE};
 use ferros_rt::tcp::Ip;
 use crate::kept;
-use ferros_sat::{cross, gather, gather_span, pixel, source, turned, widest, Blocks, Frame, Gathered, Picture, Refused, Want};
+use ferros_sat::{cross, gather, gather_span, pixel, source, turned_rows, widest, Blocks, Frame, Gathered, Picture, Refused, Want};
 use vsf::{VsfSection, VsfType};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -48,26 +48,43 @@ fn ask(right: u64, name: &str) {
 
 /// `picture` turned into the square `px` (`n` a side) as `turned` draws it, then worn as a loading circle: where the sweep of `share` of a turn (from the picture's own top, clockwise) has not passed, the not-loaded look.
 /// A pixel is α and darkness (ferros_sat `pixel`), so the look and the mix are the darkness ones (`not_loaded_darkness`, `assemble_darkness`); a pixel of no α is left nothing.
+/// Drawn in stripes on the puck's workers, as the loop's scans are: on one thread it was the wait between a tap and the grey (the Pro, 2026-12-30, a square 1510 a side: 126 ms and 221 ms from the tap to this look on the glass, where a scan of the loop took 29 ms to 69 ms).
 fn loading(look: &ferros_glow::look::Tables, picture: &[u64], m: usize, px: &mut [u64], n: usize, turn: (f32, f32), share: f32) {
-    turned(picture, m, px, n, turn);
     let (c, s) = turn;
     let half = n as f32 * 0.5;
-    for y in 0..n {
-        for x in 0..n {
-            let p = px[y * n + x];
-            let alpha = (p >> 48) as u16;
-            if alpha == 0 {
-                continue;
+    let base = px.as_mut_ptr() as usize;
+    rt::stripes(n, &|y0, y1| {
+        // SAFETY: rows y0 to y1 of the n by n square, which `stripes` hands to one call only; no other stripe touches them, and `px` outlives `stripes`, which returns once every stripe has run.
+        let rows = unsafe { core::slice::from_raw_parts_mut((base as *mut u64).add(y0 * n), (y1 - y0) * n) };
+        turned_rows(|x, y| picture[y * m + x], m, rows, n, y0, y1, turn);
+        for y in y0..y1 {
+            for x in 0..n {
+                let p = rows[(y - y0) * n + x];
+                let alpha = (p >> 48) as u16;
+                if alpha == 0 {
+                    continue;
+                }
+                // The pixel's place in the picture's own frame: the turn undone.
+                let (sx, sy) = (x as f32 + 0.5 - half, y as f32 + 0.5 - half);
+                let (u, v) = (c * sx + s * sy, c * sy - s * sx);
+                let swept = ferros_glow::pie::cover(u, v, [share; 3]);
+                let d = [(p >> 32) as u16, (p >> 16) as u16, p as u16];
+                let d = ferros_glow::look::assemble_darkness(d, look.not_loaded_darkness(alpha, d), swept);
+                rows[(y - y0) * n + x] = (alpha as u64) << 48 | (d[0] as u64) << 32 | (d[1] as u64) << 16 | d[2] as u64;
             }
-            // The pixel's place in the picture's own frame: the turn undone.
-            let (sx, sy) = (x as f32 + 0.5 - half, y as f32 + 0.5 - half);
-            let (u, v) = (c * sx + s * sy, c * sy - s * sx);
-            let swept = ferros_glow::pie::cover(u, v, [share; 3]);
-            let d = [(p >> 32) as u16, (p >> 16) as u16, p as u16];
-            let d = ferros_glow::look::assemble_darkness(d, look.not_loaded_darkness(alpha, d), swept);
-            px[y * n + x] = (alpha as u64) << 48 | (d[0] as u64) << 32 | (d[1] as u64) << 16 | d[2] as u64;
         }
-    }
+    });
+    cross(px, n);
+}
+
+/// A still drawn into the square in stripes on the puck's workers (`turned`, a stripe a call), then the crosshairs.
+fn still_drawn(picture: &[u64], m: usize, px: &mut [u64], n: usize, turn: (f32, f32)) {
+    let base = px.as_mut_ptr() as usize;
+    rt::stripes(n, &|y0, y1| {
+        // SAFETY: as `loading`'s: each stripe has its own rows of the square and no others, and `px` outlives `stripes`.
+        let rows = unsafe { core::slice::from_raw_parts_mut((base as *mut u64).add(y0 * n), (y1 - y0) * n) };
+        turned_rows(|x, y| picture[y * m + x], m, rows, n, y0, y1, turn);
+    });
     cross(px, n);
 }
 
@@ -737,10 +754,7 @@ pub fn main() {
             let status = match (&per.held, pie, per.says) {
                 (Some(h), _, _) => {
                     glass = Some(which);
-                    rt::show_with(link, &v, |px, n, turn| {
-                        turned(&h.picture, h.m, px, n, turn);
-                        cross(px, n);
-                    })
+                    rt::show_with(link, &v, |px, n, turn| still_drawn(&h.picture, h.m, px, n, turn))
                 }
                 (None, Some(h), _) => {
                     pie_drawn = share;
