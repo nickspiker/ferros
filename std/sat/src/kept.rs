@@ -144,22 +144,25 @@ pub fn get(want: &Want, net: &mut dyn FnMut(&Want) -> Option<Vec<u8>>) -> Option
                     }
                 }
             }
+            // Fetched and waiting on its write: the writer's copy, no second fetch.
+            if let Some(b) = WAITING.lock().unwrap().iter().find(|(h, _)| h == hash).map(|(_, b)| b.clone()) {
+                return Some(b.to_vec());
+            }
             let b = net(want)?;
             // Only a block that is what the spans said is kept: anything else is the caller's to refuse, and is not written.
             if blake3::hash(&b).as_bytes() == hash {
-                let began = std::time::Instant::now();
-                if pieces(&b, |at, piece, more| ferros_sys::store_set_addr_at(domain, hash, at, piece, more)) {
-                    TALLY[2].fetch_add(1, Ordering::Relaxed);
-                    TALLY[3].fetch_add(b.len() as u64, Ordering::Relaxed);
-                    TALLY[4].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-                    let mut kept = KEPT.lock().unwrap();
-                    if let Err(i) = kept.held.binary_search(hash) {
-                        kept.held.insert(i, *hash);
+                let writer = WRITER.get_or_init(|| {
+                    let (to, from) = std::sync::mpsc::channel::<[u8; 32]>();
+                    std::thread::Builder::new().name("sat-write".into()).spawn(move || writer(from)).ok().map(|_| to)
+                });
+                match writer {
+                    Some(to) => {
+                        WAITING.lock().unwrap().push((*hash, std::sync::Arc::new(b.clone())));
+                        // The writer lives as long as the puck: a send cannot fail while its thread runs.
+                        let _ = to.send(*hash);
                     }
-                    // Every list that names it now has a block more to say it holds.
-                    for list in kept.lists.iter_mut().filter(|l| l.spans.spans.iter().any(|s| s.cells.iter().any(|(_, h)| h == hash))) {
-                        list.behind = true;
-                    }
+                    // No thread for the writer: written here, as before it was one.
+                    None => write(domain, hash, &b),
                 }
             }
             Some(b)
@@ -198,6 +201,46 @@ pub fn get(want: &Want, net: &mut dyn FnMut(&Want) -> Option<Vec<u8>>) -> Option
     }
 }
 
+/// The blocks fetched and not yet written, each with its bytes, in the order they came: read from here until the vault has them.
+static WAITING: Mutex<Vec<([u8; 32], std::sync::Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
+/// The writer's queue, made at the first block fetched; None where its thread could not be made.
+static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<[u8; 32]>>> = std::sync::OnceLock::new();
+
+/// A block written to the vault under its hash, counted, and told to the lists that name it.
+fn write(domain: u64, hash: &[u8; 32], b: &[u8]) {
+    let began = std::time::Instant::now();
+    if pieces(b, |at, piece, more| ferros_sys::store_set_addr_at(domain, hash, at, piece, more)) {
+        TALLY[2].fetch_add(1, Ordering::Relaxed);
+        TALLY[3].fetch_add(b.len() as u64, Ordering::Relaxed);
+        TALLY[4].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let mut kept = KEPT.lock().unwrap();
+        if let Err(i) = kept.held.binary_search(hash) {
+            kept.held.insert(i, *hash);
+        }
+        // Every list that names it now has a block more to say it holds.
+        for list in kept.lists.iter_mut().filter(|l| l.spans.spans.iter().any(|s| s.cells.iter().any(|(_, h)| h == hash))) {
+            list.behind = true;
+        }
+    }
+}
+
+/// The blocks' writes, on a thread of their own, in the order they were fetched (2026-12-30).
+/// Until then a block was written where it was fetched, and the fetch waited on the vault: read on the Pro that day, 105 blocks of 17.5 MB took 65 s to write where 255 of 34 MB took 2.4 s to read, and a day from the network took 84 s.
+/// A block waits in memory from its fetch to its write, read from there meanwhile; when the queue is empty the lists are brought level (`settle`), so the last blocks of a look are named in the vault without waiting for the next.
+fn writer(from: std::sync::mpsc::Receiver<[u8; 32]>) {
+    let domain = DOMAIN.load(Ordering::Acquire);
+    while let Ok(hash) = from.recv() {
+        let b = WAITING.lock().unwrap().iter().find(|(h, _)| *h == hash).map(|(_, b)| b.clone());
+        if let Some(b) = b {
+            write(domain, &hash, &b);
+            WAITING.lock().unwrap().retain(|(h, _)| *h != hash);
+        }
+        if WAITING.lock().unwrap().is_empty() {
+            settle();
+        }
+    }
+}
+
 /// How many blocks are fetched at once (owner, 2026-12-30, of a first fill with nothing kept: "Several at once, yes plz"): 2^2, each on a thread of its own for the fetch's length, Mahere's HTTP client giving each a connection.
 const AT_ONCE: usize = 1 << 2;
 
@@ -208,7 +251,8 @@ pub fn warm(hashes: &[[u8; 32]], base: &str) -> usize {
     let lacking: Vec<[u8; 32]> = {
         let mut kept = KEPT.lock().unwrap();
         read(&mut kept, domain);
-        hashes.iter().filter(|h| kept.held.binary_search(h).is_err()).copied().collect()
+        let waiting = WAITING.lock().unwrap();
+        hashes.iter().filter(|h| kept.held.binary_search(h).is_err() && !waiting.iter().any(|(w, _)| w == *h)).copied().collect()
     };
     // One to fetch is the gather's own fetch: no thread for it.
     if lacking.len() < 2 {
