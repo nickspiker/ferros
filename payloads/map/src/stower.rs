@@ -27,6 +27,8 @@ pub const KIND_UNSTOW: u8 = 1;
 pub const KIND_RESTORE: u8 = 2;
 /// A kist offered over USB to stow (docs/KISTS.md "Stowing").
 pub const KIND_OFFER: u8 = 3;
+/// A clear: what a stowed kist or puck kept for itself erased, the kist left stowed (payloads/kists op 11; docs/KISTS.md "The unstow sheet").
+pub const KIND_CLEAR: u8 = 4;
 
 /// A kist offered over USB, checked and waiting on the person (the stower's op 6): what the Kists page shows above everything, with Stow and Cancel.
 #[derive(Clone)]
@@ -483,7 +485,7 @@ pub fn words(j: &Job, f: tatau::Fmt) -> Line {
             l.s(tr(Msg::SealingToDevice));
         }
         // An unstow's one long stage: what it kept for itself being erased (docs/KISTS.md "The unstow sheet").
-        STORING if j.kind == KIND_UNSTOW => {
+        STORING if j.kind == KIND_UNSTOW || j.kind == KIND_CLEAR => {
             l.s(tr(Msg::ClearingWhatItKept));
         }
         STORING => {
@@ -496,6 +498,7 @@ pub fn words(j: &Job, f: tatau::Fmt) -> Line {
             l.s(tr(match j.kind {
                 KIND_STOW | KIND_OFFER => Msg::Stowed,
                 KIND_UNSTOW => Msg::Unstowed,
+                KIND_CLEAR => Msg::Cleared,
                 _ => Msg::Restored,
             }));
         }
@@ -503,6 +506,7 @@ pub fn words(j: &Job, f: tatau::Fmt) -> Line {
             let not = tr(match j.kind {
                 KIND_STOW | KIND_OFFER => Msg::NotStowed,
                 KIND_UNSTOW => Msg::NotUnstowed,
+                KIND_CLEAR => Msg::NotCleared,
                 _ => Msg::NotRestored,
             });
             let _ = if j.why == 17 && !j.who.is_empty() {
@@ -524,7 +528,7 @@ pub fn pie(j: &Job) -> Option<ferros_glow::pie::Shares> {
     if j.stage == FAILED && j.kind == KIND_RESTORE {
         return Some(j.shares.unwrap_or(Shares { blue: 0, green: 0, red: 0 }));
     }
-    if j.kind == KIND_UNSTOW || matches!(j.stage, DONE | FAILED | ASKING) {
+    if j.kind == KIND_UNSTOW || j.kind == KIND_CLEAR || matches!(j.stage, DONE | FAILED | ASKING) {
         return None;
     }
     if let Some(s) = j.shares {

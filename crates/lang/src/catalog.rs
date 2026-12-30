@@ -739,6 +739,12 @@ messages! {
     GoneMeansGone,
     /// An unstow's stage while its own data is erased.
     ClearingWhatItKept,
+    /// A card's button that clears what a stowed kist or puck kept for itself and leaves it stowed (its first tap; the second is `TapAgainClear`).
+    ClearWhatItKept,
+    TapAgainClear,
+    /// A clear's end: done, and not done.
+    Cleared,
+    NotCleared,
     /// A puck's card: its unstow armed by the first tap, the second does it.
     TapAgainRemove,
     /// A puck's card: the fact naming what its circle shows.

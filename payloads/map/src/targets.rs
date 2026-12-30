@@ -302,6 +302,14 @@ impl Map {
     pub fn card_open(&mut self, k: usize) {
         self.card = self.kists.kists.get(k).map(|kist| kist.capsule);
         self.scroll = 0;
+        self.clear_armed = None;
+        // What it kept for itself, counted by the stower for the card's clear (drawn when it comes).
+        if let Some(kist) = self.kists.kists.get(k) {
+            if self.sheet_size.is_none_or(|s| s.0 != kist.capsule) {
+                self.sheet_size = None;
+            }
+            stower::size_ask(&kist.capsule, &kist.developer, &kist.option);
+        }
         if let Some(kist) = self.kists.kists.get(k).filter(|kist| kist.wants.iter().any(|w| w.right == ferros_kist::PEOPLE)) {
             let mut m = [27u8; 65];
             m[1..33].copy_from_slice(&kist.developer);
@@ -314,6 +322,7 @@ impl Map {
     pub fn unstow_sheet(&mut self, k: usize) {
         let Some(kist) = self.kists.kists.get(k) else { return };
         self.sheet = Some(Sheet { capsule: kist.capsule, keep_data: false, keep_made: true, keep_answers: true, here_only: false });
+        self.clear_armed = None;
         if self.sheet_size.is_none_or(|s| s.0 != kist.capsule) {
             self.sheet_size = None;
         }

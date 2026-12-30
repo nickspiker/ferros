@@ -1629,6 +1629,8 @@ enum Choice {
     PandokBack,
     /// A kist's card: its running process stopped (init's `OP_STOP`).
     Stop(u8),
+    /// A kist's or a puck's card: what it kept for itself cleared, the kist left stowed (the kist by its place in the person's list); the first tap arms it, the second does it.
+    Clear(u8),
     /// A kist's card, in Developer mode: its "follow development builds" switch turned over (the kist by its place in the person's list).
     Follow(u8),
     /// A kist offered over USB, on the Deck page: Stow (true) or Cancel (false), the person's answer to the stower (docs/KISTS.md "Stowing").
@@ -2452,6 +2454,8 @@ struct Map {
     pandok_held: Vec<ferros_thing::Hp>,
     /// The unstow sheet open on a kist's card, in the card's place (docs/KISTS.md "The unstow sheet"): what is kept and from where, as the person has it so far. Gone with the card.
     sheet: Option<Sheet>,
+    /// The card's clear, armed by its first tap: the kist's capsule.
+    clear_armed: Option<[u8; 32]>,
     /// What the sheet's kist kept for itself, as the stower last told it (stower.rs `size_take`): its capsule, and its bytes and values, None when the vault did not say.
     sheet_size: Option<([u8; 32], Option<(u64, u64)>)>,
     /// The GPS page's claim (owner, 2026-11-10: "open the GPS screen (which should turn it on whilist GPS screen is open)"; ferros_sys::claim): held while the page shows, the screen is on and GPS is switched on.
@@ -7142,6 +7146,9 @@ impl Map {
                 if self.sheet.is_some_and(|s| Some(s.capsule) != self.card) {
                     self.sheet = None;
                 }
+                if self.clear_armed.is_some() && self.clear_armed != self.card {
+                    self.clear_armed = None;
+                }
                 // The unstow sheet, in the card's place (docs/KISTS.md "The unstow sheet"; owner, 2026-11-12: "ask if the user wants to clear data? and if so, what categories?"): each kind of thing the kist leaves, a tick to keep it, what it comes to; where it goes from; then Unstow, the second of the two taps. What is not kept is erased at once: no bin.
                 if let (Some(ki), Some(sh)) = (open, self.sheet) {
                     let k = &ks[ki];
@@ -7357,6 +7364,27 @@ impl Map {
                     // Unstow in two taps: the first opens the unstow sheet (what is kept, from where), whose Unstow is the second. A puck's too since 2026-12-30 (the owner, of the Satellite puck's card: "that whole box ticking at unstow is absent. No option to clear data"): until then a puck's was armed and done with nothing asked, from when a puck kept nothing of its own, and its domain stayed in the vault.
                     if inst.here && !busy {
                         button(self, b, &mut y, tr(Msg::Unstow), false, Some(Choice::Unstow(ki as u8)));
+                    }
+                    // Clear, without an unstow (owner, 2026-12-30: "clear data should mark free and kill the process. Up to them if they want to start it again. Same for pucks and kists"): what it kept for itself with its size as the vault counts it, erased in two taps; it stays stowed and is not started again.
+                    if inst.here && !busy {
+                        match self.sheet_size.filter(|s| s.0 == k.capsule).and_then(|s| s.1) {
+                            // Nothing kept: nothing to clear, and the card says so.
+                            Some((_, 0)) => {
+                                let mut l = Line::new();
+                                let _ = write!(l, "{}: {}", tr(Msg::KeptForItself), tr(Msg::NothingYet));
+                                row(self, b, &mut y, note, grey(), l.as_str(), None);
+                            }
+                            kept => {
+                                let armed = self.clear_armed == Some(k.capsule);
+                                button(self, b, &mut y, tr(if armed { Msg::TapAgainClear } else { Msg::ClearWhatItKept }), armed, Some(Choice::Clear(ki as u8)));
+                                // Not counted yet, or the vault did not say: its size is left out.
+                                if let Some((bytes, _)) = kept {
+                                    let mut l = Line::new();
+                                    let _ = tatau::size_bits(&mut l, f, bytes << 3, 1);
+                                    row(self, b, &mut y, note, grey(), l.as_str(), None);
+                                }
+                            }
+                        }
                     }
                     // The rest of the page is the list's; the card is all of it while open.
                     split(b, &mut y);
@@ -9276,6 +9304,34 @@ impl Map {
                         }
                         self.scroll = 0;
                     }
+                    // The card's clear: the first tap arms it; the second stops a running kist first (init's OP_STOP, one shot dead, so nothing writes its domain while it goes; the stower does not check), then the stower's op 11. It is not started again: that is the person's.
+                    // WHY the `get`: the place is the drawn row's, and the list may have been read again since that frame; a row no longer there is a tap on nothing.
+                    Some(Choice::Clear(k)) => {
+                        if let Some(kist) = self.kists.kists.get(k as usize).cloned() {
+                            if self.clear_armed != Some(kist.capsule) {
+                                self.clear_armed = Some(kist.capsule);
+                            } else {
+                                self.clear_armed = None;
+                                if self.kist_state(&kist.capsule).is_some_and(|s| s.0 == Msg::Running) {
+                                    let mut m = [0u8; 33];
+                                    m[0] = ferros_kist::launch::OP_STOP;
+                                    m[1..].copy_from_slice(&kist.capsule);
+                                    let mut r = [0u8; 1];
+                                    let n = call(cap(self.grants, S_LAUNCH), &m, &mut r);
+                                    if n == ferros_sys::ERR || n < 1 || (r[0] != ferros_kist::launch::STOPPED && r[0] != ferros_kist::launch::NOT_RUNNING) {
+                                        console(self.grants, b"map: init did not stop the kist before its clear\n");
+                                    }
+                                }
+                                let mut m = [0u8; 65];
+                                m[0] = 11;
+                                m[1..33].copy_from_slice(&kist.developer);
+                                m[33..65].copy_from_slice(&kist.option);
+                                if stower::ask(self.grants, &m) != Some(0) {
+                                    console(self.grants, b"map: the stower did not take the clear\n");
+                                }
+                            }
+                        }
+                    }
                     // A row on the Deck: its card, at its top; Back: the list, at its top.
                     Some(Choice::Card(k)) => self.card_open(k as usize),
                     // The People page's add: the keyboard (the attest screen's, as the Fleet page's words) asks for their handle, then a name (fgtw op 15 [2]); how it ended comes back on the page.
@@ -9587,6 +9643,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         pandok_open: false,
         pandok_held: Vec::new(),
         sheet: None,
+        clear_armed: None,
         sheet_size: None,
         asked: None,
         fault: None,
@@ -10205,6 +10262,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 let brought = |c: &[u8; 32]| map.stower.jobs.iter().any(|j| j.capsule == *c && j.stage == stower::DONE);
                 map.absent.retain(|c| !brought(c));
                 map.refresh_circles();
+                // The open card's kist counted again: a clear that has ended leaves it nothing.
+                if let Some(kist) = map.card.and_then(|c| map.kists.kists.iter().find(|k| k.capsule == c)) {
+                    stower::size_ask(&kist.capsule, &kist.developer, &kist.option);
+                }
             }
             if matches!(map.view, View::Open(_)) && PAGES[map.page] == "deck" && !map.settling {
                 map.draw();
@@ -10214,7 +10275,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         if let Some((seq, capsule, size)) = stower::size_take(size_seen) {
             size_seen = seq;
             map.sheet_size = Some((capsule, size));
-            if map.sheet.is_some_and(|s| s.capsule == capsule) && matches!(map.view, View::Open(_)) && PAGES[map.page] == "deck" && !map.settling {
+            if (map.sheet.is_some_and(|s| s.capsule == capsule) || map.card == Some(capsule)) && matches!(map.view, View::Open(_)) && PAGES[map.page] == "deck" && !map.settling {
                 map.draw();
             }
         }
