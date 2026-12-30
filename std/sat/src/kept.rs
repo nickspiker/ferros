@@ -38,8 +38,8 @@ struct Kept {
 static KEPT: Mutex<Kept> = Mutex::new(Kept { lists: Vec::new(), held: Vec::new(), read: false, sweep: true });
 /// The puck's domain grant, set once at the start.
 static DOMAIN: AtomicU64 = AtomicU64::new(0);
-/// Counted since the last `tally`: blocks read from the vault and their bytes, blocks written and their bytes and microseconds, blocks removed, lists written and their bytes.
-static TALLY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Counted since the last `tally`: blocks read from the vault and their bytes, blocks written and their bytes and microseconds, blocks removed, lists written and their bytes, and the microseconds the blocks' reads took.
+static TALLY: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// The domain everything here is kept in.
 pub fn start(domain: u64) {
@@ -49,7 +49,7 @@ pub fn start(domain: u64) {
 /// What was counted since the last call, as one line's worth for the console.
 pub fn tally() -> String {
     let t: Vec<u64> = TALLY.iter().map(|c| c.swap(0, Ordering::AcqRel)).collect();
-    format!("A#{} blocks of A#{} bytes from the vault; A#{} of A#{} bytes written to it in A#{} ms; A#{} removed; A#{} lists of A#{} bytes written", t[0], t[1], t[2], t[3], t[4] / 1000, t[5], t[6], t[7])
+    format!("A#{} blocks of A#{} bytes from the vault in A#{} ms; A#{} of A#{} bytes written to it in A#{} ms; A#{} removed; A#{} lists of A#{} bytes written", t[0], t[1], t[8] / 1000, t[2], t[3], t[4] / 1000, t[5], t[6], t[7])
 }
 
 /// A whole value from the vault, read a transfer at a time: `at(offset, buf)` is the vault's read, which answers the value's whole length whatever it copies.
@@ -125,8 +125,10 @@ pub fn get(want: &Want, net: &mut dyn FnMut(&Want) -> Option<Vec<u8>>) -> Option
                 kept.held.binary_search(hash).is_ok()
             };
             if held {
+                let began = std::time::Instant::now();
                 match whole(|at, buf| ferros_sys::store_get_addr_at(domain, hash, at, buf)) {
                     Some(b) if blake3::hash(&b).as_bytes() == hash => {
+                        TALLY[8].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
                         TALLY[0].fetch_add(1, Ordering::Relaxed);
                         TALLY[1].fetch_add(b.len() as u64, Ordering::Relaxed);
                         return Some(b);

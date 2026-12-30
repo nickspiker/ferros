@@ -117,14 +117,19 @@ struct Per {
 const KEY: &[u8] = b"picture";
 
 /// Keep which picture is shown in the puck's own domain, stamped now (nothing where the clock is not yet read).
-fn keep(domain: u64, picture: Picture) -> bool {
+/// With it the side the stills' depth is picked for, once one is known (0 until then, and not written): a start draws at the depth the run before did, so its day is the one the vault holds.
+/// Read on the Pro, 2026-12-30: a start at a circle of 1344 pixels asked for 15 cells a still where the run before, at 1510, had asked for 42, another depth with other blocks, and the Daylight day came from the network again, 16 MB in 46 s.
+fn keep(domain: u64, picture: Picture, side: usize) -> bool {
     let mut s = VsfSection::new("satellite");
     s.add_field("picture", VsfType::u(picture as usize, false));
+    if side != 0 {
+        s.add_field("side", VsfType::u(side, false));
+    }
     vsf::VsfBuilder::new().creation_time_oscillations(rt::eagle_now().unwrap_or(0)).provenance_only().add_section_direct(s).build().is_ok_and(|d| ferros_sys::store_set(domain, KEY, &d))
 }
 
-/// The picture kept, if one is and its document is whole and names one of the three.
-fn kept(domain: u64) -> Option<Picture> {
+/// The picture kept, if one is and its document is whole and names one of the three, and the side kept with it if one was.
+fn kept(domain: u64) -> Option<(Picture, Option<usize>)> {
     let mut b = [0u8; 1 << 10];
     let n = ferros_sys::store_get(domain, KEY, &mut b)?;
     // WHY: the document is under 2^8 bytes; a longer value is none of this puck's, and the slice below would be past the buffer.
@@ -134,11 +139,14 @@ fn kept(domain: u64) -> Option<Picture> {
     let doc = &b[..n];
     vsf::verification::is_original(doc).ok()?;
     let fields = mahere_tiles::section_fields(doc, "satellite")?;
-    match fields.get("picture")?.first()? {
-        VsfType::u(v, _) => Picture::from_number(*v),
-        VsfType::u3(v) => Picture::from_number(*v as usize),
+    let number = |name: &str| match fields.get(name)?.first()? {
+        VsfType::u(v, _) => Some(*v),
+        VsfType::u3(v) => Some(*v as usize),
+        VsfType::u4(v) => Some(*v as usize),
+        VsfType::u5(v) => Some(*v as usize),
         _ => None,
-    }
+    };
+    Some((Picture::from_number(number("picture")?)?, number("side")))
 }
 
 /// The day's scans of each picture looked at about one place, as frames (the library's `Frame`), oldest first: what the circle plays while it is on the glass (owner, 2026-12-26: "we load 24h of images every 10 min so we can loop it at 60fps"; 2026-12-28: "it should fetch all and play at 10fps when unfocused and preferrably not do anything when not in view, when focused, 60fps", "All three views"; since 2026-12-29 the shown picture's day alone is fetched, "Just the single view").
@@ -337,7 +345,7 @@ fn loader(base: &'static str) {
         let newest = starts.last().map(ferros_sat::seconds);
         let mut todo: Vec<VsfType> = starts.into_iter().filter(|s| !had[p as usize].contains(s) && newest.is_some_and(|n| ferros_sat::seconds(s) >= n - DAY_S - SPAN_S)).collect();
         println!("sat: the day: A#{} entries to fetch of the {p:?} picture", todo.len());
-        let (mut held, mut failed, mut cut_ms) = (0usize, 0usize, 0u128);
+        let (mut held, mut failed, mut cut_ms, mut gather_ms) = (0usize, 0usize, 0u128, 0u128);
         // The network's bytes that came several at once (`kept::warm`), counted with the rest below.
         let mut warm_bytes = 0usize;
         let given_up = loop {
@@ -356,7 +364,9 @@ fn loader(base: &'static str) {
             // The entry's blocks this device lacks, several at once, before the gather reads them one by one from the vault.
             let lacking = ferros_sat::span_blocks(&view, d, &start, blocks, &mut get);
             warm_bytes += kept::warm(&lacking, base);
+            let gather = std::time::Instant::now();
             let got = gather_span(&view, d, &start, blocks, &mut get, |_, _| {});
+            gather_ms += gather.elapsed().as_millis();
             // The vault level with this entry's blocks: a puck stopped now has them at its next start.
             kept::settle();
             // An entry at another depth than the stills' would not lie pixel on pixel with the others, and one short of a block would show a hole: left out, and asked again at the next look.
@@ -400,7 +410,7 @@ fn loader(base: &'static str) {
             reels.prev[p as usize] = Vec::new();
         }
         let of = |p: usize| (reels.frames[p].len(), reels.frames[p].iter().map(|(_, f)| f.codes.len()).sum::<usize>());
-        println!("sat: the day: A#{held} frames cut, A#{failed} entries left out, A#{bytes} bytes fetched, in A#{} ms, A#{cut_ms} of them the map and the frames' cut; held now A#{} frames of A#{} bytes, A#{} of A#{}, A#{} of A#{}{}", began.elapsed().as_millis(), of(0).0, of(0).1, of(1).0, of(1).1, of(2).0, of(2).1, if given_up { "; given up for another look" } else { "" });
+        println!("sat: the day: A#{held} frames cut, A#{failed} entries left out, A#{bytes} bytes fetched, in A#{} ms, A#{cut_ms} of them the map and the frames' cut, A#{gather_ms} the gathers (their blocks read and decoded); held now A#{} frames of A#{} bytes, A#{} of A#{}, A#{} of A#{}{}", began.elapsed().as_millis(), of(0).0, of(0).1, of(1).0, of(1).1, of(2).0, of(2).1, if given_up { "; given up for another look" } else { "" });
         println!("sat: the vault: {}", kept::tally());
     }
 }
@@ -458,7 +468,9 @@ pub fn main() {
     // The network's changes the loop has acted on (`NET_CAME`).
     let mut net_seen = 0u32;
     // The picture shown, the kept one or daylight, and what is held of each of the three.
-    let mut which = kept(domain).unwrap_or(Picture::Daylight);
+    let (mut which, mut side_kept) = kept(domain).unwrap_or((Picture::Daylight, None));
+    // The side the vault's copy holds now (0: none).
+    let mut side_saved = side_kept.unwrap_or(0);
     let mut pers: [Per; Picture::ALL.len()] = Default::default();
     // Which picture's square is on the glass, if one is: what a tap's fetch wears its pie over.
     let mut glass: Option<Picture> = None;
@@ -498,12 +510,12 @@ pub fn main() {
     let mut tap_at: Option<(std::time::Instant, bool)> = None;
     // The picture a tap landed on is kept by a thread of its own, in the taps' order, the last of several waiting alone written.
     // Until 2026-12-30 the loop wrote it before it drew: read on the Pro that day, the one tap made while the day's blocks were being written to the vault was heard 532 ms after the finger lifted, the two made with the vault quiet 17 ms and 24 ms after.
-    let (keeps, to_keep) = std::sync::mpsc::channel::<Picture>();
+    let (keeps, to_keep) = std::sync::mpsc::channel::<(Picture, usize)>();
     let keeper = std::thread::Builder::new().name("sat-keep".into()).spawn(move || {
         while let Ok(first) = to_keep.recv() {
-            let picture = to_keep.try_iter().last().unwrap_or(first);
+            let (picture, side) = to_keep.try_iter().last().unwrap_or(first);
             let began = std::time::Instant::now();
-            let saved = keep(domain, picture);
+            let saved = keep(domain, picture, side);
             println!("sat: the {picture:?} picture {} in A#{} ms", if saved { "kept as the one shown" } else { "not kept by the store" }, began.elapsed().as_millis());
         }
     });
@@ -531,7 +543,7 @@ pub fn main() {
                     which = which.next();
                 }
                 // The keeper is gone only if its thread could not be made, said at the start.
-                let _ = keeps.send(which);
+                let _ = keeps.send((which, side_saved));
                 println!("sat: tapped to the {which:?} picture");
                 dirty = true;
                 tap_at = Some((std::time::Instant::now(), false));
@@ -556,6 +568,11 @@ pub fn main() {
         net_seen = net;
         on = true;
         let place = rt::place::current().map(|(cell, _)| cell.centre());
+        // The side kept by the run before stands for this place until a still of this run says its own.
+        if let (None, Some(at), Some(px)) = (deep, place, side_kept) {
+            deep = Some((at, px));
+            side_kept = None;
+        }
         let now = ferros_sys::now();
         let before = (pers[which as usize].held.is_some(), pers[which as usize].says);
         // What the fetcher has answered since the last look: each is its picture's, whichever is shown now.
@@ -574,6 +591,11 @@ pub fn main() {
                         REEL_JOB.notify_all();
                     }
                     deep = Some(((lat, lon), a.d));
+                    // The side kept for the next start, when it has grown.
+                    if a.d != side_saved {
+                        side_saved = a.d;
+                        let _ = keeps.send((which, side_saved));
+                    }
                     per.held = Some(Held { at: (lat, lon), g, m, picture });
                     per.says = None;
                     per.refused = false;
