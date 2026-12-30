@@ -388,6 +388,9 @@ struct Play {
     period: u64,
     gone: u64,
     scan: usize,
+    /// The reel's length when the scan on the glass was chosen, and that scan's time (the day's steps) or None in the blend: where the loop stands in a reel that has grown since (`step` below).
+    reel: usize,
+    at: Option<f64>,
     told: (usize, u64),
     /// The draws since the console was last told, and the microseconds they took in all.
     draws: (u64, u64),
@@ -616,11 +619,11 @@ pub fn main() {
         }
         // The loop plays while the circle is on the glass and the shown picture's reel holds two frames or more about this place: this job's, or until those are in the job before's.
         // The picture's own still need not be held: a tap to a picture whose day is in plays it at once, its still coming behind.
-        let frames: Vec<Arc<Frame>> = {
+        let frames: Vec<(f64, Arc<Frame>)> = {
             let reels = REELS.lock().unwrap();
             let here = place.is_some() && reels.of.map(|(at, _, _)| at) == place;
             let reel = [&reels.frames[which as usize], &reels.prev[which as usize]].into_iter().find(|r| here && r.len() >= 2);
-            reel.map_or(Vec::new(), |r| r.iter().map(|(_, f)| f.clone()).collect())
+            reel.map_or(Vec::new(), |r| r.iter().map(|(t, f)| (*t, f.clone())).collect())
         };
         if frames.is_empty() {
             if play.take().is_some() {
@@ -633,7 +636,7 @@ pub fn main() {
             // Focused (the circle a tap centred), each new square at the next panel frame, as a picture in motion is shown (ferros_puck `call::MOVING`); unfocused, each waits for the deck's own flip, and the display's rate is not this puck's to set.
             rt::moving(v.focused);
             let first = play.is_none();
-            let pl = play.get_or_insert(Play { count: v.count, tick: now, period: u64::MAX, gone: 0, scan: 0, told: (0, 0), draws: (0, 0) });
+            let pl = play.get_or_insert(Play { count: v.count, tick: now, period: u64::MAX, gone: 0, scan: 0, reel: 0, at: None, told: (0, 0), draws: (0, 0) });
             if first || v.count != pl.count {
                 if !first {
                     let gap = now - pl.tick;
@@ -660,13 +663,25 @@ pub fn main() {
                 // The clip is the day and then as long again of its last scan turning into its first (owner, 2026-12-29: "the last and first frame blended over the whole clip duration so it doubles in length", "sine style ramp, not linear").
                 // Step s of 2n: the scans in order for the first n, then the blend, the first scan's share (1 - cos(pi u)) / 2 at u = (s - n + 1) / (n + 1), so no step of it is the last scan or the first whole: those are the steps either side.
                 let n = frames.len();
+                // The reel grew or shrank since the scan on the glass was chosen (the day fills newest entry first, so older scans come in at the front; a new scan ages the oldest out): the loop stays at the scan it showed, found again by its time, or at the same share of the blend.
+                // Until 2026-12-30 the step was the count modulo the new length, so every entry that came in threw the picture to another hour of the day (the owner, on the Pro: "it partial loads weird pieces").
+                if pl.reel != 0 && pl.reel != n {
+                    let old = pl.scan % (2 * pl.reel);
+                    pl.scan = match pl.at {
+                        // The first scan not before the one shown; past the newest (it aged out with the rest), the blend's start.
+                        Some(at) => frames.partition_point(|(t, _)| *t < at),
+                        None => n + (old - pl.reel) * n / pl.reel,
+                    };
+                }
+                pl.reel = n;
                 let step = pl.scan % (2 * n);
+                pl.at = (step < n).then(|| frames[step].0);
                 let (frame, to) = if step < n {
-                    (&frames[step], None)
+                    (&frames[step].1, None)
                 } else {
                     let u = (step - n + 1) as f32 / (n + 1) as f32;
                     // The share as a part of 2^16, floored: u is strictly between 0 and 1 by the steps' count, so the share is too.
-                    (&frames[n - 1], Some((&frames[0], ((0.5 - 0.5 * (core::f32::consts::PI * u).cos()) * (1u32 << 16) as f32) as u32)))
+                    (&frames[n - 1].1, Some((&frames[0].1, ((0.5 - 0.5 * (core::f32::consts::PI * u).cos()) * (1u32 << 16) as f32) as u32)))
                 };
                 let dark = frame.darkness();
                 let dark_to = to.map(|(f, _)| f.darkness());
