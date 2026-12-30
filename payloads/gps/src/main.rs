@@ -13,6 +13,7 @@
 //! - `2` SATS: the signals the chip tracked at the latest fix message (sky.rs, GPS.md "The satellites"): `n u8`, `msgs u32` (fix messages decoded so far), `age ms u32` (since the latest), then `n` records of 25 bytes — `system u8` (the chip's code: 0 GPS, 8 GLONASS), `band u8` (0 L1 or GLONASS G1, 2 L5), `prn u8` (GLONASS: the orbital slot), `flags u8` (bit 0 used in the fix, bit 1 the chip's unnamed flag), `el i8`, `az u16` (degrees), `d_el i16`, `d_az i16` (degrees since the previous fix that had the signal, the azimuth the short way round north), `cn0 u16` (quarter dB-Hz), `d_ms u32` (the chip's ms between the two fixes, 0 for a signal new in this one), `el_rate i32`, `az_rate i32` (millidegrees a second between the first and the latest one-degree step seen, `i32::MIN` until there are two) — little-endian, at most 64 records.
 //! - `3` WATCH (2026-11-10): `count u32`, the change count the caller last saw (its fixes plus its fix messages, and since 2026-11-11 its frames in steps of 64) → `count u32` now, held until it differs: the doorbell the map's GPS page waits on, thru the kernel (SYS_CLAIM op 3), instead of asking every second.
 //! - `4` FRAMES (2026-11-11, GPS.md "What the chip sends before a fix"): every frame from the chip is counted by its kind (`tally`: flags, flags' second byte, the payload's first two bytes, the inner frame's class), 16 kinds at most, the latest two of each kept (256 bytes each; never a fix message, which carries the person's position). `[4]` → `kinds u8`, `frames u32`, `crc_bad u32`, then per kind `key [u8; 6]`, `count u32`, `bytes u32`, `age ms u32` (since its latest). `[4, k]` → kind k's `key [u8; 6]`, `n u8`, then n frames, the latest first, each `len u16` (its whole length, deframed: sequence, length, flags, the flag bytes, the payload, the CRC), `kept u16`, the first `kept` bytes. Not thru the kernel's op 3: a caller holding the `gps` endpoint (payloads/gpstest `04`).
+//! - `5` LAST (2026-12-29): `valid u8`, `lat i32`, `lon i32` (2⁻²³ degrees), `when i64` (Eagle time of that fix, 0 when none was kept), 17 bytes: the latest fix of this run, or before one the fix kept from an earlier run (`gps.last`); valid 0 when the device has never had one. It is the same place FIX serves, older: the person's, behind the same `gps` right.
 //!
 //! The loop sleeps in one wait for HOST_REQ's interrupt and a call to `gps` (the kernel wakes the endpoint's poller out of it), no deadline.
 //!
@@ -41,6 +42,8 @@ const S_STORE: u64 = 6;
 const S_POWER: u64 = 7;
 /// FIX's reply: the fix (33 bytes), then the chip's frames so far and their kinds (5).
 const FIX_LEN: usize = 33 + 5;
+/// LAST's reply (op 5).
+const LAST_LEN: usize = 17;
 /// The WATCH calls held at once (op 3): more than the watchers there are (the map's GPS page and each puck's placer, six on the Pro), so none is turned away; one past it is answered empty and waits its breath.
 const WATCHES: usize = 1 << 4;
 /// FRAMES' record for a kind: key 6, count, bytes, age.
@@ -1373,6 +1376,19 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     // What the chip is doing, for a page with no fix yet (2026-11-11): its frames so far and their kinds. A caller asking 33 bytes gets the fix alone (a reply is cut to what the caller asked).
                     r[33..37].copy_from_slice(&d.frames.to_le_bytes());
                     r[37] = kinds_n() as u8;
+                    reply(&token, &r);
+                }
+                // LAST: the last fix there is, this run's latest or the one kept from an earlier run (`gps.last`), with when it came; for a reader that shows the place the device was last at while no fix has come yet (owner, 2026-11-11: "tides, weather, etc. can just use last cached location"; 2026-12-29: "so we don't just fail to nothing").
+                5 => {
+                    let mut r = [0u8; LAST_LEN];
+                    let live = (d.fixes > 0).then(|| (d.fix.lat, d.fix.lon, ferros_sys::eagle_known().map(|t| t - (now().wrapping_sub(d.fix_at) as i128 * ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as i128 / f as i128) as i64)));
+                    if let Some((lat, lon, when)) = live.or(last) {
+                        r[0] = 1;
+                        r[1..5].copy_from_slice(&lat.to_le_bytes());
+                        r[5..9].copy_from_slice(&lon.to_le_bytes());
+                        // 0, the Eagle epoch, is "no time kept": a fix kept while the kernel had no clock.
+                        r[9..17].copy_from_slice(&when.unwrap_or(0).to_le_bytes());
+                    }
                     reply(&token, &r);
                 }
                 // STOP: one shot (owner, 2026-11-08): the reply, then gone; the kernel powers the chip down as this process ends (it switched it on), and the last fix was kept when it came.
