@@ -431,7 +431,7 @@ pub fn pixel(light: [f32; 3]) -> u64 {
 /// Crosshairs over the place, the middle of a puck's square `px` (`d` a side), drawn on the finished picture (owner, 2026-12-30: "a horizontal and vertical 1px line that takes all the pixels along said lines and *'s by 1.41~ so they are all 1/2 stop brighter. Center px would be *2 or 1 stop brighter ... a (cosine + 1)/2 blend so it tapers down to invisible at the edges").
 /// One row and one column of the square's own pixels, upright on the glass whatever the picture's turn: row and column `d / 2`, the middle one of an odd side and the one after the middle of an even side.
 /// A pixel's light is multiplied by 2 to the power of its stops: half a stop at the middle, tapered by (cos + 1) / 2 of its distance from the middle over half the side, so it reaches nothing with no slope at the square's edge (and the circle's) and is level at the middle.
-/// The two diagonals thru the same middle pixel are half a stop darker, by the same taper (owner, 2026-12-30: "the same but diagonals and make those *0.707 so they're darker"): a diagonal's pixel is the square root of two times its step from the middle, so its taper ends on the circle's edge, where the diagonal stops.
+/// The two diagonals thru the same middle pixel are a whole stop darker, by the same taper (owner, 2026-12-30: "the same but diagonals and make those *0.707 so they're darker", then "* 0.5 on the diagonals instead of *0.7, makes sense since we're doing single px diagonals that they don't hit as hard"): a diagonal's pixel is the square root of two times its step from the middle, so its taper ends on the circle's edge, where the diagonal stops.
 /// The middle pixel, on all four lines, is paper white (owner, the same day: "make the center px white (not MAX, just 1,1,1)").
 /// The lift is of the light: a darkness back to its gamma 2 tanh code, to light, lifted, and coded again; the tanh shoulder takes a light past paper white, so nothing clips.
 /// An opaque pixel alone is lifted: one of part α holds darkness scaled by that α, which this arithmetic would misread, and those lie at a turned picture's rim where the taper is next to nothing.
@@ -458,7 +458,7 @@ pub fn cross(px: &mut [u64], d: usize) {
     // That is at most `mid` and under three eighths of the side, so each index below is inside the square.
     let reach = (half * core::f32::consts::FRAC_1_SQRT_2) as usize;
     for k in 1..=reach {
-        let s = -0.25 - 0.25 * (core::f32::consts::PI * k as f32 * core::f32::consts::SQRT_2 / half).cos();
+        let s = -0.5 - 0.5 * (core::f32::consts::PI * k as f32 * core::f32::consts::SQRT_2 / half).cos();
         for (x, y) in [(mid + k, mid + k), (mid - k, mid - k), (mid + k, mid - k), (mid - k, mid + k)] {
             px[y * d + x] = lift(px[y * d + x], s);
         }
@@ -678,7 +678,7 @@ mod tests {
             let near = |got: f32, want: f32| (got / want - 1.).abs() < 1. / (1 << 6) as f32;
             assert!(near(light(px[mid * d + mid]), 1.), "the middle is paper white");
             for (x, y) in [(mid + 1, mid + 1), (mid - 1, mid - 1), (mid + 1, mid - 1), (mid - 1, mid + 1)] {
-                assert!(near(light(px[y * d + x]), 0.125 * core::f32::consts::FRAC_1_SQRT_2), "a diagonal beside the middle is half a stop down");
+                assert!(near(light(px[y * d + x]), 0.0625), "a diagonal beside the middle is a stop down");
             }
             let reach = (d as f32 * 0.5 * core::f32::consts::FRAC_1_SQRT_2) as usize;
             assert!(near(light(px[(mid + reach) * d + mid + reach]), 0.125) && px[(mid + reach + 1) * d + mid + reach + 1] == grey, "a diagonal ends at nothing on the circle's edge");
