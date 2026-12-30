@@ -2434,8 +2434,6 @@ struct Map {
     zone_note: Option<Msg>,
     /// The stower as last read (stower.rs): the directory's kists and each job under way.
     stower: stower::Stower,
-    /// The Deck page's unstow armed on a kist or a puck, by its place in the person's list (the first tap of two, as "remove this device").
-    unstow_armed: Option<u8>,
     /// The People page's remove, armed by a first tap on that person's row.
     person_armed: Option<u32>,
     /// The Android page's "start Android now", its first tap taken (the second restarts into Android).
@@ -7356,18 +7354,9 @@ impl Map {
                             button(self, b, &mut y, l.as_str(), false, Some(Choice::StowListed(di as u8)));
                         }
                     }
-                    // Unstow in two taps: a kist's opens its unstow sheet (what is kept, from where), whose Unstow is the second; a puck's is armed by the first tap and done by the second (it keeps nothing of its own).
+                    // Unstow in two taps: the first opens the unstow sheet (what is kept, from where), whose Unstow is the second. A puck's too since 2026-12-30 (the owner, of the Satellite puck's card: "that whole box ticking at unstow is absent. No option to clear data"): until then a puck's was armed and done with nothing asked, from when a puck kept nothing of its own, and its domain stayed in the vault.
                     if inst.here && !busy {
-                        let armed = puck.is_some() && self.unstow_armed == Some(ki as u8);
-                        let words = match (puck.is_some(), armed) {
-                            // A puck's is "unstow" as a kist's is (owner, 2026-12-23: "it's not 'remove from the deck' it should be 'unstow'").
-                            (true, true) => Msg::TapAgainRemove,
-                            _ => Msg::Unstow,
-                        };
-                        button(self, b, &mut y, tr(words), armed, Some(Choice::Unstow(ki as u8)));
-                        if armed {
-                            row(self, b, &mut y, note, dim(), tr(Msg::AnswersKept), None);
-                        }
+                        button(self, b, &mut y, tr(Msg::Unstow), false, Some(Choice::Unstow(ki as u8)));
                     }
                     // The rest of the page is the list's; the card is all of it while open.
                     split(b, &mut y);
@@ -8823,9 +8812,6 @@ impl Map {
                 if row != Some(Choice::FleetRemove) {
                     self.fleet.confirm = false;
                 }
-                if !matches!(row, Some(Choice::Unstow(_))) {
-                    self.unstow_armed = None;
-                }
                 #[cfg(not(ferros_production))]
                 if row != Some(Choice::AndroidNow) {
                     self.android_armed = false;
@@ -9243,9 +9229,8 @@ impl Map {
                             }
                         }
                     }
-                    // Unstow in two taps (as "remove this device"; a puck's the same): the first arms it, the second asks the stower (op 4), which takes it out of the person's list, keeps its answers and drops its capsule; its circle goes when the job is done, and the card with it.
                     // A kist's Unstow: its sheet, in the card's place, at its top, at the design's defaults; what it kept for itself counted by the stower meanwhile (stower.rs `size_ask`, drawn when it comes).
-                    Some(Choice::Unstow(k)) if self.kists.kists.get(k as usize).is_some_and(|kist| !kist.is_puck()) => self.unstow_sheet(k as usize),
+                    Some(Choice::Unstow(k)) => self.unstow_sheet(k as usize),
                     Some(Choice::UnstowKeep(r)) => {
                         if let Some(s) = self.sheet.as_mut() {
                             match r {
@@ -9290,25 +9275,6 @@ impl Map {
                             }
                         }
                         self.scroll = 0;
-                    }
-                    Some(Choice::Unstow(k)) => {
-                        if self.unstow_armed == Some(k) {
-                            self.unstow_armed = None;
-                            if let Some(kist) = self.kists.kists.get(k as usize) {
-                                let mut m = [0u8; 65];
-                                m[0] = 4;
-                                m[1..33].copy_from_slice(&kist.developer);
-                                m[33..].copy_from_slice(&kist.option);
-                                if stower::ask(self.grants, &m) != Some(0) {
-                                    console(self.grants, b"map: the stower did not take the unstow\n");
-                                } else {
-                                    // Its notes go with it (docs/NOTIFY.md "Seen"): nothing of a kist the person put away waits on them.
-                                    ferros_sys::notify::seen(cap(self.grants, S_SETTINGS), &kist.capsule, ferros_sys::notify::ALL, false);
-                                }
-                            }
-                        } else {
-                            self.unstow_armed = Some(k);
-                        }
                     }
                     // A row on the Deck: its card, at its top; Back: the list, at its top.
                     Some(Choice::Card(k)) => self.card_open(k as usize),
@@ -9611,7 +9577,6 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         sound_focus: None,
         again: false,
         tag_adds: 0,
-        unstow_armed: None,
         person_armed: None,
         #[cfg(not(ferros_production))]
         android_armed: false,

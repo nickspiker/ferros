@@ -329,21 +329,15 @@ impl Map {
         };
         self.card_open(k);
         self.sheet = None;
-        self.unstow_armed = None;
         self.show_page("deck");
         "map: about: its card"
     }
 
-    /// Circle i's unstow asked, never done at once: its card on the Deck page with a kist's sheet open (its choices, then its Unstow), or a puck's remove armed (its second tap removes it).
+    /// Circle i's unstow asked, never done at once: its card on the Deck page with the unstow sheet open (its choices, then its Unstow), a kist's and a puck's alike.
     pub fn unstow_ask(&mut self, i: usize) -> &'static str {
         let Some(k) = i.checked_sub(1).filter(|&k| k < self.kists.kists.len()) else { return "map: unstow: the settings circle stays" };
         self.card_open(k);
-        if self.kists.kists[k].is_puck() {
-            self.sheet = None;
-            self.unstow_armed = Some(k as u8);
-        } else {
-            self.unstow_sheet(k);
-        }
+        self.unstow_sheet(k);
         self.show_page("deck");
         "map: unstow: asked on its card"
     }
