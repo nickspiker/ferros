@@ -193,6 +193,7 @@ The page shows the kist's name, the note's words (or "for you, now"), Answer and
 - The kist reads where to land with `ferros_sys::notify::opened(number, buf)`: the note as the kernel kept it, its `target` among it.
 - A kist brought to the front any other way (a flip, Answer, a launch after its question) has its notes cleared the same way, with nothing opened.
 - Unstowing a kist clears its notes.
+- A tap on a puck's circle clears its notes (2026-12-29): a puck is never opened, so nothing did until then, and every puck stowed with no tap kept the system's status note and its 400 nm ring (the Pro, six pucks, `diag notify`). The tap still goes where it went: it centres the puck or passes to its face. The note's words are shown nowhere on the device yet (they are in the flash log); where to show them is the owner's to say. Built, not run on a device.
 
 ## Seen on every device
 

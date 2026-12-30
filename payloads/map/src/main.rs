@@ -8723,6 +8723,11 @@ impl Map {
                         let capsule = k.capsule;
                         // A puck answered (docs/PUCKS.md "What a tap does"; owner, 2026-11-18: "Tap/drag with one finger moves it, with two scales/rotates and a simple tap passes thru so we can make our dozenal calculator work too"): never opened; the tap goes to the puck itself when it is the centred one (display op 74, which knows where the circle was drawn and its face's turn), launched first if it is not up.
                         if k.is_puck() && !k.unanswered() {
+                            // Its notes are seen with this tap (docs/NOTIFY.md "A tap": tapping a circle clears its for-you notes). A puck is never opened, so until 2026-12-29 nothing cleared them: every puck stowed with no tap kept the system's status note, and its 400 nm ring, for good (the owner, on the Pro: "a lot of 400nm rings that when tapped don't bring anything up").
+                            // The kernel rings the notes' bell as they go, and the glow follows (`notes_rang`).
+                            if self.waiting.iter().any(|w| w.0 == capsule && w.1 > 0) {
+                                ferros_sys::notify::seen(cap(self.grants, S_SETTINGS), &capsule, ferros_sys::notify::ALL, false);
+                            }
                             // A tap on a puck that is not up starts it (one that stopped on a fault included: the tap is the person asking again).
                             if !self.pucks_up.contains(&capsule) || self.live.as_ref().is_some_and(|l| !l.contains(&capsule)) {
                                 self.stopped.retain(|s| s.0 != capsule);
