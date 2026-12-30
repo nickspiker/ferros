@@ -17,11 +17,12 @@
 //! Started by the kernel once a person has attested, with its own grants (service.rs `kists_grants`; init's page is full): 0 console, 1 use udp, 2 the vault scope `capsules.`, 3 the vault scope `kists.`, 4 serve `kists`, 5 use fgtw, 6 the Stow right (also SYS_OFFER's: the offers over USB), 7 use icons (the icon decoder, std/icondec).
 //!
 //! `kists` ops (the map's, first byte):
-//! - 0 [count u32 LE]: the doorbell. Answered at once with the status when its count is not the caller's, else held until it changes: [count u32 LE][directory: 0 not read, 1 fetching, 2 read, 3 not reachable][1 the directory's signature checked, 0 not (the project key not pinned yet)][jobs n][per job: kind (0 stow, 1 unstow, 2 restore, 3 an offer to stow), stage (`STAGE_*`; 8 an offer waiting on the person), why (`WHY_*`), the capsule 32, bytes so far u64 LE, bytes in all u64 LE, name length, name], then per job again: [who length, who] (the developer whose other kists a refused key differs from, `WHY_OTHER_KEY`; empty for any other job), then the directory's generation u32 LE (moved each time a directory is read: the page reads the rows again).
+//! - 0 [count u32 LE]: the doorbell. Answered at once with the status when its count is not the caller's, else held until it changes: [count u32 LE][directory: 0 not read, 1 fetching, 2 read, 3 not reachable][1 the directory's signature checked, 0 not (the project key not pinned yet)][jobs n][per job: kind (0 stow, 1 unstow, 2 restore, 3 an offer to stow, 4 clearing what a kist kept), stage (`STAGE_*`; 8 an offer waiting on the person), why (`WHY_*`), the capsule 32, bytes so far u64 LE, bytes in all u64 LE, name length, name], then per job again: [who length, who] (the developer whose other kists a refused key differs from, `WHY_OTHER_KEY`; empty for any other job), then the directory's generation u32 LE (moved each time a directory is read: the page reads the rows again).
 //! - 1: fetch the directory again and look for missing capsules again (the page opened) → [0].
 //! - 2 [from]: the directory's entries from `from` → [entries in all][n][per entry: capsule 32, developer 32, option 32, size u64 LE, the version's part count u8 then each part u64 LE (as its capsule's signed declaration writes it, leading zeros and all; at most 255 parts), name length, name, about length, about], as many as fit one reply (4000 bytes: an entry is at most A#2275, so one always fits), then per entry again its channel (`ferros_kist::channel`: 0 release, 1 development; a reader from before 2026-11-28 reads its n entries and leaves these, and a reply without them is all releases). The directory lists a kist's release and its development build each as an entry of its own; which one the person is offered is the map's (ferros_kist `update_of`). Until 2026-11-10 the version was three u16 (major, minor, patch).
 //! - 3 [capsule 32]: stow (or update to) the directory's entry with that capsule → [0 queued, 1 not in the directory, 2 already under way, 3 too many under way].
 //! - 4 [developer 32][option 32][flags, optional]: unstow that kist, with its sheet's choices (`UNSTOW_*`: bit 0 clear what it kept for itself, bit 1 forget its answers, bit 2 this device only; none sent is none of them) → [0 queued, 1 not stowed, 2 already under way, 3 too many under way].
+//! - 11 [developer 32][option 32]: clear what that kist or puck kept for itself and leave it stowed (its own vault domain dropped whole; its place in the list, its answers and its capsule stay; the map stops it first and nothing starts it again) → [0 queued, 1 not stowed, 2 already under way, 3 too many under way]. A job of kind 4, straight to the storing stage, then done or failed.
 //! - 7 [developer 32][option 32]: what that kist kept for itself, its own vault domain (`ferros_sys::kist_domain_size`) → [0][bytes u64 LE][values u64 LE], or [1] refused (nobody present, no vault process).
 //! - 5 [capsule 32][1 Stow, 0 Cancel]: the person's answer to the offer on the glass → [0 taken, 1 no such offer waiting on them].
 //! - 6 [capsule 32]: the offer as the page shows it (`offer_reply`) → [0][length u64 LE][flags, bit 0 native][developer 32][version parts u8, each u64 LE][name length, name][developer's name length, name][wants n][per want: right, reason length, reason], or [1] when that capsule is no offer waiting on the person.
@@ -103,6 +104,8 @@ const KIND_UNSTOW: u8 = 1;
 const KIND_RESTORE: u8 = 2;
 /// A kist offered over USB to stow (docs/KISTS.md "Stowing"): checked as one from the directory is, then held at `STAGE_ASKING` until the person says Stow or Cancel on the glass (op 5).
 const KIND_OFFER: u8 = 3;
+/// What a stowed kist or puck kept for itself cleared, the kist left stowed (op 11; owner, 2026-12-30: "prolly be a good idea to have a clear data without unstow option too").
+const KIND_CLEAR: u8 = 4;
 
 /// A job's stages, as the page shows them.
 const STAGE_QUEUED: u8 = 0;
@@ -596,6 +599,30 @@ fn serve(grants: u64) -> ! {
                             return 3;
                         }
                         s.jobs.push(Job { kind: KIND_UNSTOW, capsule: k.capsule, developer, option, name: k.name.clone(), stage: STAGE_QUEUED, why: 0, got: 0, total: 0, who: String::new(), offered: None, answer: None, unstow: flags, auto: false, puck: Some(k.is_puck()), pie: [0; 3] });
+                        0
+                    }),
+                };
+                reply(&tok, &[r]);
+                if r == 0 {
+                    kick();
+                    ring();
+                }
+            }
+            // What a stowed kist kept for itself cleared, the kist left as it is: a job, since the vault drops a whole domain and the page shows it under way.
+            11 if got >= 65 => {
+                let (developer, option): ([u8; 32], [u8; 32]) = (m[1..33].try_into().unwrap(), m[33..65].try_into().unwrap());
+                // The list read here, not under the lock: a vault call waits.
+                let k = ferros_kist::store::read(cap(grants, S_KISTS)).and_then(|l| l.by_identity(&developer, &option).cloned());
+                let r = match k {
+                    None => 1,
+                    Some(k) => with(|s| {
+                        if s.jobs.iter().any(|j| j.capsule == k.capsule && !finished(j.stage)) {
+                            return 2;
+                        }
+                        if !make_room(s) {
+                            return 3;
+                        }
+                        s.jobs.push(Job { kind: KIND_CLEAR, capsule: k.capsule, developer, option, name: k.name.clone(), stage: STAGE_QUEUED, why: 0, got: 0, total: 0, who: String::new(), offered: None, answer: None, unstow: 0, auto: false, puck: Some(k.is_puck()), pie: [0; 3] });
                         0
                     }),
                 };
@@ -1155,6 +1182,7 @@ fn run(grants: u64, i: usize) {
         // An offer stages and ends itself: checked, it waits on the person (`STAGE_ASKING`), and the answer makes it a job again.
         KIND_OFFER => return offer(grants, i, &job),
         KIND_UNSTOW => unstow(grants, i, &job),
+        KIND_CLEAR => clear(grants, i, &job),
         _ => restore(grants, i, &job),
     };
     match r {
@@ -1164,6 +1192,7 @@ fn run(grants: u64, i: usize) {
             let what = match job.kind {
                 KIND_STOW => "stow",
                 KIND_UNSTOW => "unstow",
+                KIND_CLEAR => "clearing what it kept",
                 _ => "restore",
             };
             keep(&alloc::format!("kists: {what} of {} not done: {} (why A#{why})", job.name, ferros_kist::offer::words(why)));
@@ -1387,6 +1416,16 @@ fn unstow(grants: u64, i: usize, job: &Job) -> Result<(), u8> {
         }
     );
     say(l.as_bytes());
+    Ok(())
+}
+
+/// What a stowed kist or puck kept for itself cleared and nothing else (op 11; owner, 2026-12-30): its own vault domain dropped whole, at once, as an unstow that clears it drops it (gone means gone; the vault marks it free and writes over nothing).
+/// The kist stays in the person's list with its answers, its capsule and its place on the deck; the map stopped it if it ran, and nothing here starts it again.
+/// Its key is derived, never stored, so what it keeps after this is sealed as before.
+fn clear(grants: u64, i: usize, job: &Job) -> Result<(), u8> {
+    stage(i, STAGE_STORING, 0, 0);
+    let n = ferros_sys::kist_domain_drop(cap(grants, S_STOW), &job.developer, &job.option).ok_or(WHY_NOT_CLEARED)?;
+    say(alloc::format!("kists: {} kept stowed; what it kept for itself cleared (A#{n} values)\n", job.name).as_bytes());
     Ok(())
 }
 
