@@ -448,7 +448,9 @@ struct Play {
 pub fn main() {
     std::panic::set_hook(Box::new(|info| {
         let at = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_default();
-        println!("sat: PANIC at {at}: {info}");
+        // One line, the place in it: the kernel keeps a dead process's last line, and the panic's own two lines left it the message alone (the Pro, 2026-12-30: "its last line: attempt to divide by zero", no place on record).
+        let said = info.payload().downcast_ref::<&str>().copied().or_else(|| info.payload().downcast_ref::<String>().map(String::as_str)).unwrap_or("no message");
+        println!("sat: PANIC at {at}: {said}");
     }));
     println!("sat: the satellite puck {} on ferros, {}", env!("CARGO_PKG_VERSION"), if SOURCE.is_some() { "its source named by the build" } else { "built with no source" });
     // A std process's grants page is the arc's start: offset 0.
@@ -810,12 +812,13 @@ pub fn main() {
                             println!("sat: A#{} ms from the tap to a scan of the {which:?} loop on the glass", at.elapsed().as_millis());
                         }
                     }
-                }
-                // Said when the scans held or the panel frames each is on for change, with what the draws since took.
-                if !first && pl.told != (frames.len(), each) {
-                    pl.told = (frames.len(), each);
-                    println!("sat: the loop: A#{} scans held, each on for A#{each} panel frames of A#{} us; A#{} draws since, A#{} us each", frames.len(), pl.period * 1_000_000 / ferros_sys::freq(), pl.draws.0, pl.draws.1 / pl.draws.0);
-                    pl.draws = (0, 0);
+                    // Inside the draw's branch: a draw has just been counted, so the mean below never divides by none (0.1.31 told this outside it, and a pass that waited and drew nothing divided by zero, the Pro, 2026-12-30).
+                    // Said when the scans held or the panel frames each is on for change, with what the draws since took.
+                    if !first && pl.told != (frames.len(), each) {
+                        pl.told = (frames.len(), each);
+                        println!("sat: the loop: A#{} scans held, each on for A#{each} panel frames of A#{} us; A#{} draws since, A#{} us each", frames.len(), pl.period * 1_000_000 / ferros_sys::freq(), pl.draws.0, pl.draws.1 / pl.draws.0);
+                        pl.draws = (0, 0);
+                    }
                 }
             }
         }
