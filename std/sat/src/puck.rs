@@ -16,7 +16,7 @@ use ferros_puck::rt::{self, Link};
 use ferros_puck::{call, square, theme, Colour, Writer, LIST_MAX, ONE};
 use ferros_rt::tcp::Ip;
 use crate::kept;
-use ferros_sat::{gather, gather_span, pixel, source, turned, widest, Blocks, Frame, Gathered, Picture, Refused, Want};
+use ferros_sat::{cross, gather, gather_span, pixel, source, turned, widest, Blocks, Frame, Gathered, Picture, Refused, Want};
 use vsf::{VsfSection, VsfType};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -68,6 +68,7 @@ fn loading(look: &ferros_glow::look::Tables, picture: &[u64], m: usize, px: &mut
             px[y * n + x] = (alpha as u64) << 48 | (d[0] as u64) << 32 | (d[1] as u64) << 16 | d[2] as u64;
         }
     }
+    cross(px, n);
 }
 
 /// How long after a fetch the next scan is asked for: 2^9 s, inside the ten minutes between GOES's full discs.
@@ -704,6 +705,8 @@ pub fn main() {
                             _ => frame.rows(&dark, plane, rows, n, y0, y1, turn),
                         }
                     });
+                    // The crosshairs over the place, once the stripes are all in.
+                    cross(px, n);
                 });
                 pl.draws = (pl.draws.0 + 1, pl.draws.1 + began.elapsed().as_micros() as u64);
                 if status.is_some() {
@@ -728,7 +731,10 @@ pub fn main() {
             let status = match (&per.held, pie, per.says) {
                 (Some(h), _, _) => {
                     glass = Some(which);
-                    rt::show_with(link, &v, |px, n, turn| turned(&h.picture, h.m, px, n, turn))
+                    rt::show_with(link, &v, |px, n, turn| {
+                        turned(&h.picture, h.m, px, n, turn);
+                        cross(px, n);
+                    })
                 }
                 (None, Some(h), _) => {
                     pie_drawn = share;

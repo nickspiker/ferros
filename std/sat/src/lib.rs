@@ -428,6 +428,34 @@ pub fn pixel(light: [f32; 3]) -> u64 {
     0xFFFF << 48 | dark(light[0]) << 32 | dark(light[1]) << 16 | dark(light[2])
 }
 
+/// Crosshairs over the place, the middle of a puck's square `px` (`d` a side), drawn on the finished picture (owner, 2026-12-30: "a horizontal and vertical 1px line that takes all the pixels along said lines and *'s by 1.41~ so they are all 1/2 stop brighter. Center px would be *2 or 1 stop brighter ... a (cosine + 1)/2 blend so it tapers down to invisible at the edges").
+/// One row and one column of the square's own pixels, upright on the glass whatever the picture's turn: row and column `d / 2`, the middle one of an odd side and the one after the middle of an even side.
+/// A pixel's light is multiplied by 2 to the power of its stops: half a stop at the middle, tapered by (cos + 1) / 2 of its distance from the middle over half the side, so it reaches nothing with no slope at the square's edge (and the circle's) and is level at the middle.
+/// The middle pixel is on both lines and takes both lifts, a whole stop.
+/// The lift is of the light: a darkness back to its gamma 2 tanh code, to light, lifted, and coded again; the tanh shoulder takes a light past paper white, so nothing clips.
+/// An opaque pixel alone is lifted: one of part α holds darkness scaled by that α, which this arithmetic would misread, and those lie at a turned picture's rim where the taper is next to nothing.
+pub fn cross(px: &mut [u64], d: usize) {
+    use vsf::colour::convert::{delinearize_gamma2tanh_u16_f32, linearize_gamma2tanh_u16_f32};
+    let half = d as f32 * 0.5;
+    let mid = d / 2;
+    let stops = |i: usize| 0.25 + 0.25 * (core::f32::consts::PI * (i as f32 + 0.5 - half) / half).cos();
+    let lift = |p: u64, stops: f32| -> u64 {
+        if p >> 48 != 0xFFFF {
+            return p;
+        }
+        let gain = stops.exp2();
+        let ch = |sh: u32| 65535 - delinearize_gamma2tanh_u16_f32(linearize_gamma2tanh_u16_f32(65535 - (p >> sh) as u16) * gain) as u64;
+        0xFFFF << 48 | ch(32) << 32 | ch(16) << 16 | ch(0)
+    };
+    for i in 0..d {
+        let s = if i == mid { 2. * stops(i) } else { stops(i) };
+        px[mid * d + i] = lift(px[mid * d + i], s);
+        if i != mid {
+            px[i * d + mid] = lift(px[i * d + mid], s);
+        }
+    }
+}
+
 /// The upright square `from` (`m` a side, north up) drawn into `out` (`d` a side) filling it, turned by `turn` (cos, sin) about the middle, as a puck's square is: a point of the picture at (fx, fy) from the middle lands at (c fx - s fy, s fx + c fy).
 /// Each pixel is the mean of the four of `from` around its place, weighted by nearness, every lane alike (the pixels are premultiplied, so a lane's mean is the light's); a pixel whose place has no value is nothing (0), as a neighbour outside `from` is.
 pub fn turned(from: &[u64], m: usize, out: &mut [u64], d: usize, turn: (f32, f32)) {
@@ -624,6 +652,26 @@ pub fn dial_host() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The crosshairs on an even grey: the middle a stop up, its neighbours on the lines near half a stop, the lines' ends and every pixel off them as they were, and nothing of part α touched.
+    #[test]
+    fn the_cross_lifts_its_lines() {
+        let light = |p: u64| vsf::colour::convert::linearize_gamma2tanh_u16_f32(65535 - (p >> 32) as u16);
+        for d in [64usize, 65] {
+            let grey = pixel([0.125; 3]);
+            let mut px = vec![grey; d * d];
+            px[0] = 0x8000 << 48;
+            cross(&mut px, d);
+            let mid = d / 2;
+            let near = |got: f32, want: f32| (got / want - 1.).abs() < 1. / (1 << 6) as f32;
+            assert!(near(light(px[mid * d + mid]), 0.25), "the middle is a stop up");
+            assert!(near(light(px[mid * d + mid + 1]), 0.125 * core::f32::consts::SQRT_2), "the row beside the middle is half a stop up");
+            assert!(near(light(px[(mid - 1) * d + mid]), 0.125 * core::f32::consts::SQRT_2), "the column beside the middle is half a stop up");
+            assert!(near(light(px[mid * d]), 0.125) && near(light(px[(d - 1) * d + mid]), 0.125), "the lines end at nothing");
+            assert_eq!(px[0], 0x8000 << 48);
+            assert!((0..d * d).all(|i| i / d == mid || i % d == mid || i == 0 || px[i] == grey), "nothing off the lines moves");
+        }
+    }
 
     /// The loop's blend at its two ends is each frame alone to the bit, and between them every channel lies between the two frames' and the pixel is opaque.
     #[test]
