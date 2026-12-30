@@ -320,6 +320,8 @@ fn loader(base: &'static str) {
         let mut todo: Vec<VsfType> = starts.into_iter().filter(|s| !had[p as usize].contains(s) && newest.is_some_and(|n| ferros_sat::seconds(s) >= n - DAY_S - SPAN_S)).collect();
         println!("sat: the day: A#{} entries to fetch of the {p:?} picture", todo.len());
         let (mut held, mut failed, mut cut_ms) = (0usize, 0usize, 0u128);
+        // The network's bytes that came several at once (`kept::warm`), counted with the rest below.
+        let mut warm_bytes = 0usize;
         let given_up = loop {
             {
                 let mut reels = REELS.lock().unwrap();
@@ -333,6 +335,9 @@ fn loader(base: &'static str) {
                 }
             }
             let (Some(blocks), Some(start)) = (blocks.as_mut(), todo.pop()) else { break false };
+            // The entry's blocks this device lacks, several at once, before the gather reads them one by one from the vault.
+            let lacking = ferros_sat::span_blocks(&view, d, &start, blocks, &mut get);
+            warm_bytes += kept::warm(&lacking, base);
             let got = gather_span(&view, d, &start, blocks, &mut get, |_, _| {});
             // The vault level with this entry's blocks: a puck stopped now has them at its next start.
             kept::settle();
@@ -370,6 +375,7 @@ fn loader(base: &'static str) {
         };
         // The look is over: its count of the network's bytes is read below.
         drop(get);
+        let bytes = bytes + warm_bytes;
         let mut reels = REELS.lock().unwrap();
         // This picture's day is all in: its frames of the job before have nothing left to stand in for.
         if !given_up && reels.job == job {

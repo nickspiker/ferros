@@ -257,17 +257,7 @@ pub struct Spanned {
 pub fn gather_span(view: &View, px: usize, start: &VsfType, blocks: &mut Blocks, mut get: impl FnMut(&Want) -> Option<Vec<u8>>, mut progress: impl FnMut(usize, usize)) -> Result<Spanned, Refused> {
     let (bird, picture) = (blocks.bird, blocks.picture);
     let get: &mut dyn FnMut(&Want) -> Option<Vec<u8>> = &mut get;
-    let cells_of = |blocks: &mut Blocks, face: usize, get: &mut dyn FnMut(&Want) -> Option<Vec<u8>>| blocks.face(face, get).and_then(|s| s.spans.iter().find(|s| s.start == *start)).map(|s| s.cells.clone());
-    let middle = face_for(view.lat, view.lon);
-    let mut named = cells_of(blocks, middle, get).ok_or(Refused::NoList)?;
-    let deepest = named.iter().map(|(k, _)| k.depth).fold(0, |a, d| if d > a { d } else { a });
-    let depth = view.depth(px, deepest);
-    for face in view.faces(px, depth) {
-        if face != middle {
-            named.extend(cells_of(blocks, face, get).unwrap_or_default());
-        }
-    }
-    let wanted: Vec<_> = view.cells(px, depth).into_iter().filter_map(|key| named.iter().find(|(k, _)| *k == key).map(|(_, hash)| (key, *hash))).collect();
+    let (depth, deepest, wanted) = span_wanted(view, px, start, blocks, get)?;
     let mut out = Spanned { depth, deepest, scans: Vec::new(), wanted: 0, failed: 0 };
     progress(0, wanted.len());
     let mut held: Vec<block::Block> = Vec::new();
@@ -293,6 +283,27 @@ pub fn gather_span(view: &View, px: usize, start: &VsfType, blocks: &mut Blocks,
         }
     }
     Ok(out)
+}
+
+/// The blocks one span of the day needs for a square of `px` pixels, by their hashes: what `gather_span` will ask for, so a caller can bring several at once before it does (the puck's `kept::warm`).
+pub fn span_blocks(view: &View, px: usize, start: &VsfType, blocks: &mut Blocks, mut get: impl FnMut(&Want) -> Option<Vec<u8>>) -> Vec<[u8; 32]> {
+    span_wanted(view, px, start, blocks, &mut get).map_or(Vec::new(), |(_, _, wanted)| wanted.into_iter().map(|(_, hash)| hash).collect())
+}
+
+/// The depth a span is drawn from, the deepest its cells go, and the cells the view touches that the span names, each with its block's hash.
+fn span_wanted(view: &View, px: usize, start: &VsfType, blocks: &mut Blocks, get: &mut dyn FnMut(&Want) -> Option<Vec<u8>>) -> Result<(u8, u8, Vec<(CellKey, [u8; 32])>), Refused> {
+    let cells_of = |blocks: &mut Blocks, face: usize, get: &mut dyn FnMut(&Want) -> Option<Vec<u8>>| blocks.face(face, get).and_then(|s| s.spans.iter().find(|s| s.start == *start)).map(|s| s.cells.clone());
+    let middle = face_for(view.lat, view.lon);
+    let mut named = cells_of(blocks, middle, get).ok_or(Refused::NoList)?;
+    let deepest = named.iter().map(|(k, _)| k.depth).fold(0, |a, d| if d > a { d } else { a });
+    let depth = view.depth(px, deepest);
+    for face in view.faces(px, depth) {
+        if face != middle {
+            named.extend(cells_of(blocks, face, get).unwrap_or_default());
+        }
+    }
+    let wanted: Vec<_> = view.cells(px, depth).into_iter().filter_map(|key| named.iter().find(|(k, _)| *k == key).map(|(_, hash)| (key, *hash))).collect();
+    Ok((depth, deepest, wanted))
 }
 
 /// A square of ground seen from straight above its middle, north up: the middle (degrees) and the square's side on the ground, km.

@@ -196,6 +196,43 @@ pub fn get(want: &Want, net: &mut dyn FnMut(&Want) -> Option<Vec<u8>>) -> Option
     }
 }
 
+/// How many blocks are fetched at once (owner, 2026-12-30, of a first fill with nothing kept: "Several at once, yes plz"): 2^2, each on a thread of its own for the fetch's length, Mahere's HTTP client giving each a connection.
+const AT_ONCE: usize = 1 << 2;
+
+/// The blocks of `hashes` that are not held, fetched from `base` several at once and kept as they come (`get`, each on its own thread with its own fetch): what one entry of the day needs, brought before it is gathered, so the gather reads them from the vault.
+/// Until then they came one after another on one connection, about two a second (the Pro, 2026-12-30: a day on an empty vault still filling after 22 minutes). The network's bytes fetched.
+pub fn warm(hashes: &[[u8; 32]], base: &str) -> usize {
+    let domain = DOMAIN.load(Ordering::Acquire);
+    let lacking: Vec<[u8; 32]> = {
+        let mut kept = KEPT.lock().unwrap();
+        read(&mut kept, domain);
+        hashes.iter().filter(|h| kept.held.binary_search(h).is_err()).copied().collect()
+    };
+    // One to fetch is the gather's own fetch: no thread for it.
+    if lacking.len() < 2 {
+        return 0;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let bytes = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        // WHY the lesser: no more threads than blocks to fetch.
+        for _ in 0..AT_ONCE.min(lacking.len()) {
+            s.spawn(|| {
+                let mut net = ferros_sat::source(base);
+                // Each thread takes the next block nobody has taken, until none is left.
+                while let Some(hash) = lacking.get(next.fetch_add(1, Ordering::AcqRel)) {
+                    let _ = get(&Want::Block(hash), &mut |want: &Want| {
+                        let b = net(want);
+                        bytes.fetch_add(b.as_ref().map_or(0, Vec::len), Ordering::Relaxed);
+                        b
+                    });
+                }
+            });
+        }
+    });
+    bytes.load(Ordering::Acquire)
+}
+
 /// The vault brought level with what is held: spans past `KEEP_S` dropped, each list that is behind written again (cut to the cells whose blocks are held), and the blocks no list names removed.
 /// Called after each entry gathered, so a puck stopped at any moment has lost one entry's blocks at most: a block written whose list was not is one no list names, and goes at the next look.
 pub fn settle() {
