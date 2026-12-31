@@ -1,0 +1,194 @@
+//! The purse against three custodians in this process: the claim, a crash in the middle of one, a custodian off, the spend, the send and the ticket.
+
+use ferros_wateo::{Call, Kept, Purse, Reach, Record, Stop, cut};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use wateo::board::Board;
+use wateo::custodian::{self, Custodian};
+use wateo::haul::{EIGHT, EIGHTH, ONE, Origin};
+use wateo::roll::{self, Roll};
+use wateo::ticket::{ALLOWANCE, Reach as TicketReach};
+use wateo::{Refusal, eggs, wire};
+
+static DRAWN: AtomicU64 = AtomicU64::new(0);
+const BITS: usize = 1 << 11;
+
+fn draw() -> [u8; 32] {
+    *blake3::hash(&DRAWN.fetch_add(1, Ordering::Relaxed).to_le_bytes()).as_bytes()
+}
+
+/// The identity space, in memory. `fail_after` writes from now, a write fails: the crash.
+#[derive(Default)]
+struct Memory {
+    records: Vec<(Record, [u8; 32], Vec<u8>)>,
+}
+
+impl Kept for Memory {
+    fn put(&mut self, record: Record, id: [u8; 32], doc: &[u8]) -> Result<(), String> {
+        self.records.retain(|(r, i, _)| !(*r == record && *i == id));
+        self.records.push((record, id, doc.to_vec()));
+        Ok(())
+    }
+    fn remove(&mut self, record: Record, id: &[u8; 32]) -> Result<(), String> {
+        self.records.retain(|(r, i, _)| !(*r == record && i == id));
+        Ok(())
+    }
+    fn get(&self, record: Record, id: &[u8; 32]) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.records.iter().find(|(r, i, _)| *r == record && i == id).map(|(_, _, doc)| doc.clone()))
+    }
+    fn all(&self, record: Record) -> Result<Vec<([u8; 32], Vec<u8>)>, String> {
+        Ok(self.records.iter().filter(|(r, _, _)| *r == record).map(|(_, i, doc)| (*i, doc.clone())).collect())
+    }
+}
+
+/// The custodians, in this process; `off` are the ones that do not answer.
+#[derive(Clone)]
+struct Room {
+    custodians: Rc<Vec<Custodian>>,
+    off: Rc<RefCell<Vec<usize>>>,
+    asked: Rc<Cell<u64>>,
+}
+
+impl Reach for Room {
+    fn ask(&self, custodian: &[u8; 32], call: Call, docs: &[Vec<u8>]) -> Option<Result<Vec<u8>, Refusal>> {
+        let place = self.custodians.iter().position(|c| &c.public == custodian)?;
+        if self.off.borrow().contains(&place) {
+            return None;
+        }
+        self.asked.set(self.asked.get() + 1);
+        let c = &self.custodians[place];
+        Some(match call {
+            Call::Claim => c.claim(&docs[0]),
+            Call::Rekey => c.rekey(&docs[0]),
+            Call::Spend => c.spend(&docs[0]),
+            Call::Admit => c.admit(&docs[0]),
+            Call::Confirm => c.confirm(docs),
+            Call::Ticket => c.ticket(&docs[0]),
+        })
+    }
+}
+
+struct Bench {
+    room: Room,
+    board: Board,
+    roll: Roll,
+}
+
+fn bench() -> Bench {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("purse-{}", std::process::id()));
+    let (primary, shadow) = (dir.join("primary"), dir.join("shadow"));
+    std::fs::create_dir_all(&primary).unwrap();
+    std::fs::create_dir_all(&shadow).unwrap();
+    kete::set_vault_dirs_override(primary.to_str().unwrap().into(), shadow.to_str().unwrap().into());
+    let roll = Roll::open(draw(), draw(), BITS).unwrap();
+    let seeds = [draw(), draw(), draw()];
+    let bundles = seeds.map(|seed| eggs::public(&eggs::signer(&seed, custodian::LABEL)));
+    let mut board = Board::new(bundles);
+    let mut custodians = Vec::new();
+    for seed in seeds {
+        custodians.push(Custodian::open(seed, draw(), BITS, board.clone(), roll.invite_key.clone()).unwrap());
+    }
+    for i in 0..3 {
+        for post in custodians[i].turn(0).unwrap() {
+            board.accept(&post).unwrap();
+            for c in custodians.iter_mut() {
+                c.learn(&post).unwrap();
+            }
+        }
+    }
+    Bench { room: Room { custodians: Rc::new(custodians), off: Rc::default(), asked: Rc::default() }, board, roll }
+}
+
+impl Bench {
+    /// The fake edge: an address bound to the claim key and a payment landed that realised `bytes`.
+    fn pay(&self, claim: [u8; 32], bytes: u64) -> [u8; 32] {
+        let (address, payment) = (draw(), draw());
+        for c in self.room.custodians.iter() {
+            c.bind(address, claim).unwrap();
+            c.payment(address, payment, bytes).unwrap();
+        }
+        payment
+    }
+    fn purse(&self) -> Purse<Memory, Room> {
+        Purse::new(Memory::default(), self.room.clone(), self.board.clone())
+    }
+}
+
+#[test]
+fn the_cut() {
+    assert_eq!(cut(0), (vec![], 0));
+    assert_eq!(cut(EIGHTH.bytes() - 1), (vec![], EIGHTH.bytes() - 1));
+    assert_eq!(cut(EIGHT.bytes() + 2 * ONE.bytes() + 3 * EIGHTH.bytes() + 7), (vec![EIGHT, ONE, ONE, EIGHTH, EIGHTH, EIGHTH], 7));
+}
+
+#[test]
+fn a_person_buys_spends_sends_and_rides() {
+    let bench = bench();
+    let mut nick = bench.purse();
+    let nick_seed = draw();
+
+    // He is the root: on the roll by hand, admitted by an invite of his own.
+    let member_seed = draw();
+    bench.roll.seed_root(wire::public_of(&member_seed)).unwrap();
+    let serial = draw();
+    let (request, blinding) = roll::invite_request(&bench.roll.invite_key, &member_seed, serial).unwrap();
+    let invite = roll::invite_answer(&bench.roll.invite_key, &bench.roll.bundle(), serial, &blinding, &bench.roll.invite(&request).unwrap()).unwrap();
+    assert!(nick.admit(&invite, &nick_seed).unwrap().admitted);
+
+    // A payment too small for any haul leaves the claim open.
+    let claim = nick.claim_begin(draw()).unwrap();
+    let dust = bench.pay(claim, EIGHTH.bytes() - 1);
+    assert_eq!(nick.claim(&claim, dust, EIGHTH.bytes() - 1, draw).err(), Some(Stop::TooSmall));
+    assert_eq!(nick.claims().unwrap(), vec![claim]);
+
+    // A payment that realised two hauls and an eighth, claimed with one custodian answering: a wait, and the batch is kept.
+    let claim = nick.claim_begin(draw()).unwrap();
+    let realised = 2 * ONE.bytes() + EIGHTH.bytes() + 5;
+    let payment = bench.pay(claim, realised);
+    *bench.room.off.borrow_mut() = vec![1, 2];
+    assert_eq!(nick.claim(&claim, payment, realised, draw).err(), Some(Stop::Waiting));
+    assert!(nick.held().unwrap().is_empty());
+
+    // The device stops here and starts again with only what it kept: the same batch is finished, never a second one.
+    let mut nick = Purse::new(std::mem::take(&mut nick.kept), bench.room.clone(), bench.board.clone());
+    *bench.room.off.borrow_mut() = vec![2];
+    let kinds = nick.claim(&claim, payment, 0, || panic!("a kept batch draws no new serial")).unwrap();
+    assert_eq!(kinds.iter().map(|kind| (kind.size, kind.origin)).collect::<Vec<_>>(), vec![(ONE, Origin::Bought), (ONE, Origin::Bought), (EIGHTH, Origin::Bought)]);
+    assert_eq!(nick.held().unwrap().len(), 3);
+    assert!(!nick.claims().unwrap().contains(&claim));
+    assert_eq!(nick.claim(&claim, payment, realised, draw).err(), Some(Stop::Unknown));
+    bench.room.off.borrow_mut().clear();
+
+    // He spends one haul: credit at the custodians, the haul gone from the purse.
+    let one = nick.held().unwrap().iter().find(|(_, kind)| kind.size == ONE).unwrap().0.serial;
+    let standing = nick.spend(&one, &nick_seed).unwrap();
+    assert_eq!((standing.admitted, standing.bytes), (true, ONE.bytes()));
+    assert_eq!(nick.held().unwrap().len(), 2);
+    assert_eq!(nick.spend(&one, &nick_seed).err(), Some(Stop::Unknown));
+
+    // A ticket from two custodians, as a gateway joins them.
+    let (ticket, _) = nick.ticket(&nick_seed, TicketReach::Open, 0).unwrap();
+    assert_eq!((ticket.wateo_key, ticket.allowance, ticket.number), (wire::public_of(&nick_seed), ALLOWANCE, 0));
+
+    // He sends the other whole haul to Jeff, whose device takes it with one custodian off.
+    let other = nick.held().unwrap().iter().find(|(_, kind)| kind.size == ONE).unwrap().0.serial;
+    let sent = nick.send(&other).unwrap();
+    assert_eq!(nick.held().unwrap().len(), 1);
+    assert_eq!(nick.spend(&other, &nick_seed).err(), Some(Stop::Unknown));
+    let mut jeff = bench.purse();
+    *bench.room.off.borrow_mut() = vec![0];
+    let kind = jeff.receive(&sent, draw()).unwrap();
+    assert_eq!((kind.size, kind.origin), (ONE, Origin::Received));
+    bench.room.off.borrow_mut().clear();
+
+    // What Jeff received he may spend, and may not send on.
+    let jeffs = jeff.held().unwrap()[0].0.serial;
+    assert_eq!(jeff.send(&jeffs).err(), Some(Stop::Refused(Refusal::NotSendable)));
+    assert_eq!(jeff.held().unwrap().len(), 1);
+
+    // The haul Nick sent is gone at the custodians: a second taker is refused.
+    let mut wife = bench.purse();
+    assert_eq!(wife.receive(&sent, draw()).err(), Some(Stop::Refused(Refusal::Spent)));
+    nick.clear_sent(&other).unwrap();
+}

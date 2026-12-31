@@ -1,0 +1,21 @@
+[package]
+name = "ferros_wateo"
+version = "0.0.0"
+edition = "2024"
+description = "The person's purse of hauls (docs/WATEO.md \"The haul\"): what the device keeps and the order it does each exchange with the ledger's custodians in, over a store and a way to reach them that the caller gives. The exchanges' documents are the ledger crate's own (`wateo::device`)"
+
+[dependencies]
+# The ledger's crate (the Wāteo session's, /mnt/Harbor/Code/wateo): every document here is built and read by it.
+wateo = { path = "../../../wateo" }
+vsf = { path = "../../../vsf", features = ["crypto"] }
+
+[dev-dependencies]
+# The bench's custodians keep their tables in a kete vault; the test names its directories.
+kete = { path = "../../../kete" }
+blake3 = "1.8"
+
+# RSA in an unoptimised build takes minutes a key.
+[profile.dev.package."*"]
+opt-level = 3
+
+[workspace]

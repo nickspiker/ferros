@@ -1,0 +1,29 @@
+[package]
+name = "wateo-device"
+version = "0.0.0"
+edition = "2024"
+description = "Wāteo on the device (docs/WATEO.md \"The haul\"): the person's hauls, the claim, the spend and the send, against the ledger's custodians. A system process: it holds the Wāteo key on the bench (owner, 2026-12-31), which no kist ever does"
+
+[dependencies]
+# The ledger's own crate (the Wāteo session's, /mnt/Harbor/Code/wateo): the device's half of every exchange is its `device` module, used as it is.
+wateo = { path = "../../../wateo" }
+# The purse: what is kept and the order of each exchange (host-tested against three custodians in one process, crates/wateo_device/tests).
+ferros_wateo = { path = "../../crates/wateo_device" }
+# Its random bytes are the runtime's (`__getrandom_custom`, ferros_rt): the feature only lets the crate build for a target it does not know.
+getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }
+
+[[bin]]
+name = "wateo"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
+debug = false
+panic = "abort"
+lto = true
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"
+
+[workspace]
