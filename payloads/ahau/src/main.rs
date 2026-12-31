@@ -4437,7 +4437,7 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
             }
             press_asked = false;
         }
-        // The system's places around the glass, which are the display's, so a finger on one never reaches this screen's own touches: asked of the display where a lone finger lands (op 41), as the map does. A radio's circle (0-4) tapped still switches that radio; the WiFi circle (1) swiped toward the centre opens the network page (owner, 2026-11-07: tap a circle, slide toward the centre = its page); the back corner (9) swiped inward, or tapped, steps back. Inward is the finger's travel along the line from where it landed to the screen's centre, past a twelfth of the span (the map's measure, 2wh/(w+h)).
+        // The system's places around the glass, which are the display's, so a finger on one never reaches this screen's own touches: asked of the display where a lone finger lands (op 41), as the map does. The WiFi circle (1) tapped still opens the network page; a radio's circle (0-4) pulled toward the centre switches that radio (owner, 2026-12-30: "Tap opens, pull down toggles on/off"; from 2026-11-07 it was the other way about); the back corner (9) swiped inward, or tapped, steps back. Inward is the finger's travel along the line from where it landed to the screen's centre, past a twelfth of the span (the map's measure, 2wh/(w+h)).
         if k == 1 {
             let (x, y) = (held[0].1, held[0].2);
             match orb {
@@ -4472,11 +4472,17 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                             helm_light(display, 9, 1.0);
                         }
                         match what & 0x7F {
-                            1 => a.net_pull(),
+                            // A radio's circle pulled toward the centre: that radio off or on (preference 15, as the map does after attest; owner, 2026-12-30: "Tap opens, pull down toggles on/off"). The display redraws the circle from the preference.
+                            r if r < 5 => {
+                                let off = ferros_sys::pref(ferros_sys::PREF_RADIOS_OFF) ^ (1 << r);
+                                ferros_sys::set_pref(cap(grants, S_SETTINGS), ferros_sys::PREF_RADIOS_OFF, off);
+                                let mut l = Line::new();
+                                let _ = core::fmt::Write::write_fmt(&mut l, format_args!("ahau: status circle {r} pulled: radios off G#{off:02X}\n"));
+                                console(grants, l.as_bytes());
+                            }
                             // An approve's cancel waits for the lift: the screen may go with it (`go_back`), and a finger still down as it went would land on whatever is under the screen, which reads the same glass (the deck takes it as a press of its own, and Back would step two things back).
                             9 if ahau_core::approve::back_cancels(a.approve, a.mode == Mode::Fresh) => back_at_lift = true,
                             9 if a.can_go_back() => a.go_back(),
-                            // The other radios have no page before attest.
                             _ => {}
                         }
                         a.show();
@@ -4507,13 +4513,10 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                     a.go_back();
                     a.show();
                 }
-                // A radio's circle tapped still: that radio off or on (preference 15, as the map does after attest; owner, 2026-11-09: the radios switch on the attest screen too). The display redraws the circle from the preference.
-                Some((r, _, _, false)) if r < 5 => {
-                    let off = ferros_sys::pref(ferros_sys::PREF_RADIOS_OFF) ^ (1 << r);
-                    ferros_sys::set_pref(cap(grants, S_SETTINGS), ferros_sys::PREF_RADIOS_OFF, off);
-                    let mut l = Line::new();
-                    let _ = core::fmt::Write::write_fmt(&mut l, format_args!("ahau: status circle {r} tapped: radios off G#{off:02X}\n"));
-                    console(grants, l.as_bytes());
+                // The WiFi circle tapped still: its page, the network page (owner, 2026-12-30: "Tap opens"). The other radios have no page before attest, so a tap on theirs does nothing here.
+                Some((1, _, _, false)) => {
+                    a.net_pull();
+                    a.show();
                 }
                 _ => {}
             }
