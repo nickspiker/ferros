@@ -4,8 +4,8 @@ use ferros_wateo::{Call, Kept, Purse, Reach, Record, Stop, cut};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use wateo::board::Board;
-use wateo::custodian::{self, Custodian};
+use wateo::board::{Block, Board};
+use wateo::custodian::{self, Custodian, Slot};
 use wateo::haul::{EIGHT, EIGHTH, ONE, Origin};
 use wateo::roll::{self, Roll};
 use wateo::ticket::{ALLOWANCE, Reach as TicketReach};
@@ -73,6 +73,8 @@ struct Bench {
     room: Room,
     board: Board,
     roll: Roll,
+    slot: Cell<u64>,
+    previous: Cell<Option<[u8; 32]>>,
 }
 
 fn bench() -> Bench {
@@ -97,17 +99,29 @@ fn bench() -> Bench {
             }
         }
     }
-    Bench { room: Room { custodians: Rc::new(custodians), off: Rc::default(), asked: Rc::default() }, board, roll }
+    // One block wide enough for the whole run, priced so an amount is a count of bytes.
+    let block = Block { number: 0, bytes: 1 << 50, price: 1 << 30 };
+    for i in 0..3 {
+        let post = custodians[i].issue(&block).unwrap();
+        board.accept(&post).unwrap();
+        for c in custodians.iter_mut() {
+            c.learn(&post).unwrap();
+        }
+    }
+    Bench { room: Room { custodians: Rc::new(custodians), off: Rc::default(), asked: Rc::default() }, board, roll, slot: Cell::new(0), previous: Cell::new(None) }
 }
 
 impl Bench {
-    /// The fake edge: an address bound to the claim key and a payment landed that realised `bytes`.
+    /// The fake edge: an address bound to the claim key and a payment of `bytes` landed in the block's next slot.
     fn pay(&self, claim: [u8; 32], bytes: u64) -> [u8; 32] {
         let (address, payment) = (draw(), draw());
+        let slot = Slot { block: 0, number: self.slot.get(), previous: self.previous.get() };
         for c in self.room.custodians.iter() {
             c.bind(address, claim).unwrap();
-            c.payment(address, payment, bytes).unwrap();
+            c.payment(address, payment, slot, bytes).unwrap();
         }
+        self.slot.set(slot.number + 1);
+        self.previous.set(Some(payment));
         payment
     }
     fn purse(&self) -> Purse<Memory, Room> {
