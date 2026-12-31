@@ -332,6 +332,23 @@ impl<K: Kept, R: Reach> Purse<K, R> {
         self.receive_finish(&fresh)
     }
 
+    /// Take a haul held forward to the board's current tick: a fresh serial (`fresh`, 32 random bytes) signed under this tick's keys of the same size and origin, the old one gone.
+    /// Never needed for a haul to stay good: a haul under a closed key spends and sends with no limit of time.
+    /// It is the person's cover (each tick's hauls are everyone's of that tick) and their place inside a closed key's count, so a device rolls when it sees a new tick and can reach two custodians, and loses nothing when it cannot.
+    pub fn roll(&mut self, serial: &[u8; 32], fresh: [u8; 32]) -> Result<haul::Kind, Stop> {
+        let doc = self.kept.get(Record::Haul, serial).map_err(store)?.ok_or(Stop::Unknown)?;
+        let old = Haul::from_section(&opened(&doc, "haul")?)?;
+        let kind = haul::verify(&self.board.keys, &old)?;
+        let pending = haul::prepare(&self.board.keys, self.tick()?, kind.size, kind.origin, fresh)?;
+        let mut section = VsfSection::new("receiving");
+        section.add_nested_section(old.to_section());
+        section.add_nested_section(pending.to_section());
+        section.add_flag("roll");
+        // Kept before it is asked, as a haul being received is; the old haul stays among the hauls held until the new one is whole.
+        self.kept.put(Record::Receiving, fresh, &sealed(section)?).map_err(store)?;
+        self.receive_finish(&fresh)
+    }
+
     /// The hauls being received and not yet whole, by their fresh serials: each is finished with [`Purse::receive_finish`].
     pub fn receiving(&self) -> Result<Vec<[u8; 32]>, Stop> {
         Ok(self.kept.all(Record::Receiving).map_err(store)?.into_iter().map(|(id, _)| id).collect())
@@ -345,7 +362,9 @@ impl<K: Kept, R: Reach> Purse<K, R> {
         };
         let old = Haul::from_section(old)?;
         let pending = Pending::from_section(pending)?;
-        let request = device::rekey_request(&old, &pending, true)?;
+        // A roll forward keeps the origin and names a haul this purse holds; a haul sent to this person does neither.
+        let roll = section.flag("roll");
+        let request = device::rekey_request(&old, &pending, !roll)?;
         let mut shares: Vec<Share> = Vec::new();
         for custodian in self.custodians() {
             let Some(answer) = self.reach.ask(&custodian, Call::Rekey, core::slice::from_ref(&request)) else { continue };
@@ -355,6 +374,10 @@ impl<K: Kept, R: Reach> Purse<K, R> {
             return Err(Stop::Waiting);
         }
         let kind = self.keep_haul(&Haul { serial: pending.serial, shares })?;
+        if roll {
+            // The new haul is kept: the old serial is gone at the custodians and goes from here.
+            self.kept.remove(Record::Haul, &old.serial).map_err(store)?;
+        }
         self.kept.remove(Record::Receiving, fresh).map_err(store)?;
         Ok(kind)
     }

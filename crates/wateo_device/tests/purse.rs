@@ -187,6 +187,17 @@ fn a_person_buys_spends_sends_and_rides() {
     assert_eq!(jeff.send(&jeffs).err(), Some(Stop::Refused(Refusal::NotSendable)));
     assert_eq!(jeff.held().unwrap().len(), 1);
 
+    // Jeff rolls it forward: a new serial, the same size and origin, and still one haul held.
+    let rolled = jeff.roll(&jeffs, draw()).unwrap();
+    assert_eq!((rolled.size, rolled.origin), (ONE, Origin::Received));
+    let now = jeff.held().unwrap();
+    assert_eq!(now.len(), 1);
+    assert_ne!(now[0].0.serial, jeffs);
+    assert!(jeff.receiving().unwrap().is_empty());
+    // Nick's eighth rolls and stays one he may send.
+    let eighth = nick.held().unwrap()[0].0.serial;
+    assert_eq!(nick.roll(&eighth, draw()).unwrap().origin, Origin::Bought);
+
     // The haul Nick sent is gone at the custodians: a second taker is refused.
     let mut wife = bench.purse();
     assert_eq!(wife.receive(&sent, draw()).err(), Some(Stop::Refused(Refusal::Spent)));
