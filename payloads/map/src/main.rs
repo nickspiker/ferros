@@ -3191,7 +3191,7 @@ impl Map {
         true
     }
 
-    /// A console circle's page by its zone's id (`dash_page`), dragged toward the centre or tapped still (but a radio's, whose tap switches it), whatever is in front (owner, 2026-11-12: "The console slide to center should work with anything open..."): an app in front goes behind first, as deck's tap sends it, and the settings circle opens on the page over the map as it was left.
+    /// A console circle's page by its zone's id (`dash_page`), dragged toward the centre or tapped still (a radio's by its tap alone, its drag down being its switch), whatever is in front (owner, 2026-11-12: "The console slide to center should work with anything open..."): an app in front goes behind first, as deck's tap sends it, and the settings circle opens on the page over the map as it was left.
     /// Until then a kist in front took the gesture to nothing (the pages live on the plane, and the map stood aside), altho the touch was the console's from its landing (op 41 gave its zone, op 27 told the app the point was not its own).
     fn dash_open(&mut self, id: u8) {
         if self.app_front && !self.send_behind(false) {
@@ -10751,7 +10751,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 (at(1), at(3), at(5))
             });
             // A console circle's zone (owner, 2026-11-11: "each zone in the console always map to a circle ... closest to circle wins if it's in the dash area"; the display's dash zones: 0-4 the radios, 5 USB, 13 the clock, 14 the battery, as 16 + its id): USB, the clock and the battery open their page dragged toward the centre (owner: "dragging a console circle to center no longer works", restored) or tapped still.
-            // A radio's circle, a trial since 2026-12-12 (owner: "what if we changed the behavior of the circles so drag down turned them on/off and tap opened up the pages?"; QUICK.md "The trial"): dragged down and let go outside the slop it switches, tapped still it opens its page; until then its tap switched it and the drag toward the centre opened its page.
+            // A radio's circle, a trial from 2026-12-12 and the rule since 2026-12-31 (owner: "Def should slide to toggle and tap to open details everywhere"; the trial's ask: "what if we changed the behavior of the circles so drag down turned them on/off and tap opened up the pages?"; QUICK.md "The trial"): dragged down and let go outside the slop it switches, tapped still it opens its page; until then its tap switched it and the drag toward the centre opened its page.
             // The quick row (QUICK.md): only the doorway by the camera (10) pulls or taps it open (owner: "the second console row should only show if drug down from the area in the invisible camera circle"); a quick circle (32 + k, its disc after) is held, a ring readied for a drag down; behind the row while it shows (12) shuts it, and the touch goes no further. The top's ground with no zone (11, none on these screens) is the system's and does nothing.
             corner = match hit {
                 8 | 9 => hit,

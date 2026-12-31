@@ -6,7 +6,7 @@ Built 2026-11-11 (branch `quick-settings`), not yet run on a device.
 
 ## The trial: a drag down switches, a tap opens the page (2026-12-12)
 
-A trial, built 2026-12-12 in the map alone and not run on a device; where the sections below say a tap switches a radio, sound or do not disturb, or that a radio's page opens by a drag toward the centre, this section is what is built.
+The owner's rule since 2026-12-31, no longer a trial: of the status circles on the attest screen, 2026-12-30, "Tap opens, pull down toggles on/off", and asked whether the deck's too, "Def should slide to toggle and tap to open details everywhere". The attest screen's circles follow it since 588aa6be (payloads/ahau); the deck's have since the trial below, built 2026-12-12 in the map. Where the sections below say a tap switches a radio, sound or do not disturb, or that a radio's page opens by a drag toward the centre, this section is what is built.
 
 Owner, 2026-12-12: "what if we changed the behavior of the circles so drag down turned them on/off and tap opened up the pages?" Told the torch and brightness circles already set their value by a drag: "Torch... drag sets the value so those have to stay?", then "Well, I say we try it and I'll let you know". Told the display cannot draw a switch part of the way between off and on without a change to it: "That's fine. snap at lift is the intent."
 
