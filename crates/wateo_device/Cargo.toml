@@ -8,11 +8,11 @@ description = "The person's purse of hauls (docs/WATEO.md \"The haul\"): what th
 # The ledger's crate (the Wāteo session's, /mnt/Harbor/Code/wateo): every document here is built and read by it.
 wateo = { path = "../../../wateo" }
 vsf = { path = "../../../vsf", features = ["crypto"] }
+blake3 = "1.8"
 
 [dev-dependencies]
 # The bench's custodians keep their tables in a kete vault; the test names its directories.
 kete = { path = "../../../kete" }
-blake3 = "1.8"
 
 # RSA in an unoptimised build takes minutes a key.
 [profile.dev.package."*"]

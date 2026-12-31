@@ -565,6 +565,7 @@ dependencies = [
 name = "ferros_wateo"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "vsf",
  "wateo",
 ]

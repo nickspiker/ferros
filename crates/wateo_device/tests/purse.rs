@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use wateo::board::{Block, Board};
 use wateo::custodian::{self, Custodian, Slot};
+use wateo::gateway::{self, Gateway};
 use wateo::haul::{EIGHT, EIGHTH, ONE, Origin};
 use wateo::roll::{self, Roll};
 use wateo::ticket::{ALLOWANCE, Reach as TicketReach};
@@ -65,6 +66,7 @@ impl Reach for Room {
             Call::Admit => c.admit(&docs[0]),
             Call::Confirm => c.confirm(docs),
             Call::Ticket => c.ticket(&docs[0]),
+            Call::Carried => c.carried(&docs[0]).map(|()| Vec::new()),
         })
     }
 }
@@ -75,6 +77,7 @@ struct Bench {
     roll: Roll,
     slot: Cell<u64>,
     previous: Cell<Option<[u8; 32]>>,
+    gate: RefCell<Gateway>,
 }
 
 fn bench() -> Bench {
@@ -108,7 +111,11 @@ fn bench() -> Bench {
             c.learn(&post).unwrap();
         }
     }
-    Bench { room: Room { custodians: Rc::new(custodians), off: Rc::default(), asked: Rc::default() }, board, roll, slot: Cell::new(0), previous: Cell::new(None) }
+    let gate = Gateway::new(&draw(), board.custodians().clone());
+    for c in custodians.iter_mut() {
+        c.trust(gate.bundle());
+    }
+    Bench { room: Room { custodians: Rc::new(custodians), off: Rc::default(), asked: Rc::default() }, board, roll, slot: Cell::new(0), previous: Cell::new(None), gate: RefCell::new(gate) }
 }
 
 impl Bench {
@@ -182,8 +189,30 @@ fn a_person_buys_spends_sends_and_rides() {
     assert_eq!(nick.spend(&one, &nick_seed).err(), Some(Stop::Unknown));
 
     // A ticket from two custodians, as a gateway joins them.
-    let (ticket, _) = nick.ticket(&nick_seed, TicketReach::Open, 0).unwrap();
+    let (ticket, [a, b]) = nick.ticket(&nick_seed, TicketReach::Open, 0).unwrap();
     assert_eq!((ticket.wateo_key, ticket.allowance, ticket.number), (wire::public_of(&nick_seed), ALLOWANCE, 0));
+
+    // The gateway takes the pair, carries a quarter of the allowance and ends the ticket; its word goes to all three custodians.
+    let (key, now, quarter) = (wire::public_of(&nick_seed), vsf::eagle_time_oscillations(), ALLOWANCE >> 2);
+    let word = {
+        let mut gate = bench.gate.borrow_mut();
+        gate.admit((&a.0, a.1), (&b.0, b.1), now).unwrap();
+        gate.carry(&key, quarter, now).unwrap();
+        gate.end(&key, 0).unwrap()
+    };
+    assert_eq!(gateway::read(&word, &bench.gate.borrow().bundle()).unwrap().carried, quarter);
+    // One custodian off: a wait, the word kept; with all three it is given and dropped.
+    *bench.room.off.borrow_mut() = vec![2];
+    assert_eq!(nick.carried(&word).err(), Some(Stop::Waiting));
+    bench.room.off.borrow_mut().clear();
+    let waiting = nick.carried_waiting().unwrap();
+    assert_eq!(waiting, vec![word]);
+    nick.carried(&waiting[0]).unwrap();
+    assert!(nick.carried_waiting().unwrap().is_empty());
+    // Every custodian now holds the haul less the quarter carried, with ticket 1 next: ticket 1 is given by the two that were not asked for ticket 0 first.
+    *bench.room.off.borrow_mut() = vec![0];
+    assert_eq!(nick.ticket(&nick_seed, TicketReach::Open, 1).unwrap().0.number, 1);
+    bench.room.off.borrow_mut().clear();
 
     // He sends the other whole haul to Jeff, whose device takes it with one custodian off.
     let other = nick.held().unwrap().iter().find(|(_, kind)| kind.size == ONE).unwrap().0.serial;

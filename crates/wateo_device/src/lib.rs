@@ -24,6 +24,8 @@ pub enum Record {
     Receiving,
     /// A haul handed to another person, kept until this person clears it: the serial is the id.
     Sent,
+    /// A gateway's word that a ticket ended, kept until every custodian has been given it: the BLAKE3 of the file is the id.
+    Carried,
 }
 
 impl Record {
@@ -34,6 +36,7 @@ impl Record {
             Record::Claim => "Wateo claim",
             Record::Receiving => "Wateo haul being received",
             Record::Sent => "Wateo haul sent",
+            Record::Carried => "Wateo ticket carried",
         }
     }
 }
@@ -56,6 +59,8 @@ pub enum Call {
     Admit,
     Confirm,
     Ticket,
+    /// A gateway's word on an ended ticket, given as it came; the answer is empty.
+    Carried,
 }
 
 /// How a custodian is reached.
@@ -382,8 +387,35 @@ impl<K: Kept, R: Reach> Purse<K, R> {
         Ok(kind)
     }
 
-    /// An open ticket of this number: the first two custodians that answer, their two tickets joined as a gateway joins them.
-    pub fn ticket(&self, wateo_seed: &[u8; 32], reach: TicketReach, number: u64) -> Result<(Ticket, [Vec<u8>; 2]), Stop> {
+    /// A gateway's word that a ticket ended, given to every custodian so each returns what was not carried to the key's credit.
+    /// The file is kept first and dropped once all three have answered; a custodian that did not answer is a wait, and the same call again finishes it (a custodian told twice returns once).
+    /// A refusal is reported after the others were asked, and the file is dropped: no asking again changes a refusal.
+    pub fn carried(&mut self, word: &[u8]) -> Result<(), Stop> {
+        let id = *blake3::hash(word).as_bytes();
+        self.kept.put(Record::Carried, id, word).map_err(store)?;
+        let mut silent = false;
+        let mut refused = None;
+        for custodian in self.custodians() {
+            match self.reach.ask(&custodian, Call::Carried, &[word.to_vec()]) {
+                None => silent = true,
+                Some(Err(refusal)) => refused = Some(refusal),
+                Some(Ok(_)) => {}
+            }
+        }
+        if silent {
+            return Err(Stop::Waiting);
+        }
+        self.kept.remove(Record::Carried, &id).map_err(store)?;
+        refused.map_or(Ok(()), |refusal| Err(Stop::Refused(refusal)))
+    }
+
+    /// The gateways' words not yet given to every custodian.
+    pub fn carried_waiting(&self) -> Result<Vec<Vec<u8>>, Stop> {
+        Ok(self.kept.all(Record::Carried).map_err(store)?.into_iter().map(|(_, word)| word).collect())
+    }
+
+    /// An open ticket of this number: the first two custodians that answer, each one's ticket with its key as a gateway is shown them, and the two joined as a gateway joins them.
+    pub fn ticket(&self, wateo_seed: &[u8; 32], reach: TicketReach, number: u64) -> Result<(Ticket, [(Vec<u8>, [u8; 32]); 2]), Stop> {
         let request = device::ticket_request(wateo_seed, reach, number)?;
         let mut got: Vec<(Vec<u8>, usize)> = Vec::new();
         for (place, custodian) in self.custodians().iter().enumerate() {
@@ -396,6 +428,6 @@ impl<K: Kept, R: Reach> Purse<K, R> {
         let [(a, at_a), (b, at_b)] = <[(Vec<u8>, usize); 2]>::try_from(got).map_err(|_| Stop::Waiting)?;
         let bundles = self.board.custodians();
         let joined = ticket::pair((&a, &bundles[at_a]), (&b, &bundles[at_b]), vsf::eagle_time_oscillations())?;
-        Ok((joined, [a, b]))
+        Ok((joined, [(a, bundles[at_a].ed25519()), (b, bundles[at_b].ed25519())]))
     }
 }
