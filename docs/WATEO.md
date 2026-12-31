@@ -211,13 +211,15 @@ Which devices the community can use is which devices can be unlocked, flashed an
 - **A haul never expires** ("No, never expire, that very bad").
 - **A factor a carrier, applied at use.** Carriers cost differently, and markets abroad more so. There is one kind of haul, and the gateway counts each byte carried at the factor of the network it rode (the owner's example: Verizon 1.3, AT&T 0.9). No haul is bought for one carrier. The table is published; until the sponsor quotes a carrier apart from the others it is one line.
 - **A haul can be sent once.** A haul bought may be sent to another member or spent; a haul received may only be spent. The invite's starter haul is this. The signers hold it without knowing anyone: bought and received hauls are signed under different keys, and a received one is never signed anew for another holder. This replaces W11's free hand-on, which stays open as its own question.
-- **No cap** on what is bought or what stands unspent, as it stands; counsel may give a daily figure.
+- **A daily limit on claims, and no limit on what is received** (the same day, replacing "no cap"): a claim releases hauls up to a set amount a day; the rest stays owed to the same claim key and is published.
+- **A payment over a threshold is held whole**: unsold, uncredited, published. The claim key alone speaks for it: its holder takes it as hauls over time, or asks for it back. A return goes only to where the payment came from, less the network's fee, by two custodians' hands, and never to an address the claimant names: a shop refunds to the card that paid. No figure is set for the threshold or the daily limit until the sponsor's rate is known.
+- **Not settled: the rails.** The owner will not rest the service on a dollar token ("the books are open and immutable, hence why USDC was last resort. fiat is not, therefore we cannot rely on it"). The one dollar that cannot be avoided is the sponsor's bill. Whether USDC is a door at all beside bitcoin goes to a vote.
 
 **Proposed, not decided:** the cheapest carrier is factor 1; a line left on "auto" is charged at a factor of its own, since the gateway cannot bill on a device's word for which network it is on; a price rise is never announced ahead.
 
 **Open, for the sponsor and the ledger's specification:** how the gateway knows the network a line is on when the person pins a carrier (the sponsor holds a line to named networks by a data plan, changed by its API, which names the SIM; the ledger keeps no key to SIM table).
 
-**For counsel, all of it:** a unit of service with a factor at use, sent once, never redeemed for money, never expiring.
+**For counsel, all of it:** a unit of service with a factor at use, sent once, never redeemed for money, never expiring. And: a return of an overpayment to its origin, a sanctioned origin, a held payment as customer funds, the daily limit's size.
 
 ## Rules for what is built before real service
 
