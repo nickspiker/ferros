@@ -242,7 +242,13 @@ struct Answer {
     bytes: usize,
     fetched_ms: u128,
     painted_ms: u128,
+    /// The fetch was left part way, the circle having been tapped to another picture: nothing of it is taken.
+    left: bool,
 }
+
+/// The picture the circle shows now, its number: a still being fetched for another is left at its next fetch, so the one wanted is asked for at once.
+/// Read on the Pro, 2026-12-31, with the network failing: the fetcher held the Emitted picture's fetch for the 25 s of the reading, and three taps to the two pictures not held drew nothing ("nothing new is on the glass: the fetcher has Some(Emitted)").
+static STILL_WANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The share of the still being fetched that has been asked for, an f32's bits: what the pie over the picture on the glass shows.
 static STILL_SHARE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -257,7 +263,13 @@ fn fetcher(base: &'static str, asks: std::sync::mpsc::Receiver<Ask>, answers: st
         // From the vault what is held there, from the source what is not (`kept`).
         // The count and the bytes are the network's alone: what the vault gave is in its own line (`kept::tally`).
         let mut net = source(base);
+        // Set once the circle is seen to want another picture: every fetch after it answers nothing, so the gather ends at once.
+        let left = core::cell::Cell::new(false);
         let mut get = |want: &Want| {
+            if left.get() || STILL_WANT.load(std::sync::atomic::Ordering::Acquire) != a.which as u8 {
+                left.set(true);
+                return None;
+            }
             kept::get(want, &mut |want: &Want| {
                 let b = net(want);
                 asked += 1;
@@ -281,6 +293,8 @@ fn fetcher(base: &'static str, asks: std::sync::mpsc::Receiver<Ask>, answers: st
         let fetched_ms = began.elapsed().as_millis();
         // The vault level with what this fetch brought, before anything is painted.
         kept::settle();
+        // A fetch left part way is short of cells: not painted, and answered as left.
+        let got = if left.get() { Err(Refused::Same) } else { got };
         let got = got.map(|(view, g)| {
             let m = view.full(g.depth);
             // A pixel no cell has a value for is the theme's plane, as behind every puck's face.
@@ -289,7 +303,7 @@ fn fetcher(base: &'static str, asks: std::sync::mpsc::Receiver<Ask>, answers: st
         });
         let painted_ms = began.elapsed().as_millis() - fetched_ms;
         // The loop is gone only when the process is: nothing to answer then.
-        if answers.send(Answer { which: a.which, at: a.at, d: a.d, got, asked, bytes, fetched_ms, painted_ms }).is_err() {
+        if answers.send(Answer { which: a.which, at: a.at, d: a.d, got, asked, bytes, fetched_ms, painted_ms, left: left.get() }).is_err() {
             return;
         }
         rt::ring();
@@ -569,6 +583,7 @@ pub fn main() {
                 tap_at = Some((std::time::Instant::now(), false));
             }
         }
+        STILL_WANT.store(which as u8, std::sync::atomic::Ordering::Release);
         if !v.shown || v.d == 0 {
             // Off the glass it fetches and draws nothing, the day's loader with it; the next view rings.
             on = false;
@@ -599,6 +614,11 @@ pub fn main() {
         while let Ok(a) = answers.try_recv() {
             busy = None;
             dirty = true;
+            // Left for another picture: what its picture held and when it is next due stand as they were, so it is asked again when it is shown.
+            if a.left {
+                println!("sat: the {:?} picture's fetch left after A#{} ms for the {which:?} picture", a.which, a.fetched_ms);
+                continue;
+            }
             let per = &mut pers[a.which as usize];
             let (lat, lon) = a.at;
             per.not_before = ferros_sys::now() + AGAIN_S * ferros_sys::freq();
@@ -732,7 +752,9 @@ pub fn main() {
             let pl = play.get_or_insert(Play { count: v.count, tick: now, period: u64::MAX, gone: 0, scan: 0, reel: 0, at: None, waits: false, told: (0, 0), draws: (0, 0) });
             // More frames came while the circle waited on the newest of a day still coming in: the next is shown now, whatever the panel's count, since a circle that waits draws nothing and so may see no frame shown.
             let came = filling && pl.waits && frames.len() > pl.reel;
-            if first || v.count != pl.count || came {
+            // The day came in while the circle waited on its newest frame: the loop goes on from here, and this pass draws so that a frame is shown and the next is heard.
+            let on = pl.waits && !filling;
+            if first || v.count != pl.count || came || on || dirty {
                 if !first && v.count != pl.count {
                     let gap = now - pl.tick;
                     if drawn != Some(still(v)) {
@@ -772,7 +794,7 @@ pub fn main() {
                     };
                 }
                     pl.reel = n;
-                if came {
+                if came || on {
                     pl.scan += 1;
                     pl.gone = 0;
                 }
@@ -835,7 +857,9 @@ pub fn main() {
         }
         // The picture on the glass wears a pie while the still of the one wanted now is fetched and nothing of that one is held: the share of its cells asked for.
         let share = STILL_SHARE.load(std::sync::atomic::Ordering::Acquire);
-        let pie = if busy == Some(which) && per.held.is_none() { glass.filter(|&g| g != which).and_then(|g| pers[g as usize].held.as_ref()) } else { None };
+        // While the fetcher is still on another picture (it leaves that one at its next fetch), the pie is empty: the look comes with the tap, the share when its own fetch begins.
+        let share = if busy == Some(which) { share } else { 0f32.to_bits() };
+        let pie = if busy.is_some() && per.held.is_none() { glass.filter(|&g| g != which).and_then(|g| pers[g as usize].held.as_ref()) } else { None };
         dirty |= pie.is_some() && share != pie_drawn;
         if frames.is_empty() && (dirty || drawn != Some(still(v))) {
             let status = match (&per.held, pie, per.says) {
