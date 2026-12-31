@@ -38,8 +38,8 @@ struct Kept {
 static KEPT: Mutex<Kept> = Mutex::new(Kept { lists: Vec::new(), held: Vec::new(), read: false, sweep: true });
 /// The puck's domain grant, set once at the start.
 static DOMAIN: AtomicU64 = AtomicU64::new(0);
-/// Counted since the last `tally`: blocks read from the vault and their bytes, blocks written and their bytes and microseconds, blocks removed, lists written and their bytes, and the microseconds the blocks' reads took.
-static TALLY: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// Counted since the last `tally`: blocks read from the vault and their bytes, blocks written and their bytes and microseconds, blocks removed, lists written and their bytes, and the microseconds the blocks' reads took, and those the settles took.
+static TALLY: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// The domain everything here is kept in.
 pub fn start(domain: u64) {
@@ -49,7 +49,7 @@ pub fn start(domain: u64) {
 /// What was counted since the last call, as one line's worth for the console.
 pub fn tally() -> String {
     let t: Vec<u64> = TALLY.iter().map(|c| c.swap(0, Ordering::AcqRel)).collect();
-    format!("A#{} blocks of A#{} bytes from the vault in A#{} ms; A#{} of A#{} bytes written to it in A#{} ms; A#{} removed; A#{} lists of A#{} bytes written", t[0], t[1], t[8] / 1000, t[2], t[3], t[4] / 1000, t[5], t[6], t[7])
+    format!("A#{} blocks of A#{} bytes from the vault in A#{} ms; A#{} of A#{} bytes written to it in A#{} ms; A#{} removed; A#{} lists of A#{} bytes written, the settles A#{} ms", t[0], t[1], t[8] / 1000, t[2], t[3], t[4] / 1000, t[5], t[6], t[7], t[9] / 1000)
 }
 
 /// A whole value from the vault, read a transfer at a time: `at(offset, buf)` is the vault's read, which answers the value's whole length whatever it copies.
@@ -279,54 +279,82 @@ pub fn warm(hashes: &[[u8; 32]], base: &str) -> usize {
     bytes.load(Ordering::Acquire)
 }
 
+/// One `settle` at a time: two would write one list's pieces in between each other.
+static SETTLING: Mutex<()> = Mutex::new(());
+
 /// The vault brought level with what is held: spans past `KEEP_S` dropped, each list that is behind written again (cut to the cells whose blocks are held), and the blocks no list names removed.
 /// Called after each entry gathered, so a puck stopped at any moment has lost one entry's blocks at most: a block written whose list was not is one no list names, and goes at the next look.
+/// What to write and what to remove is worked out under the lists' lock; the vault's writes and removals are made with it let go (2026-12-31).
+/// Until then the lock was held across them, and a fetch waited on it: read on the Pro that day, a still of 20 fetches took 24.6 s while the network's own line gave 8 fetches in 21 s at 0.1 s to the first byte, the writer's thread settling after each block it wrote.
+/// A block removed here while another thread fetches it again is written and then removed: the next read of it finds it gone and fetches it (`get`), so nothing wrong is ever read.
 pub fn settle() {
     let domain = DOMAIN.load(Ordering::Acquire);
-    let mut kept = KEPT.lock().unwrap();
-    if !kept.read {
-        return;
-    }
-    let kept = &mut *kept;
-    // The newest span of any list: what every list ages against.
-    let newest = kept.lists.iter().filter_map(|l| l.spans.spans.last().map(|s| seconds(&s.start))).fold(f64::MIN, |a, t| if t > a { t } else { a });
-    for list in &mut kept.lists {
-        let before = list.spans.spans.len();
-        list.spans.spans.retain(|s| seconds(&s.start) >= newest - KEEP_S);
-        if list.spans.spans.len() != before {
-            list.behind = true;
-            kept.sweep = true;
+    let _one = SETTLING.lock().unwrap();
+    let began = std::time::Instant::now();
+    // Each list behind: its key and its document, None for a list with nothing left to say (its key is removed).
+    let mut writes: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    let mut removes: Vec<[u8; 32]> = Vec::new();
+    {
+        let mut kept = KEPT.lock().unwrap();
+        if !kept.read {
+            return;
+        }
+        let kept = &mut *kept;
+        // The newest span of any list: what every list ages against.
+        let newest = kept.lists.iter().filter_map(|l| l.spans.spans.last().map(|s| seconds(&s.start))).fold(f64::MIN, |a, t| if t > a { t } else { a });
+        for list in &mut kept.lists {
+            let before = list.spans.spans.len();
+            list.spans.spans.retain(|s| seconds(&s.start) >= newest - KEEP_S);
+            if list.spans.spans.len() != before {
+                list.behind = true;
+                kept.sweep = true;
+            }
+        }
+        for list in kept.lists.iter_mut().filter(|l| l.behind) {
+            let cut = Spans { spans: list.spans.spans.iter().map(|s| Span { start: s.start.clone(), cells: s.cells.iter().filter(|(_, h)| kept.held.binary_search(h).is_ok()).cloned().collect() }).filter(|s| !s.cells.is_empty()).collect() };
+            // Taken as written here; a write the vault refuses puts it behind again below.
+            list.behind = false;
+            if cut.spans.is_empty() {
+                writes.push((list.key.clone(), None));
+            } else if let Some(doc) = cut.document(list.bird, list.face, list.picture) {
+                writes.push((list.key.clone(), Some(doc)));
+            } else {
+                list.behind = true;
+            }
+        }
+        if kept.sweep {
+            kept.sweep = false;
+            let mut named: Vec<&[u8; 32]> = kept.lists.iter().flat_map(|l| l.spans.spans.iter().flat_map(|s| s.cells.iter().map(|(_, h)| h))).collect();
+            named.sort();
+            removes = kept.held.iter().filter(|h| named.binary_search(h).is_err()).copied().collect();
+            drop(named);
+            kept.held.retain(|h| removes.binary_search(h).is_err());
         }
     }
-    for list in kept.lists.iter_mut().filter(|l| l.behind) {
-        let cut = Spans { spans: list.spans.spans.iter().map(|s| Span { start: s.start.clone(), cells: s.cells.iter().filter(|(_, h)| kept.held.binary_search(h).is_ok()).cloned().collect() }).filter(|s| !s.cells.is_empty()).collect() };
-        let ok = if cut.spans.is_empty() {
-            ferros_sys::store_delete(domain, &list.key).is_some()
-        } else {
-            cut.document(list.bird, list.face, list.picture).is_some_and(|doc| {
+    let mut refused: Vec<Vec<u8>> = Vec::new();
+    for (key, doc) in &writes {
+        let ok = match doc {
+            None => ferros_sys::store_delete(domain, key).is_some(),
+            Some(doc) => {
                 TALLY[6].fetch_add(1, Ordering::Relaxed);
                 TALLY[7].fetch_add(doc.len() as u64, Ordering::Relaxed);
-                pieces(&doc, |at, piece, more| ferros_sys::store_set_at(domain, &list.key, at, piece, more))
-            })
+                pieces(doc, |at, piece, more| ferros_sys::store_set_at(domain, key, at, piece, more))
+            }
         };
-        // A write the vault refused stays behind, and is tried at the next call.
-        list.behind = !ok;
+        if !ok {
+            refused.push(key.clone());
+        }
+    }
+    for h in &removes {
+        let _ = ferros_sys::store_delete_addr(domain, h);
+    }
+    TALLY[5].fetch_add(removes.len() as u64, Ordering::Relaxed);
+    let mut kept = KEPT.lock().unwrap();
+    // A write the vault refused stays behind, and is tried at the next call.
+    for list in kept.lists.iter_mut().filter(|l| refused.contains(&l.key)) {
+        list.behind = true;
     }
     // A list with no span left is of nothing: forgotten here too, its key removed above.
     kept.lists.retain(|l| !l.spans.spans.is_empty() || l.behind);
-    if kept.sweep {
-        kept.sweep = false;
-        let mut named: Vec<&[u8; 32]> = kept.lists.iter().flat_map(|l| l.spans.spans.iter().flat_map(|s| s.cells.iter().map(|(_, h)| h))).collect();
-        named.sort();
-        let mut removed = 0u64;
-        kept.held.retain(|h| {
-            let stays = named.binary_search(&h).is_ok();
-            if !stays {
-                let _ = ferros_sys::store_delete_addr(domain, h);
-                removed += 1;
-            }
-            stays
-        });
-        TALLY[5].fetch_add(removed, Ordering::Relaxed);
-    }
+    TALLY[9].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
