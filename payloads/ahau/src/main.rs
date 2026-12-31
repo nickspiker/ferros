@@ -1234,7 +1234,8 @@ impl Ahau {
             Mode::Join if !self.words_open => Some(t(Msg::JoinShowWords)),
             Mode::Networks if self.joining => Some(t(Msg::JoiningButton)),
             // Only a network this device can join (WPA2-PSK outside 6 GHz) gets a join.
-            Mode::Pass if self.net_found().is_some_and(|f| f.1 & 1 != 0) => Some(t(Msg::Join)),
+            // And only once the passphrase is one a join can take (`pass_ok`; owner, 2026-12-30: "the wifi join lets you join when it's like three chars, which we know ain't valid").
+            Mode::Pass if self.net_joinable() && self.pass_ok() => Some(t(Msg::Join)),
             Mode::Pass => None,
             Mode::Looking | Mode::Join | Mode::Bound | Mode::Grey | Mode::Hosting | Mode::Keys | Mode::Networks => None,
         }
@@ -2319,7 +2320,7 @@ impl Ahau {
         use ferros_lang::{Msg, Say};
         let l = match self.mode {
             _ if self.joining => sx(Say::JoiningNet(name)),
-            Mode::Pass if self.button_label().is_some() => sx(Say::PassphraseFor(name)),
+            Mode::Pass if self.net_joinable() => sx(Say::PassphraseFor(name)),
             Mode::Pass if self.net_found().is_none() => sx(Say::OutOfReach(name)),
             Mode::Pass => sx(Say::SecurityUnsupported(name)),
             _ if self.nets_len == 0 => tx(Msg::WifiStarting),
@@ -2365,11 +2366,24 @@ impl Ahau {
         self.all();
     }
 
+    /// Whether the network picked is in range and one this device can join (the driver's flag bit 0: WPA2-PSK outside 6 GHz).
+    fn net_joinable(&self) -> bool {
+        self.net_found().is_some_and(|f| f.1 & 1 != 0)
+    }
+
+    /// Whether the text typed can be a WPA2 passphrase: 8 to 63 ASCII characters.
+    /// WHY: it is a person's typing, and IEEE 802.11's passphrase to key mapping is defined for that range alone.
+    /// PROOF: the driver refuses any other (its answer 1, said as `PassphraseLength`), so a join offered outside it could only be refused.
+    fn pass_ok(&self) -> bool {
+        let pass = &self.handle[..self.len];
+        (8..=63).contains(&pass.len()) && pass.is_ascii()
+    }
+
     /// JOIN: the network picked and the passphrase typed, handed to the WiFi driver, which keeps them and joins (the page then waits for the link: `net_poll`). The request's bytes and the text box overwritten after.
     fn net_join(&mut self) {
         let (name, n) = self.pick;
         let pass = &self.handle[..self.len];
-        if !(8..=63).contains(&pass.len()) || !pass.is_ascii() {
+        if !self.pass_ok() {
             self.status(sx(ferros_lang::Say::PassphraseLength { min: 8, max: 63 }).as_str());
             return;
         }
@@ -3774,6 +3788,7 @@ impl Ahau {
             return;
         }
         let typing = self.typing();
+        let pass_was = self.pass_ok();
         match self.kb.tap(key) {
             Some(Event::Char(_) | Event::Back | Event::Enter | Event::Leave) if !typing => return,
             Some(Event::Char(c)) => self.type_char(c),
@@ -3840,6 +3855,9 @@ impl Ahau {
             // The filter changed: the list follows.
             self.net_draw();
             self.net_status();
+        } else if self.mode == Mode::Pass && self.pass_ok() != pass_was {
+            // The passphrase became one a join can take, or stopped being one: the join button comes or goes.
+            self.button();
         }
         unsafe { LIFT_US[0] = now().wrapping_sub(t) * 1_000_000 / freq() };
         self.show_board();
