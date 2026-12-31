@@ -151,15 +151,11 @@ pub fn get(want: &Want, net: &mut dyn FnMut(&Want) -> Option<Vec<u8>>) -> Option
             let b = net(want)?;
             // Only a block that is what the spans said is kept: anything else is the caller's to refuse, and is not written.
             if blake3::hash(&b).as_bytes() == hash {
-                let writer = WRITER.get_or_init(|| {
-                    let (to, from) = std::sync::mpsc::channel::<[u8; 32]>();
-                    std::thread::Builder::new().name("sat-write".into()).spawn(move || writer(from)).ok().map(|_| to)
-                });
-                match writer {
+                match writer_queue() {
                     Some(to) => {
                         WAITING.lock().unwrap().push((*hash, std::sync::Arc::new(b.clone())));
                         // The writer lives as long as the puck: a send cannot fail while its thread runs.
-                        let _ = to.send(*hash);
+                        let _ = to.send(Job::Block(*hash));
                     }
                     // No thread for the writer: written here, as before it was one.
                     None => write(domain, hash, &b),
@@ -204,7 +200,38 @@ pub fn get(want: &Want, net: &mut dyn FnMut(&Want) -> Option<Vec<u8>>) -> Option
 /// The blocks fetched and not yet written, each with its bytes, in the order they came: read from here until the vault has them.
 static WAITING: Mutex<Vec<([u8; 32], std::sync::Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
 /// The writer's queue, made at the first block fetched; None where its thread could not be made.
-static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<[u8; 32]>>> = std::sync::OnceLock::new();
+static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+/// The settles asked of the writer and not yet reached in its queue: one that finds another behind it leaves the work to that one.
+static SETTLES: AtomicU64 = AtomicU64::new(0);
+
+/// What the writer is given, in order: a block fetched to write, or the lists to bring level once the blocks before it are written.
+enum Job {
+    Block([u8; 32]),
+    Settle,
+}
+
+/// The writer's queue, its thread made at the first call.
+fn writer_queue() -> Option<&'static std::sync::mpsc::Sender<Job>> {
+    WRITER
+        .get_or_init(|| {
+            let (to, from) = std::sync::mpsc::channel::<Job>();
+            std::thread::Builder::new().name("sat-write".into()).spawn(move || writer(from)).ok().map(|_| to)
+        })
+        .as_ref()
+}
+
+/// The vault brought level with what is held (`settle_now`), by the writer once the blocks fetched before this call are written: the caller does not wait on the vault (2026-12-31).
+/// Until then the stills' and the day's threads settled themselves: read on the Pro that day, a still fetched in 3.4 s reached the glass 31.5 s later, its settle waiting on the vault, and a day's settles came to 49.6 s of its 52 s.
+pub fn settle() {
+    match writer_queue() {
+        Some(to) => {
+            SETTLES.fetch_add(1, Ordering::AcqRel);
+            let _ = to.send(Job::Settle);
+        }
+        // No thread for the writer: done here.
+        None => settle_now(),
+    }
+}
 
 /// A block written to the vault under its hash, counted, and told to the lists that name it.
 fn write(domain: u64, hash: &[u8; 32], b: &[u8]) {
@@ -226,17 +253,24 @@ fn write(domain: u64, hash: &[u8; 32], b: &[u8]) {
 
 /// The blocks' writes, on a thread of their own, in the order they were fetched (2026-12-30).
 /// Until then a block was written where it was fetched, and the fetch waited on the vault: read on the Pro that day, 105 blocks of 17.5 MB took 65 s to write where 255 of 34 MB took 2.4 s to read, and a day from the network took 84 s.
-/// A block waits in memory from its fetch to its write, read from there meanwhile; when the queue is empty the lists are brought level (`settle`), so the last blocks of a look are named in the vault without waiting for the next.
-fn writer(from: std::sync::mpsc::Receiver<[u8; 32]>) {
+/// A block waits in memory from its fetch to its write, read from there meanwhile; the lists are brought level where a caller asked (`settle`), after the blocks queued before the ask, so they name what was just written.
+fn writer(from: std::sync::mpsc::Receiver<Job>) {
     let domain = DOMAIN.load(Ordering::Acquire);
-    while let Ok(hash) = from.recv() {
-        let b = WAITING.lock().unwrap().iter().find(|(h, _)| *h == hash).map(|(_, b)| b.clone());
-        if let Some(b) = b {
-            write(domain, &hash, &b);
-            WAITING.lock().unwrap().retain(|(h, _)| *h != hash);
-        }
-        if WAITING.lock().unwrap().is_empty() {
-            settle();
+    while let Ok(job) = from.recv() {
+        match job {
+            Job::Block(hash) => {
+                let b = WAITING.lock().unwrap().iter().find(|(h, _)| *h == hash).map(|(_, b)| b.clone());
+                if let Some(b) = b {
+                    write(domain, &hash, &b);
+                    WAITING.lock().unwrap().retain(|(h, _)| *h != hash);
+                }
+            }
+            // The last ask in the queue does the work: one with another behind it would write lists that one writes again.
+            Job::Settle => {
+                if SETTLES.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    settle_now();
+                }
+            }
         }
     }
 }
@@ -287,7 +321,7 @@ static SETTLING: Mutex<()> = Mutex::new(());
 /// What to write and what to remove is worked out under the lists' lock; the vault's writes and removals are made with it let go (2026-12-31).
 /// Until then the lock was held across them, and a fetch waited on it: read on the Pro that day, a still of 20 fetches took 24.6 s while the network's own line gave 8 fetches in 21 s at 0.1 s to the first byte, the writer's thread settling after each block it wrote.
 /// A block removed here while another thread fetches it again is written and then removed: the next read of it finds it gone and fetches it (`get`), so nothing wrong is ever read.
-pub fn settle() {
+fn settle_now() {
     let domain = DOMAIN.load(Ordering::Acquire);
     let _one = SETTLING.lock().unwrap();
     let began = std::time::Instant::now();

@@ -751,7 +751,8 @@ pub fn main() {
             let first = play.is_none();
             let pl = play.get_or_insert(Play { count: v.count, tick: now, period: u64::MAX, gone: 0, scan: 0, reel: 0, at: None, waits: false, told: (0, 0), draws: (0, 0) });
             // More frames came while the circle waited on the newest of a day still coming in: the next is shown now, whatever the panel's count, since a circle that waits draws nothing and so may see no frame shown.
-            let came = filling && pl.waits && frames.len() > pl.reel;
+            // Told by the newest frame's time and not the count held: a scan that comes in as the oldest ages out leaves the count as it was (the Pro, 2026-12-31: a day's last entries, a scan each, came for 22 s with the circle still on the frame it waited on).
+            let came = filling && pl.waits && pl.at.is_some_and(|at| frames.last().is_some_and(|(t, _)| *t > at));
             // The day came in while the circle waited on its newest frame: the loop goes on from here, and this pass draws so that a frame is shown and the next is heard.
             let on = pl.waits && !filling;
             if first || v.count != pl.count || came || on || dirty {
@@ -776,25 +777,23 @@ pub fn main() {
                 // WHY at least one: until two frames have been shown at one view the period is not known (the greatest value), the quotient is 0, and the division below would be by 0.
                 let each = ((ferros_sys::freq() / LOOP_HZ + pl.period / 2) / pl.period).max(1);
                 // The next scan once the one on the glass has been on for its panel frames, and never more than one on at a shown frame: at the deck's own 10 flips a second a scan a flip, none passed over.
-                if !first && pl.gone >= each {
-                    pl.scan += 1;
-                    pl.gone = 0;
-                }
+                let step_on = (!first && pl.gone >= each) || came || on;
                 // The clip is the day and then as long again of its last scan turning into its first (owner, 2026-12-29: "the last and first frame blended over the whole clip duration so it doubles in length", "sine style ramp, not linear").
                 // Step s of 2n: the scans in order for the first n, then the blend, the first scan's share (1 - cos(pi u)) / 2 at u = (s - n + 1) / (n + 1), so no step of it is the last scan or the first whole: those are the steps either side.
                 let n = frames.len();
                 // The reel grew or shrank since the scan on the glass was chosen (a day coming in grows at its end, entry by entry; a new scan ages the oldest out): the loop stays at the scan it showed, found again by its time, or at the same share of the blend.
                 // Until 2026-12-30 the step was the count modulo the new length, so every entry that came in threw the picture to another hour of the day (the owner, on the Pro: "it partial loads weird pieces").
-                if pl.reel != 0 && pl.reel != n {
-                    let old = pl.scan % (2 * pl.reel);
-                    pl.scan = match pl.at {
+                // Found again at every pass, before the step on: a reel of the same count may still have moved under the scan shown (one in at the end, one out at the front).
+                if pl.reel != 0 {
+                    match pl.at {
                         // The first scan not before the one shown; past the newest (it aged out with the rest), the blend's start.
-                        Some(at) => frames.partition_point(|(t, _)| *t < at),
-                        None => n + (old - pl.reel) * n / pl.reel,
-                    };
+                        Some(at) => pl.scan = frames.partition_point(|(t, _)| *t < at),
+                        None if pl.reel != n => pl.scan = n + (pl.scan % (2 * pl.reel) - pl.reel) * n / pl.reel,
+                        None => {}
+                    }
                 }
-                    pl.reel = n;
-                if came || on {
+                pl.reel = n;
+                if step_on {
                     pl.scan += 1;
                     pl.gone = 0;
                 }
