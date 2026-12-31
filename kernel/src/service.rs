@@ -1835,6 +1835,10 @@ fn shell_grants(name: &[u8]) -> Option<alloc::vec::Vec<crate::process::Grant<'st
     if name == b"fgtw" {
         out.push(crate::process::Grant::Serve(b"facets"));
     }
+    // The modem driver holds its vault scope as the slot after its last, as SYS_SPAWN hands it (`modem.rfcfg`, komodo's RF configuration choice).
+    if name == b"modem" {
+        out.push(crate::process::Grant::Store(b"modem"));
+    }
     Some(out)
 }
 

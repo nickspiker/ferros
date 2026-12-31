@@ -9683,6 +9683,13 @@ fn el0_trap(f: &mut Frame) -> u64 {
             if !bad && objects.iter().any(|o| matches!(o, (Object::Endpoint(e), r) if *e == endpoint(b"fgtw") && r & RIGHT_RECV != 0)) {
                 objects.push((Object::Endpoint(endpoint(b"facets")), RIGHT_RECV));
             }
+            // The server of `rmnet`, the modem driver, gets its vault scope `modem.` the same way, as the slot after its last (2026-12-31): the scope holds komodo's RF configuration choice (`modem.rfcfg`), without which the driver stops before the ROM boot, and init's page is full.
+            // The driver finds it by asking (payloads/modem `store`), so a driver started by hand with a scope of its own holds two and reads the first.
+            if !bad && objects.iter().any(|o| matches!(o, (Object::Endpoint(e), r) if *e == endpoint(b"rmnet") && r & RIGHT_RECV != 0)) {
+                if let Some(i) = STORES.iter().position(|r| r.name == "modem") {
+                    objects.push((Object::Store(i), RIGHT_SEND));
+                }
+            }
             // x2 bit 0: only if no live process has this name — init's keepers start a driver again this way (NOTHING: it is running), never a second beside one that is alive but not serving yet.
             let shown = if name.is_empty() { &key } else { &name };
             let once = f.x[2] & 1 != 0;

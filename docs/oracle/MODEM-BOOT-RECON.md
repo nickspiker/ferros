@@ -744,3 +744,15 @@ husky under the same Android build is the healthy reference: `AuthenticateServer
 So the fall about 70 s in, on this unit, is not the link drop alone: the link drop is what ferros could change, and the chip is what the unit has wrong.
 The runs of 2026-12-26 where a link never dropped kept the CP up and registered with the eUICC answering, so the two meet somewhere not found, and it will not be found on this unit: it goes back to its seller.
 Read the komodo sections above with that in mind when the replacement arrives: the fall, the failed ROM stage after it and the need for `on_seq` may all be this one unit's.
+
+### The replacement unit: registered, a call up, and no fall (2026-12-31)
+The replacement komodo (docs/BOOT.md) with the same radio (g5400c-251201) and the Hologram profile its chip kept thru the unlock's wipe.
+The driver ran under init for the first time on komodo, from a cold start thru the seed.
+
+- **Its board row is another.** `diag "modem hwcfg"` gives rf_sub 0 where the first unit gave 1 (6, 8, 6, 1, 0, 0, 0), so the kept choice was made again from this unit's own modem partition (read over the cable, `ferros-bridge part dump modem_a`): another RF_CFG file, rfid A#223, hwinfo A#321. The first unit's document would have been refused by nothing: the table's hash is the same, the row is not. A choice is a unit's, not a model's.
+- **The vault scope under init.** The driver stopped before the ROM boot at every start ("no `modem` store grant"): init's grants page is full, so init had no slot to hand it. The kernel now hands the scope as the slot after the driver's last, to the server of `rmnet` at init's spawn and by name at its own restart (process.rs SYS_SPAWN, service.rs `shell_grants`), as it hands the identity service its facets.
+- **The bring-up, ms from power-on:** link up A#413, ROM done A#564, link cycled A#901, firmware and NV loaded A#2641, INIT_END A#2866.
+- **The line:** the SIM named A#2.8 s after the radio went on, the wildcard pack by the vendor image's own list (komodo's image carries the list; its id for the pack differs from husky's), the two UE capability files asked for and sent whole, the Hologram row's three profiles, attach message and mask G#3FE. Registered as a roamer on LTE (state 5, technology G#E) A#12.9 s from power-on, NITZ naming MCC 310, the data call up 6 ms after it was asked (IPv4, MTU 1500).
+- **No fall.** The CP was still up and the service passing at A#273 s, where the first unit's fell between 64 and 85 s in every run. So the fall was that unit's chip, as the afternoon of 2026-12-27 read it. `link_suspends` is still false on komodo: the link drop has not been tried on this unit.
+- Not done: traffic over the call alone, a download thru the relay on this chip, the link's suspend.
+

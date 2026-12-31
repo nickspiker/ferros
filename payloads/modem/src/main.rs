@@ -253,7 +253,7 @@ extern "C" fn rmnet_thread(_: u64) -> ! {
 }
 
 /// The `modem` store scope's grant, when the driver was spawned with one (`--store modem`, after the partitions): the first slot from `S_CELL` on that answers a store read as a store does (the value's length, or NOTHING), where any other grant answers ERR.
-/// init's list has no slot for it yet (its grants page is full), so under init there is none.
+/// Under init the kernel hands it as the slot after the driver's last (process.rs SYS_SPAWN, the server of `rmnet`; service.rs `shell_grants`): init's own grants page is full.
 pub fn store() -> Option<u64> {
     let n = grant_count(hw::grants());
     (S_CELL..n).map(hw::cap).find(|&c| ferros_sys::store_read_at(c, b"rfcfg", 0, &mut [0u8; 1]) != ferros_sys::ERR)
