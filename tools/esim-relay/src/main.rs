@@ -6,7 +6,7 @@
 //! Usage:
 //!   esim-relay notices            the notifications the chip holds for profile servers: sequence number, operation, server
 //!   esim-relay deliver            each of them sent to its server (ES9+ HandleNotification), and removed from the chip when the server took it
-//!   esim-relay download <file> --tac <8 digits>   the profile an activation code names, downloaded and installed (left disabled); the file holds the code (`LPA:1$server$matching id`), the digits are the device model's type allocation code
+//!   esim-relay download <file> --tac <8 digits>   the profile an activation code names, downloaded and installed (left disabled); the file holds the code (`LPA:1$server$matching id`), the digits are the device model's type allocation code; `--device <file>` gives the unit's own DeviceInfo (SGP.22 section 4.2: the contents of the element, as the unit's Android declared them, its IMEI among them, so the file stays out of every repository) in place of the one built from the code
 //!
 //! The trust store holds one certificate, the GSMA's RSP2 Root CI1 (gsma-rsp2-root-ci1.der), and its key identifier must be among those the chip itself names (EuiccInfo1) before anything is sent.
 //! Nothing here is kept: no file is written.
@@ -293,7 +293,7 @@ fn field(v: &serde_json::Value, name: &str) -> Vec<u8> {
 const CAPABILITIES: [u8; 30] = [0x80, 0x03, 0x08, 0, 0, 0x81, 0x03, 0x09, 0, 0, 0x85, 0x03, 0x0F, 0, 0, 0x88, 0x03, 0x0F, 0, 0, 0x89, 0x03, 0x0F, 0, 0, 0x8A, 0x03, 0x0F, 0, 0];
 
 /// The profile an activation code names, downloaded to the chip and installed (SGP.22 section 3.1.3): the chip and the server authenticate each other thru this relay, the server seals the profile to the chip, and the sealed package goes to the chip in its pieces.
-fn download(code: &str, tac: &str) {
+fn download(code: &str, tac: &str, declared: Option<Vec<u8>>) {
     let mut parts = code.trim().split('$');
     let (Some("LPA:1"), Some(server), Some(matching)) = (parts.next(), parts.next(), parts.next()) else { die("the activation code does not read (LPA:1$server$matching id)") };
     if tac.len() != 8 || !tac.bytes().all(|c| c.is_ascii_digit()) {
@@ -311,8 +311,13 @@ fn download(code: &str, tac: &str) {
     let transaction = a["transactionId"].as_str().unwrap_or_else(|| die("no transaction id")).to_string();
     println!("the server answered the chip's challenge; transaction {transaction}");
     // AuthenticateServer: the server's four signed parts as it gave them, then what this device is and which profile is wanted.
-    let mut device = element(&[0x80], &tac);
-    device.extend_from_slice(&element(&[0xA1], &CAPABILITIES));
+    // What the device is: the unit's own declaration when one is given (`--device`), else the model's code with husky's capabilities.
+    // Measured 2026-12-31 (komodo): with husky's capabilities, another code and no IMEI the chip gave the CP no answer to AuthenticateServer, where Android's own declaration on that unit was answered in 2.5 s the day before.
+    let device = declared.unwrap_or_else(|| {
+        let mut d = element(&[0x80], &tac);
+        d.extend_from_slice(&element(&[0xA1], &CAPABILITIES));
+        d
+    });
     let mut ctx = element(&[0x80], matching.as_bytes());
     ctx.extend_from_slice(&element(&[0xA1], &device));
     let mut body = Vec::new();
@@ -421,10 +426,15 @@ fn main() {
             }
         }
         Some("download") => {
-            let (Some(file), Some("--tac"), Some(tac)) = (args.get(2), args.get(3).map(String::as_str), args.get(4)) else { die("usage: esim-relay download <file holding the activation code> --tac <8 digits>") };
+            let (Some(file), Some("--tac"), Some(tac)) = (args.get(2), args.get(3).map(String::as_str), args.get(4)) else { die("usage: esim-relay download <file holding the activation code> --tac <8 digits> [--device <file>]") };
             let code = std::fs::read_to_string(file).unwrap_or_else(|e| die(&format!("{file}: {e}")));
-            download(&code, tac);
+            let declared = match (args.get(5).map(String::as_str), args.get(6)) {
+                (Some("--device"), Some(f)) => Some(std::fs::read(f).unwrap_or_else(|e| die(&format!("{f}: {e}")))),
+                (None, _) => None,
+                _ => die("usage: esim-relay download <file holding the activation code> --tac <8 digits> [--device <file>]"),
+            };
+            download(&code, tac, declared);
         }
-        _ => die("usage: esim-relay notices | deliver | download <file> --tac <8 digits>"),
+        _ => die("usage: esim-relay notices | deliver | download <file> --tac <8 digits> [--device <file>]"),
     }
 }

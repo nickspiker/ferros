@@ -3622,6 +3622,8 @@ impl Online {
                     let p = Some((num(&d[..3]), num(&d[3..3 + digits]), digits as u8));
                     if p != self.plmn {
                         self.plmn = p;
+                        // The network by its code, so every registration names its carrier (owner, 2026-12-31: all three US carriers up).
+                        line(rep, alloc::format!("t={} ms: ch A#{ch}: on network MCC A#{} MNC A#{} (A#{digits} digits)\n", t / 1000, num(&d[..3]), num(&d[3..3 + digits])));
                         cell_changed(Some(self));
                     }
                 }
@@ -4751,7 +4753,12 @@ fn euicc_chunk(link: &mut SitLink, e: &mut Euicc, channel: u32) -> Result<u32, a
 fn euicc_answer(rep: &mut Vec<u8>, t_ms: u64, link: &mut SitLink, ch: u8, h: &[u8; 12], body: &[u8]) {
     let (id, tok, err) = (u16::from_le_bytes([h[2], h[3]]), u32::from_le_bytes([h[6], h[7], h[8], h[9]]), u16::from_le_bytes([h[10], h[11]]));
     let slot = unsafe { &mut *(&raw mut EUICC) };
-    let Some(e) = slot.as_mut().filter(|e| e.ch == ch && e.wait == (id, tok)) else { return };
+    let Some(e) = slot.as_mut().filter(|e| e.ch == ch && e.wait == (id, tok)) else {
+        // An answer no exchange takes, said with what was awaited: measured 2026-12-31 (komodo), a profile list went unanswered and nothing told an answer never sent from one passed by here.
+        let awaited = slot.as_ref().map(|e| (e.ch, e.wait.0, e.wait.1));
+        line(rep, alloc::format!("t={t_ms} ms: eUICC: ch A#{ch}: an answer passed by: G#{id:04X} token A#{tok}, CP error A#{err}, A#{} parameter bytes; awaited (stack, message, token) {awaited:?}\n", body.len()));
+        return;
+    };
     // What the caller is told when this message ends the exchange's useful part; the channel is closed first when one is open.
     let mut end: Option<Vec<u8>> = None;
     if err != 0 {
@@ -4846,6 +4853,16 @@ fn euicc_expire_locked() {
     if slot.as_ref().is_some_and(|e| crate::hw::now() > e.due) {
         let e = slot.take().expect("checked above");
         crate::hw::log(&alloc::format!("modem: eUICC: no answer to G#{:04X} in time (A#{} of A#{} bytes sent)", e.wait.0, e.sent, e.cmd.len()));
+        // The channel the exchange had open is closed, and a session's kept one forgotten: measured 2026-12-31 (komodo), the open after an unanswered command was refused (CP error 2) with the channel left open.
+        // The close's own answer finds no exchange and is passed by (`euicc_answer`).
+        if e.wait.0 != SIT_SIM_CLOSE_CHANNEL {
+            if let (Some(c), Some(o)) = (e.channel, unsafe { (*(&raw mut ONLINE)).as_mut() }) {
+                unsafe { (*(&raw mut EUICC_KEPT))[(e.ch - CH_FMT0) as usize] = None };
+                if let Err(err) = sit_request(&mut o.link, e.ch, SIT_SIM_CLOSE_CHANNEL, &c.to_le_bytes()) {
+                    crate::hw::log(&alloc::format!("modem: eUICC: the close after the unanswered message did not go: {err}"));
+                }
+            }
+        }
         ferros_sys::reply(&e.tok, if e.end.is_empty() { &[3] } else { &e.end });
     }
 }

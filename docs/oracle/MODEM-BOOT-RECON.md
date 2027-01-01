@@ -756,3 +756,15 @@ The driver ran under init for the first time on komodo, from a cold start thru t
 - **No fall.** The CP was still up and the service passing at A#273 s, where the first unit's fell between 64 and 85 s in every run. So the fall was that unit's chip, as the afternoon of 2026-12-27 read it. `link_suspends` is still false on komodo: the link drop has not been tried on this unit.
 - Not done: traffic over the call alone, a download thru the relay on this chip, the link's suspend.
 
+
+## The replacement's chip stalls on AuthenticateServer under ferros (2026-12-31)
+
+Measured on the replacement komodo, cold thru the seed each time, the consoles kept under /mnt/Harbor/Android/komodo/replacement-2026-12-30/radio.
+
+- **The network has a name now.** The driver says the operator's code as the stack registers: the Hologram line sat on MCC 310 MNC 410 (AT&T) as a roamer, its data call up, in each of four cold starts.
+- **Short commands are answered.** After a cold start the chip answered GetEuiccInfo1 (100 bytes), GetEuiccInfo2 (183), the challenge (21) and the profile list (180) on stack 246, each within a second.
+- **AuthenticateServer is not.** Its first three pieces of 255 bytes were each taken (status 90 00); the last piece got no answer in the driver's 8 s, and about 11 s after it was sent the CP answered it with error 2. After that the chip is gone: an open is refused (error 11) or gets no answer, a restart of the modem service does not bring it back, a cold start does. Three tries, three stalls.
+- **What did not change it:** the unit's own DeviceInfo as its Android declared it the day before (its code, its capabilities, its IMEI: `esim-relay download --device`), and a channel of its own for each command as that Android opened them (its log: one open and close around AuthenticateServer, 430 ms for the last piece).
+- **So it is not the first unit's fault.** Two units stall at the same step under ferros, and this unit's Android downloaded a profile to the same chip on 2026-12-30. What differs between the two systems on this board is not found.
+- **Read, not a cause yet:** komodo's board has a pin husky's has not, the secure element's chip enable (gpa0-1, `ese_chip_enable` in zuma-caimito-ese.dtsi), which Google's st54spi driver takes as an output driven high. Under ferros nothing drives it: the bank reads CON G#2020 (the pin in function 2, not an output) and the pin reads high.
+- **The driver's two changes from this:** an answer from the chip that no exchange takes is said with what was awaited, and an exchange given up closes the channel it had open.

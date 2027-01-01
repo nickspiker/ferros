@@ -285,6 +285,7 @@ Android's log holds every command sent to the chip and redacts every answer, and
   How ferros shows and sets that is the owner's to say.
 
 komodo could give none of this: its eUICC hangs on `AuthenticateServer` and its CP falls while that chip is alive (docs/oracle/MODEM-BOOT-RECON.md, "The fall is this unit's eUICC"), and the unit goes back to its seller.
+The replacement stalls at the same step under ferros while its own Android downloads to the same chip, so the stall is ours on this board and not a unit's (MODEM-BOOT-RECON.md, "The replacement's chip stalls on AuthenticateServer under ferros").
 
 ## Step 2's shape (owner, 2026-12-27): the device speaks to the chip, a relay speaks to the server
 
