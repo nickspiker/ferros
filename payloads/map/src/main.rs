@@ -2207,7 +2207,8 @@ fn detail_label(field: &str) -> &'static str {
         "ipv6" => Msg::AddressIpv6,
         "dns4" | "dns" => return "DNS",
         "dns6" => Msg::DnsIpv6,
-        "ssid" => Msg::Network,
+        // "network": the cellular detail's, the network the data line is registered on, beside the line's own carrier (owner, 2026-12-31, of komodo's cellular page: "just says hologram and no carrier info").
+        "ssid" | "network" => Msg::Network,
         "bssid" => Msg::AccessPoint,
         "mac" => Msg::ThisDeviceOnIt,
         "router" => Msg::Router,
