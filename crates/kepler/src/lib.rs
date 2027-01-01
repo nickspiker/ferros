@@ -567,6 +567,9 @@ pub struct Sv {
     pub carrier_hz: f32,
 }
 
+/// komodo's core (K042) sends one satellite a record instead (word G#7F0A, A#34 bytes, the trace of 2027-01-01): `0A 00`, the satellite's index in the list u8, the list's count u8, how many follow u8, then the same A#29 bytes.
+pub const SV_ONE: u32 = 0x7F0A;
+pub const SV_ONE_HEAD: usize = 5;
 pub const SV_HEAD: usize = 37;
 pub const SV_LEN: usize = 29;
 /// Android's flag for a satellite used in the fix.
@@ -583,6 +586,14 @@ impl Sv {
             return None;
         }
         Some(Sv { number: d[o], system: d[o + 1], flags: u16_at(d, o + 3), cn0: f32_at(d, o + 5), elevation: f32_at(d, o + 9), azimuth: f32_at(d, o + 13), carrier_hz: f32_at(d, o + 17) })
+    }
+    /// One record of komodo's list (G#7F0A): the satellite's index, the list's count, the satellite; None when shorter than the layout (the bytes are the chip's).
+    pub fn read_one(d: &[u8]) -> Option<(usize, usize, Sv)> {
+        if d.len() < SV_ONE_HEAD + SV_LEN {
+            return None;
+        }
+        let o = SV_ONE_HEAD;
+        Some((d[2] as usize, d[3] as usize, Sv { number: d[o], system: d[o + 1], flags: u16_at(d, o + 3), cn0: f32_at(d, o + 5), elevation: f32_at(d, o + 9), azimuth: f32_at(d, o + 13), carrier_hz: f32_at(d, o + 17) }))
     }
     /// The system as `ferros_sys::Sat` numbers it: 0 GPS, 1 GLONASS, 2 Galileo, 3 BeiDou, 4 QZSS, 5 NavIC, 7 other (SBAS among them).
     pub fn ferros_system(&self) -> u8 {

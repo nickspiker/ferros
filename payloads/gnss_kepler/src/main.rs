@@ -472,6 +472,21 @@ fn records(g: u64, body: &[u8], s: &mut State) {
                 s.sv_msgs += 1;
                 s.sv_at = t;
             }
+            // komodo's list, a satellite a record: each put at its index, and the list taken as whole at its last.
+            kp::SV_ONE => {
+                if let Some((i, n, v)) = kp::Sv::read_one(r.data) {
+                    // WHY the test: the index is the chip's, and the list here holds TRACKS_MAX; a satellite past it is not kept (the count below says how many were).
+                    if i < s.svs.len() {
+                        s.svs[i] = v;
+                    }
+                    if i + 1 == n {
+                        // WHY the min: the chip may list more than TRACKS_MAX, and only that many were kept.
+                        s.nsv = n.min(s.svs.len());
+                        s.sv_msgs += 1;
+                        s.sv_at = t;
+                    }
+                }
+            }
             _ => {}
         }
     }
