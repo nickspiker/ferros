@@ -408,18 +408,24 @@ impl<K: Kept, R: Reach> Purse<K, R> {
         Ok(self.kept.all(Record::Carried).map_err(store)?.into_iter().map(|(_, word)| word).collect())
     }
 
-    /// An open ticket of this number: the first two custodians that answer, each one's ticket with its key as a gateway is shown them, and the two joined as a gateway joins them.
-    pub fn ticket(&self, wateo_seed: &[u8; 32], reach: TicketReach, number: u64) -> Result<(Ticket, [(Vec<u8>, [u8; 32]); 2]), Stop> {
-        let request = device::ticket_request(wateo_seed, reach, number)?;
+    /// A ticket of this number, good at the gateway named and for `allowance` bytes (a power of two the device picks: small for an idle line, doubling as it is used).
+    /// Every custodian is asked, since one not asked debits the ticket at the full allowance until the gateway's word puts it right; the first two answers are used, each with its custodian's key as a gateway is shown them, and joined as a gateway joins them.
+    /// A refusal is reported only when fewer than two gave a ticket.
+    pub fn ticket(&self, wateo_seed: &[u8; 32], reach: TicketReach, number: u64, gateway: [u8; 32], allowance: u64) -> Result<(Ticket, [(Vec<u8>, [u8; 32]); 2]), Stop> {
+        let request = device::ticket_request(wateo_seed, reach, number, gateway, allowance)?;
         let mut got: Vec<(Vec<u8>, usize)> = Vec::new();
+        let mut refused = None;
         for (place, custodian) in self.custodians().iter().enumerate() {
-            if got.len() == QUORUM {
-                break;
+            match self.asked(custodian, &request) {
+                None => {}
+                Some(Err(refusal)) => refused = Some(refusal),
+                Some(Ok(answer)) => got.push((answer, place)),
             }
-            let Some(answer) = self.asked(custodian, &request) else { continue };
-            got.push((answer?, place));
         }
-        let [(a, at_a), (b, at_b)] = <[(Vec<u8>, usize); 2]>::try_from(got).map_err(|_| Stop::Waiting)?;
+        let mut got = got.into_iter();
+        let (Some((a, at_a)), Some((b, at_b))) = (got.next(), got.next()) else {
+            return Err(refused.map_or(Stop::Waiting, Stop::Refused));
+        };
         let bundles = self.board.custodians();
         let joined = ticket::pair((&a, &bundles[at_a]), (&b, &bundles[at_b]), vsf::eagle_time_oscillations())?;
         Ok((joined, [(a, bundles[at_a].ed25519()), (b, bundles[at_b].ed25519())]))

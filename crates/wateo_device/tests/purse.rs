@@ -9,7 +9,7 @@ use wateo::custodian::{self, Custodian, Slot};
 use wateo::gateway::{self, Gateway};
 use wateo::haul::{EIGHT, EIGHTH, ONE, Origin};
 use wateo::roll::{self, Roll};
-use wateo::ticket::{ALLOWANCE, Reach as TicketReach};
+use wateo::ticket::{MIN_ALLOWANCE, Reach as TicketReach};
 use wateo::{Refusal, eggs, wire};
 
 static DRAWN: AtomicU64 = AtomicU64::new(0);
@@ -179,21 +179,21 @@ fn a_person_buys_spends_sends_and_rides() {
     assert_eq!(nick.held().unwrap().len(), 2);
     assert_eq!(nick.spend(&one, &nick_seed).err(), Some(Stop::Unknown));
 
-    // A ticket from two custodians, as a gateway joins them.
-    let (ticket, [a, b]) = nick.ticket(&nick_seed, TicketReach::Open, 0).unwrap();
-    assert_eq!((ticket.wateo_key, ticket.allowance, ticket.number), (wire::public_of(&nick_seed), ALLOWANCE, 0));
+    // A small ticket for the bench's gateway: all three custodians asked, the first two answers joined as a gateway joins them.
+    let bundle = bench.gate.borrow().bundle();
+    let (ticket, [a, b]) = nick.ticket(&nick_seed, TicketReach::Open, 0, bundle.ed25519(), MIN_ALLOWANCE).unwrap();
+    assert_eq!((ticket.wateo_key, ticket.allowance, ticket.number), (wire::public_of(&nick_seed), MIN_ALLOWANCE, 0));
 
     // The gateway takes the pair, carries a quarter of the allowance and ends the ticket; its word goes to all three custodians.
-    let (key, now, quarter) = (wire::public_of(&nick_seed), vsf::eagle_time_oscillations(), ALLOWANCE >> 2);
+    let (key, now, quarter) = (wire::public_of(&nick_seed), vsf::eagle_time_oscillations(), MIN_ALLOWANCE >> 2);
     let word = {
         let mut gate = bench.gate.borrow_mut();
         gate.admit((&a.0, a.1), (&b.0, b.1), now).unwrap();
-        gate.carry(&key, quarter, now).unwrap();
+        gate.carry(&key, quarter, quarter + (1 << 6), now).unwrap();
         gate.end(&key, 0).unwrap()
     };
     assert_eq!(gateway::read(&word, &bench.gate.borrow().bundle()).unwrap().carried, quarter);
     // The device's own count beside the gateway's: nothing claimed beyond it, and a byte when the device counted one fewer.
-    let bundle = bench.gate.borrow().bundle();
     assert_eq!(wateo::device::check_carried(&bundle, &word, &key, 0, quarter), Ok(0));
     assert_eq!(wateo::device::check_carried(&bundle, &word, &key, 0, quarter - 1), Ok(1));
     // One custodian off: a wait, the word kept; with all three it is given and dropped.
@@ -204,9 +204,9 @@ fn a_person_buys_spends_sends_and_rides() {
     assert_eq!(waiting, vec![word]);
     nick.carried(&waiting[0]).unwrap();
     assert!(nick.carried_waiting().unwrap().is_empty());
-    // Every custodian now holds the haul less the quarter carried, with ticket 1 next: ticket 1 is given by the two that were not asked for ticket 0 first.
+    // Every custodian now holds the haul less the quarter carried, with ticket 1 next: two of them give it with the third off.
     *bench.room.off.borrow_mut() = vec![0];
-    assert_eq!(nick.ticket(&nick_seed, TicketReach::Open, 1).unwrap().0.number, 1);
+    assert_eq!(nick.ticket(&nick_seed, TicketReach::Open, 1, bundle.ed25519(), MIN_ALLOWANCE).unwrap().0.number, 1);
     bench.room.off.borrow_mut().clear();
 
     // He sends the other whole haul to Jeff, whose device takes it with one custodian off.
