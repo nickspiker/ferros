@@ -12,6 +12,8 @@ path = "src/lib.rs"
 # The bridge itself: the session's two messages, the 256-bit request, the fleet's verb list.
 fgtw = { path = "../../../fgtw", default-features = false, features = ["bridge"] }
 vsf = { path = "../../../vsf", default-features = false }
+# A session remembers which hello opened it by that document's hash, so the same hello delivered twice is answered with the same welcome.
+blake3 = { version = "1", default-features = false, features = ["pure"] }
 
 [dev-dependencies]
 # The tests make a real chain, a real signed fan-out and real keys, and keep the fan-out where fgtw.org would (a transport in memory): the std client's own calls.

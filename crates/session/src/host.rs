@@ -30,6 +30,10 @@ struct Open<P> {
     /// The asker's device key, proved by the hello.
     operator: [u8; 32],
     host: bridge::Host,
+    /// The hello that opened it, by its document's hash, and the welcome that answered it.
+    /// A carrier may deliver one hello twice (Photon races its paths): the second copy is answered with this welcome and the session stands, so both ends keep the keys of the first.
+    hello: [u8; 32],
+    welcome: Vec<u8>,
     /// A request taken whose verb takes a blob, waiting on that blob: one at a time, as the origin asks.
     pending: Option<(Hit, What)>,
     /// The argument's pieces as they come, before or after the request that names it (fgtw BRIDGE.md 5a: either order).
@@ -138,10 +142,16 @@ impl<P: PartialEq + Clone> HostEnd<P> {
             Some(Kind::Hello) => {
                 // A hello with nobody attested here: there is no chain or epoch in hand to hold it to, and no anchor yet (FLEET-SESSION.md build steps 1 and 2).
                 let Some(fleet) = fleet else { return Step::Send(alloc::vec![wire::refused(Why::NobodyHere)]) };
+                // The same hello again from the same peer: a second copy of one document, by another path or a replay.
+                // It is answered with the welcome already made and nothing changes; a fresh welcome would leave the origin holding the first one's keys and this end the second's (seen between two Photons, 2027-01-01).
+                let hello = *blake3::hash(bytes).as_bytes();
+                if let Some(o) = self.open.iter().find(|o| o.peer == *from && o.hello == hello) {
+                    return Step::Send(alloc::vec![o.welcome.clone()]);
+                }
                 match bridge::welcome(fleet.signer, fleet.chain, fleet.epoch, bytes) {
                     Ok((host, operator, welcome)) => {
                         self.open.retain(|o| o.peer != *from);
-                        self.open.push(Open { peer: from.clone(), serial: self.next_serial, operator, host, pending: None, arg: None });
+                        self.open.push(Open { peer: from.clone(), serial: self.next_serial, operator, host, hello, welcome: welcome.clone(), pending: None, arg: None });
                         self.next_serial += 1;
                         Step::Send(alloc::vec![welcome])
                     }

@@ -611,6 +611,21 @@ fn a_hello_is_good_at_the_device_it_names_only() {
 }
 
 #[test]
+fn one_hello_delivered_twice_is_one_session_and_the_second_copy_gets_the_same_welcome() {
+    let (a, fleet_key, chain, mut far, _) = two_attested(WHOLE);
+    let (mut op, hello) = OperatorEnd::open(&a, &fleet_key, &chain, &pk(&far.key), WHOLE).unwrap();
+    // The carrier delivers the hello by two paths: the far device answers both copies with one welcome.
+    let first = far.take(0, &hello);
+    let second = far.take(0, &hello);
+    assert_eq!(wire::kind(&first[0]), Some(wire::Kind::Welcome));
+    assert_eq!(first, second);
+    assert_eq!(far.end.sessions(), 1);
+    // The origin takes the first welcome, and its request is answered: both ends hold the same keys.
+    assert_eq!(op.on_message(&first[0]), Got::Open);
+    assert_eq!(ask(&mut op, &mut far, "restart"), Got::Answer { verdict: Verdict::Done, value: [0; 32], blob: None });
+}
+
+#[test]
 fn a_new_hello_from_a_peer_replaces_its_session_and_a_job_of_the_old_one_answers_nothing() {
     let (a, fleet_key, chain, mut far, _) = two_attested(WHOLE);
     let mut op = opened(&a, &fleet_key, &chain, &mut far, WHOLE);
