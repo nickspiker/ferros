@@ -633,3 +633,22 @@ What is left to try: trap pdma1's own page, where Linux writes the address of ea
 Keeping the port off DMA (`FERROS_HV_SPI_PIO`: `dma-mode` given another name in that node alone; renamed for every port, Linux falls on a null pointer A#6.8 s in) shows the larger packets whole, but the chip stops answering after the first one sent in 64-byte pieces, so it only shows gnssd's first two records.
 Android's CP on komodo falls about every 90 s on this device (gnssd: "SIT reported CP STATE_CRASH_EXIT"), and gnssd loads the core again each time, which is why every capture begins with a link reset.
 
+
+## komodo's KEPLER: the session runs under ferros (2027-01-01)
+
+Measured on the replacement komodo, its Android started from RAM with root, then ferros cold thru the seed; the captures under /mnt/Harbor/Android/komodo/replacement-2026-12-30/gnss-2027-01-01 (g0 to g2 the traces, f-con the consoles).
+
+**The packets the hv could not see, read in Linux.** tools/gnss-trace.sh puts a kprobe on gnssif_spi's `gnss_spi_send` (the buffer in x0, whole up to 3 KiB) and on `io_dev_recv_betp` (what the chip sent), so every packet in both directions is in the trace, the ones sent by DMA too. No hv, nothing flashed.
+
+**What komodo's gnssd sends**, gnssd restarted under the trace and location switched on:
+- at its start, after the link's reset, discovery, time and open: G#00E4 (a zero, A#51 ones), G#09D3, G#08AD (A#334 bytes);
+- as location comes on, one datagram of G#0465, G#FF84, G#10DE, G#FF8F, G#0465, then G#12DE twice, G#06D7, G#02D8, G#0CD3, the aids G#02D7 and G#0D46, G#04D4 G#0F, then G#0AD3, G#1AD3, G#01D3, three G#02E3, seven G#18D3 and G#09D3, all within 140 ms;
+- then the sensors' stream G#3348 (A#304 bytes, some 15 a second), G#0398 every 2 s and G#02D8 every 8 s, and the same asking again every 30 s (G#0465, G#0365, G#12DE, the aids, G#04D4).
+No place aid (G#01D7) in it: that Android had no last place.
+
+**Under ferros.** The records after the open, the sensors' stream left out, stored as the vault's `gps.kepler.session` (2823 bytes) and played by gnss_kepler as the 8a's is. The play now ends at the first G#0465 after a G#12DE (the 8a's second G#0465, where it ended before; komodo's second comes ahead of its G#12DE). The firmware and configuration in the vault are the ones read on the first unit (the chip's own stamp is the same build, 2025-11-21).
+- The core booted, CHPP up, 66 records played in 0.5 s, and the chip went on to navigate: G#035B, G#024C, G#7E0A, G#7D0A, G#FF07, G#7F0A and G#720A came, the records it sends gnssd while navigating, where before it sent two records and stopped.
+- In the first 32 s: 310 interrupts, 208 packets, 142 datagrams, no CRC failure, no resend; no satellites, indoors at night, where that Android's own counters showed no signal report either.
+- Started by hand: init's modem ended (`rmnet` op 5) and spawned again with `--serve cell --dma modem-gnss --store modem` after its partitions, then gnss_kepler named `kepler` with `--irq gps-host-req-komodo`.
+
+**Open:** no satellite heard yet (the device has not been under sky); the chip's navigation records on komodo are not decoded (G#7F0A, G#720A, G#7D0A, G#7E0A are not the 8a's); the kernel's own start (komodo's interrupt line in `gps_grants`, the modem's `modem-gnss` window) needs a kernel; assistance over the network is not begun.

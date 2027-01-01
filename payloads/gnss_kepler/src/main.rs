@@ -321,17 +321,17 @@ fn script_next(s: &State) -> usize {
     script_record(s).map_or(s.script_end, |(_, at, len)| at + len)
 }
 
-/// Where the play ends: the second G#0465 record (gnssd asked again there, with Maps' close not far after), else the blob's end.
+/// Where the play ends: the first G#0465 record after a G#12DE (gnssd asking again, the next session's start), else the blob's end.
+/// On the 8a that is its second G#0465, where the play ended before; komodo's gnssd sends two G#0465 in its first datagram, ahead of its G#12DE, and asks again some 30 s on (the trace of 2027-01-01).
 fn script_end(b: &[u8]) -> usize {
-    let (mut at, mut seen) = (0usize, 0u32);
+    let (mut at, mut opened) = (0usize, false);
     while at + 6 <= b.len() {
         let w = u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
         let len = u16::from_le_bytes([b[at + 4], b[at + 5]]) as usize;
-        if w & 0xFFFF == 0x0465 {
-            seen += 1;
-            if seen == 2 {
-                return at;
-            }
+        match w & 0xFFFF {
+            0x12DE => opened = true,
+            0x0465 if opened => return at,
+            _ => {}
         }
         at += 6 + len;
     }
