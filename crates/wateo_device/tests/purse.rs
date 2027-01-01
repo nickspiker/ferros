@@ -111,7 +111,7 @@ fn bench() -> Bench {
             c.learn(&post).unwrap();
         }
     }
-    let gate = Gateway::new(&draw(), board.custodians().clone());
+    let gate = Gateway::open(draw(), draw(), board.custodians().clone()).unwrap();
     for c in custodians.iter_mut() {
         c.trust(gate.bundle());
     }
@@ -201,6 +201,10 @@ fn a_person_buys_spends_sends_and_rides() {
         gate.end(&key, 0).unwrap()
     };
     assert_eq!(gateway::read(&word, &bench.gate.borrow().bundle()).unwrap().carried, quarter);
+    // The device's own count beside the gateway's: nothing claimed beyond it, and a byte when the device counted one fewer.
+    let bundle = bench.gate.borrow().bundle();
+    assert_eq!(wateo::device::check_carried(&bundle, &word, &key, 0, quarter), Ok(0));
+    assert_eq!(wateo::device::check_carried(&bundle, &word, &key, 0, quarter - 1), Ok(1));
     // One custodian off: a wait, the word kept; with all three it is given and dropped.
     *bench.room.off.borrow_mut() = vec![2];
     assert_eq!(nick.carried(&word).err(), Some(Stop::Waiting));
