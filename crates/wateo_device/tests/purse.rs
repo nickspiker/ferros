@@ -1,6 +1,6 @@
 //! The purse against three custodians in this process: the claim, a crash in the middle of one, a custodian off, the spend, the send and the ticket.
 
-use ferros_wateo::{Call, Kept, Purse, Reach, Record, Stop, cut};
+use ferros_wateo::{Kept, Purse, Reach, Record, Stop, cut};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,22 +52,13 @@ struct Room {
 }
 
 impl Reach for Room {
-    fn ask(&self, custodian: &[u8; 32], call: Call, docs: &[Vec<u8>]) -> Option<Result<Vec<u8>, Refusal>> {
+    fn ask(&self, custodian: &[u8; 32], request: &[u8]) -> Option<Vec<u8>> {
         let place = self.custodians.iter().position(|c| &c.public == custodian)?;
         if self.off.borrow().contains(&place) {
             return None;
         }
         self.asked.set(self.asked.get() + 1);
-        let c = &self.custodians[place];
-        Some(match call {
-            Call::Claim => c.claim(&docs[0]),
-            Call::Rekey => c.rekey(&docs[0]),
-            Call::Spend => c.spend(&docs[0]),
-            Call::Admit => c.admit(&docs[0]),
-            Call::Confirm => c.confirm(docs),
-            Call::Ticket => c.ticket(&docs[0]),
-            Call::Carried => c.carried(&docs[0]).map(|()| Vec::new()),
-        })
+        Some(self.custodians[place].ask(request).unwrap())
     }
 }
 

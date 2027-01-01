@@ -50,24 +50,11 @@ pub trait Kept {
     fn all(&self, record: Record) -> Result<Vec<([u8; 32], Vec<u8>)>, String>;
 }
 
-/// What a custodian is asked.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Call {
-    Claim,
-    Rekey,
-    Spend,
-    Admit,
-    Confirm,
-    Ticket,
-    /// A gateway's word on an ended ticket, given as it came; the answer is empty.
-    Carried,
-}
-
-/// How a custodian is reached.
-/// `docs` is one document for every call but `Confirm`, which carries the receipts.
+/// How a custodian is reached: a request file in, the custodian's answer file out (`Custodian::ask` at the far end).
+/// The request's section name says which word it is, so nothing else travels beside it.
 /// `None` is a custodian that did not answer: no refusal, and the exchange is finished with the others or asked again.
 pub trait Reach {
-    fn ask(&self, custodian: &[u8; 32], call: Call, docs: &[Vec<u8>]) -> Option<Result<Vec<u8>, Refusal>>;
+    fn ask(&self, custodian: &[u8; 32], request: &[u8]) -> Option<Vec<u8>>;
 }
 
 /// Why the purse did not do what was asked.
@@ -177,6 +164,12 @@ impl<K: Kept, R: Reach> Purse<K, R> {
         self.board.custodians().iter().map(|bundle| bundle.ed25519()).collect()
     }
 
+    /// Ask one custodian; its signed no comes back as the refusal it names.
+    fn asked(&self, custodian: &[u8; 32], request: &[u8]) -> Option<Result<Vec<u8>, Refusal>> {
+        let answer = self.reach.ask(custodian, request)?;
+        Some(device::refused(&self.board, *custodian, &answer).map_or(Ok(answer), Err))
+    }
+
     fn tick(&self) -> Result<u64, Stop> {
         self.board.tick().ok_or(Stop::Refused(Refusal::NoLiveKey))
     }
@@ -237,7 +230,7 @@ impl<K: Kept, R: Reach> Purse<K, R> {
         let mut hauls: Vec<Haul> = batch.iter().map(|pending| Haul { serial: pending.serial, shares: Vec::new() }).collect();
         let mut answered = 0;
         for custodian in self.custodians() {
-            let Some(answer) = self.reach.ask(&custodian, Call::Claim, core::slice::from_ref(&request)) else { continue };
+            let Some(answer) = self.asked(&custodian, &request) else { continue };
             let shares = device::claim_answer(&self.board, custodian, batch, &answer?)?;
             for (haul, share) in hauls.iter_mut().zip(shares) {
                 haul.shares.push(share);
@@ -261,7 +254,7 @@ impl<K: Kept, R: Reach> Purse<K, R> {
         let doc = self.kept.get(Record::Haul, serial).map_err(store)?.ok_or(Stop::Unknown)?;
         let spent = Haul::from_section(&opened(&doc, "haul")?)?;
         let request = device::spend_request(wateo_seed, &spent)?;
-        let standing = self.receipts_then_confirm(Call::Spend, &request)?;
+        let standing = self.receipts_then_confirm(&request)?;
         self.kept.remove(Record::Haul, serial).map_err(store)?;
         Ok(standing)
     }
@@ -269,25 +262,26 @@ impl<K: Kept, R: Reach> Purse<K, R> {
     /// Show an invite for the Wāteo key `wateo_seed` signs for; receipts and confirmation as a spend.
     pub fn admit(&mut self, invite: &wateo::roll::Invite, wateo_seed: &[u8; 32]) -> Result<Standing, Stop> {
         let request = device::admit_request(wateo_seed, invite)?;
-        self.receipts_then_confirm(Call::Admit, &request)
+        self.receipts_then_confirm(&request)
     }
 
     /// A spend or an invite shown: a receipt from each custodian that answers, then every receipt shown to each of those.
     /// A custodian's refusal of the request stops it; fewer than two receipts or two confirmations is a wait, and asking again is answered with the same receipts.
-    fn receipts_then_confirm(&mut self, call: Call, request: &Vec<u8>) -> Result<Standing, Stop> {
+    fn receipts_then_confirm(&mut self, request: &[u8]) -> Result<Standing, Stop> {
         let mut gave = Vec::new();
         let mut receipts = Vec::new();
         for custodian in self.custodians() {
-            let Some(answer) = self.reach.ask(&custodian, call, core::slice::from_ref(request)) else { continue };
+            let Some(answer) = self.asked(&custodian, request) else { continue };
             receipts.push(answer?);
             gave.push(custodian);
         }
         if receipts.len() < QUORUM {
             return Err(Stop::Waiting);
         }
+        let confirm = device::confirm_request(&receipts)?;
         let mut standings = Vec::new();
         for custodian in gave {
-            let Some(answer) = self.reach.ask(&custodian, Call::Confirm, &receipts) else { continue };
+            let Some(answer) = self.asked(&custodian, &confirm) else { continue };
             standings.push(device::standing(&self.board, custodian, &answer?)?);
         }
         if standings.len() < QUORUM {
@@ -372,7 +366,7 @@ impl<K: Kept, R: Reach> Purse<K, R> {
         let request = device::rekey_request(&old, &pending, !roll)?;
         let mut shares: Vec<Share> = Vec::new();
         for custodian in self.custodians() {
-            let Some(answer) = self.reach.ask(&custodian, Call::Rekey, core::slice::from_ref(&request)) else { continue };
+            let Some(answer) = self.asked(&custodian, &request) else { continue };
             shares.push(device::rekey_answer(&self.board, custodian, &pending, &answer?)?);
         }
         if shares.len() < QUORUM {
@@ -396,7 +390,7 @@ impl<K: Kept, R: Reach> Purse<K, R> {
         let mut silent = false;
         let mut refused = None;
         for custodian in self.custodians() {
-            match self.reach.ask(&custodian, Call::Carried, &[word.to_vec()]) {
+            match self.asked(&custodian, word) {
                 None => silent = true,
                 Some(Err(refusal)) => refused = Some(refusal),
                 Some(Ok(_)) => {}
@@ -422,7 +416,7 @@ impl<K: Kept, R: Reach> Purse<K, R> {
             if got.len() == QUORUM {
                 break;
             }
-            let Some(answer) = self.reach.ask(custodian, Call::Ticket, core::slice::from_ref(&request)) else { continue };
+            let Some(answer) = self.asked(custodian, &request) else { continue };
             got.push((answer?, place));
         }
         let [(a, at_a), (b, at_b)] = <[(Vec<u8>, usize); 2]>::try_from(got).map_err(|_| Stop::Waiting)?;
