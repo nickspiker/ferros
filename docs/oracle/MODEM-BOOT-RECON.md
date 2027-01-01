@@ -786,3 +786,9 @@ None of this is built in ferros yet; it is the reference to build from.
 - **The access point must be named.** Android's only entry for Hologram's home code (240-42) has an empty name, and every data call with it was refused with cause G#37 (multiple connections to the same PDN not allowed). With an entry naming `hologram` the call came up at once, and carried data on AT&T, T-Mobile and Verizon in turn.
 - **Android's own switches, not the network's:** roaming is kept per profile, and a line with it off asks for no data call at all.
 - Not done: the frames are not decoded. What ferros needs from them is the second port's enable, the scan, the manual selection, and the data call's access point.
+- **First decode of those frames (trace6, the RCM ids as the CP took them):**
+  - Manual selection is G#0705, 22 bytes: four bytes `0E 00 00 00`, then the network's code as six ASCII digits. A refusal is error 2 in the answer, and it is the whole of what Android calls INVALID_STATE.
+  - Automatic selection is G#0704 with no parameters.
+  - The scan starts with G#0734 at 334 bytes and is stopped with G#0734 at 22 bytes, first byte 2. Its results are not decoded.
+  - G#0740 with one byte names the stack that carries data (0 for 245, 1 for 246): Android's SET_PREFERRED_DATA_MODEM.
+  - **The second line needs no command of its own.** Android switched the profile on with the same EnableProfile (`BF31`, the ICCID, `81 01 FF`) that `rmnetctl` sends, but on stack 245: each stack's channel to the chip is one port, and a profile enabled thru a stack lands on that stack's port.
