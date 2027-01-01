@@ -2041,6 +2041,8 @@ fn data_profile_params(p: &DataProfile) -> Vec<u8> {
 const SIT_GET_STACK_STATUS: u16 = 0x0810;
 const SIT_SET_UICC_SUBSCRIPTION: u16 = 0x0249;
 const SIT_SET_ALLOW_NETWORK: u16 = 0x074F;
+const SIT_SET_NET_AUTO: u16 = 0x0704;
+const SIT_SET_NET_MANUAL: u16 = 0x0705;
 const SIT_GET_CARRIER_RESTRICTIONS_V2: u16 = 0x0767;
 const SIT_OEM_SET_CARRIER_CONFIG_MANIFEST: u16 = 0x4600;
 /// The carrier-config root the CP opens its manifest and confseqs under, over the remote-file service (libsitril's CarrierConfigManager path; the Android capture's first remote-file open is `<root>/manifests/<id>`).
@@ -4098,6 +4100,11 @@ impl Online {
             let rcm_hdr = if at(12) == 2 { 8 } else { 12 };
             // The SIM's file-data and status chatter (G#210, G#246, G#248, G#24F) is counted, not logged: it is long, frequent and identity.
             let quiet = served_rfs || ril && flen >= 16 && matches!(at(14) as u16 | (at(15) as u16) << 8, 0x020E | 0x020F | 0x0210 | 0x0246 | 0x0247 | 0x0248 | 0x024F);
+            // The CP's answer to a network choice (`net_select`): said with its error byte (the response header's byte 10).
+            // WHY the length test: the frame is the CP's, and a response shorter than its 12-byte header has no error byte to read.
+            if ril && flen >= 12 + 12 && at(12) == 1 && matches!(at(14) as u16 | (at(15) as u16) << 8, SIT_SET_NET_AUTO | SIT_SET_NET_MANUAL) {
+                line(rep, alloc::format!("t={} ms: ch A#{ch} network choice G#{:04X} answered: error A#{}\n", since_us(t0) / 1000, at(14) as u16 | (at(15) as u16) << 8, at(22)));
+            }
             // A change in a stack's data registration (state, reject cause, RAT: the reply's first 4 bytes) is logged past the frame cap too.
             if ril && at(12) == 1 && (at(14) as u16 | (at(15) as u16) << 8) == 0x0701 && flen >= 12 + 12 + 4 {
                 let st = [at(24), at(25), at(26), at(27)];
@@ -4603,6 +4610,7 @@ fn ul_shape(p: &[u8], down: bool) -> alloc::string::String {
 /// - G#10 GNSS command (the 8a): the bytes after the op to the CP on gnss_boot (channel 240) → the CP's answer, held until it comes, empty after 2 s or when not up (`gnss_command`).
 /// - G#12 eUICC command (WATEO.md step 1): the bytes after the op are one ES10 command for the eSIM chip's ISD-R → [0][sw1][sw2][the chip's answer], held until it comes, or one status byte: [1] the service is not up or a message did not go, [2] the CP refused one (its error u16 LE and the message's id u16 LE follow), [3] no answer in time, [4] another command is under way, [5] an empty command, [6] an answer that does not read (`euicc_command`).
 /// - G#13 the same on the second stack; G#14 and G#15 the same on the first and the second with the channel kept open after, for a session's next command (a profile download); G#16 and G#17 that kept channel closed → [0], [1] or [4] (`euicc_close`).
+/// - G#18 and G#19 the network of the first or the second stack: chosen by hand with its code after the op, left to the CP with nothing after it (`net_select`).
 /// - G#11 GNSS write: `offset u32` then bytes into GNSS_FW (the `modem-gnss` window at slot 26) → [0], [1] without the window, [3] past it (`gnss_write`).
 /// Returns the reply, or None for a held WATCH (its token kept; the caller does not reply).
 pub fn rmnet_call(req: &[u8], tok: &[u8; 32]) -> Option<Vec<u8>> {
@@ -4628,6 +4636,8 @@ pub fn rmnet_call(req: &[u8], tok: &[u8; 32]) -> Option<Vec<u8>> {
         Some(0x12..=0x15) => crate::hw::locked(|| euicc_command(req, tok)),
         // G#16 and G#17: the channel a session kept open on the first or the second stack, closed.
         Some(0x16 | 0x17) => Some(crate::hw::locked(|| euicc_close(req[0] == 0x17))),
+        // G#18 and G#19: the network chosen by hand, or left to the CP, on the first or the second stack.
+        Some(0x18 | 0x19) => Some(crate::hw::locked(|| net_select(req))),
         // DOWN: one shot (owner, 2026-11-08): this process ends with no teardown of its own; the CP stays as it was (the modem has no kernel power switch yet; the `off` mode powers it down on purpose).
         Some(5) => ferros_sys::exit(0),
         Some(7) => {
@@ -4793,6 +4803,30 @@ fn euicc_command(req: &[u8], tok: &[u8; 32]) -> Option<Vec<u8>> {
     RUNG.fetch_add(1, core::sync::atomic::Ordering::Release);
     ferros_sys::wake(&RUNG, 1);
     None
+}
+
+/// rmnet G#18 and G#19 (under the lock): the network a stack registers on (G#18 the first stack, G#19 the second). With the network's code after the op (five or six ASCII digits, MCC then MNC) it is chosen by hand; with nothing after the op the choice goes back to the CP. [0] sent, [1] the service is not up or the message did not go, [3] not a code.
+/// As komodo's Android sent them (the frames of 2027-01-01): SIT_SET_NET_MANUAL G#0705 with `0E 00 00 00` and the code in six bytes, SIT_SET_NET_AUTO G#0704 with no parameters. The CP's answer is said by the service loop (error 2 for a network the line may not take), and the registration's change after it.
+fn net_select(req: &[u8]) -> Vec<u8> {
+    let Some(o) = (unsafe { (*(&raw mut ONLINE)).as_mut() }) else { return alloc::vec![1] };
+    let ch = CH_FMT0 + (req[0] == 0x19) as u8;
+    let code = &req[1..];
+    let sent = if code.is_empty() {
+        sit_request(&mut o.link, ch, SIT_SET_NET_AUTO, &[])
+    } else {
+        // WHY the test: the code is a caller's input, and the message has six bytes for it; anything else is refused, never cut to fit.
+        if !matches!(code.len(), 5 | 6) || !code.iter().all(u8::is_ascii_digit) {
+            return alloc::vec![3];
+        }
+        let mut p = [0u8; 10];
+        p[0] = 0x0E;
+        p[4..4 + code.len()].copy_from_slice(code);
+        sit_request(&mut o.link, ch, SIT_SET_NET_MANUAL, &p)
+    };
+    match sent {
+        Ok(_) => alloc::vec![0],
+        Err(_) => alloc::vec![1],
+    }
 }
 
 /// rmnet G#16 and G#17 (under the lock): a session's kept channel closed. [0] closed or none was open, [1] the service is not up or the message did not go, [4] a command is under way.
