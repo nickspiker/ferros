@@ -2981,6 +2981,8 @@ struct Online {
     /// The data stack's line, chosen when the CP names its SIM (G#4602, `ril_frame`).
     line_cfg: Option<&'static Line>,
     reg_last: [Option<[u8; 4]>; 2],
+    /// What each stack's data registration last said of 5G: its channel (EARFCN), then the three flags (EN-DC available, DCNR restricted, NR available), for the change line.
+    nr_last: [Option<(u32, [u8; 3])>; 2],
     /// The last IND_SIGNAL_STRENGTH's parameters (G#0906, no identity, up to 256 bytes) and their length: logged whole at each change, past the frame cap, to be decoded against Android's readings of the same moment.
     sig_last: [u8; 256],
     sig_len: u32,
@@ -3652,6 +3654,7 @@ impl Online {
             manifest_in: false,
             line_cfg: None,
             reg_last: [None, None],
+            nr_last: [None, None],
             sig_last: [0; 256],
             sig_len: 0,
             sig_logged: 0,
@@ -4030,6 +4033,15 @@ impl Online {
                     self.reg_last[k] = Some(st);
                     line(rep, alloc::format!("t={} ms: ch A#{ch} PS registration now {} (A#{} ms from power-on)\n", since_us(t0) / 1000, hexs(&|i| st[i as usize], 4), since_up_ms()));
                     self.publish_status();
+                }
+                // The channel and the three 5G flags ride past the base fields (parameters 35 to 41), and a change in them is said too.
+                // WHY the length test: the reply is the CP's and a short one holds none of them (the vendor reader's own test at 42); without it `at` would read the next frame's bytes as flags.
+                if flen >= 24 + 42 {
+                    let nr = (u32::from_le_bytes([at(24 + 35), at(24 + 36), at(24 + 37), at(24 + 38)]), [at(24 + 39), at(24 + 40), at(24 + 41)]);
+                    if self.nr_last[k] != Some(nr) {
+                        self.nr_last[k] = Some(nr);
+                        line(rep, alloc::format!("t={} ms: ch A#{ch} PS registration: technology A#{}, channel A#{}, EN-DC available A#{}, DCNR restricted A#{}, NR available A#{}\n", since_us(t0) / 1000, st[3], nr.0, nr.1[0], nr.1[1], nr.1[2]));
+                    }
                 }
             }
             // The serving cell for `cell` (docs/LOCATION.md): the data stack's registration and operator replies and its network-state indication, the RCM message copied out and read out of line (`cell_frame`: written inline, this loop outgrew the masked build's branch reach).
