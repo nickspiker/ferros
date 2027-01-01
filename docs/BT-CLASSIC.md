@@ -60,6 +60,11 @@ A paired pad stores its host's address and calls it back. AUTH.md already decide
 
 One thing that decision leaves open for classic: derived from the identity alone, two devices of one fleet wear the same address, and a pad calling back reaches whichever hears it first. Derived from the identity and the device (as the WiFi MAC is, from the identity and the ira), a pad is paired to one device and its key does not serve another. Question 2.
 
+The owner's lean (2027-01-01): the keys with the identity, so the identity's address, and the double answer as the start of a handoff between a person's devices rather than a reason to tie a pad to one. Not designed yet. What is known going in:
+- Two devices answering is not a fault of the link. A pad's call is taken by whichever answers first, both hold the same key, and the pad ends on one of them; the other has no link. What is missing is only the choice of which.
+- With the two devices in reach of each other (the fleet session), the choice can be a ball: one device listens for a given pairing, and passing the ball is the holder dropping its link and its listening while the other starts. A connected pad answers no other call, so the holder has to let go; nobody can take it.
+- With no path between them there is no ball, and the rule has to be one each device can apply alone (listening only while its person is present at it is the one already in section 3).
+
 ## 6. The right
 
 GENESIS.md names a `gamepad` right with a held call answered on each report. Proposed:
