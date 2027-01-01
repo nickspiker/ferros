@@ -344,15 +344,37 @@ fn a_replayed_request_names_nothing() {
     let docs = op.ask(bridge::verb("restart").unwrap(), None).unwrap();
     let captured = docs.clone();
     assert_eq!(carry(&mut op, &mut far, docs), Got::Answer { verdict: Verdict::Done, value: [0; 32], blob: None });
-    // The same bytes again, from the same carrier peer: one answer, the miss, and nothing done twice.
+    // The same bytes again, from the same carrier peer: the last request's second copy, which gets no answer and does nothing twice.
+    assert!(far.take(0, &captured[0]).is_empty());
+    assert_eq!(far.did, [What::Restart]);
+    // Once a later request has been taken, those bytes are no longer the last request: one answer, the miss, and still nothing done.
+    assert_eq!(ask(&mut op, &mut far, "restart"), Got::Answer { verdict: Verdict::Done, value: [0; 32], blob: None });
     let replies = far.take(0, &captured[0]);
     assert_eq!(replies.len(), 1);
     assert_eq!(op.on_message(&replies[0]), Got::Noise);
-    assert_eq!(far.did, [What::Restart]);
+    assert_eq!(far.did, [What::Restart, What::Restart]);
     // From another carrier peer they are a request with no session.
     assert_eq!(wire::read_refused(&far.take(1, &captured[0])[0]), Some(Why::NoSession));
     // And a hello replayed opens a session nobody holds the keys of: the request captured with it still names nothing there.
-    assert_eq!(far.did, [What::Restart]);
+    assert_eq!(far.did, [What::Restart, What::Restart]);
+}
+
+#[test]
+fn one_request_delivered_twice_is_answered_once_and_the_next_request_still_answers() {
+    let (a, fleet_key, chain, mut far, _) = two_attested(WHOLE);
+    let mut op = opened(&a, &fleet_key, &chain, &mut far, WHOLE);
+    let docs = op.ask(&verbs::named("facts").unwrap().0, None).unwrap();
+    // The carrier delivers the request by two paths: the far device answers the first copy and says nothing to the second.
+    let first = far.take(0, &docs[0]);
+    assert!(far.take(0, &docs[0]).is_empty());
+    assert_eq!(far.did, [What::Facts]);
+    let mut got = Got::Noise;
+    for reply in first {
+        got = op.on_message(&reply);
+    }
+    assert_eq!(facts::read(&blob_of(got)).unwrap(), the_facts());
+    // The two ends still count alike.
+    assert_eq!(ask(&mut op, &mut far, "restart"), Got::Answer { verdict: Verdict::Done, value: [0; 32], blob: None });
 }
 
 #[test]

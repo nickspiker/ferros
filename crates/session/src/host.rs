@@ -160,6 +160,11 @@ impl<P: PartialEq + Clone> HostEnd<P> {
             }
             Some(Kind::Ask) => {
                 let Some(o) = self.open.iter_mut().find(|o| o.peer == *from) else { return Step::Send(alloc::vec![wire::refused(Why::NoSession)]) };
+                // The last request taken, arriving again (a second copy by another path): nothing is said to it, its answer is already on its way.
+                // Taken, it would be a miss at the count the origin still waits on, which can reach the origin before the real answer and leave the two ends a count apart (seen between two Photons, 2027-01-01).
+                if o.host.repeated(bytes) {
+                    return Step::Dropped;
+                }
                 let hit = match o.host.take(&self.rows, bytes) {
                     Ok(hit) => hit,
                     // The one answer every miss gets.
