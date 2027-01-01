@@ -1,0 +1,15 @@
+# zenith.fgtw.org: the Worker `zenith` (owner, 2027-01-01: "zenith it is!", "you can wire up all the cloudflareness"). Deploy from this directory: `npx wrangler deploy`. Not deployed by any script.
+# The baker's own address is the secret ORIGIN (`npx wrangler secret put ORIGIN`, `http://host:port` with no slash at the end) and is never written in this tree.
+name = "zenith"
+main = "build/worker/shim.mjs"
+compatibility_date = "2024-11-15"
+# Only its own name reaches it: no workers.dev address.
+workers_dev = false
+
+[build]
+command = "cargo install -q worker-build@0.1.0 && worker-build --release"
+
+# The whole name is the worker's, and Cloudflare makes its DNS record.
+[[routes]]
+pattern = "zenith.fgtw.org"
+custom_domain = true

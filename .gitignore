@@ -31,6 +31,8 @@ web/.wrangler/
 # The kists Worker's worker-build output and wrangler's state.
 tools/kistcat/worker/build/
 tools/kistcat/worker/.wrangler/
+tools/zenith-worker/build/
+tools/zenith-worker/.wrangler/
 # The test apps' build output (each build.sh under toka/tests/apk): the APK, its classes.dex and the throwaway debug keystore.
 toka/tests/apk/pad/build/
 toka/tests/apk/keep/build/

@@ -138,4 +138,11 @@ What it settles: the baker on AWS holds no key (the owner's rule) and makes a ne
 
 Measured 2027-01-01 on the development box: one Spirix lattice signature (FN-DSA-512, the release tool's own signer) takes 4.3 ms native and 11.4 ms as WebAssembly under V8 (worst 15.6 ms of 16), in a 295 kB module. That is over the 10 ms of CPU a request gets on Cloudflare's free plan and far inside the paid plan's allowance, so the worker needs the paid plan.
 
-Not yet tried: whether a worker may fetch from the baker's plain port. Not yet chosen: the address the worker answers at (the owner names it), and the signed list's own fields.
+The address is zenith.fgtw.org (owner, 2027-01-01: "zenith it is!", and of the worker, "you can wire up all the cloudflareness"), and the puck itself is named Zenith from 0.1.38.
+
+Built that day, tools/zenith-worker, and deployed at that name: the first half, with no key and no signing. It serves `/spans/<name>.vsf` and `/blocks/<hash>.vsf` and nothing else, from Cloudflare's cache, fetching from the baker what the cache does not hold (a block kept for good, a list for 32 s). The baker's address is the worker's secret.
+
+- **Why a cache and not a bucket:** the baker makes about 385,000 blocks a day (10 GB, measured on it that day), and a bucket charges for each write, near 50 dollars a month for those alone. The cache charges nothing, needs no credential on the baker and leaves the baker's job as it is. The blocks stay on the baker's disk for their four days as now.
+- **Not working yet:** the worker's connections never reach the baker (none seen arriving there while it asked, where a direct one from the development box was seen), so every ask is answered 502. The likely cause is the AWS firewall rule for the baker's port, which is the owner's console to look at.
+
+Not yet chosen: the signed list's own fields and the content signer record's form.

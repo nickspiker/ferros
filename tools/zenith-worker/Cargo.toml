@@ -1,0 +1,26 @@
+[package]
+name = "zenith-worker"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "zenith.fgtw.org: the Zenith puck's picture source (docs/SERVICES.md section 9). Serves the baker's lists and blocks from Cloudflare's cache, the baker itself behind it."
+
+# Its own workspace: a wasm32 crate, built by worker-build as the kists worker is.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+worker = "0.4"
+
+[package.metadata.wasm-pack.profile.release]
+# As the kists worker: the wasm-opt worker-build runs rejects bulk memory operations (rustc emits them), so the binary ships without it.
+wasm-opt = false
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
