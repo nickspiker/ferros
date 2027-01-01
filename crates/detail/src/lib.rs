@@ -31,8 +31,8 @@ pub enum Kind {
     Seconds,
 }
 
-/// The cellular link's fields: the carrier pack the driver loads (fixed today, Verizon), the data APN and the attach APN, and while a call is up its addresses and DNS servers.
-pub const CELLULAR: &[(&str, Kind)] = &[("carrier", Kind::Text), ("apn", Kind::Text), ("attach_apn", Kind::Text), ("ipv4", Kind::Ipv4), ("ipv6", Kind::Ipv6), ("dns4", Kind::Ipv4), ("dns6", Kind::Ipv6)];
+/// The cellular link's fields: the carrier pack the driver loads (fixed today, Verizon), the network the line is registered on where the driver names it, the data APN and the attach APN, and while a call is up its addresses and DNS servers.
+pub const CELLULAR: &[(&str, Kind)] = &[("carrier", Kind::Text), ("network", Kind::Text), ("apn", Kind::Text), ("attach_apn", Kind::Text), ("ipv4", Kind::Ipv4), ("ipv6", Kind::Ipv6), ("dns4", Kind::Ipv4), ("dns6", Kind::Ipv6)];
 /// The WiFi link's fields: the network's name (the person's credential), the access point's address, this device's address on that network, the address DHCP gave, the router, the DNS server, the lease's length.
 pub const WIFI: &[(&str, Kind)] = &[("ssid", Kind::Text), ("bssid", Kind::Mac), ("mac", Kind::Mac), ("ipv4", Kind::Ipv4), ("router", Kind::Ipv4), ("dns", Kind::Ipv4), ("lease", Kind::Seconds)];
 

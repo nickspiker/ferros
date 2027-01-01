@@ -2010,6 +2010,16 @@ const OTHER: Line = Line { carrier: None, pack: "wildcard", profiles: &OTHER_PRO
 /// Hologram's row stands in for the pool: its access point name will come from whoever issued the profile, and this row goes then.
 const LINES: [(&[u8], &Line); 2] = [(b"8914800", &VERIZON), (b"894642", &HOLOGRAM)];
 
+/// A network's name for the settings page, by its code: the three a Hologram line registers on in the US (komodo, 2027-01-01). The CP's own operator reply carries names only sometimes (none for T-Mobile, none for AT&T in ten replies of sixteen), so they are not read.
+fn network_name(mcc: u16, mnc: u16) -> Option<&'static str> {
+    match (mcc, mnc) {
+        (310, 410) => Some("AT&T"),
+        (311, 480) => Some("Verizon"),
+        (310, 260) => Some("T-Mobile"),
+        _ => None,
+    }
+}
+
 /// The settings for the line whose ICCID begins `iccid` (ASCII digits, as the CP's G#4602 gives them): the table's row, or the default.
 fn line_for(iccid: &[u8]) -> &'static Line {
     for (prefix, l) in LINES.iter() {
@@ -3365,6 +3375,10 @@ impl Online {
             if let Some(name) = l.carrier {
                 f.push(("carrier", VsfType::a(ferros_detail::vsf::Ascii::lit(name))));
             }
+            // The network the data stack is registered on, where the table names it (`network_name`).
+            if let Some(name) = self.plmn.and_then(|(mcc, mnc, _)| network_name(mcc, mnc)) {
+                f.push(("network", VsfType::a(ferros_detail::vsf::Ascii::lit(name))));
+            }
             if let Some((apn, _)) = l.data {
                 f.push(("apn", text(apn)));
             }
@@ -3698,6 +3712,8 @@ impl Online {
                         // The network by its code, so every registration names its carrier (owner, 2026-12-31: all three US carriers up).
                         line(rep, alloc::format!("t={} ms: ch A#{ch}: on network MCC A#{} MNC A#{} (A#{digits} digits)\n", t / 1000, num(&d[..3]), num(&d[3..3 + digits])));
                         cell_changed(Some(self));
+                        // The settings page names the network too: its detail is published again at the next pass (`service_extras`).
+                        self.detail_for = None;
                     }
                 }
             }
