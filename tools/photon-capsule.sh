@@ -6,6 +6,7 @@
 # The version is Photon's own (its Cargo.toml `version`, e.g. 0.151.1, three parts as Photon numbers its releases), in the signed declaration, so the Items card shows it and the pandok can list it and offer an update (KISTS.md "The version"); $PHOTON_VERSION wins (Photon's deploy passes the version it injects into its frozen snapshot), else the tree std/photon builds against (PHOTON_FERROS_PKG's, as photon-build.sh), read here.
 # The entry (docs/KIST-DISTRIBUTION.md 1.0; owner, 2026-11-24: "One entry format, yes.", Photon included): with `--entry <out.entry.vsf>`, Photon's signed entry for the capsule is written beside it with the same key (tools/kistcat `entry`), naming kists.fgtw.org as where Photon's capsule lives (Photon is a commons kist: "Photon and possibly some other system apps will be hosted at kists.fgtw.org since Photon is not mine"). The capsule then goes to the `kists` bucket at capsules/<blake3>.vsf and the entry beside it at capsules/<blake3>.entry.vsf; kistcat prints the commands.
 # The channel (docs/KISTS.md "The development channel"; owner, 2026-11-28): with `--development` the capsule says in its signed declaration that it is a development build (the bridge's `capsule --development`), so its entry lists beside the release and only a device following Photon's development builds is offered it; without it, a release. Its entry's channel is read from the capsule, never given apart.
+# Asked at launch (docs/KISTS.md "Asking at use", 2026-12-22; marked 2027-01-01): udp and be_you carry the mark, since Photon shows nothing but its waiting line without them, so the tap on its circle puts both on the first-start screen while they are unanswered. people and mic are asked at the tap that needs them.
 # Usage: tools/photon-capsule.sh <image.bin> <out.vsf> [--entry <out.entry.vsf>] [--development]  (the bridge at target/debug/ferros-bridge, built)
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -55,10 +56,12 @@ FERROS_DEV_KEY="${FERROS_DEV_KEY:-/mnt/Harbor/Code/keys/photon-signing-key.vsf}"
     --want touch "to read your taps and typing" \
     --want surface "to draw in a window of its own" \
     --want udp "to send and receive your photons over the network" \
+    --asked-at-launch udp \
     --want domain "to keep your contacts and conversations" \
     --want ira "to tie its keys to this device" \
     --want entropy "to make the keys your photons are sealed with" \
     --want be_you "so your contacts find and recognise you in Photon" \
+    --asked-at-launch be_you \
     --want people "to show your people as your contacts" \
     --want mic "to carry your voice in a wave"
 [ -n "$entry" ] || exit 0
