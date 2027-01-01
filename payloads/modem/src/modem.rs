@@ -2981,6 +2981,11 @@ struct Online {
     manifest_in: bool,
     /// The data stack's line, chosen when the CP names its SIM (G#4602, `ril_frame`).
     line_cfg: Option<&'static Line>,
+    /// The other stack's line (channel 245: the chip's other port), its manifest's token while unanswered, how far its own setup has come (`other_step`, the RIL_ steps from the manifest on) and the answer that setup waits for (id, token).
+    line_other: Option<&'static Line>,
+    manifest_other: Option<u32>,
+    ril_other: u8,
+    ril_other_next: Option<(u16, u32)>,
     reg_last: [Option<[u8; 4]>; 2],
     /// What each stack's data registration last said of 5G: its channel (EARFCN), then the three flags (EN-DC available, DCNR restricted, NR available), for the change line.
     nr_last: [Option<(u32, [u8; 3])>; 2],
@@ -3465,6 +3470,8 @@ impl Online {
             let cfg = line_for(iccid);
             if ch == CH_FMT0 + 1 {
                 self.line_cfg = Some(cfg);
+            } else {
+                self.line_other = Some(cfg);
             }
             // A pack the vendor image does not list stops the setup here, said by name: no other pack is tried in its place.
             match pack_manifest(cfg.pack).and_then(|id| sit_request(&mut self.link, ch, SIT_OEM_SET_CARRIER_CONFIG_MANIFEST, &carrier_manifest_params(&id)).map(|tok| (id, tok))) {
@@ -3472,6 +3479,8 @@ impl Online {
                     // The data stack's manifest is the one the setup waits for (the carrier pack in on the stack that registers); the other stack's is answered and moves nothing.
                     if ch == CH_FMT0 + 1 {
                         self.manifest = Some(tok);
+                    } else {
+                        self.manifest_other = Some(tok);
                     }
                     line(rep, alloc::format!("t={t} ms: -> SIT_OEM_SET_CARRIER_CONFIG_MANIFEST {} pack {} manifest {} ch A#{ch} token A#{tok}\n", CARRIER_CONFIG_ROOT, cfg.pack, id.iter().map(|b| alloc::format!("{b:02x}")).collect::<alloc::string::String>()));
                 }
@@ -3493,6 +3502,14 @@ impl Online {
             } else if self.ril_next == Some((ch, id, tok)) {
                 self.ril_next = None;
                 self.ril_step(rep);
+            } else if id == SIT_OEM_SET_CARRIER_CONFIG_MANIFEST && ch == CH_FMT0 && self.manifest_other == Some(tok) {
+                // The other stack's manifest answered: its own setup starts (a later one, its SIM named again, starts it again).
+                self.manifest_other = None;
+                self.ril_other = RIL_MANIFEST;
+                self.other_step(rep);
+            } else if ch == CH_FMT0 && self.ril_other_next == Some((id, tok)) {
+                self.ril_other_next = None;
+                self.other_step(rep);
             }
         }
     }
@@ -3593,6 +3610,57 @@ impl Online {
         }
     }
 
+    /// The other stack's setup (channel 245, the chip's other port), so a second line registers beside the data stack's: the same steps from its own manifest's answer on, each on the answer to the one before, with its own line's settings (`line_for` at its G#4602).
+    /// As komodo's Android sent them to the stack that does not carry data (the frames of 2027-01-01): the SIM's applications, the data profiles and the attach message, the allowed networks.
+    /// Not sent here: the preferred data modem and the packet service, which name the one stack that carries data.
+    #[inline(never)]
+    fn other_step(&mut self, rep: &mut Vec<u8>) {
+        let t = since_us(self.t0) / 1000;
+        let ch = CH_FMT0;
+        // The manifest goes only at this stack's G#4602, which sets its line: none here is a bug in that order, fail loud.
+        let cfg = self.line_other.expect("the other stack's line is chosen before its manifest");
+        let link = &mut self.link;
+        let mut send = |rep: &mut Vec<u8>, id: u16, p: &[u8], what: &str| -> Option<(u16, u32)> {
+            match sit_request(link, ch, id, p) {
+                Ok(tok) => {
+                    if !what.is_empty() {
+                        line(rep, alloc::format!("t={t} ms: -> {what} ch A#{ch} token A#{tok}\n"));
+                    }
+                    Some((id, tok))
+                }
+                Err(e) => {
+                    line(rep, alloc::format!("t={t} ms: G#{id:04X} {} not sent on ch A#{ch}: {e}\n", sit_name(id)));
+                    None
+                }
+            }
+        };
+        match self.ril_other {
+            RIL_MANIFEST => {
+                self.ril_other_next = send(rep, SIT_SET_UICC_SUBSCRIPTION, &[1], "SIT_SET_UICC_SUBSCRIPTION 1");
+                self.ril_other = RIL_UICC;
+            }
+            RIL_UICC => {
+                let mut last = None;
+                for p in cfg.profiles.iter() {
+                    last = send(rep, SIT_SET_DATA_PROFILE, &data_profile_params(p), "");
+                }
+                line(rep, alloc::format!("t={t} ms: -> SIT_SET_DATA_PROFILE x A#{} on ch A#{ch}\n", cfg.profiles.len()));
+                if let Some(a) = &cfg.attach {
+                    last = send(rep, SIT_SET_INITIAL_ATTACH_APN, &initial_attach_params(a), "SIT_SET_INITIAL_ATTACH_APN").or(last);
+                }
+                self.ril_other_next = last;
+                self.ril_other = RIL_PROFILES;
+            }
+            RIL_PROFILES => {
+                let rats = cfg.rats;
+                send(rep, SIT_SET_ALLOW_NETWORK, &rats.to_le_bytes(), &alloc::format!("SIT_SET_ALLOW_NETWORK G#{rats:X}"));
+                self.ril_other = RIL_DONE;
+            }
+            _ => self.ril_other = RIL_DONE,
+        }
+    }
+
+
     /// One RCM message on the data stack's channel that bears on the serving cell (`m` from its type byte: type, 0, id u16, length u16, then a response's token u32 and error byte, its parameters at 12; an indication's at 8). Location data: kept for `cell`, never logged.
     /// - The registration reply (G#0701) without error: the serving cell (`Serving::parse` reads only what the parameters hold: they are the CP's input). As the stack becomes registered, its network is asked for (SIT_GET_OPERATOR).
     /// - The operator reply (G#0702) without error, as the vendor's ProtocolNetOperatorAdapter reads it: six ASCII digits at the parameters' start, MCC then MNC, a `#` in the sixth for a two-digit MNC (then the short and long names, not read).
@@ -3654,6 +3722,10 @@ impl Online {
             manifest: None,
             manifest_in: false,
             line_cfg: None,
+            line_other: None,
+            manifest_other: None,
+            ril_other: RIL_DONE,
+            ril_other_next: None,
             reg_last: [None, None],
             nr_last: [None, None],
             sig_last: [0; 256],
