@@ -663,3 +663,4 @@ That Android fixed 34 s after its gnssd was restarted at the same spot, but its 
 - **No orbits are given.** Nothing in that start is an ephemeris or an almanac: the largest record is G#08AD's 334 bytes. On this unit, just wiped and with no account, Android's own cold start is unassisted; there is no assistance here to copy.
 - **That session under ferros** (52 records, 1129 bytes, the records before the run repeats at 79 s): the first satellite list 22 s after the play where the short session took 244 s, then five satellites at 23 to 26 dB-Hz.
 - tools/komodo-gps.sh is the start by hand in its two steps (`modem`, then `gps [session file]`).
+- **Its fix:** 786 s after the driver's start, ±301 m, from three to five satellites at 22 to 26 dB-Hz, indoors, none marked used (the short session's was ±2483 m at 955 s).
