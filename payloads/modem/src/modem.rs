@@ -2001,7 +2001,8 @@ struct Line {
 const VERIZON: Line = Line { carrier: Some("Verizon"), pack: "us_vzw", profiles: &VZW_PROFILES, attach: None, data: Some((b"VZWINTERNET", 0x1D)), rats: 0x0004_03FE };
 /// Hologram, as Android set its line up on husky (the capture of 2026-12-27): no row of Android's carrier database matches it, so it takes the pack `wildcard`; the attach message after the profiles (context G#10, type default, IPV4V6 roaming), the internet call on `hologram` (types default | HIPRI, G#11) and the mask G#3FE.
 /// With these the line registered as a roamer under ferros and its call came up (husky, 2026-12-27); with the wildcard pack and one profile alone, no attach message and Verizon's mask, it did not register in two minutes.
-const HOLOGRAM: Line = Line { carrier: Some("Hologram"), pack: "wildcard", profiles: &HOLOGRAM_PROFILES, attach: Some(Attach { apn: b"hologram", cid: 0x10, kind: 0, roaming: 3 }), data: Some((b"hologram", 0x11)), rats: 0x0000_03FE };
+/// The RAT mask is the one komodo's Android gave both Hologram lines (SIT_SET_ALLOW_NETWORK G#403FE, the frames of 2027-01-01), Verizon's own; it was G#3FE here until then.
+const HOLOGRAM: Line = Line { carrier: Some("Hologram"), pack: "wildcard", profiles: &HOLOGRAM_PROFILES, attach: Some(Attach { apn: b"hologram", cid: 0x10, kind: 0, roaming: 3 }), data: Some((b"hologram", 0x11)), rats: 0x0004_03FE };
 /// Any other line: the pack `wildcard` (Android's own fallback, cfg.db's regional_fallback) and no access point name, so no attach message and no data call. Not yet tried on a device.
 const OTHER: Line = Line { carrier: None, pack: "wildcard", profiles: &OTHER_PROFILES, attach: None, data: None, rats: 0x0000_03FE };
 
