@@ -773,3 +773,16 @@ Measured on the replacement komodo, cold thru the seed each time, the consoles k
 - Not done: the install notice is still on the chip (the server timed out on `handleNotification` twice), and Android's eSIM app is still disabled in that Android's data.
 - **Read, not a cause yet:** komodo's board has a pin husky's has not, the secure element's chip enable (gpa0-1, `ese_chip_enable` in zuma-caimito-ese.dtsi), which Google's st54spi driver takes as an output driven high. Under ferros nothing drives it: the bank reads CON G#2020 (the pin in function 2, not an output) and the pin reads high.
 - **The driver's two changes from this:** an answer from the chip that no exchange takes is said with what was awaited, and an exchange given up closes the channel it had open.
+
+## Two Hologram lines at once under komodo's Android (2027-01-01)
+
+Measured on the replacement komodo under its own Android started from RAM, the owner at the glass, the radio logs and cpif frame traces kept under /mnt/Harbor/Android/komodo/replacement-2026-12-30/android-2026-12-31 (radio-dual, radio-scan, radio-data, trace0 to trace6).
+None of this is built in ferros yet; it is the reference to build from.
+
+- **The second profile moved.** The owner deleted Hologram's second profile from husky under Android; `esim-relay download` then installed it on komodo under ferros. A profile never deleted (the one lost with the old EID) is refused by the server: "Profile has not yet been released."
+- **Two lines at once.** With both profiles enabled, one on each port of the one chip, both stacks registered together: first Verizon (311-480, LTE channel 5230, band 13) and AT&T (310-410, channel 700, band 2).
+- **Manual selection is honoured, on all three.** T-Mobile (310-260, channels 66686 and 67086, band 66) was taken by hand on either line in 5 to 10 s, Verizon in 14 s, and both lines sat on one carrier at once as readily as on two.
+- **Codes a Hologram line is refused.** FirstNet 313-100 (AT&T's public safety network), 312-190 and 310-830: each answered error 41 (INVALID_STATE), the first in a second, 312-190 after 65 s. The last two stand in that Android's list of satellite networks.
+- **The access point must be named.** Android's only entry for Hologram's home code (240-42) has an empty name, and every data call with it was refused with cause G#37 (multiple connections to the same PDN not allowed). With an entry naming `hologram` the call came up at once, and carried data on AT&T, T-Mobile and Verizon in turn.
+- **Android's own switches, not the network's:** roaming is kept per profile, and a line with it off asks for no data call at all.
+- Not done: the frames are not decoded. What ferros needs from them is the second port's enable, the scan, the manual selection, and the data call's access point.
