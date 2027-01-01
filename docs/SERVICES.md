@@ -11,7 +11,7 @@ The shape in one paragraph: a service is a key, never an address. Code names a s
 His answers to section 8, in its order: "0 3 / 1 fixed for now, yes. We can publish new address records with the release key / 2 Sure / 3 Let's build it, a few things will rely on it / 4 satellite images and sure / 5 it's own".
 
 - **Three eggs** on a service record.
-- **Fixed addresses for now.** A move is a new record signed with the release key on his machine. No key on a server.
+- **Fixed addresses for now.** A move is a new record signed with the release key on his machine. No key on a server. One exception since 2027-01-01: the satellite's content-only key in a worker (section 9).
 - **Names are allowed** in a set where a host has no number of its own.
 - **Build it.** The satellite puck is its first user and does not keep a compiled address once the resolver exists.
 - **The labels:** "satellite images" (not "satellite pictures"), "the gateway", "bootstrap".
@@ -119,3 +119,23 @@ The owner's rule of 2026-12-27 stands (RADIO-CONTROLS.md "Naming the carrier"): 
 3. **Does the satellite puck wait for this,** or does its next build keep a compiled address until steps 0 to 3 exist? Recommended: keep the compiled address until then; it is the same address the first shipped record would hold.
 4. **The label's wording** is hashed, so it is forever once published. The three proposed: "satellite pictures", "the gateway", "bootstrap".
 5. **Whether a kist may ask for another developer's service** (a public record, so nothing secret), or only its own developer's. Recommended: its own only, until someone needs otherwise.
+
+## 9. The satellite's signed lists (owner, 2027-01-01)
+
+Decided in the pucks session that day. The owner, of a content-only key held as a Cloudflare worker's secret: "Cloudflare secret is fine by me." Nothing of this section is built.
+
+What it settles: the baker on AWS holds no key (the owner's rule) and makes a new list every scan, so nothing could sign the lists of cell hashes that his decision of 2026-12-20 calls for (two eggs on signed lists, never per cell). A worker signs them.
+
+- **The worker** fetches each new list from the baker, checks it, signs it and serves it. It is the address the "satellite images" record names, so the baker's own address stays behind it and a move of the baker needs no new record.
+- **What it checks before signing:** the list is a complete VSF document of the form the puck reads, and it only moves forward from the last list signed (times advance; a closed span takes the place of its own scans and nothing else goes). A list that fails is not signed and the last signed one stays served.
+- **The key is content-only.** It is made on the owner's machine, its copy kept in the keys directory, and handed to the worker as a secret. It is never in a repo and never on the baker. Its signer record (VOTE.md section 2, item 0), signed by the Satellite's developer key on his machine, says it may sign lists under "satellite images" and nothing else. It signs no code, no address record and no key.
+- **Two eggs,** Ed25519 and the Spirix lattice one, as content takes.
+- **What a device checks:** the list's two eggs against the content signer record, the record against the Satellite's developer bundle, and each block against its hash in the list, as now. A list may then come from any source, a peer included.
+- **What the signature says and does not:** that the list is the one the worker took from the baker and that it is not older than one already seen. It does not say the picture is true: a baker that lies gets its lie signed.
+- **The key stolen** (Cloudflare can read a worker's secret): false cloud pictures until a new signer record retires it, signed on the owner's machine. Nothing else.
+- **The worker down:** devices show the last signed scan and no newer one.
+- **This is the one exception** to "No key on a server" above, and it is for a key of this kind only.
+
+Measured 2027-01-01 on the development box: one Spirix lattice signature (FN-DSA-512, the release tool's own signer) takes 4.3 ms native and 11.4 ms as WebAssembly under V8 (worst 15.6 ms of 16), in a 295 kB module. That is over the 10 ms of CPU a request gets on Cloudflare's free plan and far inside the paid plan's allowance, so the worker needs the paid plan.
+
+Not yet tried: whether a worker may fetch from the baker's plain port. Not yet chosen: the address the worker answers at (the owner names it), and the signed list's own fields.
