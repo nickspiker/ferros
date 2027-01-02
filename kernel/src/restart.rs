@@ -333,6 +333,12 @@ pub fn seed_refusal() -> Option<&'static str> {
     None
 }
 
+/// Whether a cold restart, a reset thru the bootloader, starts the seed onto this device's vault where no seed is kept to jump to: a seed started this session (its stage word is whole) with no hv under it, so the boot slot holds the seed itself, and nothing has changed what the bootloader starts since (`seed_refusal`'s other reasons).
+/// komodo's case (2027-01-01): the seed alone in its slot, so a plain restart there is the kernel's own kept copy and starts no newly stored kernel.
+pub fn cold_is_thru_seed() -> bool {
+    kept_hv().is_none() && crate::platform::seed_started() && !(crate::slot::SWITCHED.load(Ordering::Acquire) || crate::update::in_the_slot()) && crate::service::RECOVERY_ASK.load(Ordering::Acquire) == 0
+}
+
 /// A restart asked by a verified fleet session or over the cable (session.rs, service.rs): a jump to the hv's kept seed when `seed_refusal` has nothing against it; else from the kernel's own kept copy when `refusal` has nothing against that; else the reset thru the bootloader it always was.
 pub fn asked(who: &str) -> ! {
     let no_seed = match seed_refusal() {

@@ -149,7 +149,7 @@ async fn status(link: &usb::UsbLink) -> bool {
 /// Whether a restart asked of the device now is a jump to the seed onto its one vault (`KERNEL Read [1]`, ferros_kernel onevault.rs `restart_words`), and the device's words.
 /// Some(true) yes, Some(false) no; None where the answer is neither: a kernel from before the question (it answers any Read with the kernels), or a production build (`closed`).
 /// The device changes nothing for it, and it is no proof.
-pub async fn thru_seed(link: &usb::UsbLink, seconds: u64) -> Result<(Option<bool>, String), String> {
+pub async fn thru_seed(link: &usb::UsbLink, seconds: u64) -> Result<(Option<Way>, String), String> {
     pt_send(link, &build_cmd(caps::KERNEL, ferros_cable::Op::Read, &[1])).await.map_err(|e| format!("the question was not sent: {e}"))?;
     match tokio::time::timeout(std::time::Duration::from_secs(seconds), pt_recv(link)).await {
         Ok(Ok(resp)) if !resp.is_empty() => Ok((thru_seed_of(resp[0]), String::from_utf8_lossy(&resp[1..]).into_owned())),
@@ -159,11 +159,23 @@ pub async fn thru_seed(link: &usb::UsbLink, seconds: u64) -> Result<(Option<bool
     }
 }
 
-/// The status byte of `KERNEL Read [1]`: 1 yes, 2 no, anything else not an answer to the question.
-fn thru_seed_of(status: u8) -> Option<bool> {
+/// Which restart goes thru the seed onto the device's vault, as it answers `KERNEL Read [1]`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Way {
+    /// A plain restart: a jump to the hv's kept seed.
+    Jump,
+    /// A cold restart alone (REBOOT [2]): the bootloader starts the seed the slot holds (kernels since 2027-01-01, a device with no hv).
+    Cold,
+    /// Neither.
+    No,
+}
+
+/// The status byte of `KERNEL Read [1]`: 1 a plain restart, 3 a cold one alone, 2 neither, anything else not an answer to the question.
+fn thru_seed_of(status: u8) -> Option<Way> {
     match status {
-        1 => Some(true),
-        2 => Some(false),
+        1 => Some(Way::Jump),
+        3 => Some(Way::Cold),
+        2 => Some(Way::No),
         _ => None,
     }
 }
@@ -308,11 +320,14 @@ pub async fn reload(args: &[String]) {
     // 0: the question. Nothing has been sent or written before it.
     let step = std::time::Instant::now();
     let older = "Nothing was sent and nothing on the device was changed. The older commands: `ferros-bridge ram-reload <kernel>` starts a kernel straight from RAM, verified by nothing and stored nowhere (development); `ferros-bridge kernel <kernel> --key <key>` stores it in the vault for the next start, where the device has a one vault.";
-    match thru_seed(&link, 15).await.unwrap_or_else(|e| fail(format!("reload: {e}\n{older}"))) {
-        (Some(true), words) => eprintln!("0 asked in A#{} ms: {words}", step.elapsed().as_millis()),
-        (Some(false), words) => fail(format!("reload refused: {words}\n{older}")),
+    let cold = match thru_seed(&link, 15).await.unwrap_or_else(|e| fail(format!("reload: {e}\n{older}"))) {
+        (Some(way @ (Way::Jump | Way::Cold)), words) => {
+            eprintln!("0 asked in A#{} ms: {words}", step.elapsed().as_millis());
+            way == Way::Cold
+        }
+        (Some(Way::No), words) => fail(format!("reload refused: {words}\n{older}")),
         (None, words) => fail(format!("reload refused: this kernel does not answer whether a restart goes thru the seed (a kernel from before 2026-12-11, or a production build). It said: {words}\n{older}")),
-    }
+    };
 
     // 1 and 2: send and store.
     let step = std::time::Instant::now();
@@ -326,14 +341,15 @@ pub async fn reload(args: &[String]) {
     let watch = if link.is_carried() { None } else { Some(nusb::watch_devices().unwrap_or_else(|e| fail(format!("reload: the kernel is stored and the device not restarted: the host gives no attach events ({e}); `ferros-bridge reboot`, then `ferros-bridge kernel status`")))) };
     let step = std::time::Instant::now();
     // The device restarts as it takes the command, so the transfer's own end is often never heard.
-    let _ = pt_send(&link, &build_cmd(caps::REBOOT, ferros_cable::Op::Exec, &[0])).await;
+    let _ = pt_send(&link, &build_cmd(caps::REBOOT, ferros_cable::Op::Exec, &[if cold { 2 } else { 0 }])).await;
     drop(link);
     eprintln!("3 restart asked");
 
     // 4: the device again.
     let link = match watch {
-        Some(watch) => returned(watch, RETURN_SECONDS).await,
-        None => returned_carried(RETURN_SECONDS).await,
+        // A cold restart passes the watchdogs' reset and the bootloader first: twice the wait.
+        Some(watch) => returned(watch, RETURN_SECONDS << cold as u32).await,
+        None => returned_carried(RETURN_SECONDS << cold as u32).await,
     }
     .unwrap_or_else(|e| fail(format!("reload: the kernel is stored and the restart was asked, and {e}. A panel in fastboot means the seed halted and the hv's gate sent that boot there (docs/SEED.md, the halt words): the vault still holds the kernel before, and the next kernel's `diag boot` has the seed's stage word.")));
     eprintln!("4 the device answered again A#{} ms after the restart was asked", step.elapsed().as_millis());
@@ -440,8 +456,9 @@ mod tests {
     /// The restart question's status: 1 yes, 2 no; a kernel from before it (0 with the kernels) and a production build's `closed` are neither.
     #[test]
     fn the_restart_question_has_its_own_yes() {
-        assert_eq!(thru_seed_of(1), Some(true));
-        assert_eq!(thru_seed_of(2), Some(false));
+        assert_eq!(thru_seed_of(1), Some(Way::Jump));
+        assert_eq!(thru_seed_of(2), Some(Way::No));
+        assert_eq!(thru_seed_of(3), Some(Way::Cold));
         assert_eq!(thru_seed_of(0), None);
         assert_eq!(thru_seed_of(b'c'), None);
     }

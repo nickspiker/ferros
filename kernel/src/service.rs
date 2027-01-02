@@ -1742,7 +1742,9 @@ fn vault_grants() -> alloc::vec::Vec<crate::process::Grant<'static>> {
 /// The GPS driver's grants in its slot order (payloads/gps): 1 serve gps, 2 the SPI port, 3 gpio-far-alive, 4 gpio-gpp0, 5 gpio-hsi2, 6 the vault scope `gps.`, 7 the power switch, 8 HOST_REQ's interrupt. 9 use udp (since 2026-11-18: the orbits for the predicted sky, CelesTrak over plain HTTP, at most daily). 10 use rmnet (2026-11-19, the 8a: the KEPLER core booted thru the modem driver's gnss_boot ops; the Pro's driver never calls it). Its own list, as the vault's: init's page is full at 108, and the kernel starts this driver itself, only once a person has attested (radios at attest, GPS locked until then).
 fn gps_grants() -> alloc::vec::Vec<crate::process::Grant<'static>> {
     use crate::process::Grant::*;
-    alloc::vec![Serve(b"gps"), Hardware(b"usi3-spi"), Hardware(b"gpio-far-alive"), Hardware(b"gpio-gpp0"), Hardware(b"gpio-hsi2"), Store(b"gps"), Power(b"gps"), Irq(b"gps-host-req"), Use(b"udp"), Use(b"rmnet")]
+    // komodo's chip raises its line on another pin, so another line (process.rs `IRQS`).
+    let line: &'static [u8] = if crate::board::komodo() { b"gps-host-req-komodo" } else { b"gps-host-req" };
+    alloc::vec![Serve(b"gps"), Hardware(b"usi3-spi"), Hardware(b"gpio-far-alive"), Hardware(b"gpio-gpp0"), Hardware(b"gpio-hsi2"), Store(b"gps"), Power(b"gps"), Irq(line), Use(b"udp"), Use(b"rmnet")]
 }
 
 /// The GPU service's grants in its slot order (payloads/gpu): 1 its registers, 2 its memory, 3 the vault scope `gpu.` (its firmware), 4 its job interrupt, 5 the layer arena whole (it reads a client's kernel from the client's own block), 6 serve gpu, 7 the apps' surfaces (since 2026-11-11: a client's kernel writes its own surface, Mahere's map; the GPU's fence admits them, s2mpu::fence_gpu), 8 the GPU MMU's interrupt (2026-11-12: a client's job that reaches outside its own memory faults in its own address space, and the service ends that job at once), 9 the `gpu-clock` switch (2026-11-20: the GPU's clock up while a job is queued or running, down when the queues empty, `gpu_clock`), 10 the vendor partition of the firmware slot (2026-12-07: the CSF firmware read from the device's own `/firmware/mali_csffw-r52p0.bin` first, the vault's `gpu.fw` only when it is not there; docs/FLASHER.md section 0). Its own list since 2026-11-08, as the vault's and the GPS driver's: init's page gave its five slots to kists, and the kernel starts the GPU service at home, before init (so before the attest screen, its first client).
@@ -1838,6 +1840,10 @@ fn shell_grants(name: &[u8]) -> Option<alloc::vec::Vec<crate::process::Grant<'st
     // The modem driver holds its vault scope as the slot after its last, as SYS_SPAWN hands it (`modem.rfcfg`, komodo's RF configuration choice).
     if name == b"modem" {
         out.push(crate::process::Grant::Store(b"modem"));
+        // And the `modem-gnss` window after it on the boards whose GNSS core the CP loads, as SYS_SPAWN hands it.
+        if crate::board::akita() || crate::board::komodo() {
+            out.push(crate::process::Grant::Dma(b"modem-gnss"));
+        }
     }
     Some(out)
 }
@@ -7163,8 +7169,13 @@ pub fn run(mut b: Boot) -> ! {
                         Err(why) => (2, alloc::format!("kernel: {why}")),
                     }
                 } else if cmd.op == ferros_cable::Op::Read && cmd.params.first() == Some(&1) {
-                    let (ok, words) = crate::onevault::restart_words(&mut store);
-                    (if ok { 1u8 } else { 2 }, words)
+                    // 1 a plain restart is a jump to the kept seed; 3 a cold restart alone goes thru the seed (a host from before reads 3 as no answer and sends nothing); 2 neither.
+                    let (way, words) = crate::onevault::restart_words(&mut store);
+                    (match way {
+                        crate::onevault::Restart::Jump => 1u8,
+                        crate::onevault::Restart::Cold => 3,
+                        crate::onevault::Restart::Neither => 2,
+                    }, words)
                 } else if cmd.op == ferros_cable::Op::Read {
                     let (ok, words) = crate::onevault::status(&mut store);
                     (if ok { 0u8 } else { 2 }, words)
@@ -7394,8 +7405,13 @@ pub fn run(mut b: Boot) -> ! {
                     FASTBOOT_FAIL.store(platform::reboot_to_bootloader(), core::sync::atomic::Ordering::Relaxed);
                 }
                 // A plain restart: a jump to the hv's kept seed where there is one (restart.rs `seed_refusal`; owner, 2026-12-11: a restart is a jump to the seed, which verifies the kernel from the vault every time), else this same release from the kernel's kept copy with no bootloader when nothing waits on one (`refusal`; owner, 2026-12-10); the session's report written as the exit below writes it.
+                // Mode byte 2 = cold (2027-01-01): the reset thru the bootloader asked for by name, past both kept images, so a device whose slot holds the seed itself starts the kernel its vault places (restart.rs `cold_is_thru_seed`).
+                let cold = cmd.params.first().copied() == Some(2);
+                if cold {
+                    crate::flashlog::line("reboot cold: asked over the cable, a reset thru the bootloader, no kept image started");
+                }
                 #[cfg(not(shim_handoff))]
-                if !fastboot && (crate::restart::seed_refusal().is_none() || crate::restart::refusal().is_none()) {
+                if !fastboot && !cold && (crate::restart::seed_refusal().is_none() || crate::restart::refusal().is_none()) {
                     report(&b, EXIT_REBOOT);
                     crate::restart::asked("the cable's reboot");
                 }

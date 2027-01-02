@@ -285,16 +285,26 @@ pub fn status(store: &mut Option<crate::vault_boot::ShimStore>) -> (bool, alloc:
     }
 }
 
+/// Which restart goes thru the seed onto this vault (`restart_words`): a plain one, by a jump to the hv's kept seed; a cold one alone, thru the bootloader; or neither.
+#[cfg(not(ferros_production))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Restart {
+    Jump,
+    Cold,
+    Neither,
+}
+
 /// Whether a restart asked for now is a jump to the seed onto this vault, in words (service.rs, development builds: `KERNEL Read [1]`, which `ferros-bridge reload` asks before it sends a byte, and `ferros-bridge reboot` to say which way it goes).
 /// Yes only where both hold: the store is in the one vault, so the kernel a `kernel` install writes is the one the seed reads; and restart.rs `seed_refusal` has nothing against the jump.
 /// It changes nothing and is no proof: `status` is the answer a new kernel waits for.
 #[cfg(not(ferros_production))]
-pub fn restart_words(store: &mut Option<crate::vault_boot::ShimStore>) -> (bool, alloc::string::String) {
+pub fn restart_words(store: &mut Option<crate::vault_boot::ShimStore>) -> (Restart, alloc::string::String) {
     let seed = crate::restart::seed_refusal();
     let vault = crate::process::VAULT.with(|| held(store).err());
     match (seed, vault) {
-        (None, None) => (true, alloc::string::String::from("restart: thru the seed: a restart asked for now is a jump to the hv's kept seed, which starts the kernel this device's one vault places")),
-        (seed, vault) => (false, alloc::format!("restart: NOT thru the seed: {}{}{}", seed.unwrap_or(""), if seed.is_some() && vault.is_some() { "; and " } else { "" }, vault.unwrap_or(""))),
+        (None, None) => (Restart::Jump, alloc::string::String::from("restart: thru the seed: a restart asked for now is a jump to the hv's kept seed, which starts the kernel this device's one vault places")),
+        (Some(why), None) if crate::restart::cold_is_thru_seed() => (Restart::Cold, alloc::format!("restart: thru the seed by a cold restart only (REBOOT [2], `ferros-bridge reboot cold`): the bootloader starts the seed this device's slot holds, which starts the kernel its one vault places; a plain restart is not one ({why})")),
+        (seed, vault) => (Restart::Neither, alloc::format!("restart: NOT thru the seed: {}{}{}", seed.unwrap_or(""), if seed.is_some() && vault.is_some() { "; and " } else { "" }, vault.unwrap_or(""))),
     }
 }
 

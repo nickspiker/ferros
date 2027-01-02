@@ -1837,8 +1837,10 @@ async fn cmd_reboot(mode: &str) {
     let mode_byte: u8 = match mode {
         "fastboot" | "bootloader" => 0x01,
         "normal" => 0x00,
+        // A reset thru the bootloader, past any kept image (kernels since 2027-01-01; one from before restarts plainly).
+        "cold" => 0x02,
         other => {
-            eprintln!("Unknown reboot mode: {other} (use 'normal' or 'fastboot')");
+            eprintln!("Unknown reboot mode: {other} (use 'normal', 'cold' or 'fastboot')");
             std::process::exit(1);
         }
     };

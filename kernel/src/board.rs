@@ -148,8 +148,8 @@ pub fn probe(n: u32) {
         crate::platform::pstore(b"ferros: akita probe reached, to the bootloader\n");
         crate::platform::reboot_to_bootloader();
     }
-    // komodo goes no further than the probe its build names, and a build that names none stops at the first one it meets: no step past the last one checked on it runs by accident.
-    if komodo() && want.is_none_or(|w| w == n || (n >= 10 && w == n / 10)) {
+    // komodo stops at the probe its build names, as akita does. Until 2027-01-01 a build that named none stopped at the first one it met, a guard from its bring-up: every step is past checking there now, and two kernels built plainly that day were each tried once by the seed and sent the device to the bootloader.
+    if komodo() && want.is_some_and(|w| w == n || (n >= 10 && w == n / 10)) {
         crate::platform::pstore(b"ferros: komodo probe reached, to the bootloader\n");
         crate::platform::reboot_to_bootloader();
     }

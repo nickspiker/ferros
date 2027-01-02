@@ -2741,7 +2741,7 @@ pub static IRQS: &[IrqLine] = &[
     IrqLine { name: "decon0-frame-start", intid: IRQ_DECON0_FRAME_START },
     // The GPS chip's HOST_REQ ("I have data"): gpa5-3, EINT53 in the far-alive bank, its own line (zuma.h IRQ_ALIVE_EINT53 = SPI 63), level high.
     IrqLine { name: "gps-host-req", intid: 32 + 63 },
-    // The same line on komodo: its KEPLER's GNSS to AP line gpa5-4, EINT 54 of the far alive bank (gpa5 from EINT 50, as `modem-wakeup-komodo` below), SPI 64, level high. Asked for by its own name there (a hand spawn's `--irq gps-host-req-komodo`); the `gps` grants list still names the other.
+    // The same line on komodo: its KEPLER's GNSS to AP line gpa5-4, EINT 54 of the far alive bank (gpa5 from EINT 50, as `modem-wakeup-komodo` below), SPI 64, level high. The `gps` grants list names it on komodo (service.rs `gps_grants`).
     IrqLine { name: "gps-host-req-komodo", intid: 32 + 64 },
     // The USB controller (DWC3): zuma IRQ_USB32DRD_GIC_0_HSI0, SPI 402, level high.
     IrqLine { name: "usb-dwc3", intid: 32 + 402 },
@@ -9688,6 +9688,12 @@ fn el0_trap(f: &mut Frame) -> u64 {
             if !bad && objects.iter().any(|o| matches!(o, (Object::Endpoint(e), r) if *e == endpoint(b"rmnet") && r & RIGHT_RECV != 0)) {
                 if let Some(i) = STORES.iter().position(|r| r.name == "modem") {
                     objects.push((Object::Store(i), RIGHT_SEND));
+                }
+                // Then, on the boards whose GNSS core the CP loads (akita and komodo's KEPLER), the `modem-gnss` window, where the GPS driver's firmware goes thru the modem driver's ops (payloads/modem `gnss_write`, which reads it at the slot after its scope's): granted by hand until 2027-01-01, so the kernel could not start GPS there.
+                if crate::board::akita() || crate::board::komodo() {
+                    if let Some(i) = DMA.iter().position(|r| r.name == "modem-gnss") {
+                        objects.push((Object::Dma(i), RIGHT_SEND | RIGHT_RECV));
+                    }
                 }
             }
             // x2 bit 0: only if no live process has this name — init's keepers start a driver again this way (NOTHING: it is running), never a second beside one that is alive but not serving yet.

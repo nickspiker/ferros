@@ -5007,7 +5007,7 @@ fn euicc_due() -> u64 {
     unsafe { (*(&raw const EUICC)).as_ref().map_or(0, |e| e.due + 1) }
 }
 
-/// The `modem-gnss` window's grant slot (GNSS_FW, G#EAC0_0000, 4 MiB): after `cell` (25), granted by hand until init's list has room.
+/// The `modem-gnss` window's grant slot (GNSS_FW, G#EAC0_0000, 4 MiB): after `cell` (25) on a hand spawn; under init the kernel hands it as the slot after the driver's vault scope, which is 26 too (process.rs SYS_SPAWN, akita and komodo).
 const S_GNSS: u64 = 26;
 const GNSS_FW: u64 = 0xEAC0_0000;
 const GNSS_FW_LEN: u64 = 1 << 22;
@@ -5017,7 +5017,9 @@ static mut GNSS_WAIT: Option<([u8; 32], u64)> = None;
 
 /// rmnet G#10: the command after the op byte to the CP on channel 240; the reply is the CP's answer on that channel (held until it comes), empty when the service is not up, the send failed, or 2 s passed. A newer command lets an older wait go, empty. Under the lock.
 fn gnss_command(req: &[u8], tok: &[u8; 32]) -> Option<Vec<u8>> {
-    let o = unsafe { (*(&raw mut ONLINE)).as_mut() }?;
+    // The service not up yet: answered empty now, as the line above says.
+    // A `?` here returned None, which holds the call for an answer that nothing would ever give: the GPS driver, started before the modem was up, waited in its first command for good (komodo, 2027-01-01, `diag threads`: gps calling, taken by modem).
+    let Some(o) = (unsafe { (*(&raw mut ONLINE)).as_mut() }) else { return Some(Vec::new()) };
     let cmd = &req[1..];
     // The caller's bytes: gnssd's commands are 2 or 14 bytes; anything empty or past one frame is refused, never sent.
     if cmd.is_empty() || cmd.len() > SIT_FRAME_MAX - 12 {
